@@ -1,0 +1,761 @@
+PR #93:
+From acf852d6137afca326807e8d8c72a8ba69f58696 Mon Sep 17 00:00:00 2001
+From: hingeowl <hingeowl@protonmail.com>
+Date: Thu, 3 Dec 2026 19:28:24 -0700
+Subject: [PATCH 1/2] gpu: async zero-group culling for CS_RaytracingResolve
+ indirect dispatches
+
+The title records ~220-1,100 CS_RaytracingResolve ExecuteIndirect calls
+per frame (one per material bucket), most of which have ThreadGroupCount
+= (0, 0, 0) in any given scene. Calling SetPipelineState on all 220+
+giant resolve PSOs (58-79 KiB each) commits their compiled SASS into
+NVIDIA's ~512 MB per-device shader-code heap and triggers a process-local
+DXGI_ERROR_DEVICE_REMOVED (0x887A0005, no page fault, empty DRED
+breadcrumbs, no TDR) even when ExecuteIndirect itself is skipped.
+
+Add async zero-group culling (DARNER_RT_RESOLVE_CULL, on by default; 0
+to disable):
+- Copy each single-record CS_RaytracingResolve indirect dispatch's
+  12-byte [x, y, z] arguments into a 4-slot persistent readback ring.
+- Harvest completed slots once their GPU submission fence lands and
+  track active pipelines with a 60-frame keep-alive grace window.
+- Skip host_pipeline()/SetPipelineState/ExecuteIndirect for idle zero-
+  group resolve buckets, and skip early_start pre-warming for
+  CS_RaytracingResolve so inactive permutations are never committed.
+
+Validation:
+- cargo test -p darner-gpu --locked -- rt_resolve_cull_nonzero_and_keep_alive_window (pass)
+- 300s full Hardware RT walk-inside-house stress test on RTX 4090 with
+  DARNER_HW_RT=1, DARNER_RELAY=2: 0 crashes (vs 8.9-38s baseline crash),
+  81-118 active resolve pipelines out of 687-1,168 probed/frame, 3.76M
+  zero-group dispatches culled, 30-33 base fps, spotless interior RT.
+---
+ crates/darner-gpu/src/draw.rs          | 289 +++++++++++++++++++++++++
+ crates/darner-gpu/src/pipeline.rs      |   7 +
+ crates/darner-gpu/src/pipeline/make.rs |   7 +
+ 3 files changed, 303 insertions(+)
+
+diff --git a/crates/darner-gpu/src/draw.rs b/crates/darner-gpu/src/draw.rs
+index a73d98f..a506896 100644
+--- a/crates/darner-gpu/src/draw.rs
++++ b/crates/darner-gpu/src/draw.rs
+@@ -28,6 +28,273 @@ pub(crate) fn defrag_counts() -> (u64, u64, u64) {
+     )
+ }
+ 
++/// `DARNER_RT_RESOLVE_CULL` (on by default; `0`: off): asynchronously read back
++/// the 12-byte `[x, y, z]` indirect dispatch arguments of `CS_RaytracingResolve`
++/// dispatches and skip `SetPipelineState` + `ExecuteIndirect` for material
++/// buckets that had zero thread groups recently.
++///
++/// The title records ~220–586 `CS_RaytracingResolve` ExecuteIndirect calls per
++/// frame, most of which have `ThreadGroupCount = (0, 0, 0)` in any given scene.
++/// Calling `SetPipelineState` on all 220+ giant resolve PSOs (58–79 KiB each)
++/// overflows NVIDIA's ~512 MB per-device shader-code heap and triggers a
++/// process-local `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`, no page fault,
++/// empty DRED breadcrumbs) even when `ExecuteIndirect` itself is skipped.
++pub(crate) fn rt_resolve_cull_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("DARNER_RT_RESOLVE_CULL").is_none_or(|v| v != "0"))
++}
++
++mod rt_resolve_cull {
++    use std::collections::HashMap;
++    use std::sync::Mutex;
++
++    use windows::Win32::Graphics::Direct3D12::*;
++    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
++
++    use crate::host::HostList;
++
++    const RING: usize = 4;
++    const MAX_SLOTS: usize = 4096;
++    const RECORD_BYTES: usize = 12;
++    const BUF_BYTES: u64 = (MAX_SLOTS * RECORD_BYTES) as u64;
++    /// Keep a resolve pipeline bound for this many frames after its last
++    /// non-zero indirect dispatch so transient/glancing hits never flicker.
++    const KEEP_ALIVE_FRAMES: u64 = 60;
++
++    struct ReadbackSlot {
++        resource: ID3D12Resource,
++        mapped: *const u32,
++        frame: u64,
++        /// Submission number that must finish (`submissions().1 >= done_at`)
++        /// before reading `mapped`. `0` = idle/harvested.
++        done_at: u64,
++        pipelines: Vec<usize>,
++    }
++
++    // SAFETY: `resource` is a free-threaded D3D12 COM handle and `mapped`
++    // points to its persistently mapped readback memory, synchronized by
++    // `State`'s mutex and GPU fence checks.
++    unsafe impl Send for ReadbackSlot {}
++
++    struct State {
++        slots: Option<[ReadbackSlot; RING]>,
++        init_failed: bool,
++        cur: usize,
++        cur_frame: u64,
++        /// Maps title pipeline pointer -> last frame where `[x, y, z]` was non-zero.
++        active: Option<HashMap<usize, u64>>,
++        harvests: u64,
++        probed_total: u64,
++        nonzero_total: u64,
++        culled_total: u64,
++    }
++
++    impl State {
++        const fn new() -> Self {
++            Self {
++                slots: None,
++                init_failed: false,
++                cur: 0,
++                cur_frame: 0,
++                active: None,
++                harvests: 0,
++                probed_total: 0,
++                nonzero_total: 0,
++                culled_total: 0,
++            }
++        }
++
++        fn ensure_slots(&mut self) -> bool {
++            if self.slots.is_some() {
++                return true;
++            }
++            if self.init_failed {
++                return false;
++            }
++            let Some(host) = crate::host::host() else {
++                return false;
++            };
++            let heap = D3D12_HEAP_PROPERTIES {
++                Type: D3D12_HEAP_TYPE_READBACK,
++                ..Default::default()
++            };
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                Width: BUF_BYTES,
++                Height: 1,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: DXGI_FORMAT_UNKNOWN,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                Flags: D3D12_RESOURCE_FLAG_NONE,
++                ..Default::default()
++            };
++            let mut made = Vec::with_capacity(RING);
++            for _ in 0..RING {
++                let mut res: Option<ID3D12Resource> = None;
++                // SAFETY: valid device and readback buffer description.
++                let ok = unsafe {
++                    host.device.CreateCommittedResource(
++                        &heap,
++                        D3D12_HEAP_FLAG_NONE,
++                        &desc,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                        None,
++                        &mut res,
++                    )
++                };
++                let Some(resource) = ok.ok().and(res) else {
++                    self.init_failed = true;
++                    return false;
++                };
++                let mut ptr = std::ptr::null_mut();
++                // SAFETY: persistently mapping a readback buffer.
++                if unsafe { resource.Map(0, None, Some(&mut ptr)) }.is_err() || ptr.is_null() {
++                    self.init_failed = true;
++                    return false;
++                }
++                made.push(ReadbackSlot {
++                    resource,
++                    mapped: ptr.cast::<u32>(),
++                    frame: 0,
++                    done_at: 0,
++                    pipelines: Vec::with_capacity(512),
++                });
++            }
++            self.slots = made.try_into().ok();
++            self.slots.is_some()
++        }
++
++        fn harvest_completed(&mut self, cur_frame: u64) {
++            let (_, finished) = crate::host::submissions();
++            let Some(slots) = self.slots.as_mut() else { return };
++            for (idx, slot) in slots.iter_mut().enumerate() {
++                if idx == self.cur || slot.done_at == 0 || finished < slot.done_at {
++                    continue;
++                }
++                let count = slot.pipelines.len();
++                let mut nonzero = 0u64;
++                for (i, &pipeline) in slot.pipelines.iter().enumerate() {
++                    // SAFETY: `i < MAX_SLOTS`, GPU fence `done_at` has completed.
++                    let (x, y, z) = unsafe {
++                        let p = slot.mapped.add(i * 3);
++                        (p.read(), p.add(1).read(), p.add(2).read())
++                    };
++                    if is_nonzero_dispatch(x, y, z) {
++                        self.active.get_or_insert_with(HashMap::new).insert(pipeline, cur_frame);
++                        nonzero += 1;
++                    }
++                }
++                slot.pipelines.clear();
++                slot.done_at = 0;
++                self.harvests += 1;
++                self.probed_total += count as u64;
++                self.nonzero_total += nonzero;
++                if self.harvests == 1 || self.harvests % 300 == 0 {
++                    let live_active = self
++                        .active
++                        .as_ref()
++                        .map_or(0, |m| {
++                            m.values()
++                                .filter(|&&f| is_active_in_window(f, cur_frame, KEEP_ALIVE_FRAMES))
++                                .count()
++                        });
++                    tracing::info!(
++                        harvests = self.harvests,
++                        last_probed = count,
++                        last_nonzero = nonzero,
++                        active_pipelines = live_active,
++                        culled_total = self.culled_total,
++                        "CS_RaytracingResolve zero-group culling (DARNER_RT_RESOLVE_CULL=0: off)"
++                    );
++                }
++            }
++        }
++    }
++
++    pub(super) fn is_nonzero_dispatch(x: u32, y: u32, z: u32) -> bool {
++        x > 0 && y > 0 && z > 0
++    }
++
++    pub(super) fn is_active_in_window(last_nonzero_frame: u64, cur_frame: u64, keep_alive: u64) -> bool {
++        cur_frame.saturating_sub(last_nonzero_frame) <= keep_alive
++    }
++
++    static STATE: Mutex<State> = Mutex::new(State::new());
++
++    /// Records a 12-byte async readback of the `CS_RaytracingResolve` indirect
++    /// dispatch arguments and returns whether this resolve pipeline should be
++    /// bound and executed on this frame.
++    pub(super) fn allow_and_probe(list: &HostList, pipeline: usize, arguments: u64, stride: u32) -> bool {
++        if !super::rt_resolve_cull_on() {
++            return true;
++        }
++        let Some(args) = crate::shadow::find_any(arguments, u64::from(stride)) else {
++            return true;
++        };
++        let cur_frame = crate::frame::current();
++        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
++        if !st.ensure_slots() {
++            return true;
++        }
++        if cur_frame != st.cur_frame {
++            // Seal the previous frame's slot with a submission watermark past
++            // any currently queued work, then harvest any landed slots.
++            let (started, _) = crate::host::submissions();
++            let prev_idx = st.cur;
++            if let Some(slots) = st.slots.as_mut()
++                && !slots[prev_idx].pipelines.is_empty()
++            {
++                slots[prev_idx].done_at = started.saturating_add(crate::queue::queued()).saturating_add(2);
++            }
++            st.cur_frame = cur_frame;
++            st.harvest_completed(cur_frame);
++            // Pick a free slot for the new frame; if all are still in flight,
++            // fall back to probing without overwriting an unharvested slot.
++            if let Some(slots) = st.slots.as_ref()
++                && let Some(free) = (0..RING).find(|&i| slots[i].done_at == 0 && slots[i].pipelines.is_empty())
++            {
++                st.cur = free;
++            }
++        }
++        let cur_idx = st.cur;
++        let probe = if let Some(slots) = st.slots.as_mut() {
++            let slot = &mut slots[cur_idx];
++            if slot.done_at == 0 && slot.pipelines.len() < MAX_SLOTS {
++                let idx = slot.pipelines.len();
++                slot.pipelines.push(pipeline);
++                slot.frame = cur_frame;
++                Some((slot.resource.clone(), (idx * RECORD_BYTES) as u64))
++            } else {
++                None
++            }
++        } else {
++            None
++        };
++        let allow = st
++            .active
++            .as_ref()
++            .and_then(|m| m.get(&pipeline))
++            .is_some_and(|&f| is_active_in_window(f, cur_frame, KEEP_ALIVE_FRAMES));
++        if !allow {
++            st.culled_total += 1;
++        }
++        drop(st);
++
++        if let Some((rb, dst_offset)) = probe {
++            args.refresh(list, arguments, 12);
++            list.keep(&rb);
++            list.keep(&args.buffer);
++            // SAFETY: open command list, valid buffers, 12-byte bounds checked.
++            unsafe {
++                list.list.CopyBufferRegion(&rb, dst_offset, &args.buffer, args.offset(arguments), 12);
++            }
++        }
++        allow
++    }
++}
++
+ fn note_defrag(p: &HostPipeline, groups: Option<u64>) {
+     let Some(stage) = p.stages.first() else {
+         return;
+@@ -7467,6 +7734,15 @@ impl State {
+         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
+         #[cfg(not(feature = "diagnostics"))]
+         let why = |_: &str| {};
++        if kind == DISPATCH
++            && max == 1
++            && count.is_none()
++            && stride >= 12
++            && crate::pipeline::is_rt_resolve(self.pipeline as This)
++            && !rt_resolve_cull::allow_and_probe(list, self.pipeline, arguments, stride)
++        {
++            return true;
++        }
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
+@@ -10508,4 +10784,17 @@ void cs(uint3 tid : SV_DispatchThreadID) {
+             VirtualFree(base as *mut _, 0, MEM_RELEASE);
+         }
+     }
++
++    #[test]
++    fn rt_resolve_cull_nonzero_and_keep_alive_window() {
++        assert!(!super::rt_resolve_cull::is_nonzero_dispatch(0, 1, 1));
++        assert!(!super::rt_resolve_cull::is_nonzero_dispatch(1, 0, 1));
++        assert!(!super::rt_resolve_cull::is_nonzero_dispatch(1, 1, 0));
++        assert!(super::rt_resolve_cull::is_nonzero_dispatch(1, 1, 1));
++        assert!(super::rt_resolve_cull::is_nonzero_dispatch(64, 1, 1));
++
++        assert!(super::rt_resolve_cull::is_active_in_window(100, 100, 60));
++        assert!(super::rt_resolve_cull::is_active_in_window(100, 160, 60));
++        assert!(!super::rt_resolve_cull::is_active_in_window(100, 161, 60));
++    }
+ }
+diff --git a/crates/darner-gpu/src/pipeline.rs b/crates/darner-gpu/src/pipeline.rs
+index 65d5fe4..25ce9e8 100644
+--- a/crates/darner-gpu/src/pipeline.rs
++++ b/crates/darner-gpu/src/pipeline.rs
+@@ -643,6 +643,13 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
+     !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
+ }
+ 
++#[cfg(windows)]
++pub(crate) fn is_rt_resolve(this: This) -> bool {
++    shaders_any(this, |s| {
++        s.stage == "compute" && s.container.windows(20).any(|w| w == b"CS_RaytracingResolve")
++    })
++}
++
+ /// A frame reached our window (`DARNER_HELD_FRAME_MS`).
+ #[cfg(windows)]
+ pub(crate) fn presented() {
+diff --git a/crates/darner-gpu/src/pipeline/make.rs b/crates/darner-gpu/src/pipeline/make.rs
+index d7f6be2..135b0a0 100644
+--- a/crates/darner-gpu/src/pipeline/make.rs
++++ b/crates/darner-gpu/src/pipeline/make.rs
+@@ -1110,6 +1110,13 @@ fn early_start(p: &Arc<Pending>) {
+     if p.left_out.is_some() {
+         return;
+     }
++    // With zero-group culling active (`DARNER_RT_RESOLVE_CULL`, on by default),
++    // most of the ~220–1,000 `CS_RaytracingResolve` permutations have zero ray
++    // hits in any given scene. Avoid pre-loading all of them at boot; active
++    // ones load from the mapped `ID3D12PipelineLibrary` (~4–5 ms) on first hit.
++    if crate::draw::rt_resolve_cull_on() && named(&p.shaders, b"CS_RaytracingResolve") {
++        return;
++    }
+     let screen = p.screen && screens_first() && screen_early();
+     if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+-- 
+2.54.1
+
+
+From 82b66bf0c7b98ad291139295ad0481cb190427aa Mon Sep 17 00:00:00 2001
+From: hingeowl <hingeowl@protonmail.com>
+Date: Thu, 3 Dec 2026 19:52:12 -0700
+Subject: [PATCH 2/2] gpu: address PR #187 review (default-on, cached rt_resolve,
+ exact HostList fence, release cleanup, NVIDIA-only)
+
+---
+ crates/darner-gpu/src/draw.rs     | 134 +++++++++++++++++++++---------
+ crates/darner-gpu/src/host.rs     |  12 +++
+ crates/darner-gpu/src/pipeline.rs |  21 ++++-
+ 3 files changed, 124 insertions(+), 43 deletions(-)
+
+diff --git a/crates/darner-gpu/src/draw.rs b/crates/darner-gpu/src/draw.rs
+index a506896..567dd3e 100644
+--- a/crates/darner-gpu/src/draw.rs
++++ b/crates/darner-gpu/src/draw.rs
+@@ -28,25 +28,31 @@ pub(crate) fn defrag_counts() -> (u64, u64, u64) {
+     )
+ }
+ 
+-/// `DARNER_RT_RESOLVE_CULL` (on by default; `0`: off): asynchronously read back
++/// `DARNER_RT_RESOLVE_CULL` (on by default; `0`: off, NVIDIA-only): asynchronously read back
+ /// the 12-byte `[x, y, z]` indirect dispatch arguments of `CS_RaytracingResolve`
+ /// dispatches and skip `SetPipelineState` + `ExecuteIndirect` for material
+ /// buckets that had zero thread groups recently.
+ ///
+-/// The title records ~220–586 `CS_RaytracingResolve` ExecuteIndirect calls per
++/// The title records ~220–1,100 `CS_RaytracingResolve` ExecuteIndirect calls per
+ /// frame, most of which have `ThreadGroupCount = (0, 0, 0)` in any given scene.
+ /// Calling `SetPipelineState` on all 220+ giant resolve PSOs (58–79 KiB each)
+-/// overflows NVIDIA's ~512 MB per-device shader-code heap and triggers a
+-/// process-local `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`, no page fault,
+-/// empty DRED breadcrumbs) even when `ExecuteIndirect` itself is skipped.
++/// commits their compiled SASS into NVIDIA's per-device shader-code heap and
++/// triggers a process-local `DXGI_ERROR_DEVICE_REMOVED` (`0x887A0005`, no page
++/// fault, empty DRED breadcrumbs) even when `ExecuteIndirect` itself is skipped.
+ pub(crate) fn rt_resolve_cull_on() -> bool {
+-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("DARNER_RT_RESOLVE_CULL").is_none_or(|v| v != "0"))
++    static REQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let requested = *REQ.get_or_init(|| std::env::var_os("DARNER_RT_RESOLVE_CULL").is_none_or(|v| v != "0"));
++    requested && crate::host::host().is_none_or(|h| h.is_nvidia())
++}
++
++pub(crate) fn rt_resolve_cull_release(pipeline: usize) {
++    rt_resolve_cull::release(pipeline);
+ }
+ 
+ mod rt_resolve_cull {
+     use std::collections::HashMap;
+-    use std::sync::Mutex;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::{Arc, Mutex};
+ 
+     use windows::Win32::Graphics::Direct3D12::*;
+     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+@@ -61,19 +67,36 @@ mod rt_resolve_cull {
+     /// non-zero indirect dispatch so transient/glancing hits never flicker.
+     const KEEP_ALIVE_FRAMES: u64 = 60;
+ 
++    /// Held by each `HostList` that records a `CopyBufferRegion` into a
++    /// `ReadbackSlot`. Dropped automatically when that `HostList`'s GPU
++    /// submission finishes, giving exact fence synchronization across relay,
++    /// thin lists, and cut lists.
++    pub(super) struct SlotInFlight(pub(super) Arc<AtomicUsize>);
++
++    impl Drop for SlotInFlight {
++        fn drop(&mut self) {
++            self.0.fetch_sub(1, Ordering::Release);
++        }
++    }
++
+     struct ReadbackSlot {
+         resource: ID3D12Resource,
+         mapped: *const u32,
+-        frame: u64,
+-        /// Submission number that must finish (`submissions().1 >= done_at`)
+-        /// before reading `mapped`. `0` = idle/harvested.
+-        done_at: u64,
++        /// `true` once the frame that wrote this slot has ended and we are
++        /// waiting for all `HostList`s that copied into it to land on the GPU.
++        sealed: bool,
++        /// Number of in-flight `HostList`s holding a `SlotInFlight` guard for
++        /// this slot. Harvestable when `sealed && in_flight == 0`.
++        in_flight: Arc<AtomicUsize>,
++        /// Last `HostList` raw pointer that already received a `SlotInFlight`
++        /// guard for this slot, so we attach at most one guard per list.
++        last_list: usize,
+         pipelines: Vec<usize>,
+     }
+ 
+     // SAFETY: `resource` is a free-threaded D3D12 COM handle and `mapped`
+     // points to its persistently mapped readback memory, synchronized by
+-    // `State`'s mutex and GPU fence checks.
++    // `State`'s mutex and `in_flight` `HostList` completion guards.
+     unsafe impl Send for ReadbackSlot {}
+ 
+     struct State {
+@@ -114,6 +137,10 @@ mod rt_resolve_cull {
+             let Some(host) = crate::host::host() else {
+                 return false;
+             };
++            if !host.is_nvidia() {
++                self.init_failed = true;
++                return false;
++            }
+             let heap = D3D12_HEAP_PROPERTIES {
+                 Type: D3D12_HEAP_TYPE_READBACK,
+                 ..Default::default()
+@@ -157,8 +184,9 @@ mod rt_resolve_cull {
+                 made.push(ReadbackSlot {
+                     resource,
+                     mapped: ptr.cast::<u32>(),
+-                    frame: 0,
+-                    done_at: 0,
++                    sealed: false,
++                    in_flight: Arc::new(AtomicUsize::new(0)),
++                    last_list: 0,
+                     pipelines: Vec::with_capacity(512),
+                 });
+             }
+@@ -167,16 +195,16 @@ mod rt_resolve_cull {
+         }
+ 
+         fn harvest_completed(&mut self, cur_frame: u64) {
+-            let (_, finished) = crate::host::submissions();
+             let Some(slots) = self.slots.as_mut() else { return };
+             for (idx, slot) in slots.iter_mut().enumerate() {
+-                if idx == self.cur || slot.done_at == 0 || finished < slot.done_at {
++                if idx == self.cur || !slot.sealed || slot.in_flight.load(Ordering::Acquire) != 0 {
+                     continue;
+                 }
+                 let count = slot.pipelines.len();
+                 let mut nonzero = 0u64;
+                 for (i, &pipeline) in slot.pipelines.iter().enumerate() {
+-                    // SAFETY: `i < MAX_SLOTS`, GPU fence `done_at` has completed.
++                    // SAFETY: `i < MAX_SLOTS` and all `HostList`s that wrote to
++                    // this slot have landed (`in_flight == 0`).
+                     let (x, y, z) = unsafe {
+                         let p = slot.mapped.add(i * 3);
+                         (p.read(), p.add(1).read(), p.add(2).read())
+@@ -187,26 +215,24 @@ mod rt_resolve_cull {
+                     }
+                 }
+                 slot.pipelines.clear();
+-                slot.done_at = 0;
++                slot.sealed = false;
++                slot.last_list = 0;
+                 self.harvests += 1;
+                 self.probed_total += count as u64;
+                 self.nonzero_total += nonzero;
+                 if self.harvests == 1 || self.harvests % 300 == 0 {
+-                    let live_active = self
+-                        .active
+-                        .as_ref()
+-                        .map_or(0, |m| {
+-                            m.values()
+-                                .filter(|&&f| is_active_in_window(f, cur_frame, KEEP_ALIVE_FRAMES))
+-                                .count()
+-                        });
++                    let live_active = self.active.as_ref().map_or(0, |m| {
++                        m.values()
++                            .filter(|&&f| is_active_in_window(f, cur_frame, KEEP_ALIVE_FRAMES))
++                            .count()
++                    });
+                     tracing::info!(
+                         harvests = self.harvests,
+                         last_probed = count,
+                         last_nonzero = nonzero,
+                         active_pipelines = live_active,
+                         culled_total = self.culled_total,
+-                        "CS_RaytracingResolve zero-group culling (DARNER_RT_RESOLVE_CULL=0: off)"
++                        "CS_RaytracingResolve zero-group culling (DARNER_RT_RESOLVE_CULL=1)"
+                     );
+                 }
+             }
+@@ -223,6 +249,18 @@ mod rt_resolve_cull {
+ 
+     static STATE: Mutex<State> = Mutex::new(State::new());
+ 
++    /// Removes a released title pipeline from the active set so a recycled
++    /// allocation at the same address cannot inherit stale state.
++    pub(super) fn release(pipeline: usize) {
++        if pipeline == 0 {
++            return;
++        }
++        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(active) = st.active.as_mut() {
++            active.remove(&pipeline);
++        }
++    }
++
+     /// Records a 12-byte async readback of the `CS_RaytracingResolve` indirect
+     /// dispatch arguments and returns whether this resolve pipeline should be
+     /// bound and executed on this frame.
+@@ -234,26 +272,24 @@ mod rt_resolve_cull {
+             return true;
+         };
+         let cur_frame = crate::frame::current();
++        let list_id = std::ptr::from_ref(list) as usize;
+         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+         if !st.ensure_slots() {
+             return true;
+         }
+         if cur_frame != st.cur_frame {
+-            // Seal the previous frame's slot with a submission watermark past
+-            // any currently queued work, then harvest any landed slots.
+-            let (started, _) = crate::host::submissions();
++            // Seal the previous frame's slot and harvest any sealed slots whose
++            // `HostList`s have all landed on the GPU (`in_flight == 0`).
+             let prev_idx = st.cur;
+             if let Some(slots) = st.slots.as_mut()
+                 && !slots[prev_idx].pipelines.is_empty()
+             {
+-                slots[prev_idx].done_at = started.saturating_add(crate::queue::queued()).saturating_add(2);
++                slots[prev_idx].sealed = true;
+             }
+             st.cur_frame = cur_frame;
+             st.harvest_completed(cur_frame);
+-            // Pick a free slot for the new frame; if all are still in flight,
+-            // fall back to probing without overwriting an unharvested slot.
+             if let Some(slots) = st.slots.as_ref()
+-                && let Some(free) = (0..RING).find(|&i| slots[i].done_at == 0 && slots[i].pipelines.is_empty())
++                && let Some(free) = (0..RING).find(|&i| !slots[i].sealed && slots[i].pipelines.is_empty())
+             {
+                 st.cur = free;
+             }
+@@ -261,11 +297,17 @@ mod rt_resolve_cull {
+         let cur_idx = st.cur;
+         let probe = if let Some(slots) = st.slots.as_mut() {
+             let slot = &mut slots[cur_idx];
+-            if slot.done_at == 0 && slot.pipelines.len() < MAX_SLOTS {
++            if !slot.sealed && slot.pipelines.len() < MAX_SLOTS {
+                 let idx = slot.pipelines.len();
+                 slot.pipelines.push(pipeline);
+-                slot.frame = cur_frame;
+-                Some((slot.resource.clone(), (idx * RECORD_BYTES) as u64))
++                let guard = if slot.last_list != list_id {
++                    slot.last_list = list_id;
++                    slot.in_flight.fetch_add(1, Ordering::Release);
++                    Some(SlotInFlight(slot.in_flight.clone()))
++                } else {
++                    None
++                };
++                Some((slot.resource.clone(), (idx * RECORD_BYTES) as u64, guard))
+             } else {
+                 None
+             }
+@@ -282,10 +324,13 @@ mod rt_resolve_cull {
+         }
+         drop(st);
+ 
+-        if let Some((rb, dst_offset)) = probe {
++        if let Some((rb, dst_offset, guard)) = probe {
+             args.refresh(list, arguments, 12);
+             list.keep(&rb);
+             list.keep(&args.buffer);
++            if let Some(g) = guard {
++                list.hold(Box::new(g));
++            }
+             // SAFETY: open command list, valid buffers, 12-byte bounds checked.
+             unsafe {
+                 list.list.CopyBufferRegion(&rb, dst_offset, &args.buffer, args.offset(arguments), 12);
+@@ -10787,6 +10832,9 @@ void cs(uint3 tid : SV_DispatchThreadID) {
+ 
+     #[test]
+     fn rt_resolve_cull_nonzero_and_keep_alive_window() {
++        use std::sync::Arc;
++        use std::sync::atomic::{AtomicUsize, Ordering};
++
+         assert!(!super::rt_resolve_cull::is_nonzero_dispatch(0, 1, 1));
+         assert!(!super::rt_resolve_cull::is_nonzero_dispatch(1, 0, 1));
+         assert!(!super::rt_resolve_cull::is_nonzero_dispatch(1, 1, 0));
+@@ -10796,5 +10844,13 @@ void cs(uint3 tid : SV_DispatchThreadID) {
+         assert!(super::rt_resolve_cull::is_active_in_window(100, 100, 60));
+         assert!(super::rt_resolve_cull::is_active_in_window(100, 160, 60));
+         assert!(!super::rt_resolve_cull::is_active_in_window(100, 161, 60));
++
++        let in_flight = Arc::new(AtomicUsize::new(2));
++        {
++            let _g1 = super::rt_resolve_cull::SlotInFlight(in_flight.clone());
++            let _g2 = super::rt_resolve_cull::SlotInFlight(in_flight.clone());
++            assert_eq!(in_flight.load(Ordering::Acquire), 2);
++        }
++        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+     }
+ }
+diff --git a/crates/darner-gpu/src/host.rs b/crates/darner-gpu/src/host.rs
+index 8eb3ff1..0081ffe 100644
+--- a/crates/darner-gpu/src/host.rs
++++ b/crates/darner-gpu/src/host.rs
+@@ -18166,6 +18166,18 @@ impl Host {
+         Ok((buffer, data.cast()))
+     }
+ 
++    /// Whether this device is an NVIDIA adapter (`0x10DE`).
++    pub(crate) fn is_nvidia(&self) -> bool {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| {
++            let Some(adapter) = self.adapter.as_ref() else {
++                return false;
++            };
++            // SAFETY: plain DXGI adapter query.
++            unsafe { adapter.GetDesc1() }.is_ok_and(|d| d.VendorId == 0x10DE)
++        })
++    }
++
+     /// Whether this device is a discrete NVIDIA adapter (`0x10DE`, non-UMA).
+     fn discrete_nvidia(&self) -> bool {
+         static ON: OnceLock<bool> = OnceLock::new();
+diff --git a/crates/darner-gpu/src/pipeline.rs b/crates/darner-gpu/src/pipeline.rs
+index 25ce9e8..4ff0159 100644
+--- a/crates/darner-gpu/src/pipeline.rs
++++ b/crates/darner-gpu/src/pipeline.rs
+@@ -540,6 +540,10 @@ struct Pipeline {
+     /// A draw asked for the masked variant (noted for the next run once).
+     #[cfg(windows)]
+     masked_noted: std::sync::atomic::AtomicBool,
++    /// Whether this pipeline is one of the title's `CS_RaytracingResolve`
++    /// compute permutations (cached once at creation).
++    #[cfg(windows)]
++    rt_resolve: bool,
+     /// One of the ray-tracing structure builder's ([`Builder`]).
+     #[cfg(windows)]
+     builder: bool,
+@@ -645,9 +649,7 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
+ 
+ #[cfg(windows)]
+ pub(crate) fn is_rt_resolve(this: This) -> bool {
+-    shaders_any(this, |s| {
+-        s.stage == "compute" && s.container.windows(20).any(|w| w == b"CS_RaytracingResolve")
+-    })
++    !this.is_null() && pipeline(this).rt_resolve
+ }
+ 
+ /// A frame reached our window (`DARNER_HELD_FRAME_MS`).
+@@ -805,6 +807,10 @@ fn hand_out(
+     #[cfg(windows)]
+     make::early(&host);
+     #[cfg(windows)]
++    let rt_resolve = shaders
++        .iter()
++        .any(|s| s.stage == "compute" && s.container.windows(20).any(|w| w == b"CS_RaytracingResolve"));
++    #[cfg(windows)]
+     let builder = of_builder(&shaders);
+     #[cfg(windows)]
+     if builder {
+@@ -823,6 +829,8 @@ fn hand_out(
+         #[cfg(windows)]
+         masked_noted: std::sync::atomic::AtomicBool::new(false),
+         #[cfg(windows)]
++        rt_resolve,
++        #[cfg(windows)]
+         builder,
+         shaders,
+         bound: std::sync::atomic::AtomicBool::new(false),
+@@ -1252,7 +1260,12 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
+     object::answer(PIPELINE, iid, found, out)
+ }
+ extern "system" fn release(this: This) -> u32 {
+-    object::release_boxed::<Pipeline>(this)
++    let left = object::release_boxed::<Pipeline>(this);
++    #[cfg(windows)]
++    if left == 0 {
++        crate::draw::rt_resolve_cull_release(this as usize);
++    }
++    left
+ }
+ 
+ /// `GetInformationX(type, options, blob)` (0x58): the console
+-- 
+2.54.1
