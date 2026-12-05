@@ -426,12 +426,57 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
 }
 
 /// Whether the card's time is also measured pipeline by pipeline inside the
-/// title's lists (`DARNER_CARD_METER_PIPELINES=1`; off by default: two
-/// more queries and a resolve at every change of pipeline), reported every
-/// 600 frames with the title's program names ([`pipeline_report`]).
+/// title's lists (`DARNER_CARD_METER_PIPELINES=1`, off by default). At
+/// 2,500 binds per frame, the extra timestamp queries and resolves can
+/// dominate the measured frame. A shader hash times only binds of pipelines
+/// carrying that shader. Both modes report every 600 frames.
 pub(crate) fn pipelines() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on() && std::env::var_os("DARNER_CARD_METER_PIPELINES").is_some_and(|v| v == "1"))
+    !matches!(pipeline_selection(), PipelineSelection::Off)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PipelineSelection {
+    Off,
+    All,
+    Shader(String),
+}
+
+impl PipelineSelection {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "" | "0" => Some(Self::Off),
+            "1" => Some(Self::All),
+            hash if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(Self::Shader(hash.to_ascii_lowercase()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn pipeline_selection() -> &'static PipelineSelection {
+    static SELECTION: std::sync::OnceLock<PipelineSelection> = std::sync::OnceLock::new();
+    SELECTION.get_or_init(|| {
+        if !on() {
+            return PipelineSelection::Off;
+        }
+        let value = std::env::var_os("DARNER_CARD_METER_PIPELINES").unwrap_or_default();
+        PipelineSelection::parse(&value.to_string_lossy()).unwrap_or_else(|| {
+            tracing::warn!("DARNER_CARD_METER_PIPELINES expects 0, 1, or a full 16-digit shader hash");
+            PipelineSelection::Off
+        })
+    })
+}
+
+fn pipeline_shaders(pipeline: &str) -> impl Iterator<Item = (&str, &str)> {
+    pipeline.trim_matches(['[', ']']).split(", ").filter_map(|part| {
+        let (stage, hash) = part.split_once(' ')?;
+        Some((stage, hash.trim_end_matches("-mask")))
+    })
+}
+
+fn carries_shader(pipeline: &str, hash: &str) -> bool {
+    pipeline_shaders(pipeline).any(|(_, candidate)| candidate.eq_ignore_ascii_case(hash))
 }
 
 /// The pipeline `name` is bound on `list` here: the first timestamp of a
@@ -440,6 +485,11 @@ pub(crate) fn pipelines() -> bool {
 /// that pipeline, and what the layer records around them) is that
 /// pipeline's time in the table.
 pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span {
+    if let PipelineSelection::Shader(hash) = pipeline_selection()
+        && !carries_shader(name, hash)
+    {
+        return Span::NONE;
+    }
     let span = begin(list, Kind::Pipeline);
     if span.0 != u32::MAX {
         let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
@@ -564,9 +614,7 @@ pub(crate) fn name_shader(hash: &str, bytes: &[u8]) {
 fn named_pipeline(pipeline: &str, programs: &std::collections::HashMap<String, String>) -> (String, String) {
     let mut lead = None;
     let mut rest = Vec::new();
-    for part in pipeline.trim_matches(|c| c == '[' || c == ']').split(", ") {
-        let Some((stage, hash)) = part.split_once(' ') else { continue };
-        let hash = hash.trim_end_matches("-mask");
+    for (stage, hash) in pipeline_shaders(pipeline) {
         let name = programs.get(hash).cloned().unwrap_or_else(|| "?".to_owned());
         if stage == "compute" || stage == "pixel" {
             lead = Some(name);
@@ -591,8 +639,12 @@ fn pipeline_report(table: std::collections::HashMap<String, (u64, u64, u64)>, fr
     rows.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
     let all: u64 = rows.iter().map(|&(_, (_, us, _))| us).sum();
     let cmds: u64 = rows.iter().map(|&(_, (_, _, c))| c).sum();
+    let filter = match pipeline_selection() {
+        PipelineSelection::Shader(hash) => format!("={hash}"),
+        _ => String::new(),
+    };
     tracing::info!(
-        "card pipelines over {frames:.0} frames (DARNER_CARD_METER_PIPELINES): {:.1} ms a frame in {:.0} bindings of {} pipelines, \
+        "card pipelines over {frames:.0} frames (DARNER_CARD_METER_PIPELINES{filter}): {:.1} ms a frame in {:.0} bindings of {} pipelines, \
          {:.0} draws and dispatches a frame; pairs left untimed (ring full) since the start: {}",
         all as f64 / 1e3 / frames,
         rows.iter().map(|&(_, (n, ..))| n).sum::<u64>() as f64 / frames,
@@ -901,6 +953,19 @@ pub(crate) fn collect() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipeline_filter_requires_the_full_shader_hash() {
+        let hash = "0123456789abcdef";
+        assert_eq!(PipelineSelection::parse("0"), Some(PipelineSelection::Off));
+        assert_eq!(PipelineSelection::parse("1"), Some(PipelineSelection::All));
+        assert_eq!(PipelineSelection::parse("0123456789ABCDEF"), Some(PipelineSelection::Shader(hash.into())));
+        assert_eq!(PipelineSelection::parse("01234567"), None);
+        assert!(carries_shader("[compute 0123456789abcdef]", hash));
+        assert!(carries_shader("[mesh aabbccddaabbccdd, pixel 0123456789abcdef-mask]", hash));
+        assert!(!carries_shader("[pixel 00123456789abcdef]", hash));
+        assert!(!carries_shader("[compute 0123456789abcdee]", hash));
+    }
 
     #[test]
     fn a_program_is_named_as_the_title_wrapped_it() {
