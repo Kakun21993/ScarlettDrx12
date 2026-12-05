@@ -48,10 +48,10 @@ struct Cache {
 
 impl Cache {
     /// The counts are `epoch` now: if they moved, or the cache is full, every live slot goes
-    /// stale. Returns the stale slots no list holds, to give back.
-    fn renew(&mut self, epoch: (u64, u64)) -> Vec<u32> {
+    /// stale. Returns whether they did, and the stale slots no list holds, to give back.
+    fn renew(&mut self, epoch: (u64, u64)) -> (bool, Vec<u32>) {
         if epoch == self.epoch && self.live.len() < MOST {
-            return Vec::new();
+            return (false, Vec::new());
         }
         self.epoch = epoch;
         self.records.clear();
@@ -63,6 +63,17 @@ impl Cache {
                 self.stale.insert(slot, holders);
             }
         }
+        (true, free)
+    }
+
+    /// The live slots no list holds, taken out to be given back (the heap has no free slot:
+    /// a table of its own needs them more than a record that may come again).
+    fn idle(&mut self) -> Vec<u32> {
+        let free: Vec<u32> = self.live.values().filter(|&&(_, holders)| holders == 0).map(|&(slot, _)| slot).collect();
+        self.live.retain(|_, &mut (_, holders)| holders > 0);
+        free.iter().for_each(|slot| {
+            self.records.remove(slot);
+        });
         free
     }
 
@@ -143,12 +154,12 @@ pub(crate) fn slots(
     use std::sync::atomic::Ordering::Relaxed;
     let id = host.id();
     let now = epoch();
-    let (free, found) = with(heap, id, |cache| {
-        let free = cache.renew(now);
+    let (flushed, free, found) = with(heap, id, |cache| {
+        let (flushed, free) = cache.renew(now);
         let found: Vec<Option<u32>> = records.iter().map(|r| cache.take(r)).collect();
-        (free, found)
+        (flushed, free, found)
     });
-    if !free.is_empty() {
+    if flushed {
         COUNTS[3].fetch_add(1, Relaxed);
     }
     give_back(heap, id, &free);
@@ -160,7 +171,13 @@ pub(crate) fn slots(
             out.push((slot, true));
             continue;
         }
-        let Some(slot) = host.dynamic(1) else {
+        let slot = host.dynamic(1).or_else(|| {
+            // No room: the idle staged slots back, and once more.
+            let idle = with(heap, id, Cache::idle);
+            give_back(heap, id, &idle);
+            (!idle.is_empty()).then(|| host.dynamic(1)).flatten()
+        });
+        let Some(slot) = slot else {
             // No room: what this took is let go, what it made given back.
             let held: Vec<u32> = out.iter().filter(|o| o.1).map(|o| o.0).collect();
             let own: Vec<u32> = out.iter().filter(|o| !o.1).map(|o| o.0).collect();
@@ -217,7 +234,8 @@ mod tests {
     fn a_staged_slot_lives_until_stale_and_let_go() {
         let (a, b) = ([1, 2, 3], [1, 5, 3]);
         let mut cache = Cache::default();
-        assert_eq!(cache.renew((1, 0)), vec![]);
+        assert_eq!(cache.renew((1, 0)), (true, vec![]));
+        assert_eq!(cache.renew((1, 0)), (false, vec![]));
         assert_eq!(cache.take(&a), None);
         assert!(cache.put(a, 10, (1, 0)));
         assert!(!cache.put(a, 11, (1, 0)), "staged first by another list");
@@ -225,8 +243,13 @@ mod tests {
         assert_eq!(cache.take(&a), Some(10));
         // Slot 10 held twice, 12 once; 12 let go: live, kept.
         assert_eq!(cache.let_go(12), None);
+        // Out of room: the idle 12 is taken back, the held 10 is not.
+        assert_eq!(cache.idle(), vec![12]);
+        assert_eq!(cache.let_go(12), None, "no longer staged");
+        assert!(cache.put(b, 12, (1, 0)));
+        assert_eq!(cache.let_go(12), None);
         // The counts move: 12 is held by none and given back, 10 goes stale.
-        assert_eq!(cache.renew((2, 0)), vec![12]);
+        assert_eq!(cache.renew((2, 0)), (true, vec![12]));
         assert_eq!(cache.take(&a), None);
         assert!(!cache.put(a, 13, (1, 0)), "made at the counts before");
         assert_eq!(cache.let_go(10), None);
