@@ -862,6 +862,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // `DARNER_ENHANCED_BARRIERS`: the entries read now, while the groups
+    // are live, and recorded in turn (`super::enhanced`).
+    if count > 0 && !groups.is_null() && super::enhanced::on() {
+        // SAFETY: the title's groups, for this call.
+        let entries = unsafe { super::enhanced::pack(count, groups) };
+        front(this).put_with(
+            BARRIER_GROUPS,
+            &[u64::from(entries.len() as u32) | (1u64 << 62)],
+            &[bytes_of(entries.as_ptr(), entries.len())],
+        );
+        return;
+    }
     if count > 0 && crate::host::place::narrow_groups() {
         match super::pack_barrier_groups(count, groups) {
             super::PackedGroups::Skip => {
@@ -1116,7 +1128,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
-                if w[0] & (1u64 << 63) != 0 {
+                if w[0] & (1u64 << 62) != 0 {
+                    let n = (w[0] & 0xFFFF_FFFF) as usize;
+                    let entries: *const super::enhanced::Entry = at_or(w, 1);
+                    // SAFETY: `n` entries written down by `barrier_groups`.
+                    let entries = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(entries, n) } };
+                    super::enhanced::record(list, entries);
+                } else if w[0] & (1u64 << 63) != 0 {
                     super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
                 } else {
                     super::barrier_groups(list, n as u32, std::ptr::null());
