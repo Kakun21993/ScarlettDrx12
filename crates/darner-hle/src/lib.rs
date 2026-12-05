@@ -46,6 +46,8 @@ pub mod modules;
 pub mod mousehook;
 pub mod pager;
 mod registry;
+#[cfg(windows)]
+pub mod tablefill;
 pub mod runtime;
 
 pub use host::HostPolicy;

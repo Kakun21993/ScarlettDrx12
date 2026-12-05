@@ -830,6 +830,8 @@ pub(crate) struct State {
     /// write the list records, and at more). The copies are held by
     /// `root_srv_slots`, so a key is not another copy's.
     root_tails: std::collections::HashMap<usize, (u64, u64)>,
+    /// The versions of the tables the title filled (`DARNER_TABLEFILL`).
+    tablefill: crate::tablefill::ListTables,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -2269,6 +2271,9 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        if crate::tablefill::active() {
+            self.tablefill.reset();
+        }
     }
 
     /// Clears guest and cached host bindings within a recording, retaining
@@ -2403,6 +2408,14 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        // (`DARNER_TABLEFILL`: the slot may carry the tag of a fill.)
+        let slot = if crate::tablefill::active() {
+            let (slot, filled) = crate::tablefill::untag(slot, handle);
+            self.tablefill.bound(compute, slot, handle, filled);
+            slot
+        } else {
+            slot
+        };
         let changed = set(self.roots(compute), slot, Root::Table(handle));
         self.rebound(OTHERS, changed);
     }
@@ -6563,6 +6576,89 @@ impl State {
         }
     }
 
+    /// The direct table entries of `plan` ([`Self::tables`]), with
+    /// `DARNER_TABLEFILL` and `DARNER_TABLE_SAME` on: a group whose table the
+    /// title filled, at the same version, for the same plan, brought up to
+    /// date with nothing recorded in the host list since, is skipped whole.
+    /// It is skipped exactly when every one of its entries would find itself
+    /// in `SAME_ENTRIES` (its record is the same, as nothing writes a filled
+    /// table; the epoch is the one each entry left), so a group with an
+    /// unordered access view, which that cache never holds, is never skipped.
+    /// Entries are walked in the plan's order as before, the epoch read at
+    /// each.
+    fn direct_described(&mut self, list: &HostList, plan: &TablePlan, compute: bool, fresh: &[u64; 4]) {
+        use crate::tablefill::GroupKey;
+        const MOST: usize = 16;
+        let selected_slot = |slot: u8| fresh[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        // Per group: its key (version 0: not described), the epoch each of
+        // its entries left (None: not one yet; u64::MAX: not all the same),
+        // and whether one read the tested depth target.
+        let mut groups = [(GroupKey::default(), None::<u64>, false); MOST];
+        let depth0 = TESTED_DEPTH.get().0;
+        for (g, group) in plan.groups.iter().enumerate().take(MOST) {
+            if !group.has_uav
+                && !group.entries.is_empty()
+                && !selected_slot(group.slot)
+                && let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot))
+                && let Some(heap) = self.heap_of(table)
+            {
+                groups[g].0 = GroupKey {
+                    plan: std::ptr::from_ref(plan) as usize,
+                    group: g,
+                    compute,
+                    version: self.tablefill.version(compute, group.slot),
+                    heap: std::ptr::from_ref(heap) as usize,
+                    depth: depth0,
+                };
+            }
+        }
+        let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
+        for &(g, e) in &plan.direct {
+            let group = &plan.groups[g];
+            if selected_slot(group.slot) {
+                continue;
+            }
+            let Some(slot) = groups.get_mut(g).filter(|x| x.0.version != 0) else {
+                self.table_entry(list, &group.entries[e], compute, &mut flusher);
+                continue;
+            };
+            if let Some(depth) = self.tablefill.done(&slot.0, list.epoch()) {
+                // (Not noted again: an entry of it skipped here is good for
+                // this epoch, not for one a later entry may leave.)
+                slot.1 = Some(u64::MAX);
+                if depth {
+                    TESTED_DEPTH.set((depth0, true));
+                }
+                if e + 1 == group.entries.len() {
+                    self.tablefill.skipped(group.entries.len() as u64);
+                }
+                continue;
+            }
+            let before = TESTED_DEPTH.get();
+            TESTED_DEPTH.set((before.0, false));
+            self.table_entry(list, &group.entries[e], compute, &mut flusher);
+            let depth = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((before.0, before.1 || depth));
+            let after = list.epoch();
+            let slot = &mut groups[g];
+            slot.2 |= depth;
+            slot.1 = match slot.1 {
+                None => Some(after),
+                Some(was) if was == after => Some(after),
+                _ => Some(u64::MAX),
+            };
+        }
+        drop(flusher);
+        for &(key, epoch, depth) in &groups {
+            if key.version != 0
+                && let Some(epoch) = epoch
+                && epoch != u64::MAX
+            {
+                self.tablefill.note_done(key, epoch, depth);
+            }
+        }
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -6623,7 +6719,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);
-        {
+        if crate::tablefill::active() && table_same() {
+            self.direct_described(list, plan, compute, &fresh);
+        } else {
             let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
