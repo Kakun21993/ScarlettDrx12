@@ -1207,6 +1207,73 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)], retire_re
     }
 }
 
+/// Whether the relay hands a landed flight's dynamic slots to a thread of their own to give back
+/// (`DARNER_RELEASE_ASIDE=1`; off by default), instead of giving them back itself before it tells
+/// the title.
+///
+/// Why: in the long phase of the ReBAR runs (frames of 100 ms and more for tens of seconds, the
+/// roadmap's open problem 1) the relay's landing time doubled, flights piled up to the cap of lists
+/// in the air while the card idled, and the title spun on fence values the relay had not signalled
+/// yet. Sampled in that phase (`relay-prof-1`), 39 % of the relay's time was
+/// [`release_dynamic_batch`]: a lock per slot for what it keeps, contending with the list threads'
+/// `keep_ref`, and a lock and push per resource retired. `DARNER_RELAY_LATE_RELEASE=1` only moved
+/// it after the telling, on the same thread, and did not end the phase.
+///
+/// Safe later: a slot is given back no earlier than before, and a slot range names its heap and
+/// the heap's identity, so a heap dropped meanwhile is left alone ([`release_dynamic_batch`]). A
+/// recording that finds no free slot releases what waits here first, on its own thread, and asks
+/// again (`HostHeap::dynamic`), so no table is left out for slots that are only waiting.
+pub(crate) fn release_aside() -> bool {
+    crate::asked_for!("DARNER_RELEASE_ASIDE")
+}
+
+/// The slot ranges handed to the thread aside ([`release_aside`]) and not given back yet.
+static ASIDE: (std::sync::Mutex<Vec<Vec<(usize, u64, u32, u32)>>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+static ASIDE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hands `ranges` (a landed list's dynamic slots) to the thread aside ([`release_aside`]), started
+/// at the first call.
+pub(crate) fn release_dynamic_aside(ranges: Vec<(usize, u64, u32, u32)>) {
+    if ranges.is_empty() {
+        return;
+    }
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let spawned = std::thread::Builder::new().name("darner-release".into()).spawn(|| {
+            loop {
+                {
+                    let queue = ASIDE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let _queue = ASIDE.1.wait_while(queue, |q| q.is_empty()).unwrap_or_else(|e| e.into_inner());
+                }
+                release_aside_drain();
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread to give back descriptor slots aside (DARNER_RELEASE_ASIDE): the recordings give them back");
+        }
+    });
+    ASIDE.0.lock().unwrap_or_else(|e| e.into_inner()).push(ranges);
+    ASIDE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    ASIDE.1.notify_one();
+}
+
+/// Whether ranges wait for the thread aside ([`release_aside`]).
+pub(crate) fn release_aside_pending() -> bool {
+    ASIDE_PENDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Gives back every range waiting for the thread aside, on this thread ([`release_aside`]).
+pub(crate) fn release_aside_drain() {
+    let batches = {
+        let mut queue = ASIDE.0.lock().unwrap_or_else(|e| e.into_inner());
+        ASIDE_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *queue)
+    };
+    for ranges in &batches {
+        release_dynamic_batch(ranges, true);
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

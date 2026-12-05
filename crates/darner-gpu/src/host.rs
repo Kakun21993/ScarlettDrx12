@@ -1086,6 +1086,29 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// [`retire`] for a resource.
+/// [`retire_resource`] of each of `objects`, with one look at the counts and one hold of a
+/// shard's lock for them all: a landing gives back thousands of slots' resources at once, and the
+/// lock and push per resource were much of the relay's time in the long phase of the ReBAR runs
+/// (`relay-prof-1`: 39 % in `release_dynamic_batch`, of it the per-slot locks and this).
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    let n = objects.len() as u64;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+    retired_shard()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(objects.into_iter().map(|object| (started, Retired::Resource(object))));
+}
+
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;

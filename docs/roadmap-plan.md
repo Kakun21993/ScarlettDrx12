@@ -94,6 +94,11 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
    - The relay's landing time doubles in them. Lists then count as "in the air" up to the 512 cap while the card idles, and the game spins on fence values the relay hasn't signalled yet.
    - The `shadow.rs` placement index made them rarer, but they aren't gone. `DARNER_RELAY_LATE_RELEASE=1` didn't remove them.
    - Next: profile the relay inside and outside a burst in the same run. A CPU sampler on `darner-relay`, or a WPR CPU trace, split by time window.
+   - The handoff already has that profile (`relay-prof-1`, sampled in the phase). The relay was 97 % busy, and 39 % of that was `descriptor::release_dynamic_batch`: a lock per slot for what it keeps, plus a shard lock and a push per retired resource.
+   - **Code done, not run yet:**
+     - `host::retire_resources` retires a batch with one look at the counts and one shard lock. It's always on and changes no behaviour.
+     - `DARNER_RELEASE_ASIDE=1` (off) hands a landed flight's dynamic slots to a `darner-release` thread. A recording that finds no free slot gives back what's waiting first, so no table is lost to slots that are only queued.
+     - Next: ReBAR runs with it on and off, counting the runs that enter the long phase (it was about half of them).
 2. **About 350 pool fills a frame still go through `read_via_card`** (about 3 ms of round trips).
    - Card steps refuse them because a dragged title copy's *source* is an in-place shadow (`holder()` rejects `shadow.in_place()`).
    - Fix: let card steps use the placed buffer as the source for in-place shadows backed by card memory (heap twin, ReBAR pool). Check that the heap twin's sync runs before card steps' list.
