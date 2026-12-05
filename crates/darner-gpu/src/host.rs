@@ -21003,6 +21003,7 @@ mod packed_present_tests {
     /// quadrant is checked, values above one included.
     #[test]
     fn packed_float_single_planes_are_presented() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             eprintln!("skipping packed-float present: no D3D12 device");
             return;
@@ -22418,6 +22419,9 @@ mod refresh_tests {
             }
         };
         assert_ne!(at, 0);
+        if !view {
+            crate::watch::title_memory_allocated(at, len);
+        }
         at
     }
 
@@ -23966,6 +23970,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         use crate::pack::{BEFORE, LEAST};
         use windows::Win32::Graphics::Direct3D12::*;
 
+        let _one = crate::watch::one_view_test();
         let Some((_, adapter, _)) = darner_shader::emit::host::hardware_adapter() else {
             return;
         };
@@ -24067,6 +24072,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::core::Interface;
 
+        let _one = crate::watch::one_view_test();
         let Some(host) = super::host() else {
             return;
         };

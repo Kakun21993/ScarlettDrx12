@@ -9572,6 +9572,7 @@ mod tests {
     #[test]
     fn buffer_data_reaches_the_host_texture() {
         use windows::Win32::Graphics::Direct3D12::*;
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -9801,6 +9802,7 @@ mod tests {
     fn a_depth_texture_and_its_twin_copy_into_each_other() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -9970,6 +9972,7 @@ mod tests {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -10174,6 +10177,7 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
         use windows::core::s;
+        let _one = crate::watch::one_view_test();
         let host = crate::host::host()?;
         let null = std::ptr::null();
         const DEPTH_WRITE: u32 = 0x10;
@@ -11405,6 +11409,7 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn a_texture_asked_for_without_memory_is_not_cut_from_a_block() {
         use windows::Win32::Graphics::Direct3D12::*;
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };

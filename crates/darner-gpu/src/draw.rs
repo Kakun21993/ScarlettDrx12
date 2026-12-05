@@ -9278,6 +9278,7 @@ mod tests {
         use windows::core::Interface;
 
         type Release = extern "system" fn(This) -> u32;
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -9550,6 +9551,7 @@ mod tests {
     #[test]
     fn clear_state_switches_compute_pipeline_without_losing_recorded_work() {
         use crate::object::{HRESULT, IUNKNOWN, S_OK, This, slot};
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -10470,6 +10472,7 @@ mod root_cbv_tests {
     ///   the shared `shadow::find(_, 0)` loose window with exact bytes.
     #[test]
     fn root_cbv_scratch_small_registered_and_aligned_loose_read_exact_bytes() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU
         };
