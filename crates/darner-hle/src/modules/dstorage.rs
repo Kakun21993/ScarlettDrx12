@@ -2866,6 +2866,35 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
     result
 }
 
+/// Plain-address destinations being written now (`[at, at + len)`), for
+/// the stream arena (`crate::pager`), which keeps a released block from
+/// being handed out again while a read still writes it.
+static IN_FLIGHT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// One destination in [`IN_FLIGHT`] while this lives.
+struct InFlight(usize, usize);
+
+impl InFlight {
+    fn new(at: usize, len: usize) -> InFlight {
+        IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
+        InFlight(at, len)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut v = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = v.iter().position(|&x| x == (self.0, self.1)) {
+            v.swap_remove(i);
+        }
+    }
+}
+
+/// Whether a storage read being written now meets `[at, at + len)`.
+pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, n)| a < at + len && at < a + n)
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -2881,6 +2910,7 @@ fn into_destination(
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
         let writing = darner_gpu::kernel_writing(request.destination as usize, len);
+        let _in_flight = InFlight::new(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };

@@ -193,6 +193,39 @@ pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> 
     unsafe { write_code(at, new) }
 }
 
+/// Replaces the whole function at `at`, whose first bytes are `expected` (at
+/// least the 5 a `jmp rel32` covers), with `target`: the entry becomes a
+/// jump to a stub near it, `jmp [rip+0]` to `target`. The title's calls of
+/// the function run `target` with the same arguments and get its return
+/// value; nothing of the original runs any more. Refuses, changing nothing,
+/// if the bytes differ.
+///
+/// # Safety
+/// `at` is mapped title code that no thread runs yet, and `target` is an
+/// `extern "system"` function with the original's signature.
+pub unsafe fn replace_function(at: usize, expected: &[u8], target: usize) -> Result<()> {
+    if expected.len() < 5 {
+        bail!("{} bytes compared at {at:#x}: a jump needs 5", expected.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
+    if found != expected {
+        bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
+    }
+    let Some(stub) = crate::console_insn::near(at) else {
+        bail!("no room for code near {at:#x}");
+    };
+    let mut body = vec![0xff, 0x25, 0, 0, 0, 0];
+    body.extend((target as u64).to_le_bytes());
+    // SAFETY: fresh executable memory of ours, which nothing runs yet.
+    unsafe { write_code(stub, &body)? };
+    let mut jump = vec![0xe9];
+    jump.extend(rel32(at + 5, stub)?);
+    jump.resize(expected.len(), 0x90);
+    // SAFETY: the caller's code, compared above.
+    unsafe { write_code(at, &jump) }
+}
+
 /// The address of a stub that calls `after` (see the module); one per
 /// routine, made once.
 pub fn after_stub(after: After) -> Result<usize> {

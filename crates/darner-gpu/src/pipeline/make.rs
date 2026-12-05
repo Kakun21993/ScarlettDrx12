@@ -453,7 +453,14 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                if built.is_some() && self.releases_unasked() {
+                    // Made ahead and no draw asked for it: it is in the pipeline library
+                    // now, and the first draw that asks makes it again from there
+                    // ([`release_ahead`]). The queue lets it be asked for again.
+                    drop(built);
+                    RELEASED.fetch_add(1, Ordering::Relaxed);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                } else if !settle(&self.made, built, deferred) && self.made.get().is_none() {
                     self.defer(driver_oom);
                 }
             }
@@ -483,6 +490,29 @@ fn reserve_driver_retry(next: &AtomicU64, now: u64) -> bool {
 /// that gave nothing because the memory guard put off its compile (`deferred`)
 /// is not recorded: the pipeline is not refused, only not made yet, and the
 /// next ask makes it. (Other refusals are recorded for the run.)
+/// `DARNER_PIPELINE_RELEASE` (on unless `0`; owner's call 2026-12-05, the A/B
+/// showed no RAM change: 28.4 vs 29.2 GB committed): a graphics pipeline a worker made before any
+/// draw asked for it (from the last runs' list, a sibling, the title's
+/// creations during loading) is let go as soon as it is made: what is left
+/// of it is its entry in the pipeline library, and the first draw that asks
+/// for it makes it again from there (a library load, milliseconds). Each
+/// pipeline kept alive holds the driver's code for it in the PC's memory for
+/// the whole run, and a session draws with a few thousand of the tens of
+/// thousands made ahead (CNF's layer measured 11.7 GB resident with all of
+/// them kept). Compute pipelines are kept: the title creates each it uses,
+/// and they are the slowest to make again. Off by default until measured.
+fn release_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| release_ahead_from(std::env::var("DARNER_PIPELINE_RELEASE").ok().as_deref()))
+}
+
+fn release_ahead_from(v: Option<&str>) -> bool {
+    v.is_none_or(|v| v.trim() != "0")
+}
+
+/// Graphics pipelines made ahead and let go ([`release_ahead`]) since the start.
+static RELEASED: AtomicU64 = AtomicU64::new(0);
+
 fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
     if deferred && built.is_none() {
         return false;
@@ -491,6 +521,16 @@ fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bo
 }
 
 impl Pending {
+    /// Whether a build of this one just made is let go ([`release_ahead`]):
+    /// graphics, no draw has asked for it, nobody waits for it.
+    fn releases_unasked(&self) -> bool {
+        release_ahead()
+            && self.graphics.is_some()
+            && !self.used.load(Ordering::Relaxed)
+            && self.waiters.load(Ordering::Relaxed) == 0
+            && self.left_out.is_none()
+    }
+
     fn queues_early_as_screen(&self) -> bool {
         self.screen && screens_first() && screen_early()
     }
@@ -2339,6 +2379,7 @@ fn drained() {
             siblings_asked_for = SIBLINGS_ASKED.load(Ordering::Relaxed),
             siblings_found_made = SIBLINGS_READY.load(Ordering::Relaxed),
             waited_out = WAITED_OUT.load(Ordering::Relaxed),
+            released_ahead = RELEASED.load(Ordering::Relaxed),
             "host pipelines all made"
         );
     }
@@ -2348,6 +2389,13 @@ fn drained() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_ahead_is_on_unless_zero() {
+        assert!(super::release_ahead_from(None));
+        assert!(!super::release_ahead_from(Some(" 0 ")));
+        assert!(super::release_ahead_from(Some("1")));
+    }
+
     use super::*;
 
     #[test]

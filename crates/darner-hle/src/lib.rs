@@ -44,6 +44,7 @@ pub mod awake;
 pub mod modules;
 #[cfg(windows)]
 pub mod mousehook;
+pub mod pager;
 mod registry;
 pub mod runtime;
 

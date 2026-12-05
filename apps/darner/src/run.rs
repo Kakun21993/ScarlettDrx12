@@ -876,6 +876,78 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { darner_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
     }
+    // `DARNER_STREAM_ARENA=1` (experimental, off by default): the known
+    // build's streaming pager replaced by an arena committed as it is
+    // handed out (`darner_hle::pager`), in place of the title's physical pool.
+    // `DARNER_STREAM_BUDGET_MB=n` (off by default): the title's stream pool
+    // and its category budgets lowered to n MB at the pager's init.
+    #[cfg(windows)]
+    if execute && !darner_hle::pager::wanted() && darner_hle::pager::budget_wanted() > 0 {
+        match build.and_then(|b| b.stream_pager) {
+            None => println!("stream budget  not for this build (DARNER_STREAM_BUDGET_MB)"),
+            Some(p) => {
+                let base = image.base();
+                let asked = darner_hle::pager::budget_wanted();
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe {
+                    darner_hle::pager::lower_budget(base + p.init.rva as usize, p.init.entry, base + p.budget as usize, base + p.categories as usize, asked)
+                } {
+                    Ok(()) => println!("stream budget  the title's stream pool at most {} MB (DARNER_STREAM_BUDGET_MB)", asked >> 20),
+                    Err(e) => println!("stream budget  not placed: {e}"),
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if execute && darner_hle::pager::wanted() {
+        match build.and_then(|b| b.stream_pager) {
+            None => println!("stream arena   not for this build: the title's pager stays (DARNER_STREAM_ARENA=1)"),
+            Some(p) => {
+                let base = image.base();
+                let f = |t: darner_game::TitleFn| (base + t.rva as usize, t.entry);
+                let a = |rva: u32| base + rva as usize;
+                let c = p.readback_calls;
+                let hooks = darner_hle::pager::Hooks {
+                    title: darner_hle::pager::Title {
+                        lock: a(p.lock),
+                        lock_fn: a(p.lock_fn),
+                        unlock_fn: a(p.unlock_fn),
+                        used: a(p.used),
+                        budget: a(p.budget),
+                        starved: a(p.starved),
+                        peak: a(p.peak),
+                    },
+                    init: f(p.init),
+                    alloc_map: f(p.alloc_map),
+                    free_map: f(p.free_map),
+                    span_encode: f(p.span_encode),
+                    readback_dest: f(p.readback_dest),
+                    readback_calls: [
+                        a(c.substitute),
+                        a(c.blocks),
+                        a(c.bits),
+                        a(c.getter),
+                        a(c.set_getter),
+                        a(c.copy_wanted),
+                        a(c.new16),
+                        a(c.plain_size),
+                    ],
+                    prereserved: a(p.prereserved),
+                    prereserved_size: a(p.prereserved_size),
+                    window_a: a(p.window_a),
+                    window_size: a(p.window_size),
+                    window_b: a(p.window_b),
+                };
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe { darner_hle::pager::replace(hooks) } {
+                    Ok(()) => println!("stream arena   the title's pager is replaced: streamed memory committed as handed out (DARNER_STREAM_ARENA=1)"),
+                    Err(e) => println!("stream arena   not placed: {e}"),
+                }
+            }
+        }
+    }
     // No vignette when aiming or moving fast (DARNER_NO_AIM_VIGNETTE=1), no
     // lens flare (DARNER_NO_LENS_FLARE=1).
     #[cfg(windows)]

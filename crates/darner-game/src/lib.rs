@@ -33,6 +33,60 @@ pub struct KnownBuild {
     /// Offsets in the mapped image of flag stores that `DARNER_WRITE_SITES=auto`
     /// makes look first (`darner_loader::write_sites`).
     pub write_sites: &'static [u32],
+    /// The title's streaming pager, which `DARNER_STREAM_ARENA=1` replaces
+    /// whole with an arena of ours (`darner_hle::pager`).
+    pub stream_pager: Option<StreamPager>,
+}
+
+/// A title function replaced whole: its offset and first whole
+/// instructions, compared before the jump is written over them.
+#[derive(Debug, Clone, Copy)]
+pub struct TitleFn {
+    pub rva: u32,
+    pub entry: &'static [u8],
+}
+
+/// The title functions `xmem_readback_item_alloc_dest_q` calls, by offset
+/// (read in its disassembly).
+#[derive(Debug, Clone, Copy)]
+pub struct ReadbackCalls {
+    pub substitute: u32,
+    pub blocks: u32,
+    pub bits: u32,
+    pub getter: u32,
+    pub set_getter: u32,
+    pub copy_wanted: u32,
+    pub new16: u32,
+    pub plain_size: u32,
+}
+
+/// The streaming pager's entry points and globals (offsets in the image).
+/// Taken from the CNF layer's table for this build (GPL-3.0, as ours).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamPager {
+    pub init: TitleFn,
+    pub alloc_map: TitleFn,
+    pub free_map: TitleFn,
+    pub span_encode: TitleFn,
+    pub readback_dest: TitleFn,
+    pub readback_calls: ReadbackCalls,
+    /// `g_xmem_pager_lock` and the title's functions that take and give it.
+    pub lock: u32,
+    pub lock_fn: u32,
+    pub unlock_fn: u32,
+    /// `g_mem_stream_pool_used`, `_budget`, `g_mem_stream_starved`, the
+    /// peak, and the ten category budgets.
+    pub used: u32,
+    pub budget: u32,
+    pub starved: u32,
+    pub peak: u32,
+    pub categories: u32,
+    /// The prereserved window and its size; window A, the size, window B.
+    pub prereserved: u32,
+    pub prereserved_size: u32,
+    pub window_a: u32,
+    pub window_size: u32,
+    pub window_b: u32,
 }
 
 /// How the title asks for its graphics heap: one reservation below 4 GiB of
@@ -230,6 +284,41 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     // `or byte [r9+9eh], 1` and `or byte [r9+31h], 80h`: "drawn this frame"
     // flags raised again at nearly every use, in memory the card reads.
     write_sites: &[0x4e9_d2ae, 0x4e9_d821],
+    stream_pager: Some(StreamPager {
+        // Four pushes (r15, r14, r13, r12).
+        init: TitleFn { rva: 0x1e6_c110, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
+        // Four pushes (r14, rsi, rdi, rbx).
+        alloc_map: TitleFn { rva: 0x14_c640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53] },
+        // Three pushes (r15, r14, r13).
+        free_map: TitleFn { rva: 0x4f8_ed40, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55] },
+        // Four pushes (r14, rsi, rdi, rbx).
+        span_encode: TitleFn { rva: 0x4ff_d920, entry: &[0x41, 0x56, 0x56, 0x57, 0x53] },
+        // Six pushes (r15, r14, rsi, rdi, rbp, rbx).
+        readback_dest: TitleFn { rva: 0x97_99e0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53] },
+        readback_calls: ReadbackCalls {
+            substitute: 0x248_4b20,
+            blocks: 0x515_1f10,
+            bits: 0x4d9_f3c0,
+            getter: 0x97_9bc0,
+            set_getter: 0x19_c380,
+            copy_wanted: 0x4f6_68f0,
+            new16: 0x4f9_7130,
+            plain_size: 0x97_9820,
+        },
+        lock: 0x71b_fad8,
+        lock_fn: 0x4b40,
+        unlock_fn: 0x4d9_dab0,
+        used: 0x98d_26d8,
+        budget: 0x9c3_e060,
+        starved: 0x98d_26d0,
+        peak: 0x75d_db98,
+        categories: 0x98d_26e0,
+        prereserved: 0x71b_f970,
+        prereserved_size: 0x71b_f980,
+        window_a: 0x9e1_dac0,
+        window_size: 0x9e1_dac8,
+        window_b: 0x9e1_dad0,
+    }),
 }];
 
 /// What is wrong with a package's required files: those not there, and
