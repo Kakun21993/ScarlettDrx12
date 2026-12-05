@@ -20,6 +20,8 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+pub(crate) mod enhanced;
+#[cfg(windows)]
 pub(crate) mod thin;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -4298,6 +4300,15 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
+    }
+    // `DARNER_ENHANCED_BARRIERS`: the call as enhanced barriers, its
+    // texture entries as moves of the list's states ([`enhanced`]).
+    #[cfg(windows)]
+    if count > 0 && !groups.is_null() && enhanced::on() {
+        // SAFETY: the title's groups, for this call.
+        let entries = unsafe { enhanced::pack(count, groups) };
+        enhanced::record(this, &entries);
+        return;
     }
     #[cfg(windows)]
     if count > 0 {
