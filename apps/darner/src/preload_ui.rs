@@ -637,7 +637,7 @@ mod window {
             SetBkMode(dc, 1);
             let right = SIZE.0 - MARGIN;
             text(dc, super::tr("preload.title"), [MARGIN, 20, right, 52], 24, 600, WHITE, DT_LEFT);
-            // The build being prepared, so a player sees which one starts before the title does.
+            // Rendering build info on preload
             text(dc, darner_hle::start_notice::BUILD, [MARGIN, 30, right, 50], 13, 400, DIM, DT_RIGHT);
             text(dc, &step, [MARGIN, 58, right, 80], 15, 400, SOFT, DT_LEFT);
             let bar = rect([MARGIN, 92, right, 104]);
