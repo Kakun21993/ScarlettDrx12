@@ -1487,7 +1487,9 @@ impl Own {
                     self.record(host, &ahead.list, dirty, |_| false, None, |_| false, false);
                     ahead.list.Close()?;
                     before_send(&host.queue);
+                    let _cq = crate::host::compute_queue::to_queue(&host.queue);
                     host.queue.ExecuteCommandLists(&[Some(ahead.list.cast()?)]);
+                    drop(_cq);
                     ahead.value += 1;
                     host.queue.Signal(&ahead.fence, ahead.value)?;
                     let waiting = std::time::Instant::now();

@@ -451,7 +451,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 });
             }
             let Some(a) = aside.as_mut() else { return Ok(()) };
+            let _cq = crate::host::compute_queue::to_queue(&a.queue);
             a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+            drop(_cq);
             a.value += 1;
             a.queue.Signal(&a.fence, a.value)?;
             if a.fence.GetCompletedValue() < a.value {
@@ -2400,6 +2402,9 @@ fn create() -> anyhow::Result<Host> {
         // The dedicated COPY queue for lazy readback, when the switch is on
         // (`DARNER_GPU_OWNED=1`); nothing at all when it is not.
         crate::gpu_owned::init(&device, &fence);
+        // The second direct queue for the title's compute queues
+        // (`DARNER_COMPUTE_QUEUE=1`; nothing at all without it).
+        compute_queue::init(&device, &queue);
         let event = CreateEventW(None, false, false, None).context("CreateEventW")?;
         let rtvs: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -6915,6 +6920,8 @@ struct Handoff {
     /// The title's submission count its lists need in the graphics heap's
     /// twin (`crate::heap_twin::needed`; 0 without the twin).
     twin_needed: u64,
+    /// Where it may run (`DARNER_COMPUTE_QUEUE=1`; `None` without).
+    compute: Option<compute_queue::Ask>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -8427,7 +8434,10 @@ mod beside {
         }
         drop(jobs);
         // SAFETY: our fence and queue.
-        if let Err(e) = unsafe { queue.Wait(&beside.fence, value) } {
+        let _cq = crate::host::compute_queue::to_queue(queue);
+        let waited = unsafe { queue.Wait(&beside.fence, value) };
+        drop(_cq);
+        if let Err(e) = waited {
             fail(format_args!("a submission could not wait for its fills made beside ({e})"));
         }
     }
@@ -8920,6 +8930,7 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod two_queues;
+pub(crate) mod compute_queue;
 pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
@@ -10026,11 +10037,13 @@ impl Host {
                     for (shadow, plan) in &pages {
                         shadow.pages_map(&self.queue, &self.device, plan);
                     }
+                    let _cq = crate::host::compute_queue::to_queue(&self.queue);
                     // (The long runs are in the memory: `own.copied()` above.)
                     if let Some(run) = fed_run.take() {
                         run.send(&self.queue);
                     }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    drop(_cq);
                     Ok(())
                 })()
             };
@@ -10846,7 +10859,9 @@ impl Host {
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
                     before_send(queue);
+                    let _cq = crate::host::compute_queue::to_queue(&queue);
                     queue.ExecuteCommandLists(&lists);
+                    drop(_cq);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
@@ -10859,7 +10874,9 @@ impl Host {
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 before_send(&self.queue);
+                let _cq = crate::host::compute_queue::to_queue(&self.queue);
                 self.queue.ExecuteCommandLists(&lists);
+                drop(_cq);
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -11248,7 +11265,9 @@ impl Host {
                     }
                     list.Close()?;
                     before_send(&self.queue);
+                    let _cq = crate::host::compute_queue::to_queue(&self.queue);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    drop(_cq);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -11350,7 +11369,9 @@ impl Host {
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
+            let _cq = crate::host::compute_queue::to_queue(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
+            drop(_cq);
             // Execution has already been submitted. Returning an error here
             // would let the caller release resources without a completion
             // marker. Use the host's fatal GPU path; do not unwind teardown.
@@ -11567,6 +11588,7 @@ impl Host {
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        let carded = card.is_some();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
         }
@@ -11643,14 +11665,23 @@ impl Host {
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
-            let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
-                // Every send through this queue runs the pre-send work first, the split ones too (#190).
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
-                from = to;
+            if let Some(ask) = h.compute.as_mut() {
+                // (`DARNER_COMPUTE_QUEUE=1`: on the queue it decides; the
+                // compare recorded here keeps it on the direct queue.)
+                if carded {
+                    ask.kept |= compute_queue::KEPT_CARD;
+                }
+                compute_queue::send(&self.queue, &self.fence, h.fence, &h.lists, &cuts, Some(ask))
+            } else {
+                let mut from = 0;
+                for to in cuts.into_iter().chain([h.lists.len()]) {
+                    // Every send through this queue runs the pre-send work first, the split ones too (#190).
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                    from = to;
+                }
+                self.queue.Signal(&self.fence, h.fence)
             }
-            self.queue.Signal(&self.fence, h.fence)
         };
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
@@ -12249,6 +12280,9 @@ impl Host {
         } else {
             Vec::new()
         };
+        // Uploads hoisted into its first prelude keep a compute submission
+        // on the direct queue (`DARNER_COMPUTE_QUEUE`).
+        let hoisted_any = !hoisted.is_empty();
         for (run_idx, list) in runs.iter().enumerate() {
             let mut claimed = Vec::new();
             if run_idx == first_title_run && !hoisted.is_empty() {
@@ -12431,6 +12465,26 @@ impl Host {
             let carded = card.is_some() || take.is_some();
             two_queues::place(probe, this_submission, carded, own.is_some(), runs.len(), finished);
         }
+        // `DARNER_COMPUTE_QUEUE=1`: what decides the queue its lists run on.
+        let compute_ask = (late && compute_queue::on()).then(|| {
+            let mut kept = 0;
+            if own.is_some() {
+                kept |= compute_queue::KEPT_STEPS;
+            }
+            if card.is_some() || take.is_some() {
+                kept |= compute_queue::KEPT_CARD;
+            }
+            if !put_beside.is_empty() {
+                kept |= compute_queue::KEPT_BESIDE;
+            }
+            if !batch.gpu_owned.is_empty() {
+                kept |= compute_queue::KEPT_OWNED;
+            }
+            if hoisted_any {
+                kept |= compute_queue::KEPT_UPLOADS;
+            }
+            compute_queue::Ask::new(two_queues::title(), kept, runs)
+        });
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -12518,6 +12572,7 @@ impl Host {
                 slots: later_slots,
                 fills,
                 twin_needed: crate::heap_twin::needed(runs),
+                compute: compute_ask,
             };
             let sent = Sent {
                 number: this_submission,
@@ -12578,8 +12633,10 @@ impl Host {
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
                 && let Some((fence, value)) = card_steps::put_off::send(&self.device, &self.fence, *submitted - 1, fills)
             {
+                let _cq = compute_queue::to_queue(&self.queue);
                 // SAFETY: a live fence its thread always signals.
                 let _ = unsafe { self.queue.Wait(&fence, value) };
+                drop(_cq);
             }
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
@@ -12589,13 +12646,18 @@ impl Host {
                 // Before the first list runs: the blocks are no-access, and
                 // the fence value they wait for is `*submitted`.
                 let _gpu_owned = crate::gpu_owned::arm(&batch.gpu_owned, *submitted);
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                if compute_ask.is_some() {
+                    // (`DARNER_COMPUTE_QUEUE=1`: on the queue it decides.)
+                    compute_queue::send(&self.queue, &self.fence, *submitted, &lists, &cuts, compute_ask.as_ref())
+                } else {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        before_send(&self.queue);
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
                 }
-                self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -12653,7 +12715,9 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 before_send(&self.queue);
+                let _cq = crate::host::compute_queue::to_queue(&self.queue);
                 self.queue.ExecuteCommandLists(group);
+                drop(_cq);
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
@@ -18578,7 +18642,9 @@ mod present_aside {
                 super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
             ]);
             c.list.Close()?;
+            let _cq = crate::host::compute_queue::to_queue(&c.queue);
             c.queue.ExecuteCommandLists(&[Some(c.list.cast::<ID3D12CommandList>()?)]);
+            drop(_cq);
         }
         Ok(())
     }
@@ -19475,6 +19541,7 @@ impl Meter {
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
+        compute_queue::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
@@ -22002,7 +22069,9 @@ impl Host {
             )]);
             { let _m = crate::marks::copy(&*list, "ours: defrag counter"); list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16); }
             list.Close().ok()?;
+            let _cq = crate::host::compute_queue::to_queue(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
+            drop(_cq);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             self.queue.Signal(&fence, 1).ok()?;
             if fence.GetCompletedValue() < 1 {

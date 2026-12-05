@@ -1437,7 +1437,9 @@ impl Rig {
             record(&self.list);
             self.list.Close()?;
             crate::host::before_send(&self.queue);
+            let _cq = crate::host::compute_queue::to_queue(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            drop(_cq);
             self.done += 1;
             self.queue.Signal(&self.fence, self.done)?;
             self.fence.SetEventOnCompletion(self.done, self.event)?;
