@@ -427,6 +427,13 @@ pub fn place_process() {
     cores::place_process();
 }
 
+/// Has `start` run by each of our threads that does a frame's work as it
+/// starts (`DARNER_CORES=fast` binds them beside the title's threads).
+#[cfg(windows)]
+pub fn on_frame_thread(start: fn()) {
+    cores::on_frame_thread(start);
+}
+
 /// For a thread of another crate below the frame's in priority (DirectStorage's): on the
 /// half the process was not placed on ([`place_process`]); nothing where it was not.
 #[cfg(windows)]

@@ -31,6 +31,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+pub mod placement;
 pub mod rpcrt4;
 pub mod speech;
 #[cfg(windows)]
@@ -89,6 +91,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // `DARNER_CORES` (unset: none): the title's `CreateThread` and
+    // `SetThreadAffinityMask` are ours.
+    #[cfg(windows)]
+    all.extend(placement::module());
     // Hardware ray tracing (`DARNER_HW_RT=1`): the title's `XboxBvhBuilder.dll` is ours.
     #[cfg(windows)]
     if darner_gpu::hwrt::requested() {
