@@ -20,6 +20,8 @@ pub(crate) enum C {
     RunUs,
     Queries,
     QueryUs,
+    /// Microseconds in the copies of `host::copy_mapped` (timed with
+    /// [`call_stats_on`]).
     MoveUs,
     Unmapped,
     /// Write-watch askings and their time.
@@ -42,13 +44,14 @@ pub(crate) enum C {
     /// Frames presented since the last line (what the line divides by).
     Frames,
     /// Calls of list methods that record into a host list, and the
-    /// nanoseconds they took, summed over the title's recording threads.
+    /// nanoseconds they took (timed with [`call_stats_on`]), summed over the
+    /// title's recording threads.
     RecordCalls,
     RecordNs,
     /// Waiting for host pipelines being made (`pipeline::make`).
     PipelineWaitUs,
     /// Dynamic descriptor slots: tables asked for, refused (no free run),
-    /// and the nanoseconds of the searches.
+    /// and the nanoseconds of the searches (timed with [`call_stats_on`]).
     DynamicAsked,
     DynamicRefused,
     DynamicNs,
@@ -189,7 +192,8 @@ pub(crate) enum C {
     /// slots it filled; `fresh_tables` hits and misses; views the fill made
     /// (calls of `make_at` and `constant_at`) against slots `make_listed`
     /// served; root SRV/UAV one-slot tables made. The time inside
-    /// `host.dynamic` is `DynamicNs`.
+    /// `host.dynamic` is `DynamicNs`. The times are taken with
+    /// [`call_stats_on`] only.
     TablesNs,
     TablesCalls,
     HashNs,
@@ -205,7 +209,8 @@ pub(crate) enum C {
     /// inside the `Create*View`/`CreateSampler` calls; inside
     /// `CopyDescriptors`/`CopyDescriptorsSimple`, calls and descriptors
     /// copied; in `make_listed` calls, less the two before (and how many of
-    /// those made a view); the rest of the fill.
+    /// those made a view); the rest of the fill. The times are taken with
+    /// [`call_stats_on`] only.
     FillCreateNs,
     FillCreateCalls,
     FillCopyNs,
@@ -283,12 +288,14 @@ fn fill_on() -> bool {
 }
 
 /// The fill loop of one table starts: calls of [`create`], [`copied`] and
-/// [`listed`] on this thread count until [`fill_end`].
+/// [`listed`] on this thread count until [`fill_end`] (and are timed with
+/// [`call_stats_on`]).
 pub(crate) fn fill_begin() {
     fill_with(|v| *v = FillSplit { on: true, ..FillSplit::default() });
 }
 
-/// The fill took `fill_ns`: adds its split to the counters.
+/// The fill took `fill_ns` (0 when not timed): adds its split to the
+/// counters.
 pub(crate) fn fill_end(fill_ns: u64) {
     let mut done = FillSplit::default();
     fill_with(|v| {
@@ -310,15 +317,15 @@ pub(crate) fn fill_end(fill_ns: u64) {
 }
 
 /// Runs `f`, a `Create*View`/`CreateSampler` call (or a few), and, inside a
-/// fill, counts its time and call.
+/// fill, counts its call, and its time with [`call_stats_on`].
 #[inline]
 pub(crate) fn create<R>(f: impl FnOnce() -> R) -> R {
     if !fill_on() {
         return f();
     }
-    let started = std::time::Instant::now();
+    let started = timer();
     let r = f();
-    let ns = started.elapsed().as_nanos() as u64;
+    let ns = since(started);
     fill_with(|v| {
         v.create_ns += ns;
         v.create_calls += 1;
@@ -327,16 +334,16 @@ pub(crate) fn create<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Runs `f`, a `CopyDescriptors`/`CopyDescriptorsSimple` call that copies
-/// `descs` descriptors, and, inside a fill, counts its time, call and
-/// descriptors.
+/// `descs` descriptors, and, inside a fill, counts its call and
+/// descriptors, and its time with [`call_stats_on`].
 #[inline]
 pub(crate) fn copied<R>(descs: u64, f: impl FnOnce() -> R) -> R {
     if !fill_on() {
         return f();
     }
-    let started = std::time::Instant::now();
+    let started = timer();
     let r = f();
-    let ns = started.elapsed().as_nanos() as u64;
+    let ns = since(started);
     fill_with(|v| {
         v.copy_ns += ns;
         v.copy_calls += 1;
@@ -345,9 +352,10 @@ pub(crate) fn copied<R>(descs: u64, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Runs `f`, a `make_listed` lookup, and, inside a fill, counts its time
-/// less what [`create`] and [`copied`] took inside it, and whether it made
-/// a view (a miss of the list's own views).
+/// Runs `f`, a `make_listed` lookup, and, inside a fill, counts it and
+/// whether it made a view (a miss of the list's own views), and, with
+/// [`call_stats_on`], its time less what [`create`] and [`copied`] took
+/// inside it.
 #[inline]
 pub(crate) fn listed<R>(f: impl FnOnce() -> R) -> R {
     let mut before = FillSplit::default();
@@ -355,9 +363,9 @@ pub(crate) fn listed<R>(f: impl FnOnce() -> R) -> R {
     if !before.on {
         return f();
     }
-    let started = std::time::Instant::now();
+    let started = timer();
     let r = f();
-    let ns = started.elapsed().as_nanos() as u64;
+    let ns = since(started);
     fill_with(|v| {
         let inner = (v.create_ns - before.create_ns) + (v.copy_ns - before.copy_ns);
         v.list_ns += ns.saturating_sub(inner);
@@ -1746,13 +1754,69 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
-/// Whether list calls are counted by the method that made them
-/// (`DARNER_CALL_STATS=1`; off by default): in the open world the title's
-/// recording threads spend ~100 ms a frame each in some 79,000 list calls
-/// (~10 us each, run f-dl1), and which methods those are was not known.
-fn call_stats_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_CALL_STATS").is_some_and(|v| v == "1"))
+/// Whether calls on the translation path are timed (`DARNER_CALL_STATS=1`;
+/// off by default): list calls by the method and stage that made them
+/// ([`by_method`], [`stage`]); every list call ([`recorded`]: the
+/// `recording per frame:` line's list calls, the submitting threads' time in
+/// list calls, list calls by thread); the per-draw descriptor tables
+/// (`draw.rs` `State::tables`: the call, the key's hash, the fill, and the
+/// fill's split by [`create`], [`copied`] and [`listed`]); the dynamic
+/// slots' search (`HostHeap::dynamic`); and the copies of title memory
+/// (`host::copy_mapped`: the moves of `copies per frame:`). In the open
+/// world the title's recording threads spend ~100 ms a frame each in some
+/// 79,000 list calls (~10 us each, run f-dl1), and which methods those are
+/// was not known.
+/// Off, none of these read the clock and the lines leave their times out;
+/// what they count is still counted. Read on every call, the clock was ~10%
+/// of the busy samples of the 8 list threads (`RtlQueryPerformanceCounter`
+/// 6.6% and `Instant::now` 3.7% of them: a diagnostics build in a heavy
+/// scene, the 7800X3D's list threads busy all the frame). Read once and its
+/// state logged; then one load a call.
+#[inline]
+pub(crate) fn call_stats_on() -> bool {
+    match CALL_STATS.load(Relaxed) {
+        0 => call_stats_read(),
+        state => state == 2,
+    }
+}
+
+/// [`call_stats_on`]: 0 not read yet, 1 off, 2 on.
+static CALL_STATS: AtomicU8 = AtomicU8::new(0);
+
+/// [`call_stats_on`]'s first reading, logged once.
+#[cold]
+#[inline(never)]
+fn call_stats_read() -> bool {
+    let on = std::env::var_os("DARNER_CALL_STATS").is_some_and(|v| v == "1");
+    if CALL_STATS.compare_exchange(0, 1 + u8::from(on), Relaxed, Relaxed).is_ok() {
+        tracing::info!(
+            target: "darner_gpu::copystat",
+            "per-call timing on the translation path: {} (DARNER_CALL_STATS=1: on)",
+            if on { "on" } else { "off" }
+        );
+    }
+    on
+}
+
+/// With [`call_stats_on`]: now, the start of a call on the translation path
+/// to be timed ([`since`]); else `None`, and no clock is read.
+#[inline]
+pub(crate) fn timer() -> Option<std::time::Instant> {
+    call_stats_on().then(std::time::Instant::now)
+}
+
+/// Nanoseconds since `started` ([`timer`]); 0 when not timed.
+#[inline]
+pub(crate) fn since(started: Option<std::time::Instant>) -> u64 {
+    started.map_or(0, |started| started.elapsed().as_nanos() as u64)
+}
+
+/// Adds the nanoseconds since `started` ([`timer`]) to `c`, if timed.
+#[inline]
+pub(crate) fn add_since(c: C, started: Option<std::time::Instant>) {
+    if started.is_some() {
+        add(c, since(started));
+    }
 }
 
 /// [`by_method`]'s counts of all threads: method, calls, nanoseconds.
@@ -1802,7 +1866,7 @@ pub(crate) fn by_method(method: &'static str, started: std::time::Instant) {
 /// With [`call_stats_on`]: now, the start of a call's first stage
 /// ([`stage`]).
 pub(crate) fn stage_mark() -> Option<std::time::Instant> {
-    call_stats_on().then(std::time::Instant::now)
+    timer()
 }
 
 /// With [`call_stats_on`]: the time since `mark` is counted as `stage` (as a
@@ -1831,13 +1895,19 @@ mod method_name_tests {
     }
 }
 
-/// A list call on this thread that began at `started` has returned.
-pub(crate) fn recorded(started: std::time::Instant) {
-    let took = started.elapsed();
-    let ns = took.as_nanos() as u64;
-    crate::timeline::called(took);
+/// A list call on this thread has returned; `started`: when it began, if it
+/// was timed (`list.rs` `with_state_on`: with [`call_stats_on`], or while a
+/// timeline records). Not timed, it is counted and adds no time.
+pub(crate) fn recorded(started: Option<std::time::Instant>) {
+    let took = started.map(|started| started.elapsed());
+    let ns = took.map_or(0, |took| took.as_nanos() as u64);
+    if let Some(took) = took {
+        crate::timeline::called(took);
+    }
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
+    // (Once a frame: the first call after a present reads the clock, timed
+    // or not.)
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
         add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));
@@ -1845,8 +1915,9 @@ pub(crate) fn recorded(started: std::time::Instant) {
     OURS.with(|o| o.set(o.get() + ns));
     let (unsent, calls) = UNSENT.with(|u| u.get());
     let (unsent, calls) = (unsent + ns, calls + 1);
-    // By thread, a couple of milliseconds at a time.
-    if unsent < 2_000_000 {
+    // By thread, a couple of milliseconds or 1,024 calls at a time (the
+    // calls alone when they are not timed).
+    if unsent < 2_000_000 && calls < 1024 {
         UNSENT.with(|u| u.set((unsent, calls)));
         return;
     }
@@ -1946,10 +2017,27 @@ fn percent(part: f64, whole: f64) -> f64 {
     if whole > 0.0 { part / whole * 100.0 } else { 0.0 }
 }
 
-/// The `desc tables:` line from the per-frame counters.
-fn desc_tables_line(c: &[f64]) -> String {
+/// The `desc tables:` line from the per-frame counters; `timed`:
+/// [`call_stats_on`] (else the times were not taken, and only the counts
+/// are given).
+fn desc_tables_line(c: &[f64], timed: bool) -> String {
     let g = |x: C| c[x as usize];
     let ms = |x: C| g(x) / 1e6;
+    if !timed {
+        return format!(
+            "desc tables: per frame {:.0} tables() calls; {:.0} records hashed; {:.0} slots filled; \
+             fresh_tables {:.0} hits {:.0} misses; {:.0} views created, {:.0} slots from make_listed; \
+             {:.0} root tables; not timed (DARNER_CALL_STATS=1 times them)",
+            g(C::TablesCalls),
+            g(C::HashRecords),
+            g(C::FillSlots),
+            g(C::TableHits),
+            g(C::TableMisses),
+            g(C::CreateViews),
+            g(C::ListedHits),
+            g(C::RootTables),
+        );
+    }
     format!(
         "desc tables: per frame {:.0} tables() calls {:.2} ms ({:.1}% of {:.1} ms list calls); \
          hash {:.2} ms for {:.0} records; dynamic() {:.2} ms; fill {:.2} ms for {:.0} slots; \
@@ -1972,10 +2060,22 @@ fn desc_tables_line(c: &[f64]) -> String {
     )
 }
 
-/// The `desc fill split:` line: where the fill's time of `desc tables:` went.
-fn fill_split_line(c: &[f64]) -> String {
+/// The `desc fill split:` line: where the fill's time of `desc tables:` went;
+/// not `timed` ([`call_stats_on`]), the calls alone.
+fn fill_split_line(c: &[f64], timed: bool) -> String {
     let g = |x: C| c[x as usize];
     let ms = |x: C| g(x) / 1e6;
+    if !timed {
+        return format!(
+            "desc fill split: per frame {:.0} create calls, {:.0} copy calls ({:.0} descriptors), \
+             {:.0} make_listed calls ({:.0} made a view); not timed (DARNER_CALL_STATS=1 times them)",
+            g(C::FillCreateCalls),
+            g(C::FillCopyCalls),
+            g(C::FillCopyDescs),
+            g(C::FillListCalls),
+            g(C::FillListCold),
+        );
+    }
     format!(
         "desc fill split: per frame fill {:.2} ms = create {:.2} ms in {:.0} calls + copy {:.2} ms in {:.0} calls \
          ({:.0} descriptors) + make_listed {:.2} ms in {:.0} calls ({:.0} made a view) + rest {:.2} ms",
@@ -2018,8 +2118,15 @@ mod desc_tables_tests {
         assert_eq!(c[C::FillCopyDescs as usize], 3.0);
         assert_eq!(c[C::FillListCalls as usize], 1.0);
         assert_eq!(c[C::FillListCold as usize], 1.0);
-        let line = fill_split_line(&c);
+        let line = fill_split_line(&c, true);
         assert!(line.starts_with("desc fill split: per frame fill 0.00 ms = create "), "{line}");
+        // Not timed: the calls alone.
+        let line = fill_split_line(&c, false);
+        assert_eq!(
+            line,
+            "desc fill split: per frame 2 create calls, 1 copy calls (3 descriptors), 1 make_listed calls \
+             (1 made a view); not timed (DARNER_CALL_STATS=1 times them)"
+        );
         // Outside a fill nothing counts.
         create(|| ());
         fill_end(5);
@@ -2032,8 +2139,12 @@ mod desc_tables_tests {
         c[C::TablesNs as usize] = 6e6;
         c[C::RecordNs as usize] = 10e6;
         c[C::TablesCalls as usize] = 100.0;
-        let line = desc_tables_line(&c);
+        let line = desc_tables_line(&c, true);
         assert!(line.starts_with("desc tables: per frame 100 tables() calls 6.00 ms (60.0% of 10.0 ms"), "{line}");
+        // Not timed: the counts, and no times.
+        let line = desc_tables_line(&c, false);
+        assert!(line.starts_with("desc tables: per frame 100 tables() calls; 0 records hashed"), "{line}");
+        assert!(line.ends_with("not timed (DARNER_CALL_STATS=1 times them)") && !line.contains(" ms"), "{line}");
     }
 }
 
@@ -2051,9 +2162,13 @@ pub(crate) fn log(frames: f64) {
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
+    // The copies' moves (`host::copy_mapped`), the list calls and the
+    // dynamic slots' searches are timed with `DARNER_CALL_STATS=1` only: else
+    // their times are left out.
+    let timed = call_stats_on();
     tracing::info!(
         "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
-         {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
+         {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {}, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
          changed, {:.1} MB hashed, {:.1} MB of them changed, {:.1} changes the guard did not see",
@@ -2068,7 +2183,7 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::RunUs as usize]),
         c[C::Queries as usize],
         ms(c[C::QueryUs as usize]),
-        ms(c[C::MoveUs as usize]),
+        if timed { format!("{:.2} ms", ms(c[C::MoveUs as usize])) } else { "not timed (DARNER_CALL_STATS=1 times them)".into() },
         mb(c[C::Unmapped as usize]),
         faults as f64 / frames,
         c[C::Watches as usize],
@@ -2083,19 +2198,20 @@ pub(crate) fn log(frames: f64) {
         c[C::TexHot as usize],
     );
     tracing::info!(
-        "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
-         threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
-         refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
+        "recording per frame ({frames:.0} frames): {:.0} list calls{} (all recording \
+         threads{}); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
+         refused{}; notes {:.1} ms; shader-written ranges: {:.0} steps in \
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
          sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
          {:.0} steps {:.1} MB left out",
         c[C::RecordCalls as usize],
-        c[C::RecordNs as usize] / 1e6,
+        if timed { format!(" {:.1} ms", c[C::RecordNs as usize] / 1e6) } else { String::new() },
+        if timed { "" } else { "; not timed: DARNER_CALL_STATS=1 times them" },
         ms(c[C::PipelineWaitUs as usize]),
         c[C::DynamicAsked as usize],
         c[C::DynamicRefused as usize],
-        c[C::DynamicNs as usize] / 1e6,
+        if timed { format!(", {:.1} ms searching", c[C::DynamicNs as usize] / 1e6) } else { String::new() },
         c[C::NoteNs as usize] / 1e6,
         c[C::GpuWrites as usize],
         c[C::BackSubmissions as usize],
@@ -2109,8 +2225,8 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
-    tracing::info!("{}", desc_tables_line(&c));
-    tracing::info!("{}", fill_split_line(&c));
+    tracing::info!("{}", desc_tables_line(&c, timed));
+    tracing::info!("{}", fill_split_line(&c, timed));
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -2345,29 +2461,42 @@ pub(crate) fn log(frames: f64) {
     submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
     for (id, s) in submitters.into_iter().take(4) {
         let per = |v: u64| v as f64 / 1e3 / frames;
+        // (The list calls' time with `DARNER_CALL_STATS=1` only.)
         tracing::info!(
             "  thread {id} submitted {:.1}x/frame: between its submissions {:.1} ms (running \
-             {:.1} ms user + {:.1} ms kernel; {:.1} ms in list calls), in them running {:.1} ms \
+             {:.1} ms user + {:.1} ms kernel{}), in them running {:.1} ms \
              user + {:.1} ms kernel, {:.1} ms waiting for the submission lock",
             s.submissions as f64 / frames,
             per(s.between),
             per(s.between_user),
             per(s.between_kernel),
-            s.between_ours as f64 / 1e6 / frames,
+            if timed { format!("; {:.1} ms in list calls", s.between_ours as f64 / 1e6 / frames) } else { String::new() },
             per(s.inside_user),
             per(s.inside_kernel),
             per(s.lock),
         );
     }
+    // Busiest first: by time, or, not timed, by calls.
     let mut recorders = std::mem::take(&mut *RECORDERS.lock().unwrap_or_else(|e| e.into_inner()));
-    recorders.sort_by_key(|r| std::cmp::Reverse(r.1));
+    recorders.sort_by_key(|r| std::cmp::Reverse((r.1, r.2)));
     let busiest: Vec<String> = recorders
         .iter()
         .take(6)
-        .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
+        .map(|r| {
+            if timed {
+                format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames)
+            } else {
+                format!("thread {} {:.0} calls", r.0, r.2 as f64 / frames)
+            }
+        })
         .collect();
-    tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
-    if call_stats_on() {
+    tracing::info!(
+        "  list calls by thread{}: {} threads; {}",
+        if timed { "" } else { " (not timed: DARNER_CALL_STATS=1 times them)" },
+        recorders.len(),
+        busiest.join(", ")
+    );
+    if timed {
         let mut all = std::mem::take(&mut *BY_METHOD.lock().unwrap_or_else(|e| e.into_inner()));
         all.sort_by_key(|c| std::cmp::Reverse(c.2));
         let top: Vec<String> = all

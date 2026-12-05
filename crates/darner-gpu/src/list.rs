@@ -184,7 +184,10 @@ fn with_set_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate:
 
 /// As [`with_state`], with `list`, the host list of `this` as it was taken.
 /// `method`: the type name of the call's closure, which names the method
-/// (`DARNER_CALL_STATS=1`, [`crate::copystat::by_method`]).
+/// (`DARNER_CALL_STATS=1`, [`crate::copystat::by_method`]). Diagnostics
+/// builds count the call ([`crate::copystat::recorded`]) and time it with
+/// `DARNER_CALL_STATS=1` or while a timeline records (`crate::timeline`);
+/// otherwise no clock is read.
 #[cfg(windows)]
 fn with_state_on(
     list: Option<&crate::host::HostList>,
@@ -194,14 +197,16 @@ fn with_state_on(
 ) {
     let Some(list) = list else { return };
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = (crate::copystat::call_stats_on() || crate::timeline::on()).then(std::time::Instant::now);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     {
         crate::copystat::recorded(started);
-        crate::copystat::by_method(method, started);
+        if let Some(started) = started {
+            crate::copystat::by_method(method, started);
+        }
     }
 }
 

@@ -17840,14 +17840,18 @@ fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
         crate::watch::materialize(dst as usize, len);
         crate::watch::writing(dst as usize, len);
     }
+    // (Timed with `DARNER_CALL_STATS=1` only, `crate::copystat::timer`: some
+    // of these copies are 8 bytes, cheaper than the two clock reads.)
     #[cfg(feature = "diagnostics")]
-    let moved = std::time::Instant::now();
+    let moved = crate::copystat::timer();
     let since = crate::watch::changes();
     // (A title destination that is away only while the runtime changes a
     // mapping beside it is written when that is done.)
     let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    if moved.is_some() {
+        crate::copystat::add(crate::copystat::C::MoveUs, crate::copystat::since(moved) / 1000);
+    }
     if whole {
         return;
     }

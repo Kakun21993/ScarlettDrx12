@@ -7427,10 +7427,11 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
         {
-            let started = std::time::Instant::now();
+            // (Timed with `DARNER_CALL_STATS=1` only, `copystat::timer`; counted always.)
+            let started = crate::copystat::timer();
             let made = self.tables_inner(list, plan, compute);
             crate::copystat::add(crate::copystat::C::TablesCalls, 1);
-            crate::copystat::add(crate::copystat::C::TablesNs, started.elapsed().as_nanos() as u64);
+            crate::copystat::add_since(crate::copystat::C::TablesNs, started);
             made
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -7562,7 +7563,7 @@ impl State {
             }
             // The table and what its entries hold (record words).
             #[cfg(feature = "diagnostics")]
-            let hash_started = std::time::Instant::now();
+            let hash_started = crate::copystat::timer();
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -7574,7 +7575,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             {
-                crate::copystat::add(crate::copystat::C::HashNs, hash_started.elapsed().as_nanos() as u64);
+                crate::copystat::add_since(crate::copystat::C::HashNs, hash_started);
                 crate::copystat::add(crate::copystat::C::HashRecords, u64::from(n));
             }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
@@ -7774,10 +7775,11 @@ impl State {
                 crate::host::settle();
             }
             let list_epoch = list.epoch();
+            // (Its calls counted; timed with `DARNER_CALL_STATS=1` only.)
             #[cfg(feature = "diagnostics")]
             let fill_started = {
                 crate::copystat::fill_begin();
-                std::time::Instant::now()
+                crate::copystat::timer()
             };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
@@ -7917,7 +7919,7 @@ impl State {
             copy_batch.flush();
             #[cfg(feature = "diagnostics")]
             {
-                let fill_ns = fill_started.elapsed().as_nanos() as u64;
+                let fill_ns = crate::copystat::since(fill_started);
                 crate::copystat::add(crate::copystat::C::FillNs, fill_ns);
                 crate::copystat::fill_end(fill_ns);
                 crate::copystat::add(crate::copystat::C::FillSlots, u64::from(n));

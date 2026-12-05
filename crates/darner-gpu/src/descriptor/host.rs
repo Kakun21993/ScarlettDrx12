@@ -3873,8 +3873,10 @@ impl HostHeap {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
+        // (The search timed with `DARNER_CALL_STATS=1` only,
+        // `crate::copystat::timer`; counted always.)
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        let started = crate::copystat::timer();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
@@ -3895,16 +3897,16 @@ impl HostHeap {
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
             #[cfg(feature = "diagnostics")]
             {
-                use crate::copystat::{C, add};
+                use crate::copystat::{C, add, add_since};
                 add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+                add_since(C::DynamicNs, started);
             }
             return None;
         };
         self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         drop(slots);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+        crate::copystat::add_since(crate::copystat::C::DynamicNs, started);
         Some(self.count + first)
     }
 

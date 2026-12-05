@@ -1,7 +1,7 @@
 //! The run's numbers on the picture, in every build (`DARNER_PANEL=1`; off
 //! by default; F3 or the settings menu shows and hides it while our window
 //! has the focus; the time spent recording is counted in diagnostics builds
-//! only): a slim box of names and numbers in the upper left corner of what
+//! with `DARNER_CALL_STATS=1` only): a slim box of names and numbers in the upper left corner of what
 //! is shown, so that a screenshot carries them, with what it costs itself on
 //! the submitting thread. Made again twice a second from the counters of
 //! the frame-rate line, memory and textures; a frame itself only copies the
