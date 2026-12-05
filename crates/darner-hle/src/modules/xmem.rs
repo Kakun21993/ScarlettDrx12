@@ -545,6 +545,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let asked_kind = kind;
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
@@ -776,6 +777,10 @@ pub extern "system" fn XMemVirtualAlloc(
         noncoherent_no_back(asked as u64, flags, at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // The alias pool's reservation (`DARNER_ALIAS_ON_CARD`).
+    if !at.is_null() && constrained {
+        darner_gpu::alias_pool::reserved(at as usize, size, asked_kind, flags, asked);
+    }
     at
 }
 
@@ -3705,7 +3710,9 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         );
         return false;
     }
-    if !slice.section.commit_shown(slice.index, base, len) {
+    // A view of the alias pool stays uncommitted (`DARNER_ALIAS_ON_CARD`):
+    // an access commits its page (`darner_gpu::alias_pool::fault`).
+    if !darner_gpu::alias_pool::leave_uncommitted(base, len) && !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;

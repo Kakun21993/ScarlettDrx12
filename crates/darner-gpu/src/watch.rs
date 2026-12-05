@@ -6250,6 +6250,15 @@ pub(crate) fn install() {
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // A reserved page of the alias pool (`DARNER_ALIAS_ON_CARD`):
+        // committed, and the access (ours included) made again.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && r.ExceptionInformation[0] <= WRITE
+            && crate::alias_pool::fault(r.ExceptionInformation[1], r.ExceptionAddress as usize, r.ExceptionInformation[0] == WRITE)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
