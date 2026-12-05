@@ -504,6 +504,7 @@ mod window {
     }
     const DT_LEFT: u32 = 0x0;
     const DT_CENTER: u32 = 0x1;
+    const DT_RIGHT: u32 = 0x2;
     const DT_VCENTER: u32 = 0x4;
     const DT_SINGLELINE: u32 = 0x20;
     const DT_NOPREFIX: u32 = 0x800;
@@ -636,6 +637,8 @@ mod window {
             SetBkMode(dc, 1);
             let right = SIZE.0 - MARGIN;
             text(dc, super::tr("preload.title"), [MARGIN, 20, right, 52], 24, 600, WHITE, DT_LEFT);
+            // The build being prepared, so a player sees which one starts before the title does.
+            text(dc, darner_hle::start_notice::BUILD, [MARGIN, 30, right, 50], 13, 400, DIM, DT_RIGHT);
             text(dc, &step, [MARGIN, 58, right, 80], 15, 400, SOFT, DT_LEFT);
             let bar = rect([MARGIN, 92, right, 104]);
             fill(dc, &bar, TRACK);
@@ -779,7 +782,7 @@ mod window {
             AdjustWindowRect(&mut r, style, 0);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
-            let title = wide("Darner");
+            let title = wide(&format!("Darner {}", darner_hle::start_notice::BUILD));
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),
