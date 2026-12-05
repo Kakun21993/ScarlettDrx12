@@ -1466,6 +1466,8 @@ impl Drop for Section {
 /// uncommitted, zeros when committed). Only pagefile sections with a window
 /// (not Wine's file-backed ones) are kept; at most the limit's bytes, the
 /// oldest let go first, none older than [`kept::MOST_AGE`].
+pub(crate) mod texgive;
+
 mod kept {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1953,6 +1955,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         darner_gpu::title_memory_section_committed(section.handle as usize);
     }
     darner_gpu::procmem::section_made(size as u64);
+    texgive::register();
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
@@ -2007,6 +2010,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
             tracing::info!(section, pages, "xmem physical pages freed");
         }
     }
+    texgive::freed(&gone);
     drop(gone);
     1
 }

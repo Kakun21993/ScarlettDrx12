@@ -2506,6 +2506,79 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     Ok(())
 }
 
+/// A request into physical pages kept to be run again
+/// (`DARNER_TEX_DISCARD`, `xmem::texgive`): pages whose bytes it wrote may
+/// be given up, and are made again by running it into a buffer of ours.
+/// Holds its file open.
+pub(crate) struct Replay {
+    request: Request,
+    _file: HeldFile,
+}
+
+// SAFETY: the request's pointers are a file object we hold a reference to
+// and the title's destination list and name, which `decode` does not use.
+unsafe impl Send for Replay {}
+// SAFETY: as above; `decode` only reads.
+unsafe impl Sync for Replay {}
+
+impl Replay {
+    /// `request`, if it reads a file into physical pages with only what
+    /// [`execute`] knows how to do.
+    fn of(request: &Request) -> Option<Replay> {
+        let options = request.options;
+        if options & MEMORY_SOURCE != 0
+            || options & PAGE_DESTINATION == 0
+            || options & !(ZLIB | BCPACK | PAGE_DESTINATION) != 0
+            || request.source.is_null()
+        {
+            return None;
+        }
+        Some(Replay { request: *request, _file: HeldFile::new(request) })
+    }
+
+    /// The bytes it puts in its destination ([`execute`]).
+    pub(crate) fn len(&self) -> usize {
+        let r = &self.request;
+        if r.options & (ZLIB | BCPACK) == 0 { r.source_size as usize } else { r.destination_size as usize }
+    }
+
+    /// Its destination's bytes made again into `out` ([`Replay::len`]
+    /// bytes), as [`execute`] makes them; false if that failed.
+    pub(crate) fn decode(&self, out: &mut [u8]) -> bool {
+        let r = &self.request;
+        let options = r.options;
+        if out.len() < self.len() {
+            return false;
+        }
+        let out = &mut out[..self.len()];
+        if options & (ZLIB | BCPACK) == 0 {
+            return read_into(r, out).is_ok();
+        }
+        let bc = ((options & BCPACK) >> 1) as u8;
+        let tables = if bc != 0 {
+            match bcpack_tables() {
+                Ok(tables) => Some(tables),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
+        let Ok(source) = read_source(r) else { return false };
+        let source = if bc != 0 && options & ZLIB != 0 {
+            let mut packed = Scratch::zeroed(r.intermediate_size as usize);
+            let Ok(n) = inflate(&source, &mut packed) else { return false };
+            packed.truncate(n);
+            Held::Scratch(packed)
+        } else {
+            source
+        };
+        match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables).is_ok(),
+            None => inflate(&source, out).is_ok(),
+        }
+    }
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
@@ -2933,7 +3006,13 @@ fn into_destination(
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        let written = into_pages(&pages, offset, len, &mut fill);
+        // `DARNER_TEX_DISCARD`: the pages' bytes from here on are this
+        // request's, and it can be run again to make them.
+        if super::xmem::texgive::on() {
+            super::xmem::texgive::written(&pages, offset, len, written.is_ok().then(|| Replay::of(request)).flatten());
+        }
+        written?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
