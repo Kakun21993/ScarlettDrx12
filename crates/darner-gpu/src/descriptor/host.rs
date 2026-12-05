@@ -3861,7 +3861,18 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(first) = slots.alloc(n) else {
+        let mut first = slots.alloc(n);
+        // Slots of this heap a landing gave back to the thread aside (`DARNER_RELEASE_ASIDE`) and
+        // that it has not released yet: released here, and asked again. (Through this heap
+        // alone: a caller may hold the heaps' registry, which the thread's way takes again.)
+        if first.is_none() && super::release_aside_pending() {
+            drop(slots);
+            let waiting = super::release_aside_take(self.id);
+            self.release_batch(self.id, waiting, true);
+            slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            first = slots.alloc(n);
+        }
+        let Some(first) = first else {
             drop(slots);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
@@ -5952,9 +5963,7 @@ impl HostHeap {
         }
         // Use the normal submission retirement path with the slot locks
         // and allocator lock released.
-        for resource in retired {
-            crate::host::retire_resource(resource);
-        }
+        crate::host::retire_resources(retired);
     }
 
     /// Takes the resources the taken dynamic slots `at..at + n` keep into
@@ -6031,9 +6040,7 @@ impl HostHeap {
             }
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         }
-        for resource in retired {
-            crate::host::retire_resource(resource);
-        }
+        crate::host::retire_resources(retired);
     }
 
     /// Number of currently free dynamic slots (for tests).

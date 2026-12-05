@@ -1086,6 +1086,29 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// [`retire`] for a resource.
+/// [`retire_resource`] of each of `objects`, with one look at the counts and one hold of a
+/// shard's lock for them all: a landing gives back thousands of slots' resources at once, and the
+/// lock and push per resource were much of the relay's time in the long phase of the ReBAR runs
+/// (`relay-prof-1`: 39 % in `release_dynamic_batch`, of it the per-slot locks and this).
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    let n = objects.len() as u64;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+    retired_shard()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(objects.into_iter().map(|object| (started, Retired::Resource(object))));
+}
+
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
@@ -7056,12 +7079,23 @@ fn flying() -> bool {
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
-        if line.blocking().is_empty() {
+        // (Copies into a pool, `DARNER_REBAR_POOLS=1`, declare no write: looked at even then.)
+        if line.blocking().is_empty() && !crate::rebar_pool::any() {
             return None;
         }
         (line.blocking().clone(), card_steps::copies(&line))
     };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+    let pool_read = || {
+        let read = card_steps::pool_copy_read(&copies, runs, None);
+        if read {
+            crate::rebar_pool::copy_waited();
+        }
+        read.then_some(WHY_READ)
+    };
+    if written.is_empty() {
+        return pool_read();
+    }
+    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ)).or_else(pool_read)
 }
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
@@ -8107,7 +8141,13 @@ mod beside {
             return None;
         }
         let line = line();
-        if card_steps::copied_read(&card_steps::copies(&line), runs) || blocked_with(&line.written, runs, false, false).is_some() {
+        let copies = card_steps::copies(&line);
+        // (A step that reads what a copy into a pool writes, [`card_steps::pool_copy_read`], is
+        // not one of these fills: the plain wait.)
+        if card_steps::copied_read(&copies, runs)
+            || card_steps::pool_copy_read(&copies, runs, None)
+            || blocked_with(&line.written, runs, false, false).is_some()
+        {
             return None;
         }
         let mut steps = Vec::new();
@@ -11764,7 +11804,10 @@ impl Host {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
-                    blocked_by(line.blocking(), runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    let copies = card_steps::copies(line);
+                    blocked_by(line.blocking(), runs, false).is_none()
+                        && !card_steps::copied_read(&copies, runs)
+                        && !card_steps::pool_copy_read(&copies, runs, None)
                 });
                 if watch_pipe::epoch_on() {
                     watch_pipe::bump_settle_gen();
@@ -11777,6 +11820,23 @@ impl Host {
             card_steps::waited(true);
         } else if own.is_none() {
             card_steps::waited(false);
+        } else if crate::rebar_pool::any()
+            && card_steps::pool_copy_read(&card_steps::copies(&line()), runs, own.as_ref())
+        {
+            // Steps the card does not take read or write what an earlier copy into a pool, not
+            // landed, writes ([`card_steps::pool_copy_read`]): until it has.
+            waited_for_flights = true;
+            crate::rebar_pool::copy_waited();
+            if relay_exact() {
+                relay_wait(WHY_READ, |line| !card_steps::pool_copy_read(&card_steps::copies(line), runs, own.as_ref()));
+                // (The landings wrote title memory: an earlier write-watch answer is not reused,
+                // as after the wait above.)
+                if watch_pipe::epoch_on() {
+                    watch_pipe::bump_settle_gen();
+                }
+            } else {
+                self.settle(&mut submitted, WHY_READ);
+            }
         }
         if waited_for_flights && early_watch.is_active() {
             early_watch.cancel();

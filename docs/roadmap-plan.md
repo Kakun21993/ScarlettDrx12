@@ -94,11 +94,36 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
    - The relay's landing time doubles in them. Lists then count as "in the air" up to the 512 cap while the card idles, and the game spins on fence values the relay hasn't signalled yet.
    - The `shadow.rs` placement index made them rarer, but they aren't gone. `DARNER_RELAY_LATE_RELEASE=1` didn't remove them.
    - Next: profile the relay inside and outside a burst in the same run. A CPU sampler on `darner-relay`, or a WPR CPU trace, split by time window.
+   - The handoff already has that profile (`relay-prof-1`, sampled in the phase). The relay was 97 % busy, and 39 % of that was `descriptor::release_dynamic_batch`: a lock per slot for what it keeps, plus a shard lock and a push per retired resource.
+   - **Code done, not run yet:**
+     - `host::retire_resources` retires a batch with one look at the counts and one shard lock. It's always on and changes no behaviour.
+     - `DARNER_RELEASE_ASIDE=1` (off) hands a landed flight's dynamic slots to a `darner-release` thread. A recording that finds no free slot gives back what's waiting first, so no table is lost to slots that are only queued.
+     - Next: ReBAR runs with it on and off, counting the runs that enter the long phase (it was about half of them).
 2. **About 350 pool fills a frame still go through `read_via_card`** (about 3 ms of round trips).
    - Card steps refuse them because a dragged title copy's *source* is an in-place shadow (`holder()` rejects `shadow.in_place()`).
    - Fix: let card steps use the placed buffer as the source for in-place shadows backed by card memory (heap twin, ReBAR pool). Check that the heap twin's sync runs before card steps' list.
+   - **Code done, not run yet: `DARNER_CARD_STEPS_IN_PLACE=1`** (`card_steps.rs`, `in_place_sources`).
+     - Twin sources are read through the placed buffer, with the all-resources UAV barrier first; the buffer is held until the list has run.
+     - Pool sources are read through the pool's whole buffer (`Src::Pool`), for a title copy whatever its destination.
+     - The sync check holds: both send paths call `heap_twin::sync` before `ExecuteCommandLists`, our list included, and steps of ours that write the twin force that sync.
+     - Destinations in place stay refused. So do sources over title memory in place.
+     - Each refusal of a copy in place now names its backing on the card steps line. The first run shows how many of the 350 were the twin. If most were "title memory in place", this switch doesn't reach them.
+     - Next: one run with the switch on and off. Compare `read_via_card` round trips and the pool fills taken. Then a picture check.
 3. **A texture read-back retiled by the card can't be skipped** if its ticket is invalidated before the flight runs. Watch for a reused pool texture showing an old result.
+   - **Fixed (`DARNER_REBAR_BACK_SKIP`, on; `=0` restores the old behaviour).**
+     - The retile runs under a predicate in upload memory. It takes a slot from the ring the upload guard uses (`texture::predicate_slot`).
+     - Invalidating the ticket sets every live slot of it to skip, so a list that hasn't reached the retile leaves the memory alone.
+     - `texback`'s ignored card test checks it: it records, invalidates, runs, and the pool keeps its bytes. It fails with the switch at 0.
+     - Counted as "called off before they ran" on the read-backs line. That slightly over-counts, because a ticket invalidated after its list ran but before landing is counted too.
 4. **Ordering gap.** A later submission's pool fill not taken by card steps reads through `read_via_card`, which doesn't wait for an earlier card copy into the pool still in flight. Track pool destinations in flight, or take all pool fills on the card (point 2).
+   - **Code done, not run yet** (no switch: it only acts on copies into pools, which exist only with `DARNER_REBAR_POOLS=1`).
+     - The destinations in flight were already tracked (`Taken::pool_copied`, writers with no host copy in `card_steps::copies`). Nothing looked at them for fills, buffer copies or textures.
+     - `card_steps::pool_copy_read` finds a step left to the CPU that reads or writes those bytes. That covers a fill (`read_via_card`, on its own queue), a buffer copy reading or writing there, and a texture's upload.
+     - The submission then waits for those flights to land, like any other read of what flights write:
+       - with no card steps, through `late_blocked`;
+       - with card steps, for the steps they did not take;
+       - `beside` stands aside.
+     - Counted as "submissions that waited for one not landed" on the pool copies line. A run should show it near 0. If it isn't, take those fills on the card instead.
 
 ## Roadmap (in order)
 1. **Finish 1e:** open problems 1 and 2, then several runs on and off for the tail, then a picture check by a person. Then make it a default candidate.

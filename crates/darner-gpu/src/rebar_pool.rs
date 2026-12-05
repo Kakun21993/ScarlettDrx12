@@ -614,8 +614,10 @@ pub(crate) fn is_dest_buffer(buffer: &ID3D12Resource) -> bool {
 }
 
 /// Since the last line: title buffer copies into a pool that card steps looked at, those it took
-/// (done on the card: no CPU write, no host copy), their bytes.
-static COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// (done on the card: no CPU write, no host copy), their bytes; submissions that waited for such a
+/// copy not landed yet, for a step left to the CPU that reads or writes its bytes
+/// ([`copy_waited`]).
+static COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Since the last line: pool copies card steps left to the CPU, by why.
 static COPIES_LOST: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
@@ -629,6 +631,13 @@ pub(crate) fn copies_seen(n: u64) {
 pub(crate) fn copies_taken(n: u64, bytes: u64) {
     COPIES[1].fetch_add(n, Ordering::Relaxed);
     COPIES[2].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// A submission waits for flights because a step of it left to the CPU reads or writes what a
+/// copy into a pool done on the card, not landed yet, writes (`host/card_steps.rs`
+/// `pool_copy_read`, the roadmap's open problem 4).
+pub(crate) fn copy_waited() {
+    COPIES[3].fetch_add(1, Ordering::Relaxed);
 }
 
 /// `n` title buffer copies into a pool that card steps looked at were left to the CPU, for `why`
@@ -934,7 +943,7 @@ pub(crate) unsafe fn read_via_card(reads: &[(usize, usize, *mut u8)]) -> bool {
 ///
 /// Also per frame: texture read-backs into a pool the card retiled into it itself ([`back_card`]),
 /// their bytes, and those left to the CPU ([`back_left`]).
-static CARD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static CARD: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A texture read-back of `bytes` (its title allocation) is landed by the card, in the list that
 /// writes it: no read of the pool, no CPU merge or write.
@@ -947,6 +956,12 @@ pub(crate) fn back_card(bytes: u64) {
 /// it, as before.
 pub(crate) fn back_left(_bytes: u64) {
     CARD[5].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `n` landings on the card of texture read-backs not run yet were called off: their ticket was
+/// invalidated, and their retile is skipped by the card if it has not begun (`crate::texback`).
+pub(crate) fn back_called_off(n: u64) {
+    CARD[6].fetch_add(n, Ordering::Relaxed);
 }
 static ELSE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
@@ -1112,12 +1127,14 @@ pub(crate) fn log(frames: f64) {
         CARD[1].swap(0, Ordering::Relaxed) as f64 / frames / (1 << 20) as f64,
         CARD[2].swap(0, Ordering::Relaxed) as f64 / frames,
     );
-    let backs: Vec<f64> = (3..6).map(|i| CARD[i].swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let backs: Vec<f64> = (3..7).map(|i| CARD[i].swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "ReBAR pools (DARNER_REBAR_POOLS=1): texture read-backs into a pool, per frame: {:.1} landed by the card itself ({:.2} MB; no CPU read, merge or write), {:.1} left to the CPU",
+        "ReBAR pools (DARNER_REBAR_POOLS=1): texture read-backs into a pool, per frame: {:.1} landed by the card itself ({:.2} MB; no CPU read, merge or write), {:.1} left to the CPU, \
+         {:.2} called off before they ran (the allocation changed)",
         backs[0],
         backs[1] / (1 << 20) as f64,
         backs[2],
+        backs[3],
     );
     let left: Vec<u64> = ELSE.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
@@ -1157,11 +1174,12 @@ pub(crate) fn log(frames: f64) {
         .collect();
     tracing::info!(
         "ReBAR pools (DARNER_REBAR_POOLS=1): title buffer copies into a pool, per frame: {:.2} looked at by card steps, {:.2} done on the card ({:.1} KB; \
-         no CPU write, no host copy), left to the CPU by why: {}",
+         no CPU write, no host copy), left to the CPU by why: {}; submissions that waited for one not landed: {:.2}",
         copies[0],
         copies[1],
         copies[2] / 1024.0,
         if copies_left.is_empty() { "none".to_owned() } else { copies_left.join("; ") },
+        copies[3],
     );
     let via: Vec<f64> = VIA.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(

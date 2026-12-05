@@ -2300,26 +2300,35 @@ fn predicates() -> Option<&'static Predicates> {
     .as_ref()
 }
 
+/// The next of the predicates, used in turn, set to run (0): its buffer, its offset there, and the
+/// address of its value in the buffer's mapping (write 1 there, before the list that reads it
+/// runs, to skip what it predicates). Shared by the upload guard and `crate::texback`'s landings
+/// on the card. A slot comes round again after [`PREDICATE_SLOTS`] others.
+pub(crate) fn predicate_slot() -> Option<(&'static ID3D12Resource, u64, usize)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let p = predicates()?;
+    let slot = NEXT.fetch_add(1, Relaxed) % PREDICATE_SLOTS;
+    let value = p.at + slot as usize * 8;
+    // SAFETY: a slot of the mapped buffer; the GPU reads it only when a
+    // list that names it runs, after its submission.
+    unsafe { (value as *mut u64).write_volatile(0) };
+    Some((&p.buffer, slot * 8, value))
+}
+
 /// Opens the guard of one upload of `resource` recorded in `list`: a
 /// predicate set to run, turned to skip at the list's submission if a host
 /// write of the texture was submitted before. Whether the list is
 /// predicated now.
 fn guard_upload(list: &HostList, resource: This) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !upload_guard() {
         return false;
     }
-    let Some(p) = predicates() else { return false };
+    let Some((buffer, offset, value)) = predicate_slot() else { return false };
     let r = resource as usize;
-    let slot = NEXT.fetch_add(1, Relaxed) % PREDICATE_SLOTS;
-    let value = p.at + slot as usize * 8;
-    // SAFETY: a slot of the mapped buffer; the GPU reads it only when the
-    // list runs, after its submission.
-    unsafe { (value as *mut u64).write_volatile(0) };
     // SAFETY: an open list and a live upload buffer (GENERIC_READ holds
     // PREDICATION).
-    unsafe { list.list.SetPredication(&p.buffer, slot * 8, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
+    unsafe { list.list.SetPredication(buffer, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
     list.defer_host(move || {
         if write_submitted(r) {
             // SAFETY: as above; the list is being submitted, not run yet.

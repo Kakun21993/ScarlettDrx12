@@ -968,6 +968,13 @@ impl State {
     }
 
     fn release_dynamic_slots(&mut self) {
+        // On the relay, a landed flight's: with `DARNER_RELEASE_ASIDE`, given back by a thread
+        // of their own (`crate::descriptor::release_aside`).
+        if crate::descriptor::release_aside() {
+            crate::descriptor::release_dynamic_aside(std::mem::take(&mut self.dynamic));
+            self.dyn_slab = (0, 0, 0, 0);
+            return;
+        }
         // One `SHADER_HEAPS` read and one heap lock per (heap, id), not per range: most
         // ranges are one slot, and the per-range locks cost several ms a frame (issue 4591).
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
