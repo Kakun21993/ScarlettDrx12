@@ -310,6 +310,7 @@ mod shadow;
 mod tiles;
 #[cfg(windows)]
 mod pagebuf;
+pub mod page_backing;
 #[cfg(windows)]
 mod hotpages;
 #[cfg(windows)]

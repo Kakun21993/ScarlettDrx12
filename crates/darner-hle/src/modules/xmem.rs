@@ -1250,6 +1250,8 @@ fn trace_sections() -> bool {
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// Stable across snapshots, including when a later section reuses this allocation's address.
+    snapshot_id: OnceLock<usize>,
     /// Kept until the final page token or view owner goes. Dropping it
     /// requests deletion only after the section handle and views are gone.
     backing: Option<File>,
@@ -1335,6 +1337,7 @@ impl Section {
         Ok(Self {
             handle,
             pages,
+            snapshot_id: OnceLock::new(),
             backing,
             reserved: flags == SEC_RESERVE,
             window: OnceLock::new(),
@@ -1360,12 +1363,18 @@ impl Section {
         Self {
             handle: k.handle,
             pages: k.pages,
+            snapshot_id: OnceLock::new(),
             backing: None,
             reserved: true,
             window: OnceLock::from(k.window),
             committed: k.committed,
             texture_tags: OnceLock::new(),
         }
+    }
+
+    fn snapshot_id(&self) -> usize {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        *self.snapshot_id.get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
     /// File-backed sections are deliberately not eligible for native GPU
@@ -2210,6 +2219,11 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         }
         (within, done) = (0, done + k);
     }
+    if darner_gpu::page_backing::capture_writes() {
+        for (slice, count) in runs {
+            darner_gpu::page_backing::physical_written(slice.section.snapshot_id(), slice.index, count);
+        }
+    }
     true
 }
 
@@ -2239,6 +2253,13 @@ impl PageWindow {
 
     pub(crate) fn note_texture(&self, len: usize) {
         texture_trim::streamed(self.section(), self.index * PAGE + self.within, len.min(self.len));
+    }
+
+    pub(crate) fn note_page_backing_write(&self, len: usize) {
+        if len != 0 && darner_gpu::page_backing::capture_writes() {
+            let count = (self.within + len.min(self.len)).div_ceil(PAGE);
+            darner_gpu::page_backing::physical_written(self.section().snapshot_id(), self.index, count);
+        }
     }
 
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
@@ -2356,6 +2377,7 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         darner_gpu::poolcensus::directstorage(0, len);
     }
 }
+
 
 /// Audit each physical granule once, with the exact bytes that landed.
 /// A soft view uses the runtime's existing materialization fault instead
@@ -2894,7 +2916,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _costed = Costed::begin(None);
     darner_gpu::poolcensus::copy_mapped_pages(to as usize, (len as usize).div_ceil(PAGE), from == 0);
-    alias(to, from, len)
+    let mapped = alias(to, from, len);
+    if mapped {
+        darner_gpu::page_backing::alias_completed(to as usize, len as usize);
+    }
+    mapped
 }
 
 /// [`map_alias`], not counted as a call of its own.
@@ -3096,6 +3122,16 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         }
     }
     lift_thread();
+    let mapped = map_aliases_impl(ranges);
+    if mapped && darner_gpu::page_backing::on() {
+        for &(to, _, len) in ranges {
+            darner_gpu::page_backing::alias_completed(to as usize, len as usize);
+        }
+    }
+    mapped
+}
+
+fn map_aliases_impl(ranges: &[(u64, u64, u64)]) -> bool {
     if side_by_side() <= 1 {
         return one_after_another(ranges);
     }
@@ -5181,7 +5217,7 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
 /// first page in it. [`PHYSICAL`] is held for the copy only.
 fn census_views() -> darner_gpu::poolcensus::Views {
     let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
-    physical.views.iter().map(|(&at, (len, slice))| (at, *len, Arc::as_ptr(&slice.section) as usize, slice.index)).collect()
+    physical.views.iter().map(|(&at, (len, slice))| (at, *len, slice.section.snapshot_id(), slice.index)).collect()
 }
 
 pub(crate) fn module() -> HleModule {
@@ -5194,7 +5230,7 @@ pub(crate) fn module() -> HleModule {
     let asks = [crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize }];
     // How the pool census lists the views, to find pages shown twice
     // (`DARNER_POOL_CENSUS`).
-    if darner_gpu::poolcensus::on() {
+    if darner_gpu::poolcensus::on() || darner_gpu::page_backing::on() {
         darner_gpu::poolcensus::set_views(census_views);
     }
     HleModule {

@@ -916,6 +916,7 @@ fn sweep() {
     crate::inplace::tick();
     // The pool census, if asked for (`DARNER_POOL_CENSUS`).
     crate::poolcensus::tick();
+    crate::page_backing::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("DARNER_SWEEP").is_none_or(|v| v != "0")) {
         return;

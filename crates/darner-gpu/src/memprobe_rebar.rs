@@ -1256,6 +1256,55 @@ fn windows_case() {
     }
 }
 
+/// Verify that the roadmap's two overlapping windows really share the
+/// backing bytes, and that rebinding one window leaves its neighbour alone.
+#[test]
+#[ignore = "requires an NVIDIA D3D12 device with reserved buffers"]
+fn roadmap5_window_remap_matches_reference() {
+    let (device, adapter, _) = nvidia().expect("NVIDIA D3D12 device");
+    let mut bed = Bed::new(&device).expect("probe queue and buffers");
+    let overlap = 2 * GIB;
+    let views = [(crate::page_backing::BASE + overlap as usize, (2 * K64) as usize, 1, 0)];
+    let plan = crate::page_backing::plan(&views);
+    assert_eq!(plan.physical_pages, 2);
+    let backing = Backing::new(&device, Kind::Default, plan.physical_pages as u32).expect("local backing heap");
+    let heap = backing.heap.as_ref().expect("local backing has a heap");
+    let windows = std::array::from_fn::<_, 2, _>(|_| {
+        reserved(&device, 4 * GIB, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).expect("4 GiB reserved window")
+    });
+    for (window, entries) in windows.iter().zip(&plan.windows) {
+        let coords: Vec<_> = entries.iter().map(|&(tile, _)| D3D12_TILED_RESOURCE_COORDINATE {
+            X: tile as u32, Y: 0, Z: 0, Subresource: 0,
+        }).collect();
+        let offsets: Vec<_> = entries.iter().map(|&(_, tile)| tile as u32).collect();
+        let n = entries.len();
+        update(&bed.gpu.queue, window, heap, &coords, &vec![region(1); n], &vec![D3D12_TILE_RANGE_FLAG_NONE; n], &offsets, &vec![1; n]);
+    }
+    bed.gpu.wait().expect("initial mappings");
+
+    let first: Vec<_> = (0..K64).map(|i| (i ^ (i >> 8)) as u8).collect();
+    let second: Vec<_> = first.iter().map(|byte| !byte).collect();
+    let bytes = [first.as_slice(), second.as_slice()].concat();
+    bed.gpu.run(|list| unsafe { list.ResourceBarrier(&[crate::alias_rt::aliasing_barrier(&windows[0])]) })
+        .expect("activate the left window");
+    bed.copy_up(&windows[0], overlap, &bytes).expect("upload two reference pages through the left window");
+    bed.gpu.run(|list| unsafe { list.ResourceBarrier(&[crate::alias_rt::aliasing_barrier(&windows[1])]) })
+        .expect("activate the right window");
+    let shared = bed.copy_down(&windows[1], 0, bytes.len()).expect("read both pages through the right window");
+    assert!(shared == bytes, "the right window must see both pages uploaded through the left window");
+
+    map_run(&mut bed.gpu, &windows[1], heap, 0, 1, 1).expect("rebind the first right-window tile to the second backing page");
+    let rebound = bed.copy_down(&windows[1], 0, second.len()).expect("read the rebound tile");
+    assert!(rebound == second, "rebinding must reveal the second page without uploading it again");
+    bed.gpu.run(|list| unsafe { list.ResourceBarrier(&[crate::alias_rt::aliasing_barrier(&windows[0])]) })
+        .expect("reactivate the left window");
+    let left = bed.copy_down(&windows[0], overlap, bytes.len()).expect("read the original left mapping");
+    assert!(left == bytes, "rebinding the right window must leave the left mapping and bytes intact");
+    // SAFETY: the adapter's description is a NUL-terminated UTF-16 array.
+    let adapter = windows::core::PCWSTR(adapter.Description.as_ptr());
+    println!("Roadmap 5 overlap and rebind checks passed on {}", unsafe { adapter.to_string() }.expect("adapter name"));
+}
+
 fn item3() {
     let layer = if debug_on() { "debug layer on: its messages follow" } else { "debug layer off: the runtime validates nothing and the call returns nothing, so each case is a process of its own and the device is asked afterwards" };
     say!(3, "{layer}");

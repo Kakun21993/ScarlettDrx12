@@ -699,6 +699,10 @@ pub fn set_views(list: fn() -> Views) {
     let _ = VIEWS.set(list);
 }
 
+pub(crate) fn physical_views() -> Option<Views> {
+    VIEWS.get().map(|list| list())
+}
+
 /// Per pool: pages mapped, and of them those whose physical page is shown at
 /// another address too; and for all views: physical pages mapped, and shown
 /// more than once.
@@ -894,7 +898,7 @@ fn census(label: &str) {
     let (secs, frames) = (secs.max(1e-3), frames.max(1) as f64);
     let keep = keeps();
     let [buf, win, tex, heaps, twin] = [&keep.buffers, &keep.windows, &keep.textures, &keep.heaps, &keep.twin].map(|r| covered(&pools, r.clone()));
-    let views = VIEWS.get().map(|list| list()).unwrap_or_default();
+    let views = physical_views().unwrap_or_default();
     let (alias, (physical, twice)) = alias_counts(&views, &pools);
     let delta = |p: &Arc<Pool>| since(&now.pools[&(Arc::as_ptr(p) as usize)], before.as_ref().and_then(|b| b.pools.get(&(Arc::as_ptr(p) as usize))));
     let mut order: Vec<usize> = (0..pools.len()).collect();
