@@ -5,15 +5,10 @@
 //!
 //! The card's ticks go to the PC's counter by `GetClockCalibration`'s pair
 //! and the timestamp frequency, and then by a shift the stamps measure
-//! themselves once, when they are made ([`anchor`]): on an RX 7900 XTX
-//! (Windows 11, 2026-12-05) the pair disagrees with the clock the
-//! timestamp queries read, and every converted time came out a constant
-//! ~11.7 ms late. The test below failed with a submission's start 11.86 ms
-//! after its `ExecuteCommandLists` and 11.7 ms after the CPU saw its fence
-//! complete; two timelines 49 s apart bounded the offset to 11.70-11.76 ms
-//! (the CPU saw fences complete before the card's spans ended; nothing
-//! starts before it is sent), the same in every quarter of both: a fixed
-//! bias of the calibration's pair on that driver, not drift.
+//! themselves once, when they are made ([`anchor`]). On some cards the
+//! pair disagrees with the clock the timestamp queries read, so every
+//! converted time comes out late by a fixed offset (several milliseconds
+//! seen). It is a constant bias, not drift, so one measured shift fixes it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -324,9 +319,8 @@ mod tests {
     /// `ExecuteCommandLists` to just after the CPU saw its fence complete.
     /// The conversion is the calibration's and the anchor's shift together
     /// (made with the stamps, by trips of their own before this one); by
-    /// the calibration alone the RX 7900 XTX put both 11.7 ms after the CPU
-    /// saw the fence (`sent=1945596854516 from=1945596973097
-    /// to=1945596973155 done=1945596856003`). A shift of the wrong size or
+    /// the calibration alone, a card whose pair is off puts both after the
+    /// CPU saw the fence. A shift of the wrong size or
     /// sign, one left out, a rate gone wrong after the anchor or a stamp in
     /// the wrong place still fails here: what is let through is one of the
     /// anchor's trips (it is at most half one off) and 0.2 ms.

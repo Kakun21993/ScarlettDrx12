@@ -6797,10 +6797,8 @@ impl HostHeap {
     /// and let go once the list has run). With `refs`
     /// (`DARNER_SLOT_REFS_ONCE=1`), the list holds it, once for the view
     /// while `refs` is the same holding (`made.held_for`), and the slot only
-    /// notes what it shows. Eight recording threads took some 85,000
-    /// references a frame here, 60-70 ns each on a resource many threads
-    /// counted at once (4.5 % of their busy time, and 2 % more for the
-    /// slot's lock).
+    /// notes what it shows. A reference for each slot is costly here: many
+    /// recording threads count the same few resources at once.
     fn keep_listed(&self, index: u32, made: &ListView, refs: Option<&mut SlotRefs>) {
         use windows::core::Interface;
         if let Some(refs) = refs
@@ -7051,8 +7049,7 @@ impl HostHeap {
     /// bytes as before). With `refs` (`DARNER_SLOT_REFS_ONCE=1`) the list
     /// holds `buffer`, once for all its slots that show it, and the slot
     /// only notes it: `buffer` is a host copy of title memory
-    /// (`crate::shadow`) that the draws of every recording thread show, and
-    /// a reference for each slot was 0.7 % of their busy time.
+    /// (`crate::shadow`) that the draws of every recording thread show.
     pub(crate) fn constant_raw_at(
         &self,
         index: u32,

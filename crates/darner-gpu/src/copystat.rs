@@ -1872,24 +1872,16 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
-/// Whether calls on the translation path are timed (`DARNER_CALL_STATS=1`;
-/// off by default): list calls by the method and stage that made them
-/// ([`by_method`], [`stage`]); every list call ([`recorded`]: the
-/// `recording per frame:` line's list calls, the submitting threads' time in
-/// list calls, list calls by thread); the per-draw descriptor tables
-/// (`draw.rs` `State::tables`: the call, the key's hash, the fill, and the
-/// fill's split by [`create`], [`copied`] and [`listed`]); the dynamic
-/// slots' search (`HostHeap::dynamic`); and the copies of title memory
-/// (`host::copy_mapped`: the moves of `copies per frame:`). In the open
-/// world the title's recording threads spend ~100 ms a frame each in some
-/// 79,000 list calls (~10 us each, run f-dl1), and which methods those are
-/// was not known.
-/// Off, none of these read the clock and the lines leave their times out;
-/// what they count is still counted. Read on every call, the clock was ~10%
-/// of the busy samples of the 8 list threads (`RtlQueryPerformanceCounter`
-/// 6.6% and `Instant::now` 3.7% of them: a diagnostics build in a heavy
-/// scene, the 7800X3D's list threads busy all the frame). Read once and its
-/// state logged; then one load a call.
+/// Whether the translation path is timed (`DARNER_CALL_STATS=1`, off by
+/// default).
+///
+/// On: list calls, descriptor table fills, dynamic slot searches and title
+/// memory copies are timed, and the stats lines show those times.
+///
+/// Off: they are still counted, but the clock is never read. Reading it on
+/// every call cost about 10% of the list threads' time in diagnostics builds.
+///
+/// The switch is read once and logged; after that it is one atomic load.
 #[inline]
 pub(crate) fn call_stats_on() -> bool {
     match CALL_STATS.load(Relaxed) {
