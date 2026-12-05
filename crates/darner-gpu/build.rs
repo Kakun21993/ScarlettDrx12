@@ -294,6 +294,10 @@ fn main() {
             .cpp(true)
             .std("c++17")
             .include(here.join("d3d12ma"))
+            // Players' game folders can ship an older MSVCP140 (14.29), whose
+            // _Mtx_lock dereferences null on a mutex made by the newer
+            // constexpr constructor (crash at MSVCP140+0x12f70 on first lock).
+            .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
             .file(here.join("d3d12ma/D3D12MemAlloc.cpp"))
             .file(here.join("d3d12ma/shim.cpp"))
             .warnings(false)
