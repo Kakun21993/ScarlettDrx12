@@ -122,6 +122,12 @@ fn classify_gpu_protection(asked: u32) -> GpuProtection {
     }
 }
 
+/// [`note_gpu_protection`] for the write-combined heap's pages given back
+/// (`crate::wcdemand`): they stay the reservation's.
+pub(crate) fn note_heap_protection(at: usize, size: usize, asked: u32) {
+    note_gpu_protection(at, size, asked);
+}
+
 fn note_gpu_protection(at: usize, size: usize, asked: u32) {
     let Some((at, size)) = page_aligned_range(at, size) else {
         return;
@@ -603,7 +609,13 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         return base;
     }
+    // The write-combined heap only reserved, committed as the title
+    // allocates from it (`DARNER_WC_ON_DEMAND=1`, `crate::wcdemand`).
+    let on_demand = crate::wcdemand::on_demand(base.is_null(), kind, flags, asked);
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    if on_demand {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -776,7 +788,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() {
         noncoherent_no_back(asked as u64, flags, at as usize, size);
     }
-    note_protection(asked, kind, flags, at as usize, size);
+    if on_demand && !at.is_null() {
+        crate::wcdemand::reserved(at as usize, size, protect, asked);
+    }
+    // (Noted as the commit the title asked for, as without on-demand.)
+    note_protection(asked, if on_demand { kind | MEM_COMMIT } else { kind }, flags, at as usize, size);
     // The alias pool's reservation (`DARNER_ALIAS_ON_CARD`).
     if !at.is_null() && constrained {
         darner_gpu::alias_pool::reserved(at as usize, size, asked_kind, flags, asked);

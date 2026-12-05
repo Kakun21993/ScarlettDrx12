@@ -955,6 +955,25 @@ pub fn run(
             }
         }
     }
+    // `DARNER_WC_ON_DEMAND=1` (off by default): the title's write-combined
+    // heap only reserved, its pages committed as its allocator hands them
+    // out and given back as it frees them (`darner_hle::wcdemand`).
+    #[cfg(windows)]
+    if execute && darner_hle::wcdemand::wanted() {
+        match build.and_then(|b| b.wc_heap) {
+            None => println!("wc heap        not for this build: committed whole (DARNER_WC_ON_DEMAND=1)"),
+            Some(h) => {
+                let base = image.base();
+                let f = |t: darner_game::TitleFn| (base + t.rva as usize, t.entry);
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe { darner_hle::wcdemand::install(base + h.allocator as usize, f(h.alloc), f(h.free)) } {
+                    Ok(()) => println!("wc heap        committed as the title allocates from it (DARNER_WC_ON_DEMAND=1)"),
+                    Err(e) => println!("wc heap        not hooked, committed whole: {e}"),
+                }
+            }
+        }
+    }
     // No vignette when aiming or moving fast (DARNER_NO_AIM_VIGNETTE=1), no
     // lens flare (DARNER_NO_LENS_FLARE=1).
     #[cfg(windows)]

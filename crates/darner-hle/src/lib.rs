@@ -49,6 +49,9 @@ mod registry;
 #[cfg(windows)]
 pub mod tablefill;
 pub mod runtime;
+/// The title's write-combined heap committed as it is used (`DARNER_WC_ON_DEMAND=1`).
+#[cfg(windows)]
+pub mod wcdemand;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
