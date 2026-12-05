@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
+mod allocators;
+#[cfg(windows)]
 mod alias_rt;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod backing;
