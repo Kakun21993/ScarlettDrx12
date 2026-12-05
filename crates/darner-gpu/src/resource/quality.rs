@@ -237,6 +237,52 @@ const WHYS: usize = 13;
 /// texture is cut, it is not.
 const CUT: u32 = 1;
 const NOT_CUT: u32 = 2;
+/// Cut at first, then lifted for the rest of the run ([`lift`]): its views
+/// asked for a finer level while the card had room, so its copies begin
+/// where its views ask, as with the setting full.
+const LIFTED: u32 = 3;
+
+/// Whether the last texture pass found room on the card under its line
+/// (`crate::draw`: `resource::room`). Cut textures are lifted only then.
+static ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The texture pass's answer to whether the card has room under its line.
+pub(crate) fn set_room(room: bool) {
+    ROOM.store(room, Relaxed);
+}
+
+/// `DARNER_TEXTURE_QUALITY_GROW=0` keeps every cut for the run, as before.
+fn grow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_TEXTURE_QUALITY_GROW").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Since the start: cut textures lifted to the levels their views ask for.
+static LIFTS: AtomicU64 = AtomicU64::new(0);
+
+/// A view of cut texture `r` asks for a level finer than its copy has
+/// (`have`, the level the copy begins at; `asked`, the level the view asks
+/// for, as the host can begin at): the camera came closer. With room on the
+/// card the cut is lifted for the rest of the run, so the copy made for that
+/// view has the levels it asks for (blurry roads that never sharpened as you
+/// drove onto them, 2026-12-05). Far textures, whose views never ask for
+/// more, stay cut; with the card at its line nothing is lifted. True if `r`
+/// is lifted now.
+pub(super) fn lift(r: &Resource, have: u32, asked: u32) -> bool {
+    if !lift_wanted(r.host.cut.load(Relaxed), have, asked, ROOM.load(Relaxed), grow_on()) {
+        return false;
+    }
+    if r.host.cut.compare_exchange(CUT, LIFTED, Relaxed, Relaxed).is_ok() {
+        LIFTS.fetch_add(1, Relaxed);
+    }
+    true
+}
+
+/// [`lift`]'s rule, pure: a cut texture (`cut` is [`CUT`]) whose copy begins
+/// later than its view asks, with room and the switch on.
+fn lift_wanted(cut: u32, have: u32, asked: u32, room: bool, on: bool) -> bool {
+    on && room && cut == CUT && asked < have
+}
 
 /// Whether texture `r` is of the kind the cut is for, by what is known
 /// without the alias table: placed by the title, one the texture pool
@@ -265,7 +311,7 @@ fn kind_why(r: &Resource) -> Result<(), Why> {
 fn eligible(r: &Resource) -> bool {
     match r.host.cut.load(Relaxed) {
         CUT => true,
-        NOT_CUT => false,
+        NOT_CUT | LIFTED => false,
         _ => {
             mode() != Quality::Full && kind_why(r).is_ok() && !crate::texture::host_wrote(std::ptr::from_ref(r) as usize)
         }
@@ -280,6 +326,10 @@ fn eligible(r: &Resource) -> bool {
 pub(super) fn cut(this: This, r: &Resource, from: u32, aliased: bool) -> Result<u32, Why> {
     let q = mode();
     if q == Quality::Full {
+        return Err(Why::Other);
+    }
+    if r.host.cut.load(Relaxed) == LIFTED {
+        // Lifted ([`lift`]): made with the levels its views ask for.
         return Err(Why::Other);
     }
     if r.host.cut.load(Relaxed) == NOT_CUT {
@@ -409,6 +459,7 @@ pub(crate) fn report(frame: u64) {
     let c = CENSUS.each_ref().map(|w| (w[0].load(Relaxed), w[1].load(Relaxed) >> 20));
     tracing::info!(
         "texture quality {} (DARNER_TEXTURE_QUALITY), frame {frame}: textures reduced now {alive}, {} MB saved versus full; \
+         {} lifted to the levels their views ask for since the start (closer views with room, DARNER_TEXTURE_QUALITY_GROW); \
          since the start {made} reduced copies made ({from_views} of them begun past level 0 by their views), {} MB saved at \
          their making; copies made since the start (copies, MB on the card): reduced {:?}; not reduced: the level it begins \
          at under the size {:?}, array/cube/3D {:?}, one level or no smaller one {:?}, XOR layout {:?}, clear value or \
@@ -416,6 +467,7 @@ pub(crate) fn report(frame: u64) {
          lower (layout tail, blocks) {:?}, other {:?}; kept whole as screen art: a side not a power of two {:?},          uncompressed 8-bit colour {:?}",
         q.name(),
         saved >> 20,
+        LIFTS.load(Relaxed),
         made_saved >> 20,
         c[0],
         c[1],
@@ -622,5 +674,20 @@ mod tests {
         assert_eq!(scale(400, 100, 400), 100);
         assert_eq!(scale(1, 1, 1000), 1);
         assert_eq!(scale(400, 800, 400), 400, "never more than whole");
+    }
+    #[test]
+    fn a_cut_lifts_only_when_a_closer_view_asks_with_room() {
+        // A cut copy begun at 2 whose view now asks for 0, room on the card.
+        assert!(lift_wanted(CUT, 2, 0, true, true));
+        // No room under the line: it stays cut.
+        assert!(!lift_wanted(CUT, 2, 0, false, true));
+        // The view asks for no more than the copy has (far tiles stay cut).
+        assert!(!lift_wanted(CUT, 2, 2, true, true));
+        assert!(!lift_wanted(CUT, 2, 3, true, true));
+        // Never cut, already lifted, undecided, or the switch off.
+        assert!(!lift_wanted(NOT_CUT, 2, 0, true, true));
+        assert!(!lift_wanted(LIFTED, 2, 0, true, true));
+        assert!(!lift_wanted(0, 2, 0, true, true));
+        assert!(!lift_wanted(CUT, 2, 0, true, false));
     }
 }

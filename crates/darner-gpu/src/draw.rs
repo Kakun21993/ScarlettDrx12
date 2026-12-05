@@ -4470,6 +4470,7 @@ impl State {
             crate::pool::park_card_room(room, memory);
             crate::pool::park_report(frame, memory);
         }
+        crate::resource::quality::set_room(room);
         crate::resource::quality::report(frame);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload

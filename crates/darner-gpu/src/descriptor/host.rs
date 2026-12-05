@@ -4612,6 +4612,7 @@ impl HostHeap {
             if noneutral::again(was)
                 && mode > 0
                 && class == Class::Texture
+                && (mode != 3 || noneutral::tiny_ok(view))
                 && let Ok(tiny) = noneutral::tiny_view(view, self.at(index))
             {
                 noneutral::COUNTS.again_tiny.fetch_add(1, Ordering::Relaxed);
@@ -4632,6 +4633,21 @@ impl HostHeap {
         let way = if mode == 0 {
             // (As before: the neutral texture, or null where it has none.)
             Way::Neutral
+        } else if mode == 3 {
+            // (b) alone ([`noneutral::tiny_only`]); else what mode 0 shows:
+            // the kept texture where `DARNER_KEEP_SHOWN` keeps it, else the
+            // neutral one.
+            let made = (class == Class::Texture && noneutral::tiny_ok(view))
+                .then(|| noneutral::tiny_view(view, self.at(index)).ok())
+                .flatten();
+            match made {
+                Some(t) => {
+                    tiny = Some(t);
+                    Way::Tiny
+                }
+                None if matches!(before, noneutral::Before::Other { kept: true }) => Way::Kept,
+                None => Way::Neutral,
+            }
         } else if class == Class::Target {
             // Not rendered yet: what an empty target reads.
             zero = noneutral::zero_view(view, self.at(index));
@@ -7105,8 +7121,11 @@ impl HostHeap {
                 // the next look (its stand-in stands meanwhile, not counted
                 // again). The title's null view, a structure with no host
                 // structure, a multisampled view: never made, null.
-                let again = noneutral::on()
-                    && matches!(noneutral::class(&view), noneutral::Class::Texture | noneutral::Class::Target);
+                let again = match noneutral::class(&view) {
+                    noneutral::Class::Texture => noneutral::on() || noneutral::tiny_only(),
+                    noneutral::Class::Target => noneutral::on(),
+                    _ => false,
+                };
                 let before = if again {
                     self.made.set(index, 0);
                     let old = view_at(shown as u32, (shown >> 32) as u32);
@@ -8810,10 +8829,10 @@ fn unmade_why(view: &View) -> noneutral::Unmade {
     }
 }
 
-/// `DARNER_NO_NEUTRAL=2`: a slot that would keep another texture shows the
-/// tiny copy of its own instead ([`noneutral`]).
+/// `DARNER_NO_NEUTRAL=2` or `3`: a slot that would keep another texture
+/// shows the tiny copy of its own instead ([`noneutral`]).
 fn replaces_kept(before: noneutral::Before) -> bool {
-    noneutral::mode() == 2 && matches!(before, noneutral::Before::Other { .. })
+    noneutral::tiny_over_kept() && matches!(before, noneutral::Before::Other { .. })
 }
 
 /// Whether `old` stays in a slot rewritten with `new` until `new`'s upload

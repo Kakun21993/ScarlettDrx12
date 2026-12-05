@@ -98,6 +98,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // OFF again 2026-12-01: with it on by default the device was lost with "invalid call"
     // (0x887A0001) 3.6 s after the start, before the menu (the user's run, v2026.12.01.02).
     // ("DARNER_NO_NEUTRAL", "2"),
+    // 2026-12-05: mode 3 instead, the tiny copy alone, only for 2D texture slots, only from
+    // frame 900 (DARNER_NO_NEUTRAL_FROM); the first seconds stay as before. Distant trees kept
+    // other textures' colours (green/purple), road tiles went black and smoke drew as squares
+    // while their textures streamed in.
+    ("DARNER_NO_NEUTRAL", "3"),
     // Shared render targets (DARNER_ALIAS_TARGETS=2, about 0.8 GB of the card) are off again:
     // in the 2026-12-01 test build ~25 testers saw streaked car paint and glass, colour fringes
     // and outlines, and uninitialised probe data in cutscenes. Mode 2 cannot show that a target

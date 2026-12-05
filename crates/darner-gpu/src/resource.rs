@@ -2239,7 +2239,12 @@ pub(crate) fn want_level(this: This, first: u32) {
     }
     // (A copy cut for `DARNER_TEXTURE_QUALITY` begins a level or two after
     // the one its views ask for: [`quality::target`].)
-    if host.base == 0 || host.base <= quality::target(r, base_level(&r.desc, first)) {
+    // With room on the card a cut whose view now asks for more is lifted
+    // ([`quality::lift`]): the copy is made again with the levels asked for.
+    let asked = base_level(&r.desc, first);
+    if host.base == 0
+        || (host.base <= quality::target(r, asked) && !quality::lift(r, host.base, asked))
+    {
         return;
     }
     // One the host GPU wrote holds what title memory does not: made again
