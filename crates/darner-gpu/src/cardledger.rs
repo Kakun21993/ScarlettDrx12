@@ -1243,6 +1243,55 @@ pub(crate) fn summary_line() {
     log_pool_and_window_lines(tex);
 }
 
+/// For the pool census (`crate::poolcensus`): the card's memory by what it
+/// holds, in MB, from the same counts as the summary lines (nothing new is
+/// counted): texture copies, buffer copies, targets, scratch, and the rest,
+/// beside DXGI's figure and the heap twin (which the ledger does not count).
+#[cfg(windows)]
+pub(crate) fn census_lines() -> Vec<String> {
+    if !counting() {
+        return vec!["the card ledger is off (DARNER_CARD_LEDGER=0): no breakdown".to_owned()];
+    }
+    let samples = LEDGER.samples();
+    let sum = |kinds: &[Kind]| mb(kinds.iter().map(|&k| samples[k as usize].live).sum());
+    let dxgi = crate::host::host().and_then(|h| h.video_memory());
+    let mut line = format!(
+        "ledger sum {} MB (DXGI local used {}); texture copies {} (committed {}, in blocks {}, tiled heaps {}); buffer copies {} (in the card's memory {}, mapped {}, windows {}, paged tiles {}); \
+         targets {} (render {}, depth {}, shader-written textures {}, depth twins {}, aliased heaps {}); scratch {} (scratch {}, pool {}, indirect {}, ahead {}, ray tracing {}); \
+         hashes kept before shader writes {}; descriptor heaps {}; acceleration structures {}; other {}; heap twin (not in the ledger) {}",
+        mb(local(&samples)),
+        dxgi.map_or_else(|| "none".to_owned(), |m| mb(m[1]).to_string()),
+        sum(&[Kind::TextureCommitted, Kind::TextureBlockUsed, Kind::TextureBlockSpare, Kind::TextureBlockSlack, Kind::TiledTexture]),
+        sum(&[Kind::TextureCommitted]),
+        sum(&[Kind::TextureBlockUsed, Kind::TextureBlockSpare, Kind::TextureBlockSlack]),
+        sum(&[Kind::TiledTexture]),
+        sum(&[Kind::BufferCopy, Kind::BufferCopyMapped, Kind::Window, Kind::WindowMapped, Kind::PagedTiles, Kind::PagedSpare]),
+        sum(&[Kind::BufferCopy, Kind::Window]),
+        sum(&[Kind::BufferCopyMapped, Kind::WindowMapped]),
+        sum(&[Kind::Window, Kind::WindowMapped]),
+        sum(&[Kind::PagedTiles, Kind::PagedSpare]),
+        sum(&[Kind::RenderTarget, Kind::DepthTarget, Kind::UavTexture, Kind::TwinTexture, Kind::AliasHeap, Kind::SwapChain]),
+        sum(&[Kind::RenderTarget]),
+        sum(&[Kind::DepthTarget]),
+        sum(&[Kind::UavTexture]),
+        sum(&[Kind::TwinTexture]),
+        sum(&[Kind::AliasHeap]),
+        sum(&[Kind::Scratch, Kind::UavPool, Kind::RtScratch, Kind::RtLeaseSpare, Kind::Indirect, Kind::AheadStore, Kind::RtArena]),
+        sum(&[Kind::Scratch]),
+        sum(&[Kind::UavPool]),
+        sum(&[Kind::Indirect]),
+        sum(&[Kind::AheadStore]),
+        sum(&[Kind::RtScratch, Kind::RtLeaseSpare, Kind::RtArena]),
+        sum(&[Kind::BeforeTwin]),
+        sum(&[Kind::DescriptorHeap]),
+        sum(&[Kind::AccelStructure]),
+        sum(&[Kind::Streamline, Kind::External, Kind::OtherMapped, Kind::OtherLocal]),
+        crate::heap_twin::allocation_bytes() >> 20,
+    );
+    line.push_str("; versions kept for submissions in flight are not a kind of their own in the ledger");
+    vec![line]
+}
+
 #[cfg(windows)]
 fn log_pool_and_window_lines(tex: Option<crate::pool::BlockCensus>) {
     tracing::info!(

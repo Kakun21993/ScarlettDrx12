@@ -770,6 +770,34 @@ pub fn run(
             "prompts        gamepad pictures: CONTROLS is not KEYBOARD or DUALSENSE, MOUSE AND KEYBOARD is off and DARNER_PROMPTS is not playstation (or auto with a PlayStation pad connected)"
         );
     }
+    // `DARNER_HOOKS_CHECK=1` (off by default): reads the entry bytes of every hook site
+    // of the known build's table (`darner_game::hooks`, from CNF-Larp) out of the loaded
+    // image and says how many match. Writes nothing and installs nothing; it comes
+    // before the changes of the settings below.
+    #[cfg(windows)]
+    if execute && std::env::var("DARNER_HOOKS_CHECK").as_deref() == Ok("1") {
+        match build.and_then(|b| b.hooks().map(|h| (b, h))) {
+            Some((build, hooks)) => {
+                let size = image.info().size_of_image as usize;
+                let base = image.base();
+                let read = |rva: usize, len: usize| {
+                    let end = rva.checked_add(len)?;
+                    if end > size {
+                        return None;
+                    }
+                    // SAFETY: inside the mapped image, which stays mapped.
+                    Some(unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }.to_vec())
+                };
+                let line = hooks.check(build.patches, read).line();
+                println!("hooks check    {line}");
+                hooks_check_note(&line);
+            }
+            None => {
+                println!("hooks check    no hook table for this build");
+                hooks_check_note("no hook table for this build");
+            }
+        }
+    }
     // The known build's graphics heap, for `DARNER_HEAP_TWIN=1` (experimental,
     // off by default): with the switch off, or for another build, nothing
     // changes (`darner-gpu`'s `heap_twin`).
@@ -2275,4 +2303,14 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
         .collect()
+}
+
+/// `DARNER_HOOKS_CHECK`'s line, also kept in `%LOCALAPPDATA%\darner\logs\hooks-check.txt`
+/// (a run started without a console loses its standard output).
+#[cfg(windows)]
+fn hooks_check_note(line: &str) {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        let path = std::path::Path::new(&dir).join("darner").join("logs").join("hooks-check.txt");
+        let _ = std::fs::write(path, format!("hooks check    {line}\n"));
+    }
 }

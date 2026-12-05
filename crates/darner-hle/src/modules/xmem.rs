@@ -549,6 +549,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
+    // A pool that may become card memory needs the host device: made here, before the window's
+    // gate below is taken (making it takes that gate alone; `darner_gpu::rebar_pool::warm`).
+    if base.is_null() {
+        darner_gpu::rebar_pool::warm(size, protect);
+    }
     // A reservation that picks its place waits while the window is held for NVIDIA's
     // libraries (`DARNER_DLSS_WINDOW_HOLD=1`, #238).
     let _window = base.is_null().then(darner_gpu::title_window::allocating);
@@ -562,11 +567,13 @@ pub extern "system" fn XMemVirtualAlloc(
         && let Some(at) = private_heap(size)
     {
         note_protection(protect, kind, flags, at, size);
+        census_allocated(at, size, darner_gpu::poolcensus::How::GraphicsHeap, kind, flags, protect, false);
         return at as *mut c_void;
     }
     // One of its parts made: already there (its protection is noted).
     if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
         note_gpu_protection(base as usize, size, protect);
+        darner_gpu::poolcensus::part(base as usize, size, protect);
         return base;
     }
     let (lowest, highest) = address_range(flags);
@@ -599,9 +606,11 @@ pub extern "system" fn XMemVirtualAlloc(
             note_gpu_protection(base as usize, size, asked);
             // (The 32-bit heap's parts are given their protection here.)
             noncoherent_no_back(asked as u64, flags, base as usize, size);
+            darner_gpu::poolcensus::part(base as usize, size, asked);
         }
         return base;
     }
+    let asked_kind = kind;
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
@@ -658,7 +667,27 @@ pub extern "system" fn XMemVirtualAlloc(
             )
         }
     };
-    let mut at = if constrained && refuse_for_test(size) { std::ptr::null_mut() } else { allocate(kind) };
+    // The title's large write-combined pool that is reserved and committed at once, as card
+    // memory the CPU maps (`DARNER_REBAR_POOLS=1`, `darner_gpu::rebar_pool`): its address is ours
+    // to choose, nothing watches its writes and no copy of it is made. A miss reserves it as
+    // before.
+    let rebar_at = (constrained
+        && darner_gpu::rebar_pool::asked()
+        && asked_kind & MEM_RESERVE != 0
+        && asked_kind & MEM_COMMIT != 0
+        && asked_kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER) == 0
+        && !placeholder
+        && asked & 0x400 != 0
+        && (darner_gpu::rebar_pool::LEAST..=darner_gpu::rebar_pool::MOST).contains(&size))
+    .then(|| darner_gpu::rebar_pool::make(lowest, highest, size, align))
+    .flatten();
+    let mut at = if let Some(pool) = rebar_at {
+        pool as *mut c_void
+    } else if constrained && refuse_for_test(size) {
+        std::ptr::null_mut()
+    } else {
+        allocate(kind)
+    };
     if at.is_null() && constrained {
         let error = std::io::Error::last_os_error();
         let (gap, runs) = largest_free_gap(lowest, highest);
@@ -706,7 +735,7 @@ pub extern "system" fn XMemVirtualAlloc(
             );
         }
     }
-    if !at.is_null() && kind & MEM_WRITE_WATCH == 0 && size >= 1 << 20 {
+    if !at.is_null() && rebar_at.is_none() && kind & MEM_WRITE_WATCH == 0 && size >= 1 << 20 {
         // Copies of such memory on the GPU side are taken whole at every
         // refresh: said for the first ones, to tell who makes them.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -776,7 +805,31 @@ pub extern "system" fn XMemVirtualAlloc(
         noncoherent_no_back(asked as u64, flags, at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // The pool census (`DARNER_POOL_CENSUS`): a reservation is a pool; a
+    // commit or a replaced placeholder is a part of one.
+    if !at.is_null() && darner_gpu::poolcensus::on() {
+        if asked_kind & MEM_REPLACE_PLACEHOLDER != 0 || !base.is_null() && asked_kind & MEM_RESERVE == 0 {
+            darner_gpu::poolcensus::part(at as usize, size, asked);
+        } else {
+            use darner_gpu::poolcensus::How;
+            let how = if placeholder && flags & ADDRESS_32BIT == 0 {
+                How::Placeholder
+            } else if flags & ADDRESS_32BIT != 0 && asked_kind & MEM_COMMIT == 0 {
+                How::Graphics32
+            } else if asked_kind & MEM_COMMIT != 0 {
+                How::Committed
+            } else {
+                How::Reserved
+            };
+            census_allocated(at as usize, size, how, asked_kind, flags, asked, !base.is_null());
+        }
+    }
     at
+}
+
+/// Tells the pool census (`DARNER_POOL_CENSUS`) of a pool made.
+fn census_allocated(at: usize, size: usize, how: darner_gpu::poolcensus::How, kind: u32, flags: u64, protect: u32, title_address: bool) {
+    darner_gpu::poolcensus::allocated(at, size, darner_gpu::poolcensus::Origin { how, kind, flags, protect, title_address });
 }
 
 /// `DARNER_NONCOHERENT_NO_BACK=1` (ported from the Scarlett tree, where it is on by default;
@@ -1046,6 +1099,7 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
     if !at.is_null() {
         virtual_blocks().insert(at as usize);
+        darner_gpu::poolcensus::tag_xalloc(at as usize, attributes);
     }
     at
 }
@@ -1072,6 +1126,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         unsafe { alloc(layout) }
     } else {
         darner_gpu::title_memory_allocated(reservation as usize, layout.size());
+        census_allocated(reservation as usize, layout.size(), darner_gpu::poolcensus::How::HostBlock, 0, attributes, PAGE_READWRITE, false);
         reservation.cast()
     };
     if block.is_null() {
@@ -1112,6 +1167,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
             darner_gpu::title_memory_freed(header.reservation as usize, header.layout.size());
+            darner_gpu::poolcensus::freed(header.reservation as usize, 0);
             VirtualFree(header.reservation, 0, MEM_RELEASE);
         }
     }
@@ -1205,7 +1261,10 @@ struct Section {
     window: OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    texture_tags: OnceLock<Mutex<texture_trim::Tags>>,
 }
+
+mod texture_trim;
 
 impl Section {
     fn new(size: usize, pages: usize, dir: Option<&Path>) -> io::Result<Self> {
@@ -1279,6 +1338,7 @@ impl Section {
             backing,
             reserved: flags == SEC_RESERVE,
             window: OnceLock::new(),
+            texture_tags: OnceLock::new(),
             committed: (0..pages.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1304,6 +1364,7 @@ impl Section {
             reserved: true,
             window: OnceLock::from(k.window),
             committed: k.committed,
+            texture_tags: OnceLock::new(),
         }
     }
 
@@ -1998,6 +2059,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    if darner_gpu::stream_texture_trim::enabled() {
+        for slice in &gone {
+            texture_trim::invalidate(&slice.section, slice.index * PAGE, PAGE);
+        }
+    }
     if trace_sections() {
         let mut by_section = BTreeMap::new();
         for slice in &gone {
@@ -2017,7 +2083,6 @@ struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
     /// Keeps the section and its delete-on-close file alive for the view.
-    #[expect(dead_code, reason = "held for the mapped view")]
     owner: Arc<Section>,
 }
 
@@ -2130,6 +2195,9 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
+        if darner_gpu::stream_texture_trim::enabled() {
+            texture_trim::invalidate(&slice.section, slice.index * PAGE + within, k);
+        }
         if let Some(at) = slice.section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
@@ -2152,17 +2220,32 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
+    index: usize,
 }
 
 enum Window {
     /// In the section's own view, which the section holds.
-    Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
+    Kept(usize, Arc<Section>),
     Own(View),
 }
 
 impl PageWindow {
+    fn section(&self) -> &Section {
+        match &self.view {
+            Window::Kept(_, owner) => owner,
+            Window::Own(view) => &view.owner,
+        }
+    }
+
+    pub(crate) fn note_texture(&self, len: usize) {
+        texture_trim::streamed(self.section(), self.index * PAGE + self.within, len.min(self.len));
+    }
+
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
+        if darner_gpu::stream_texture_trim::enabled() {
+            texture_trim::invalidate(self.section(), self.index * PAGE + within, len);
+        }
         match &mut self.view {
             // SAFETY: committed bytes of the section's view, ours alone as
             // far as the runtime goes (other views alias them, as the
@@ -2191,7 +2274,18 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         view,
         within: offset % PAGE,
         len,
+        index: slice.index,
     })
+}
+
+pub(crate) fn note_streamed_texture(pages: &[usize], offset: usize, len: usize) {
+    let Some(runs) = runs(pages, offset, len) else { return };
+    let (mut within, mut done) = (offset % PAGE, 0);
+    for (slice, n) in runs {
+        let bytes = (n * PAGE - within).min(len - done);
+        texture_trim::streamed(&slice.section, slice.index * PAGE + within, bytes);
+        (within, done) = (0, done + bytes);
+    }
 }
 
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
@@ -2246,12 +2340,60 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
-    for (at, bytes) in shown_at(pages, offset, len) {
+    let shown = shown_at(pages, offset, len);
+    for &(at, bytes) in &shown {
         if stream_notice() {
             darner_gpu::stream_memory_written(at, bytes, true);
         } else {
             darner_gpu::title_memory_written(at, bytes, true);
         }
+        // Counted by the pool census (`DARNER_POOL_CENSUS`), for each
+        // address that shows the bytes.
+        darner_gpu::poolcensus::directstorage(at, bytes);
+    }
+    // Shown nowhere: the bytes are counted outside every pool.
+    if shown.is_empty() {
+        darner_gpu::poolcensus::directstorage(0, len);
+    }
+}
+
+/// Audit each physical granule once, with the exact bytes that landed.
+/// A soft view uses the runtime's existing materialization fault instead
+/// of changing protection on a placeholder.
+pub(crate) fn audit_streamed_pages(pages: &[usize], offset: usize, len: usize, stream: darner_gpu::touch_audit::Stream<'_>) {
+    use darner_gpu::touch_audit;
+    if len == 0 { return; }
+    let _mapped = darner_gpu::title_memory_reading();
+    let end = offset.saturating_add(len);
+    let slices: Vec<_> = {
+        let table = page_table();
+        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    };
+    let mut at = offset;
+    while at < end {
+        let until = end.min((at / PAGE + 1) * PAGE);
+        let bytes = until - at;
+        let Some(slice) = slices.get(at / PAGE).and_then(Option::as_ref) else {
+            touch_audit::unobserved(bytes, stream);
+            at = until;
+            continue;
+        };
+        let (key, views) = {
+            let key = (slice.section.handle as usize, (slice.index * PAGE) as u64);
+            touch_audit::physical_overwrite(key);
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            (key, shown.at(slice))
+        };
+        let start = at % PAGE;
+        let aliases: Vec<_> = {
+            let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+            views.into_iter().map(|(base, _)| {
+                let pending = lazy.range(..=base).next_back().is_some_and(|(&start, entry)| base < start + entry.0);
+                (base, pending)
+            }).collect()
+        };
+        touch_audit::landed_physical(key, &aliases, start..start + bytes, stream);
+        at = until;
     }
 }
 
@@ -2579,6 +2721,15 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    // Told to the pool census (`DARNER_POOL_CENSUS`) as asked; the pages of
+    // a scatter are told by it once ([`map_pages_asked`]).
+    darner_gpu::poolcensus::mapping(address as usize, n, pages.is_null());
+    map_pages_asked(address, n, pages)
+}
+
+/// [`XMemMapPhysicalPages`] as the title's call does it, not told to the
+/// pool census.
+fn map_pages_asked(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
     map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
 }
 
@@ -2687,6 +2838,15 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    // Told to the pool census (`DARNER_POOL_CENSUS`) as asked, each address
+    // for the pool it is in.
+    if darner_gpu::poolcensus::on() {
+        let entries: Vec<(usize, bool)> = (0..n)
+            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+            .map(|i| unsafe { (*addresses.add(i) as usize, !pages.is_null() && *pages.add(i) != 0) })
+            .collect();
+        darner_gpu::poolcensus::scattered(&entries);
+    }
     // All in the private graphics heap ([`private_heap`]): nothing to map.
     if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 {
         // SAFETY: the title passes `n` addresses.
@@ -2718,7 +2878,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        if map_pages_asked(address, 1, page).is_null() {
             return 0;
         }
     }
@@ -2733,6 +2893,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// with the destination left as it was.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _costed = Costed::begin(None);
+    darner_gpu::poolcensus::copy_mapped_pages(to as usize, (len as usize).div_ceil(PAGE), from == 0);
     alias(to, from, len)
 }
 
@@ -2929,6 +3090,11 @@ fn alias_runs() -> bool {
 /// leaves the destination as it showed it.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
+    if darner_gpu::poolcensus::on() {
+        for &(to, from, len) in ranges {
+            darner_gpu::poolcensus::copy_mapped_pages(to as usize, (len as usize).div_ceil(PAGE), from == 0);
+        }
+    }
     lift_thread();
     if side_by_side() <= 1 {
         return one_after_another(ranges);
@@ -3407,6 +3573,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 real_gone(op.at);
+                darner_gpu::poolcensus::dropped(op.at, PAGE);
                 darner_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 if unlazy(op.at) {
@@ -3815,6 +3982,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         real_gone(at);
+        // Told to the pool census (`DARNER_POOL_CENSUS`): the part of the view taken away.
+        darner_gpu::poolcensus::dropped(at.max(base), (at + size).min(end).saturating_sub(at.max(base)));
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
@@ -4265,6 +4434,7 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
         materialize_for(at, n, Touch::Asked);
         return (false, n);
     };
+    texture_trim::read(&slice.section, (slice.index + first) * PAGE + within, n);
     // SAFETY: `n` committed bytes of the section's view; the caller's `to`
     // holds as many. The title's writes to the pages race as on the console.
     unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
@@ -4753,6 +4923,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    const MEM_DECOMMIT: u32 = 0x4000;
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
@@ -4764,9 +4935,26 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         darner_gpu::title_memory_freed(address as usize, size);
+        // The pool census forgets a released reservation (`DARNER_POOL_CENSUS`).
+        if kind & MEM_RELEASE != 0 {
+            darner_gpu::poolcensus::freed(address as usize, size);
+        }
     }
-    // SAFETY: the title's own arguments.
-    let ok = unsafe { VirtualFree(address, size, kind) };
+    // A pool of card memory the CPU maps (`DARNER_REBAR_POOLS`): its release unmaps and lets go
+    // of the heap; a decommit of part of it is answered without doing anything (the memory is
+    // not the system's to decommit).
+    let ok = if kind & MEM_RELEASE != 0 && size == 0 && darner_gpu::rebar_pool::is_base(address as usize) {
+        BOOL::from(darner_gpu::rebar_pool::free(address as usize))
+    } else if kind & MEM_DECOMMIT != 0 && darner_gpu::rebar_pool::contains(address as u64, size.max(1) as u64) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(address = format_args!("{address:p}"), size, "the title decommits part of a pool in card memory: left as it is (DARNER_REBAR_POOLS)");
+        });
+        1
+    } else {
+        // SAFETY: the title's own arguments.
+        unsafe { VirtualFree(address, size, kind) }
+    };
     if ok != 0 && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         darner_gpu::stream_retire::record_unmapped(address as usize, size);
     }
@@ -4794,7 +4982,12 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use darner_gpu::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
-    darner_gpu::title_memory_freeing(address as usize, size.max(1));
+    // (A pool of card memory the CPU maps, `DARNER_REBAR_POOLS`, is no heap opened on the pages:
+    // nothing is pinned, so what is placed in it stays.)
+    let pool = darner_gpu::rebar_pool::contains(address as u64, size.max(1) as u64);
+    if !pool {
+        darner_gpu::title_memory_freeing(address as usize, size.max(1));
+    }
     materialize_for(address as usize, size, Touch::TitleCall);
     // The console's GPU bits are no host CPU protection: forward the CPU part
     // only (Windows refuses a value with them, and then the GPU change was
@@ -4802,7 +4995,28 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     let cpu = protect & HOST_PROTECTION;
     let ok = if cpu != 0 {
         // SAFETY: the title's own arguments, without the console's bits.
-        unsafe { VirtualProtect(address, size, cpu, old) }
+        let done = unsafe { VirtualProtect(address, size, cpu, old) };
+        if done == 0 && pool {
+            // The driver's mapping may not take a protection: the title is told it did (the
+            // card does not read through the CPU's protection).
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    address = format_args!("{address:p}"),
+                    size,
+                    protect = format_args!("{protect:#x}"),
+                    error = %std::io::Error::last_os_error(),
+                    "VirtualProtect on a pool in card memory refused: answered as done (DARNER_REBAR_POOLS)"
+                );
+            });
+            if !old.is_null() {
+                // SAFETY: the title's own out parameter.
+                unsafe { *old = PAGE_READWRITE };
+            }
+            1
+        } else {
+            done
+        }
     } else {
         if !old.is_null() {
             // SAFETY: plain data the query fills in.
@@ -4940,7 +5154,7 @@ pub extern "system" fn XMemGetWriteWatch(
     granularity: *mut u32,
 ) -> u32 {
     // SAFETY: the title's own arguments.
-    unsafe {
+    let rc = unsafe {
         darner_gpu::memcalls::sys::GetWriteWatch(
             flags,
             base,
@@ -4949,12 +5163,25 @@ pub extern "system" fn XMemGetWriteWatch(
             count,
             granularity,
         )
+    };
+    // Counted by the pool census (`DARNER_POOL_CENSUS`).
+    if rc == 0 && !count.is_null() && darner_gpu::poolcensus::on() {
+        // SAFETY: the call answered through `count`, which the title gave.
+        darner_gpu::poolcensus::title_write_watch(base as usize, unsafe { *count });
     }
+    rc
 }
 
 pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u32 {
     // SAFETY: the title's own arguments.
     unsafe { darner_gpu::memcalls::sys::ResetWriteWatch(base, size) }
+}
+
+/// The views as the pool census asks for them: address, bytes, section and
+/// first page in it. [`PHYSICAL`] is held for the copy only.
+fn census_views() -> darner_gpu::poolcensus::Views {
+    let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    physical.views.iter().map(|(&at, (len, slice))| (at, *len, Arc::as_ptr(&slice.section) as usize, slice.index)).collect()
 }
 
 pub(crate) fn module() -> HleModule {
@@ -4965,6 +5192,11 @@ pub(crate) fn module() -> HleModule {
     // opened on title pages must let go before the title protects them
     // (DARNER_INPLACE / DARNER_INPLACE_VIEW runs).
     let asks = [crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize }];
+    // How the pool census lists the views, to find pages shown twice
+    // (`DARNER_POOL_CENSUS`).
+    if darner_gpu::poolcensus::on() {
+        darner_gpu::poolcensus::set_views(census_views);
+    }
     HleModule {
         name: "xmem",
         dlls: &[
@@ -5562,6 +5794,7 @@ mod tests {
             view: Window::Kept(base, section.clone()),
             within: PAGE - 4,
             len: 8,
+            index: 0,
         };
         let mut alias = View::map(&slice, 2).unwrap();
         drop(slice);

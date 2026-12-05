@@ -65,11 +65,13 @@ pub(crate) const CONSTANTS: usize = 22;
 
 /// The shader. One thread writes a whole element of 4, 8 or 16 bytes,
 /// or packs the 4 or 2 smaller elements that fit in one word.
-/// Root SRV: the staging buffer
+/// Root SRV t0: the staging buffer
 /// (the tiled bytes, then the mask of held levels, then the pattern
-/// tables); root UAV: the linear buffer.
+/// tables); root UAV: the linear buffer; root SRV t1: where the mask and the
+/// tables are (the staging buffer, or for a texture in a pool of card memory
+/// a small one of theirs alone, with the tiled bytes read in the pool).
 pub(crate) const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0), UAV(u0), SRV(t1)"
 cbuffer P : register(b0) {
     uint flags;       // bit 0: linear
     uint n;           // element bytes: 1, 2, 4, 8, 16
@@ -96,6 +98,9 @@ cbuffer P : register(b0) {
 };
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer out_buf : register(u0);
+// The levels' mask and the pattern tables: the staging buffer, whose tiled bytes `src` is as well
+// (the card's way of every texture but those in a pool of card memory, `record_from`).
+ByteAddressBuffer meta : register(t1);
 
 uint element(uint x, uint y, uint z) {
     uint s = (first + z) / slab;
@@ -108,9 +113,9 @@ uint element(uint x, uint y, uint z) {
     y += ty;
     uint row = ((y / bh) * (pitch / bw)) << log2;
     uint col = (x / bw) << log2;
-    uint py = src.Load(tables + 4u * (bw + (y % bh)));
-    uint pz = src.Load(tables + 4u * (bw + bh + inner));
-    uint px = src.Load(tables + 4u * (x % bw));
+    uint py = meta.Load(tables + 4u * (bw + (y % bh)));
+    uint pz = meta.Load(tables + 4u * (bw + bh + inner));
+    uint px = meta.Load(tables + 4u * (x % bw));
     return base + row + col + (py | pz) + px;
 }
 
@@ -119,7 +124,7 @@ uint element(uint x, uint y, uint z) {
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= columns || id.y >= height || id.z >= depth) return;
     uint at = dst + id.z * depth_pitch + id.y * row_pitch + id.x * max(n, 4u);
-    uint held = src.Load(mask_at);
+    uint held = meta.Load(mask_at);
     bool present = mip >= 32u || ((held >> mip) & 1u) != 0u;
     // Wide elements are contiguous. Work out their tiled address once.
     if (n == 16u) {
@@ -169,6 +174,11 @@ unsafe impl Sync for Detiler {}
 
 /// Compiles [`SOURCE`] (`cs_5_1`, the root signature inside it) on `device`.
 pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
+    make_from(device, SOURCE)
+}
+
+/// [`make`] of the shader `source` (the detiler's, or [`TILE_SOURCE`]).
+fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Detiler> {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let mut code: Option<ID3DBlob> = None;
@@ -177,8 +187,8 @@ pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
     // pointers are ours.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             windows::core::s!("texture detile"),
             None,
             None,
@@ -235,6 +245,154 @@ pub(crate) fn detiler() -> Option<&'static Detiler> {
     .as_ref()
 }
 
+/// The reverse of [`SOURCE`]: a texture's linear texels (as a copy into a buffer left them, the
+/// footprints' rows) are written, element by element, to their places in title memory that lies
+/// in a pool of card memory (`crate::rebar_pool`, `texback`): only the elements of the
+/// subresources are written, every other byte of the tiled memory is as it was. One thread an
+/// element; wide elements (4, 8, 16 bytes) are stored whole, those of 1 and 2 bytes share a dword
+/// with their neighbours in the tiled layout and are put in with `InterlockedAnd` (their own bits
+/// cleared) and `InterlockedOr`: every thread touches only its own bits, so the order of the
+/// threads does not matter. Root SRV t0: the linear buffer; root UAV u0: title memory, from the
+/// texture's first byte; root SRV t1: the pattern tables ([`meta_layout`]'s places; the mask is not
+/// read).
+pub(crate) const TILE_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0), UAV(u0), SRV(t1)"
+cbuffer P : register(b0) {
+    uint flags;       // bit 0: linear
+    uint n;           // element bytes: 1, 2, 4, 8, 16
+    uint width;       // elements
+    uint height;
+    uint depth;
+    uint first;       // the array slice
+    uint slab;        // depth slices a slice of the layout holds
+    uint slice_size;
+    uint mip_offset;
+    uint pitch;       // the mip's padded width in elements
+    uint bw;
+    uint bh;
+    uint log2;        // log2 of the block's bytes
+    uint tx;          // the mip's place in the tail block
+    uint ty;
+    uint tables;      // byte offset of the x table (y, then z, follow)
+    uint dst;         // byte offset of the subresource in the linear buffer
+    uint row_pitch;
+    uint depth_pitch;
+    uint columns;     // (unused: one thread an element)
+    uint mask_at;     // (unused)
+    uint mip;         // (unused)
+};
+ByteAddressBuffer lin : register(t0);
+RWByteAddressBuffer tiled : register(u0);
+ByteAddressBuffer meta : register(t1);
+
+uint element(uint x, uint y, uint z) {
+    uint s = (first + z) / slab;
+    uint inner = (first + z) % slab;
+    uint base = s * slice_size + mip_offset;
+    if ((flags & 1u) != 0u) {
+        return base + (y * pitch + x) * n;
+    }
+    x += tx;
+    y += ty;
+    uint row = ((y / bh) * (pitch / bw)) << log2;
+    uint col = (x / bw) << log2;
+    uint py = meta.Load(tables + 4u * (bw + (y % bh)));
+    uint pz = meta.Load(tables + 4u * (bw + bh + inner));
+    uint px = meta.Load(tables + 4u * (x % bw));
+    return base + row + col + (py | pz) + px;
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height || id.z >= depth) return;
+    uint at = dst + id.z * depth_pitch + id.y * row_pitch + id.x * n;
+    uint a = element(id.x, id.y, id.z);
+    if (n == 16u) {
+        tiled.Store4(a, lin.Load4(at));
+        return;
+    }
+    if (n == 8u) {
+        tiled.Store2(a, lin.Load2(at));
+        return;
+    }
+    if (n == 4u) {
+        tiled.Store(a, lin.Load(at));
+        return;
+    }
+    uint keep = n == 1u ? 0xffu : 0xffffu;
+    uint v = (lin.Load(at & ~3u) >> ((at & 3u) * 8u)) & keep;
+    uint shift = (a & 3u) * 8u;
+    uint word = a & ~3u;
+    tiled.InterlockedAnd(word, ~(keep << shift));
+    tiled.InterlockedOr(word, v << shift);
+}
+"#;
+
+/// The host's retiler ([`TILE_SOURCE`]), made at the first ask; `None` (said once) if the shader
+/// could not be made: the read-backs are then landed by the CPU.
+pub(crate) fn tiler() -> Option<&'static Detiler> {
+    static MADE: OnceLock<Option<Detiler>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let host = crate::host::host()?;
+        match make_from(&host.device, TILE_SOURCE) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!(error = %e, "the texture retile shader could not be made; read-backs into pools are landed by the CPU");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// [`jobs`] for [`TILE_SOURCE`]: one thread an element, whatever the element's size.
+pub(crate) fn tile_jobs(
+    layout: &Layout,
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    rows: &[u32],
+    mips: u32,
+    raw: &Raw,
+) -> Option<Vec<Job>> {
+    let mut out = jobs(layout, footprints, rows, mips, raw)?;
+    for job in &mut out {
+        job.groups[0] = job.constants[2].div_ceil(64);
+    }
+    Some(out)
+}
+
+/// Records the retiling of `linear` (a buffer the texels were just copied into, in the copy
+/// destination state) into title memory at host GPU address `tiled` (a pool's, `crate::rebar_pool`),
+/// with the pattern tables in `meta`: `linear` goes to a shader resource and back to the common
+/// state, and a UAV barrier on all resources follows, so that what the lists behind read of the
+/// pool (through buffers placed over it) is what was written. Leaves the list's compute root
+/// signature and pipeline set to the retiler's.
+pub(crate) fn record_tile(list: &ID3D12GraphicsCommandList, d: &Detiler, linear: &ID3D12Resource, tiled: u64, meta: &ID3D12Resource, jobs: &[Job]) {
+    use crate::host::transition;
+    let all = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    };
+    // SAFETY: an open list; live buffers the caller keeps until the list has run; the retiler's
+    // own root signature.
+    unsafe {
+        crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        list.SetComputeRootSignature(&d.root);
+        list.SetPipelineState(&d.pso);
+        list.SetComputeRootShaderResourceView(1, linear.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(2, tiled);
+        list.SetComputeRootShaderResourceView(3, meta.GetGPUVirtualAddress());
+        for job in jobs {
+            list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
+            list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
+        }
+        crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON), all]);
+    }
+}
+
 /// Where things lie in a texture's staging buffer on the card's way: the
 /// tiled bytes at 0, the held levels' mask, the pattern tables, and the
 /// buffer's bytes.
@@ -254,6 +412,13 @@ pub(crate) fn raw_layout(layout: &Layout) -> Raw {
         tables_at,
         bytes: tables_at + 4 * words as u64,
     }
+}
+
+/// [`raw_layout`] of a texture whose tiled bytes are read where they lie (in a pool of card
+/// memory, [`record_from`]): the staging buffer holds the mask and the tables alone.
+pub(crate) fn meta_layout(layout: &Layout) -> Raw {
+    let words: usize = layout.pattern_tables().iter().map(|t| t.len()).sum();
+    Raw { mask_at: 0, tables_at: 16, bytes: 16 + 4 * words as u64 }
 }
 
 /// Writes the pattern tables of `layout` and an all-held mask into the
@@ -362,6 +527,15 @@ pub(crate) fn jobs(
 /// copy itself). Leaves the list's compute root signature and pipeline
 /// set to the detiler's.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
+    // SAFETY: a live buffer.
+    let at = unsafe { raw.GetGPUVirtualAddress() };
+    record_from(list, d, at, raw, linear, jobs);
+}
+
+/// [`record`] with the tiled bytes read at host GPU address `tiled` (the texture's first byte:
+/// in a pool of card memory, `crate::rebar_pool`), and the mask and the tables in `meta`
+/// ([`meta_layout`]'s places). The caller keeps what `tiled` lies in until the list has run.
+pub(crate) fn record_from(list: &ID3D12GraphicsCommandList, d: &Detiler, tiled: u64, meta: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
     use crate::host::transition;
     // SAFETY: an open list; live buffers the caller keeps until the list
     // has run; the detiler's own root signature.
@@ -369,8 +543,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12
         crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&d.root);
         list.SetPipelineState(&d.pso);
-        list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(1, tiled);
         list.SetComputeRootUnorderedAccessView(2, linear.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(3, meta.GetGPUVirtualAddress());
         for job in jobs {
             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
             list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
@@ -496,6 +671,13 @@ mod tests {
     /// pseudo-random tiled bytes; `held` as the mask of held levels (the
     /// CPU's zeros for the others, as `Staging::detile` writes them).
     fn both(rig: &mut Rig, d: &Detiler, case: &Case, held: u32) -> bool {
+        both_in(rig, d, case, held, false)
+    }
+
+    /// [`both`]; `pooled`: the card reads the tiled bytes at a non-zero offset of a bigger buffer
+    /// (as in a pool of card memory, `record_from`), the mask and the tables in a buffer of their
+    /// own.
+    fn both_in(rig: &mut Rig, d: &Detiler, case: &Case, held: u32, pooled: bool) -> bool {
         let texture = Texture::new(&TextureDesc {
             dimension: case.dimension,
             width: case.width,
@@ -553,20 +735,39 @@ mod tests {
             layout.detile(&tiled, mip, slice, linear, pitch, pitch * r as usize).unwrap();
         }
         // The card's way.
-        let raw = raw_layout(&layout);
+        let raw = if pooled { meta_layout(&layout) } else { raw_layout(&layout) };
         let jobs = jobs(&layout, &footprints, &rows, case.mips, &raw).expect("detilable on the card");
         let upload = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, raw.bytes);
         let data = map(&upload);
         // SAFETY: the mapping holds `raw.bytes`.
         unsafe {
-            std::ptr::copy_nonoverlapping(tiled.as_ptr(), data, tiled.len());
+            if !pooled {
+                std::ptr::copy_nonoverlapping(tiled.as_ptr(), data, tiled.len());
+            }
             write_tables(&layout, &raw, data);
             write_mask(&raw, data, held);
+        }
+        // The pool: the tiled bytes at an offset (not 64 KiB aligned, as a texture's memory need not be).
+        const POOL_AT: u64 = 5 * (64 << 10) + 256;
+        let pool = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, POOL_AT + tiled.len() as u64 + 4096);
+        if pooled {
+            let at = map(&pool);
+            // SAFETY: the mapping holds the offset and the bytes; the rest stays as the heap has it.
+            unsafe {
+                std::ptr::write_bytes(at, 0xC3, POOL_AT as usize);
+                std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.add(POOL_AT as usize), tiled.len());
+            }
         }
         let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, total);
         let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
         rig.run(|list| {
-            record(list, d, &upload, &linear, &jobs);
+            if pooled {
+                // SAFETY: a live buffer.
+                let at = unsafe { pool.GetGPUVirtualAddress() } + POOL_AT;
+                record_from(list, d, at, &upload, &linear, &jobs);
+            } else {
+                record(list, d, &upload, &linear, &jobs);
+            }
             // SAFETY: an open list; the buffers outlive the run. The linear
             // buffer is promoted to the copy source state by the copy.
             unsafe { list.CopyBufferRegion(&back, 0, &linear, 0, total) };
@@ -612,8 +813,43 @@ mod tests {
             return;
         };
         let d = make(&rig.device).expect("the detile shader compiles");
+        let cases = cases();
+        let mut all = true;
+        for case in &cases {
+            all &= both(&mut rig, &d, case, u32::MAX);
+            // The same from a pool-like buffer, at an offset, the tables in a buffer of their own.
+            all &= both_in(&mut rig, &d, case, u32::MAX, true);
+        }
+        all &= both_in(&mut rig, &d, &cases[0], !0b11, true);
+        // Levels on demand: levels 0 and 1 not the title's (zeros), the rest held.
+        all &= both(&mut rig, &d, &cases[0], !0b11);
+        all &= both(&mut rig, &d, &cases[1], !0b10);
+        all &= both(&mut rig, &d, &cases[4], !0b1);
+        assert!(all, "the card's detiling differs from the CPU's (see above)");
+    }
+
+    /// The reverse, `texback` into a pool: the card retiles linear texels into tiled memory that
+    /// already holds other bytes, as [`Layout::tile`] does on the CPU, byte for byte, in every
+    /// case of the detile test: only the elements of the subresources change.
+    #[test]
+    fn the_card_retiles_as_the_cpu_does() {
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("no software adapter: not run");
+            return;
+        };
+        let d = make_from(&rig.device, TILE_SOURCE).expect("the retile shader compiles");
+        let mut all = true;
+        for case in &cases() {
+            all &= retile(&mut rig, &d, case);
+        }
+        assert!(all, "the card's retiling differs from the CPU's (see above)");
+    }
+
+    /// The cases both tests run: BC and plain formats of every element size, mip tails, arrays,
+    /// thick 3D and linear.
+    fn cases() -> Vec<Case> {
         let t2 = |width, height, mips, format, swizzle| Case { dimension: Dimension::Tex2d, width, height, depth: 1, mips, format, swizzle };
-        let cases = [
+        vec![
             t2(1024, 1024, 11, DXGI_FORMAT_BC7_UNORM, Swizzle::SW_64KB_S),
             t2(516, 264, 10, DXGI_FORMAT_BC1_UNORM, Swizzle::SW_64KB_S),
             t2(256, 256, 9, DXGI_FORMAT_BC3_UNORM, Swizzle::SW_4KB_S),
@@ -632,16 +868,114 @@ mod tests {
             Case { dimension: Dimension::Tex3d, depth: 16, ..t2(64, 32, 7, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_4KB_S) },
             Case { dimension: Dimension::Tex3d, depth: 5, ..t2(67, 24, 6, DXGI_FORMAT_R16G16B16A16_FLOAT, Swizzle::SW_4KB_S) },
             Case { dimension: Dimension::Tex3d, depth: 40, ..t2(33, 20, 6, DXGI_FORMAT_R16_UNORM, Swizzle::SW_64KB_S) },
-        ];
-        let mut all = true;
-        for case in &cases {
-            all &= both(&mut rig, &d, case, u32::MAX);
+        ]
+    }
+
+    /// One case of [`the_card_retiles_as_the_cpu_does`]: whether the card's and the CPU's tiled
+    /// bytes are the same.
+    fn retile(rig: &mut Rig, d: &Detiler, case: &Case) -> bool {
+        let texture = Texture::new(&TextureDesc {
+            dimension: case.dimension,
+            width: case.width,
+            height: case.height,
+            depth_or_array: case.depth,
+            mips: case.mips,
+            format: case.format.0 as u32,
+            samples: 1,
+            swizzle: case.swizzle,
+        })
+        .unwrap();
+        let layout = texture.planes[0].layout.clone();
+        let three_d = case.dimension == Dimension::Tex3d;
+        let host_desc = D3D12_RESOURCE_DESC {
+            Dimension: if three_d { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
+            Width: u64::from(case.width),
+            Height: case.height,
+            DepthOrArraySize: case.depth as u16,
+            MipLevels: case.mips as u16,
+            Format: case.format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let count = if three_d { case.mips } else { case.mips * case.depth };
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+        let mut rows = vec![0u32; count as usize];
+        let mut total = 0u64;
+        // SAFETY: outputs for `count` subresources.
+        unsafe {
+            rig.device.GetCopyableFootprints(&host_desc, 0, count, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total));
         }
-        // Levels on demand: levels 0 and 1 not the title's (zeros), the rest held.
-        all &= both(&mut rig, &d, &cases[0], !0b11);
-        all &= both(&mut rig, &d, &cases[1], !0b10);
-        all &= both(&mut rig, &d, &cases[4], !0b1);
-        assert!(all, "the card's detiling differs from the CPU's (see above)");
+        let mut seed = 0x2545_F491_4F6C_DD1Du64 ^ u64::from(case.width * 17 + case.height);
+        let mut random = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 24) as u8
+                })
+                .collect()
+        };
+        // What the title's memory holds, and the texels the shaders wrote (pitch padding too).
+        let old = random(layout.size as usize);
+        let texels = random(total as usize + 4096);
+        let mut cpu = old.clone();
+        for (i, (footprint, &r)) in footprints.iter().zip(&rows).enumerate() {
+            let (mip, slice) = (i as u32 % case.mips, i as u32 / case.mips);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let len = pitch * r as usize * f.Depth as usize;
+            layout.tile(&mut cpu, mip, slice, &texels[footprint.Offset as usize..][..len], pitch, pitch * r as usize).unwrap();
+        }
+        assert!(cpu != old, "the texels change the tiled bytes");
+        let raw = meta_layout(&layout);
+        let jobs = tile_jobs(&layout, &footprints, &rows, case.mips, &raw).expect("retilable on the card");
+        let meta = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, raw.bytes);
+        // SAFETY: the mapping holds `raw.bytes`.
+        unsafe { write_tables(&layout, &raw, map(&meta)) };
+        let upload = |rig: &Rig, bytes: &[u8]| {
+            let size = bytes.len().next_multiple_of(4) as u64;
+            let buffer = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, size);
+            // SAFETY: the mapping holds `size` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), map(&buffer), bytes.len()) };
+            buffer
+        };
+        let (old_up, texels_up) = (upload(rig, &old), upload(rig, &texels));
+        let tiled_size = layout.size.next_multiple_of(256);
+        let tiled = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, tiled_size);
+        let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, (texels.len() as u64).next_multiple_of(256));
+        let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, tiled_size);
+        rig.run(|list| {
+            use crate::host::transition;
+            // SAFETY: an open list; live buffers that outlive the run.
+            unsafe {
+                // What the title's memory holds (the pool: already there).
+                list.CopyBufferRegion(&tiled, 0, &old_up, 0, old.len() as u64);
+                crate::barstat::rb(list, &[transition(&tiled, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                // The texture's copy into the linear buffer, as the list does it.
+                list.CopyBufferRegion(&linear, 0, &texels_up, 0, texels.len() as u64);
+                record_tile(list, d, &linear, tiled.GetGPUVirtualAddress(), &meta, &jobs);
+                crate::barstat::rb(list, &[transition(&tiled, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&back, 0, &tiled, 0, tiled_size);
+            }
+        });
+        let read = map(&back);
+        // SAFETY: the read-back buffer holds `tiled_size` bytes the list wrote.
+        let card = unsafe { std::slice::from_raw_parts(read.cast_const(), layout.size as usize) };
+        let same = card == &cpu[..];
+        if !same {
+            let first = card.iter().zip(&cpu).position(|(a, b)| a != b).unwrap_or(0);
+            eprintln!(
+                "{:?} {}x{}x{} {:?}: tiled bytes differ, first at {first:#x} ({} bytes differ)",
+                case.swizzle,
+                case.width,
+                case.height,
+                case.depth,
+                case.format,
+                card.iter().zip(&cpu).filter(|(a, b)| a != b).count()
+            );
+        }
+        same
     }
 
     /// The costs this replaces, on this PC (run alone, in release:

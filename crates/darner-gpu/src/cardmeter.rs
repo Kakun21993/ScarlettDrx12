@@ -155,6 +155,9 @@ struct Times {
 /// the card's copies up to date (sync), of ours that compare (check), and of
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// With `DARNER_ASYNC_QUEUE=plan`: the title's lists sent on its compute
+/// queues ([`mark_compute`]), microseconds and lists, since the last line.
+static COMPUTE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// What [`line`] took from [`TOTALS`] (`crate::host::take`): with it, run
 /// totals for the benchmark record ([`totals`]).
 static TAKEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -208,6 +211,9 @@ struct Meter {
     /// title's Present count then (read under the lock, so it grows along
     /// the queue).
     pending: std::collections::VecDeque<(u32, Kind, std::time::Instant, u64)>,
+    /// Pairs of lists sent on the title's compute queues ([`mark_compute`]),
+    /// until they are read.
+    compute: std::collections::HashSet<u32>,
     /// What the list of a pair mostly is ([`end_named`]), by place, until
     /// the pair is read.
     names: std::collections::HashMap<u32, String>,
@@ -313,6 +319,7 @@ fn make() -> Option<Meter> {
             frequency,
             next: 0,
             pending: Default::default(),
+            compute: Default::default(),
             names: Default::default(),
             by_name: Default::default(),
             by_pipeline: Default::default(),
@@ -381,6 +388,14 @@ pub(crate) fn line(frames: f64) {
         ms(check_us),
         checks as f64 / frames
     );
+    let (compute_us, compute) = (COMPUTE[0].swap(0, Relaxed), COMPUTE[1].swap(0, Relaxed));
+    if compute != 0 {
+        tracing::info!(
+            "the card's time per frame in the title's lists sent on its compute queues (DARNER_ASYNC_QUEUE): {:.2} ms in {:.1} lists",
+            ms(compute_us),
+            compute as f64 / frames
+        );
+    }
 }
 
 /// A list of `kind` begins here: the first timestamp of a pair.
@@ -422,6 +437,16 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
     unsafe {
         list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1);
         list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2, 2, &m.back, u64::from(span.0) * 16);
+    }
+}
+
+/// The lists of these pairs were sent on a compute queue of the title's.
+pub(crate) fn mark_compute(pairs: impl Iterator<Item = u32>) {
+    if !on() {
+        return;
+    }
+    if let Some(Some(m)) = METER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.compute.extend(pairs.filter(|&p| p != u32::MAX));
     }
 }
 
@@ -808,6 +833,10 @@ pub(crate) fn collect() {
                 e.1 += 1;
             }
             Kind::Lists => {
+                if m.compute.remove(&pair) {
+                    COMPUTE[0].fetch_add(us, Relaxed);
+                    COMPUTE[1].fetch_add(1, Relaxed);
+                }
                 TOTALS[4].fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
                 if let Some(class) = m.classes.remove(&pair) {

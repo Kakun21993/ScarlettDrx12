@@ -293,11 +293,12 @@ fn pc_tiles() -> bool {
 }
 
 /// Whether copies are measured ([`Seen`], `crate::shadow` `page_report`): with
-/// the switch asked for, with `DARNER_PAGE_MAP=1`, or with
-/// `DARNER_PAGE_BUFFERS_MEASURE=1` alone.
+/// `DARNER_PAGE_BUFFERS_MEASURE=1` or `DARNER_PAGE_MAP=1`. Not with page
+/// buffers alone: a send looks through every tile that was all zeros so far,
+/// on the submitting thread, 0.9 ms a frame for a log line.
 pub(crate) fn measured() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| mode() != 0 || crate::asked_for!("DARNER_PAGE_BUFFERS_MEASURE") || crate::pagemap::on())
+    *ON.get_or_init(|| crate::asked_for!("DARNER_PAGE_BUFFERS_MEASURE") || crate::pagemap::on())
 }
 
 /// Measurement only: of a copy with two sides, which 64 KiB tiles of its
@@ -1461,6 +1462,22 @@ impl Paged {
             }
         }
         let mut bytes = 0u64;
+        // Tiles whose title bytes lie in a pool of card memory the CPU maps (`DARNER_REBAR_POOLS`;
+        // a buffer across a pool's edge): read through the card in one go, not by the CPU (a
+        // microsecond a load; run `rebar-5`: 4 MB a frame here).
+        if crate::rebar_pool::any() {
+            let pooled: Vec<(usize, usize, usize)> =
+                copies.extract_if(.., |&mut (_, src, n)| crate::rebar_pool::contains(src as u64, n as u64)).collect();
+            if !pooled.is_empty() {
+                let reads: Vec<(usize, usize, *mut u8)> = pooled.iter().map(|&(dst, src, n)| (src, n, dst as *mut u8)).collect();
+                // SAFETY: each destination is a tile's CPU side of `n` bytes, written only here.
+                if unsafe { crate::rebar_pool::read_via_card(&reads) } {
+                    bytes += pooled.iter().map(|&(_, _, n)| n as u64).sum::<u64>();
+                } else {
+                    copies.extend(pooled);
+                }
+            }
+        }
         for (dst, src, n) in copies {
             crate::host::copy_mapped(dst as *mut u8, src as *const u8, n, false);
             bytes += n as u64;

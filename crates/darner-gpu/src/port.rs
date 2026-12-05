@@ -142,12 +142,16 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const TWIN_REFUSED: usize = 8;
+/// [`place_in`]'s answer when a pool of card memory the CPU maps refused (counted by `crate::rebar_pool`).
+const REBAR_REFUSED: usize = 99;
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory, or in the graphics heap's twin (`crate::heap_twin`, whether or not
-/// the port is on).
+/// memory, in the graphics heap's twin (`crate::heap_twin`, whether or not
+/// the port is on), or in a pool of card memory the CPU maps
+/// (`crate::rebar_pool`, `DARNER_REBAR_POOLS=1`).
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0) || len > 0 && crate::heap_twin::contains(at, len)
+    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+        || len > 0 && (crate::heap_twin::contains(at, len) || crate::rebar_pool::contains(at, len))
 }
 
 /// A buffer for `[start, start + len)` placed in the graphics heap's twin,
@@ -155,6 +159,8 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 /// a regular copy.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
+        // (Across a pool's edge: copied on the CPU, counted.)
+        crate::rebar_pool::straddling(start, len);
         return None;
     }
     let host = crate::host::host()?;
@@ -162,9 +168,11 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         Ok(placed) => {
             crate::inplace::counted(window, len);
             static TWIN_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
+            static REBAR_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
             let (count, message) = match placed.backing {
                 PlacementBacking::TitleMemory => (&STATS[2], "renderer port 1: title memory in place, read and written by the card where the title has it"),
                 PlacementBacking::HeapTwin => (&TWIN_PLACEMENTS, "renderer port 1: buffer placed in the GPU_UPLOAD graphics heap twin, updated by CPU copies"),
+                PlacementBacking::RebarPool => (&REBAR_PLACEMENTS, "renderer port 1: buffer placed in a pool of the title's memory that is card memory the CPU maps (DARNER_REBAR_POOLS)"),
             };
             let n = count.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
@@ -176,6 +184,13 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
                 );
             }
             Some(placed)
+        }
+        Err((REBAR_REFUSED, why)) => {
+            let n = crate::rebar_pool::refused();
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "renderer port 1: a pool of card memory the CPU maps refused a buffer, a regular copy instead (DARNER_REBAR_POOLS)");
+            }
+            None
         }
         Err((at, why)) => {
             let message = if at == TWIN_REFUSED {
@@ -208,6 +223,10 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     // placed there.
     if crate::heap_twin::contains(at, end - at) {
         return crate::heap_twin::place(device, at, end, start).map_err(|e| (TWIN_REFUSED, e.to_string()));
+    }
+    // In a pool of card memory the CPU maps (`crate::rebar_pool`): placed there.
+    if crate::rebar_pool::contains(at, end - at) {
+        return crate::rebar_pool::place(device, at, end, start).map_err(|e| (REBAR_REFUSED, e.to_string()));
     }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
@@ -330,6 +349,7 @@ fn touches(at: usize, len: usize) -> bool {
 
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
 pub(crate) fn filled(src: usize, len: usize) {
+    crate::rebar_pool::read(crate::rebar_pool::Read::Fills, src, len);
     if touches(src, len) {
         STATS[9].fetch_add(1, Ordering::Relaxed);
         STATS[10].fetch_add(len as u64, Ordering::Relaxed);
@@ -348,6 +368,7 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
     crate::heap_twin::log(frames);
+    crate::rebar_pool::log(frames);
     if !on() {
         return;
     }

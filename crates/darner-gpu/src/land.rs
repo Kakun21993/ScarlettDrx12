@@ -381,6 +381,17 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
         .each(count, f);
 }
 
+/// [`Pool::each`] on the threads of `crate::host::early` (`DARNER_EARLY_THREADS`,
+/// 4 unless given, the calling one among them).
+pub(crate) fn each_early(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("DARNER_EARLY_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize);
+        Pool::new("darner-early", threads.clamp(1, 16))
+    })
+    .each(count, f);
+}
+
 /// A piece to land: the copy's number, the title address, its bytes.
 pub(crate) type Piece = (u64, usize, usize);
 
@@ -749,6 +760,8 @@ unsafe fn piece_at(
     if dwords > 0 && crate::pagemap::on() {
         crate::pagemap::gpu_wrote(title as u64, end as u64, crate::frame::current());
     }
+    // Counted by the pool census (`DARNER_POOL_CENSUS`).
+    crate::poolcensus::landed(title, dwords * 4);
     dwords * 4
 }
 

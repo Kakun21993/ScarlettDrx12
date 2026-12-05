@@ -298,6 +298,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// What it refreshes, once translated (`crate::host::early`).
+    pub(crate) early: Arc<crate::host::early::Cell>,
 }
 
 #[derive(Default)]
@@ -331,6 +333,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            early: Arc::default(),
         }
     }
 
@@ -427,6 +430,10 @@ impl Recording {
         if closed {
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
+            #[cfg(not(test))]
+            if crate::host::early::wanted() {
+                self.early.fill(crate::host::early::gather(inner.back as This));
+            }
             crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
             #[cfg(feature = "diagnostics")]
             let us = std::mem::take(&mut inner.us);
@@ -450,6 +457,8 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        // (Not translated to its end: nothing of it, and nobody waits.)
+        self.early.fill(Default::default());
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {

@@ -58,6 +58,10 @@ impl ImagePath {
 static IMAGE_PATHS: Mutex<Vec<ImagePath>> = Mutex::new(Vec::new());
 
 fn insert_image_path(base: usize, path: &Path, pending_on: Option<ThreadId>) {
+    #[cfg(windows)]
+    if base != 0 && darner_gpu::touch_audit::on() {
+        darner_gpu::touch_audit::image(base, image_size(base), &path.file_name().unwrap_or_default().to_string_lossy());
+    }
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|e| e.base != base);
@@ -98,6 +102,8 @@ pub fn publish_images(bases: &[usize]) {
 
 /// Forgets a title image that was unmapped again.
 pub fn forget_image(base: usize) {
+    #[cfg(windows)]
+    darner_gpu::touch_audit::forget_image(base);
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|e| e.base != base);
 }

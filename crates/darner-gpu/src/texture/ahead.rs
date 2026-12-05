@@ -425,9 +425,11 @@ impl Worker {
     }
 
     fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
+        let trim = crate::stream_texture_trim::collect(|| {
+            for job in jobs {
+                job.staging.refresh();
+            }
+        });
         let list = self.record_batch(jobs).or_else(|error| {
             // Nothing was submitted. A list that failed Close cannot be reset.
             let host = crate::host::host().ok_or_else(|| error.clone())?;
@@ -468,6 +470,7 @@ impl Worker {
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
             verify_copy_fence(value, self.fence.GetCompletedValue())?;
         }
+        crate::stream_texture_trim::completed(trim);
         Ok(())
     }
 }

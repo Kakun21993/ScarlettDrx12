@@ -367,6 +367,8 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
+    #[cfg(windows)]
+    darner_gpu::touch_audit::report("exit");
     tracing::warn!(code, from = %host::callers(), "title exits");
     host::exit(code)
 }
@@ -377,6 +379,8 @@ pub extern "C" fn exit(code: i32) -> ! {
 /// nothing and only our notices can. The CRT's atexit functions do not run,
 /// as Windows does not run them for `ExitProcess`.
 pub extern "system" fn ExitProcess(code: u32) -> ! {
+    #[cfg(windows)]
+    darner_gpu::touch_audit::report("exit");
     tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
     #[cfg(windows)]
     darner_loader::exit_notices();

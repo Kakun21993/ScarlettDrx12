@@ -236,19 +236,23 @@ pub(crate) fn place_process() {
 /// `DARNER_WAIT_SPIN=500`; not shown to help yet.
 fn carve_submit_core_alone() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
-    if submit_core_mode() == SubmitCore::Off || std::env::var_os("DARNER_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1") {
+    if submit_core_mode() == SubmitCore::Off || std::env::var_os("DARNER_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1" && v != "2") {
         return;
     }
     let sets = cpu_sets();
     let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
-    // Two kinds of cores: the submitting thread is kept on the fast ones already.
-    if !fast_of(&classes).is_empty() {
+    // With two kinds of cores the submitting thread is kept on the fast ones
+    // already, beside everything else there: one of those is kept for it with
+    // `DARNER_SUBMIT_CORE_ALONE=2`.
+    let fast = fast_of(&classes);
+    if !fast.is_empty() && std::env::var_os("DARNER_SUBMIT_CORE_ALONE").is_none_or(|v| v != "2") {
         return;
     }
-    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
+    let of = |id: u32| fast.is_empty() || fast.contains(&id);
+    let mut cores: Vec<u8> = sets.iter().filter(|s| of(s.0)).map(|s| s.3).collect();
     cores.sort_unstable();
     cores.dedup();
-    if cores.len() < 6 || sets.len() < cores.len() * 2 {
+    if cores.len() < 6 || sets.iter().filter(|s| of(s.0)).count() < cores.len() * 2 {
         tracing::info!(cores = cores.len(), logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
         return;
     }
@@ -517,7 +521,14 @@ fn select_fast_cores(what: &str, from: u32) {
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
         let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
-        (fast_of(&classes), sets.len())
+        // (Less the core kept for the submitting thread alone.)
+        let mut fast = fast_of(&classes);
+        if SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(others) = PROCESS_SETS.get()
+        {
+            fast.retain(|id| others.contains(id));
+        }
+        (fast, sets.len())
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {

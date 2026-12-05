@@ -6499,7 +6499,7 @@ pub(crate) fn census(chunk: Option<usize>) -> [u64; 10] {
 /// an 8 GB card) while every texture made or freed waited for it. In
 /// chunks the counts are of textures alive at slightly different times,
 /// which is good enough for a memory line.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn walk_textures(chunk: Option<usize>, mut each: impl FnMut(usize, &Resource)) {
     use std::ops::Bound::{Excluded, Unbounded};
     let Some(chunk) = chunk.map(|c| c.max(1)) else {
@@ -6531,6 +6531,22 @@ fn walk_textures(chunk: Option<usize>, mut each: impl FnMut(usize, &Resource)) {
         }
         std::thread::yield_now();
     }
+}
+
+/// For the pool census (`crate::poolcensus`): the title memory (start and
+/// bytes of its console layout) of every title texture that has a host copy
+/// now, walked in chunks of 4,096 textures.
+#[cfg(windows)]
+pub(crate) fn host_copied_ranges(mut each: impl FnMut(u64, u64)) {
+    walk_textures(Some(4096), |_, r| {
+        if r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return;
+        }
+        let Some(bytes) = texture_layout(&r.desc).and_then(|t| layout_footprint(&r.desc, &t)).map(|f| f.size) else {
+            return;
+        };
+        each(r.data() as u64, bytes);
+    });
 }
 
 /// Host textures alive (the title's and the twins) and the bytes the host

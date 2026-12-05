@@ -3,8 +3,10 @@
 //! offsets or byte-pattern signatures). What may and may not be stored here
 //! is defined in docs/asset-policy.md.
 
+pub mod hooks;
 pub mod prompts;
 pub mod sgd5;
+pub mod subrender;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +35,14 @@ pub struct KnownBuild {
     /// Offsets in the mapped image of flag stores that `DARNER_WRITE_SITES=auto`
     /// makes look first (`darner_loader::write_sites`).
     pub write_sites: &'static [u32],
+}
+
+impl KnownBuild {
+    /// The places of the title's code the layer hooks in this build
+    /// (`hooks`), if the table has the build.
+    pub fn hooks(&self) -> Option<&'static hooks::Hooks> {
+        hooks::hooks(self.blake3)
+    }
 }
 
 /// How the title asks for its graphics heap: one reservation below 4 GiB of

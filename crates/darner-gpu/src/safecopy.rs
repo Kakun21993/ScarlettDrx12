@@ -248,6 +248,7 @@ unsafe extern "system" {
 /// 0; `title` is as [`copy`]'s source. [`on`] must have been asked.
 pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bits: &mut [u64]) -> bool {
     assert!(bits.len() >= records.div_ceil(64));
+    crate::rebar_pool::read(crate::rebar_pool::Read::Descriptors, title.addr(), records * 32);
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { darner_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
@@ -281,6 +282,7 @@ pub(crate) struct Merged {
 /// [`copy`]'s. The stretch lies in one page of 4 KiB of title memory. [`on`]
 /// must have been asked.
 pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
+    crate::rebar_pool::read(crate::rebar_pool::Read::Landings, title.addr(), len);
     let mut out = Merged { there: true, ..Merged::default() };
     let mut at = 0;
     while at < len {
@@ -373,6 +375,8 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
         }
         false
     }
+    crate::rebar_pool::read(crate::rebar_pool::Read::Compares, a.addr(), len);
+    crate::rebar_pool::read(crate::rebar_pool::Read::Compares, b.addr(), len);
     // SAFETY: the caller's.
     if unsafe { blocks(a, b, len / 32) } {
         return true;

@@ -2854,6 +2854,17 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let audit = darner_gpu::touch_audit::on().then(|| darner_gpu::touch_audit::Stream {
+        file: source_path(request),
+        codec: match (request.options & ZLIB != 0, request.options & BCPACK != 0) {
+            (true, true) => "zlib+bcpack",
+            (true, false) => "zlib",
+            (false, true) => "bcpack",
+            (false, false) => "raw",
+        },
+        destination: if request.options & PAGE_DESTINATION == 0 { "address" } else { "physical" },
+        kind: if request.options & BCPACK != 0 { darner_gpu::touch_audit::Kind::Texture } else { darner_gpu::touch_audit::Kind::Other },
+    });
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
@@ -2862,7 +2873,20 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        // A destination in card memory the CPU maps (`darner_gpu::rebar_pool`): decoded in the
+        // PC's memory, then copied in whole. Inflating reads back what it wrote (its matches),
+        // and a read of that memory costs about a microsecond (run `rebar-2`: eight workers at
+        // their limit for 70 s of the start).
+        let filled = if darner_gpu::rebar_pool::contains(request.destination as u64, len as u64) {
+            let mut staged = vec![0u8; len];
+            let filled = fill(&mut staged);
+            if let Ok(n) = filled {
+                out[..n.min(len)].copy_from_slice(&staged[..n.min(len)]);
+            }
+            filled
+        } else {
+            fill(out)
+        };
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -2871,7 +2895,13 @@ fn into_destination(
         } else {
             darner_gpu::title_memory_written(request.destination as usize, len, false);
         }
-        return filled;
+        // Counted by the pool census (`DARNER_POOL_CENSUS`).
+        darner_gpu::poolcensus::directstorage(request.destination as usize, len);
+        if let (Ok(bytes), Some(stream)) = (filled, audit) {
+            let _mapping = darner_gpu::title_memory_reading();
+            darner_gpu::touch_audit::landed(request.destination as usize, bytes, stream);
+        }
+        return filled.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
@@ -2880,8 +2910,12 @@ fn into_destination(
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
+    let trim_texture = request.options & (ZLIB | BCPACK) != 0 && darner_gpu::stream_texture_trim::enabled();
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        let bytes = into_pages(&pages, offset, len, &mut fill, trim_texture)?;
+        if let Some(stream) = audit {
+            super::xmem::audit_streamed_pages(&pages, offset, bytes, stream);
+        }
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -2905,11 +2939,15 @@ fn into_pages(
     offset: usize,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
+    trim_texture: bool,
+) -> Result<usize, HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
+        let filled = fill(window.bytes());
+        if trim_texture && let Ok(bytes) = filled {
+            window.note_texture(bytes);
+        }
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
@@ -2931,11 +2969,14 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        if trim_texture {
+            super::xmem::note_streamed_texture(pages, offset, n);
+        }
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
-        Ok(())
+        Ok(n)
     } else {
         let known = super::xmem::pages_known(pages, offset, len);
         tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");

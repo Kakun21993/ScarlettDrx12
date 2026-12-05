@@ -293,7 +293,7 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
 /// `watch_pipe` snapshots can bound `hi_ep` against concurrent writes.
 static WRITING_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-const WRITE_LOG_CAP: usize = 256;
+const WRITE_LOG_CAP: usize = 2048;
 
 struct WriteLog {
     last_ep: u64,
@@ -1081,6 +1081,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         crate::askline::kernel((last - first) as u64, (!failed).then_some(count as u64), ns);
+        // Counted by the pool census (`DARNER_POOL_CENSUS`).
+        crate::poolcensus::write_watch(first * PAGE, (last - first) * PAGE, (!failed).then_some(count));
         if failed {
             if keep_refusals() {
                 near_bits(first * PAGE, last * PAGE, |word, bit| {
@@ -1767,6 +1769,7 @@ fn ask_once_body(ranges: &[(usize, usize)]) {
     if crate::askline::on() {
         if crate::askline::fresh_now() {
             crate::askline::STATS[crate::askline::FRESH_ASKS].fetch_add(1, Relaxed);
+            crate::askline::detail(crate::askline::Detail::FreshAfterFlights);
         } else if let Some((covered, rewritten)) = crate::askline::covered_now(writes_since_epoch) {
             let (ask, held) = crate::askline::split_covered(&pieces, &covered, &rewritten);
             let reasked = crate::askline::inside_count(&ask, &covered);
@@ -1774,6 +1777,13 @@ fn ask_once_body(ranges: &[(usize, usize)]) {
             crate::askline::STATS[crate::askline::REASKED].fetch_add(reasked as u64, Relaxed);
             if !held.is_empty() {
                 crate::askline::STATS[crate::askline::USED].fetch_add(1, Relaxed);
+            } else {
+                if reasked < ask.len() {
+                    crate::askline::detail(crate::askline::Detail::RangeNotCovered);
+                }
+                if reasked != 0 {
+                    crate::askline::detail(crate::askline::Detail::RangeRewritten);
+                }
             }
             pieces = ask;
             held_ahead = held;
@@ -1830,10 +1840,13 @@ pub(crate) fn pre_ask(ranges: &[(usize, usize)]) -> Option<(Vec<(usize, usize)>,
     let epoch = current_write_epoch();
     let pieces = once_pieces(ranges);
     if pieces.is_empty() {
-        return None;
+        // (Nothing to ask the kernel about, which is an answer as well.)
+        return crate::askline::wide().then(|| (Vec::new(), epoch));
     }
     let fast = crate::askfast::Scope::begin();
-    let (asked, written, held) = ask_pieces(&pieces)?;
+    let Some((asked, written, held)) = ask_pieces(&pieces) else {
+        return crate::askline::wide().then(|| (Vec::new(), epoch));
+    };
     note_hot(&written);
     map_title_writes(&written);
     {
@@ -1845,7 +1858,81 @@ pub(crate) fn pre_ask(ranges: &[(usize, usize)]) -> Option<(Vec<(usize, usize)>,
     }
     drop(held);
     reset_behind(fast.found());
-    (!asked.is_empty()).then_some((asked, epoch))
+    (!asked.is_empty() || crate::askline::wide()).then_some((asked, epoch))
+}
+
+/// An asking for copies brought up to date ahead of their submission
+/// ([`crate::host::early`]): asks about `ranges` as [`ask_once`] would (with
+/// the reset), notes what it found written, and leaves the asking that stands
+/// (the submission being prepared's) as it is. The page ranges asked
+/// (merged), and the asking's number, under which what is copied on the
+/// strength of it is noted as taken: drawn after the kernel answered and with
+/// the ranges still held, so what it found, and what any asking before it
+/// found, is in the journal under that number or a lower one.
+pub(crate) fn early_ask(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, u64) {
+    let pieces = once_pieces(ranges);
+    let Some((asked, written, held)) = (!pieces.is_empty()).then(|| ask_pieces(&pieces)).flatten() else {
+        return (Vec::new(), next_asking());
+    };
+    note_hot(&written);
+    map_title_writes(&written);
+    let now = {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for (page, parts) in written {
+            j.note(page, parts, now);
+        }
+        now
+    };
+    drop(held);
+    (asked, now)
+}
+
+/// The pages of `[start, end)` as last written, as [`writes`] gives them,
+/// where `[start, end)` lies in what [`early_ask`] asked; those noted after
+/// that asking (`now`) left out: they are the submission's to copy.
+pub(crate) fn early_writes(asked: &[(usize, usize)], now: u64, start: usize, end: usize) -> Option<Vec<(usize, u64)>> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !ahead_contains(asked, first, last) {
+        return None;
+    }
+    let j = journal();
+    let mut written = if j.sync_epochs {
+        WRITTEN_EPOCHS.collect_range(first, last)
+    } else {
+        j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
+    };
+    drop(j);
+    // A page written again since: what an earlier asking found of it is lost
+    // here (one number is kept a page), so the range is left alone if it was
+    // not all taken by then; the caller is told of the page as it is.
+    if written.iter().any(|&(_, w)| w > now) {
+        return None;
+    }
+    written.shrink_to(64);
+    Some(written)
+}
+
+/// The 64 KiB blocks of title memory that a step of a list was ever recorded
+/// to write (title buffer copies): written in the order of the submissions,
+/// not of the title's calls ([`crate::host::early`]).
+static STEP_WRITTEN: Bits = Bits::new();
+
+/// A step that writes `[at, at + len)` is recorded.
+pub(crate) fn step_writes(at: usize, len: usize) {
+    if len == 0 || !crate::host::early::on() {
+        return;
+    }
+    for block in at / BLOCK..=(at + len - 1) / BLOCK {
+        if !STEP_WRITTEN.any(block, block + 1) {
+            STEP_WRITTEN.set(block);
+        }
+    }
+}
+
+/// Whether any block of `[start, end)` is [`step_writes`]'s.
+pub(crate) fn step_written(start: usize, end: usize) -> bool {
+    STEP_WRITTEN.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
 /// The ranges (64 KiB pages) where a fast asking found pages without
@@ -2363,6 +2450,21 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     owned(first, last).then(|| (next_asking(), of(&j)))
 }
 
+/// Reset one newly streamed granule without taking its write away from
+/// the renderer. The same range lock as the ordinary ask covers the reset
+/// until its answer is in the shared journal.
+pub(crate) fn audit_reset(at: usize) -> bool {
+    let first = at / PAGE;
+    let _hold = Askings::hold_or_all(vec![(first, first + 1)]);
+    let Some(written) = kernel_written(first, first + 1) else { return false };
+    let mut j = journal_mut();
+    let now = next_asking();
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    true
+}
+
 /// Whether [`writes`] of `[start, end)` would wait for another thread's
 /// asking of some of it (a submission's holds everything).
 pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
@@ -2425,6 +2527,11 @@ fn writes_with<T>(
     guarded: bool,
     project: impl Fn(&Journal, usize, usize) -> T,
 ) -> Option<(u64, T)> {
+    // A pool of card memory the CPU maps (`crate::rebar_pool`) is not write-watched: the kernel
+    // refuses an asking of it, and guarding would protect pages of a driver's mapping.
+    if crate::rebar_pool::overlaps(start, end.saturating_sub(start)) {
+        return None;
+    }
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -3536,6 +3643,13 @@ fn publish_range(first: usize, last: usize) {
     }
 }
 
+fn clean_or_held_lockfree(first: usize, last: usize) -> bool {
+    (first / 64..last.div_ceil(64)).all(|word| {
+        let mask = in_word(word * 64, first, last);
+        (CLEAN_BITS.word(word) | HELD_BITS.word(word)) & mask == mask
+    })
+}
+
 fn clean_or_held(g: &Guards, first: usize, last: usize) -> bool {
     for word in first / 64..last.div_ceil(64) {
         let mask = in_word(word * 64, first, last);
@@ -4278,10 +4392,43 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => waited(3, guards_contended),
     };
     settle(&mut g);
     g
+}
+
+/// The lock when another thread holds it: tried for `DARNER_GUARD_SPIN`
+/// microseconds (0, the default: not at all) before sleeping for it. It is
+/// held for a change of protection at most, a few microseconds; asleep, each
+/// of the threads that share a submission's refreshes is woken after the
+/// other, 50 us and more apart.
+fn guards_contended() -> std::sync::MutexGuard<'static, Guards> {
+    let most = guard_spin();
+    if most != 0 {
+        let began = std::time::Instant::now();
+        loop {
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            match GUARDS.try_lock() {
+                Ok(g) => return g,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if began.elapsed().as_micros() as u64 >= most {
+                break;
+            }
+        }
+    }
+    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn guard_spin() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("DARNER_GUARD_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(1000)
+    })
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -4542,6 +4689,19 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // the guards look at it, or the guards take it for absent memory.
     if crate::gpu_owned::any_in(first, last) {
         crate::gpu_owned::ensure_cpu_accessible(start, end.saturating_sub(start));
+    }
+    // Nothing written since the range was last taken, by the lock-free copies
+    // of the sets (upstream's 0e6fd994, `DARNER_FAST_GUARD=0`: off).
+    if fast_publish()
+        && crate::toggled!("DARNER_FAST_GUARD")
+        && !unsettled(first, last)
+        && clean_or_held_lockfree(first, last)
+        && !unsettled(first, last)
+        && !BESIDE.any(first, last)
+    {
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
     }
     let known = !*ASK.get_or_init(|| std::env::var_os("DARNER_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
@@ -5256,7 +5416,11 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite {
+    first: usize,
+    last: usize,
+    _audit: crate::touch_audit::KernelAccess,
+}
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -5265,6 +5429,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    let audit = crate::touch_audit::kernel_access(at, len, false);
     // The kernel's write does not fault into the handler: a block the card
     // owns is brought back first, as for a read through the kernel.
     crate::gpu_owned::ensure_cpu_accessible(at, len);
@@ -5287,21 +5452,21 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite { first, last: if len == 0 { first } else { last }, _audit: audit }
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
-        if self.0 == self.1 {
+        if self.first == self.last {
             return;
         }
         let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
+        if let Some(i) = g.kernel.iter().position(|&r| r == (self.first, self.last)) {
             g.kernel.swap_remove(i);
         }
         drop(g);
         if epochs_on() {
-            record_write_epoch(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
+            record_write_epoch(self.first * BLOCK, (self.last - self.first) * BLOCK);
         }
     }
 }
@@ -5746,6 +5911,7 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::touch_audit::remap(at, len);
     // The bytes at the address change: the card's are not the title's now.
     crate::gpu_owned::ensure_cpu_accessible(at, len);
     res_invalidate(at, len);
@@ -5773,6 +5939,7 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::touch_audit::remap(at, len);
     // The mapping goes: what the card held there is not to be written back,
     // and its protection is not ours to change again.
     crate::gpu_owned::drop_range(at, len);
@@ -5808,6 +5975,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if crate::touch_audit::on() {
+        let bytes = if len == 0 { allocation_end(at, at).saturating_sub(at) } else { len };
+        crate::touch_audit::remap(at, bytes);
+    }
     if crate::gpu_owned::has_any() {
         let freed = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
         crate::gpu_owned::drop_range(at, freed);
@@ -6084,6 +6255,7 @@ pub fn title_memory_card_owned(at: usize, len: usize) -> bool {
 /// the view is there (as [`title_memory_remapped`] is), with the runtime's
 /// lock on its views held.
 pub fn title_memory_made_real(at: usize, len: usize) {
+    crate::touch_audit::materialized(at, len);
     res_invalidate(at, len);
     if len == 0 {
         return;
@@ -6130,6 +6302,12 @@ pub(crate) fn install() {
                 None => materialize(r.ExceptionInformation[1], 1),
             }
         {
+            if r.ExceptionInformation[0] <= WRITE {
+                crate::touch_audit::soft_fault(
+                    r.ExceptionInformation[1], r.ExceptionAddress as usize, r.ExceptionInformation[0] == WRITE,
+                );
+                crate::poolcensus::soft_touch(r.ExceptionInformation[1], r.ExceptionAddress as usize, r.ExceptionInformation[0] == WRITE);
+            }
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -6155,6 +6333,8 @@ pub(crate) fn install() {
         // (`crate::heap_hooks`; its STRICT switch stops the process there).
         if PROTECTED.any(block, block + 1) {
             crate::heap_hooks::guard_fault(at, r.ExceptionAddress as usize, context);
+            // Noted by the pool census (`DARNER_POOL_CENSUS`): no lock here.
+            crate::poolcensus::guard_fault(at);
         }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)

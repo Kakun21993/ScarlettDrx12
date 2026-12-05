@@ -613,6 +613,12 @@ pub(crate) fn waiting_ranges(after: u64, most: usize) -> Vec<(u64, Vec<(usize, u
     behind::waiting_ranges(after, most)
 }
 
+/// As [`waiting_ranges`], with `DARNER_ASK_LINE=2`: those not in `asked`.
+#[cfg(windows)]
+pub(crate) fn waiting_wide(asked: &std::collections::BTreeSet<u64>, most: usize) -> Vec<(u64, Vec<(usize, usize)>)> {
+    behind::waiting_wide(asked, most)
+}
+
 /// Submissions the title made that the host has not begun ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn queued() -> u64 {

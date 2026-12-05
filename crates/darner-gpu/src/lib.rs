@@ -52,6 +52,8 @@ mod copystat;
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
+#[cfg(all(windows, test))]
+mod memprobe_rebar;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -207,6 +209,10 @@ pub fn port_constants_on() -> bool {
 mod port_cbv;
 #[cfg(windows)]
 mod heap_twin;
+/// The title's large write-combined pool as card memory the CPU maps (`DARNER_REBAR_POOLS=1`);
+/// `xmem` asks it for the pool.
+#[cfg(windows)]
+pub mod rebar_pool;
 #[cfg(windows)]
 mod marks;
 
@@ -253,6 +259,9 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+/// A census of the title's memory pools (`DARNER_POOL_CENSUS=1`); `xmem` feeds it.
+#[cfg(windows)]
+pub mod poolcensus;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
@@ -291,6 +300,10 @@ pub mod memcalls;
 mod pairmiss;
 #[cfg(windows)]
 pub mod stream_retire;
+#[cfg(windows)]
+pub mod stream_texture_trim;
+#[cfg(windows)]
+pub mod touch_audit;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]

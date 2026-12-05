@@ -131,6 +131,11 @@ pub(crate) fn active() -> bool {
     RANGE[1].load(Relaxed) != 0
 }
 
+/// The twin's `[start, end)`, if it is made (for the pool census).
+pub(crate) fn range() -> Option<(u64, u64)> {
+    active().then(|| (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed)))
+}
+
 /// Size of the single GPU_UPLOAD heap shared by all the twin's buffers.
 pub(crate) fn allocation_bytes() -> u64 {
     TWIN.get().map_or(0, |t| (t.end - t.start) as u64)
@@ -608,7 +613,7 @@ pub(crate) fn log(frames: f64) {
 
 /// A buffer over `size` bytes of `heap` from `offset`, which shaders may
 /// read and write.
-fn place_plain(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
+pub(crate) fn place_plain(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),

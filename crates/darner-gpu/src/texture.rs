@@ -119,6 +119,12 @@ struct Gpu {
     /// detiling serves every list of a submission: they all copy what the
     /// staging buffer holds when the submission runs).
     recorded: std::sync::atomic::AtomicU64,
+    /// A texture whose memory lies in a pool of card memory the CPU maps
+    /// (`crate::rebar_pool`, `DARNER_REBAR_POOLS=1`): the card detiles it from there, whether or
+    /// not `DARNER_GPU_DETILE` is set. `buffer` then holds only the levels' mask and the pattern
+    /// tables ([`crate::gpudetile::meta_layout`]); the CPU never reads or hashes the memory, and
+    /// nothing tells that it changed, so it is detiled again at every refresh.
+    pool: Option<crate::rebar_pool::Source>,
 }
 
 /// Device-local buffers of [`Gpu::linear`] nothing holds, by size.
@@ -151,12 +157,27 @@ pub(crate) fn trim_spare_linear() {
 /// A device-local buffer of `total` bytes shaders may write, in the common
 /// state, and its pool size (0: not pooled). Its contents are whatever the
 /// last texture left: the card writes every row's own bytes anew.
-fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn linear_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
     let taken = linear_buffer_from(host, total);
     if let Some((buffer, _)) = &taken {
         crate::cardledger::retag(buffer, crate::cardledger::Kind::Scratch);
     }
     taken
+}
+
+/// A buffer of [`linear_buffer`] nothing holds any more (with its pool size, 0: not pooled): kept
+/// for the next, as a texture's staging does when it goes. (`texback` into a pool of card memory,
+/// after the flight that retiled out of it has run.)
+pub(crate) fn give_linear(buffer: ID3D12Resource, pooled: u64) {
+    if pooled == 0 {
+        return;
+    }
+    let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+    if all.1 + pooled <= LINEAR_POOL_MOST {
+        all.1 += pooled;
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::UavPool);
+        all.0.entry(pooled).or_default().push(SpareLinear(buffer));
+    }
 }
 
 /// [`linear_buffer`], before the card ledger is told whose the buffer is now.
@@ -2709,6 +2730,10 @@ impl Staging {
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
+        if crate::touch_audit::on() {
+            let (at, len) = self.memory();
+            crate::touch_audit::use_range(at, len, crate::touch_audit::Kind::Texture);
+        }
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
@@ -2798,6 +2823,18 @@ impl Staging {
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
+        // A texture in a pool of card memory the CPU maps (`crate::rebar_pool`) is never asked
+        // about, read or hashed here: the kernel does not watch its writes and a read of it costs
+        // about a microsecond a load. Nothing tells that it changed, so it is detiled on the card
+        // again at every refresh (the mask is written, the list's prelude records the detiling).
+        if self.gpu.as_ref().is_some_and(|g| g.pool.is_some()) {
+            if alone && !exact && last.asked != 0 {
+                return 0;
+            }
+            last.asked = 1;
+            self.detile(&[]);
+            return 0;
+        }
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
@@ -2977,6 +3014,7 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        crate::rebar_pool::read(crate::rebar_pool::Read::Slices, start, size);
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -3126,7 +3164,14 @@ impl Staging {
         if gpu.recorded.swap(submission, Relaxed) == submission {
             return false;
         }
-        crate::gpudetile::record(list, detiler, &self.buffer, &gpu.linear, &gpu.jobs);
+        if let Some(pool) = &gpu.pool {
+            // From the pool where the texture lies (the staging buffer holds the tables and the
+            // mask alone). The list holds this staging, which holds the pool's buffer.
+            crate::gpudetile::record_from(list, detiler, pool.gpu, &self.buffer, &gpu.linear, &gpu.jobs);
+            crate::rebar_pool::detiled(self.layout.size);
+        } else {
+            crate::gpudetile::record(list, detiler, &self.buffer, &gpu.linear, &gpu.jobs);
+        }
         crate::gpudetile::STATS[0].fetch_add(1, Relaxed);
         crate::gpudetile::STATS[1].fetch_add(gpu.jobs.len() as u64, Relaxed);
         true
@@ -3150,7 +3195,7 @@ impl Staging {
             u32::MAX
         };
         #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        if !tiled.is_empty() && tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
@@ -3159,19 +3204,27 @@ impl Staging {
         }
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
-        let size = (self.layout.size as usize).min(tiled.len());
+        let pooled = self.gpu.as_ref().is_some_and(|g| g.pool.is_some());
+        let size = if pooled { self.layout.size as usize } else { (self.layout.size as usize).min(tiled.len()) };
         if let Some(mode) = BY_MODE.get(self.layout.desc.swizzle.0 as usize) {
             mode.fetch_add(size as u64, Relaxed);
         }
         if let Some(gpu) = &self.gpu {
             // The card's way: the bytes as they are, and which levels are
-            // the title's; the prelude's shader does the rest.
+            // the title's; the prelude's shader does the rest. (In a pool of
+            // card memory the bytes stay where they are: nothing is copied.)
             // SAFETY: the staging buffer's mapping holds `gpu.raw.bytes`
-            // (the layout's size, then the mask and the tables), written
-            // only here, under `last`'s lock.
+            // (the layout's size, then the mask and the tables; of a texture
+            // in a pool the mask and the tables alone), written only here,
+            // under `last`'s lock.
             unsafe {
-                std::ptr::copy_nonoverlapping(tiled.as_ptr(), self.data, size);
+                if !pooled {
+                    std::ptr::copy_nonoverlapping(tiled.as_ptr(), self.data, size);
+                }
                 crate::gpudetile::write_mask(&gpu.raw, self.data, held);
+            }
+            if pooled {
+                return;
             }
             crate::gpudetile::STATS[2].fetch_add(size as u64, Relaxed);
             crate::gpudetile::STATS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -3258,6 +3311,11 @@ fn full_fingerprint() -> bool {
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
     const PIECE: usize = 1 << 20;
+    // In a pool of card memory the CPU maps (`crate::rebar_pool`) nothing is read: a print that is
+    // never the same twice looks the texture up as changed, and the card detiles it again.
+    if crate::rebar_pool::contains(at, len) {
+        return crate::rebar_pool::fingerprint();
+    }
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -3727,14 +3785,33 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // subresource can be detiled so, and the buffer they write. Only full
     // textures starting at mip 0 use the GPU path so `footprints` matches
     // `0..mips` per slice and the upload buffer begins at GPU offset 0.
-    let gpu = if first == 0 && level0 == 0 && crate::gpudetile::on() && crate::gpudetile::detiler().is_some() {
+    let in_pool = crate::rebar_pool::contains(memory as u64, read as u64);
+    let gpu = if in_pool {
+        // Memory in a pool of card memory the CPU maps (`crate::rebar_pool`): never read on the
+        // CPU, detiled on the card from where it lies. What the card cannot detile (levels from
+        // another than the first, a layout the shader does not take) is read on the CPU as
+        // before, and counted.
+        let made = (first == 0 && level0 == 0 && crate::gpudetile::detiler().is_some())
+            .then(|| {
+                let source = crate::rebar_pool::source(memory as usize, layout.size as usize)?;
+                let raw = crate::gpudetile::meta_layout(&layout);
+                let jobs = crate::gpudetile::jobs(&layout, &footprints, &rows, mips, &raw)?;
+                let (linear, pooled) = linear_buffer(host, total)?;
+                Some(Gpu { linear, pooled, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0), pool: Some(source) })
+            })
+            .flatten();
+        if made.is_none() {
+            crate::rebar_pool::texture_left(read as u64);
+        }
+        made
+    } else if first == 0 && level0 == 0 && crate::gpudetile::on() && crate::gpudetile::detiler().is_some() {
         let raw = crate::gpudetile::raw_layout(&layout);
         let jobs = crate::gpudetile::jobs(&layout, &footprints, &rows, mips, &raw);
         let linear = jobs.as_ref().and_then(|_| linear_buffer(host, total));
         match (jobs, linear) {
             (Some(jobs), Some((linear, pooled))) => {
                 crate::gpudetile::STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(Gpu { linear, pooled, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0) })
+                Some(Gpu { linear, pooled, raw, jobs, recorded: std::sync::atomic::AtomicU64::new(0), pool: None })
             }
             _ => {
                 crate::gpudetile::STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

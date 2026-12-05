@@ -1156,9 +1156,113 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
+/// Whether a fill of `runs` reads title memory wholly in a pool of card memory the CPU maps
+/// (`DARNER_REBAR_POOLS=1`) and has a target the card can fill ([`FillTo`]): such a fill is done
+/// on the card whether or not flights write what it reads, so that the CPU never reads the pool
+/// (about a microsecond a load) and the submission never waits for a read of it. Counted, by
+/// where the fills' bytes go, for the frame line (`crate::rebar_pool`).
+///
+/// Why that is the value the CPU fill would have read. Our list goes to the card in front of the
+/// submission's lists, after every earlier submission of the queue and after the title's CPU
+/// stores into the pool (write-combined; flushed by the submission's locked instructions and the
+/// queue's signal), and reads the pool when it runs: what the title wrote before the submission
+/// was sent, or newer where it wrote again, or where an earlier flight's shaders wrote through a
+/// buffer placed in the pool (ahead of it on the queue, a UAV barrier on all resources before the
+/// reads). The console reads constants when the draw runs, and the title fences its ring, so
+/// newer is right.
+///
+/// Alone or with others: a fill out of a pool reads, and writes nothing, so [`plan_with`] takes
+/// no other step for it but a title buffer copy (`Does::Copy`) that writes what it reads; those
+/// are taken with it when `DARNER_CARD_STEPS=2`, a copy into a pool as a copy on the card into
+/// the pool's destination buffer ([`To::Pool`]; the pool has no host copy to hold it).
+/// Fills with no target (plain upload memory) are not asked: the CPU does them.
+///
+/// How many such fills there are.
+fn fills_in_pools(runs: &[&HostList]) -> usize {
+    if !crate::rebar_pool::any() {
+        return 0;
+    }
+    let mut found = 0;
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Fill(_, src, len, to) = step
+                && *len > 0
+                && crate::rebar_pool::contains(*src as u64, *len as u64)
+            {
+                crate::rebar_pool::fill_seen(match to {
+                    Some(FillTo::Slot(..)) => 0,
+                    Some(FillTo::Buffer(..)) => 1,
+                    None => 2,
+                });
+                found += usize::from(to.is_some());
+            }
+        }
+    }
+    found
+}
+
+/// How many title buffer copies of `runs` write into, or across the edge of, a pool of card
+/// memory the CPU maps (`DARNER_REBAR_POOLS=1`): the plan may drag them in, and those wholly
+/// inside are then done on the card
+/// ([`To::Pool`]), where the order of the writes in front of the submission's lists is the one
+/// the console's GPU gives them.
+fn copies_in_pools(runs: &[&HostList]) -> usize {
+    if !crate::rebar_pool::any() {
+        return 0;
+    }
+    runs.iter()
+        .map(|list| {
+            list.deferred()
+                .copies
+                .iter()
+                .filter(|step| matches!(step, Step::Copy(dst, _, len) if *len > 0 && crate::rebar_pool::overlaps(*dst, *len)))
+                .count()
+        })
+        .sum()
+}
+
+/// For a submission nothing holds up ([`Host::take_steps`] without `stage2`) whose plan failed
+/// all the same (a step of ours runs, a title copy cannot be done on the card, ...): the pool's
+/// fills (asked: nothing else is) that stand alone, each at level 0. A fill out of a pool
+/// writes nothing, and what the card reads when our list runs is what the CPU fill read at
+/// submission but for steps of the submission that come after the fill in its order and write
+/// its source: a step of ours that runs (it may write anywhere) or a title copy onto it. Those
+/// leave the fill to the CPU; a step before it writes before the list runs, and the card sees it.
+/// (A copy at its place does its copy in a list behind ours and the CPU fill read what it did
+/// not write yet: neither matters.) Never with flights holding the submission up: the old wait
+/// for them goes with the steps that cannot be taken.
+fn pool_fills_alone(does: &[Does]) -> Vec<(usize, u32)> {
+    let run_at = does.iter().rposition(|d| matches!(d, Does::Run));
+    let copies: Vec<(usize, (usize, usize))> = does
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| match *d {
+            Does::Copy { dst, len, .. } => Some((i, (dst, dst + len))),
+            _ => None,
+        })
+        .collect();
+    does.iter()
+        .enumerate()
+        .filter_map(|(i, d)| match *d {
+            Does::Fill { src, len, asked: true, to: true, .. }
+                if len > 0
+                    && run_at.is_none_or(|r| r < i)
+                    && !copies.iter().any(|&(c, range)| c > i && meet(range, (src, src + len))) =>
+            {
+                Some((i, 0))
+            }
+            _ => None,
+        })
+        .take(MOST + 1)
+        .collect()
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// its place in it). `written`: what flights may write. `pooled` (`DARNER_REBAR_POOLS=1`): a fill
+/// whose source lies wholly in a pool of card memory the CPU maps, and whose bytes the card can
+/// be given, is always asked for: it is done on the card, in front of the submission's lists,
+/// whether or not flights write it ([`fills_in_pools`]).
+fn does_of(written: &[(usize, usize)], runs: &[&HostList], pooled: bool) -> (Vec<Does>, Vec<(usize, usize)>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
@@ -1177,7 +1281,8 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::Fill(_, src, len, to) => Does::Fill {
                     src: *src,
                     len: *len,
-                    asked: read_blocked(written, *src, *len) && !place::forwarded(&forwards, n, i),
+                    asked: read_blocked(written, *src, *len) && !place::forwarded(&forwards, n, i)
+                        || pooled && to.is_some() && crate::rebar_pool::contains(*src as u64, *len as u64),
                     to: to.is_some(),
                     slot: matches!(to, Some(FillTo::Slot(..))),
                 },
@@ -1225,7 +1330,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().blocking().clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps) = does_of(&written, runs, false);
     let mut behind = None;
     if plan_with(&does, stage(), true, placed_fills(), &mut behind, &mut Vec::new()) != Err(BEHIND_PLACED) {
         return None;
@@ -1328,9 +1433,56 @@ fn show_placed(
     Ok(shown)
 }
 
+/// What a step done on the card reads: a host copy, or (`DARNER_REBAR_POOLS=1`) a pool of card
+/// memory the CPU maps, which holds the title's bytes itself: its whole buffer and the title
+/// address its first byte is.
+#[derive(Clone)]
+enum Src {
+    Copy(Arc<Shadow>),
+    Pool(ID3D12Resource, usize),
+}
+
+impl Src {
+    /// By identity: the host copy's address, or the pool buffer's.
+    fn key(&self) -> usize {
+        match self {
+            Src::Copy(shadow) => Arc::as_ptr(shadow) as usize,
+            Src::Pool(buffer, _) => buffer.as_raw() as usize,
+        }
+    }
+
+    fn buffer(&self) -> &ID3D12Resource {
+        match self {
+            Src::Copy(shadow) => &shadow.buffer,
+            Src::Pool(buffer, _) => buffer,
+        }
+    }
+
+    /// The offset of title address `address` in [`Src::buffer`].
+    fn offset(&self, address: u64) -> u64 {
+        match self {
+            Src::Copy(shadow) => shadow.offset(address),
+            Src::Pool(_, base) => address - *base as u64,
+        }
+    }
+
+    fn pool(&self) -> bool {
+        matches!(self, Src::Pool(..))
+    }
+
+    /// The host copy's start and length (a pool: none).
+    #[cfg(feature = "diagnostics")]
+    fn span(&self) -> (u64, u64) {
+        match self {
+            Src::Copy(shadow) => shadow.span(),
+            Src::Pool(..) => (0, 0),
+        }
+    }
+}
+
 /// A step done on the card.
 struct Op {
-    from: (Arc<Shadow>, usize),
+    from: (Src, usize),
     len: usize,
     /// Its place in the buffer between.
     at: u64,
@@ -1345,6 +1497,76 @@ enum To {
     Slot(usize, u32),
     /// A buffer, and the byte offset in it.
     Buffer(ID3D12Resource, u64),
+    /// Title memory in a pool of card memory the CPU maps (`DARNER_REBAR_POOLS=1`): the pool's
+    /// destination buffer ([`crate::rebar_pool::dest_buffer_of`]) and the offset in it, the
+    /// same as in the pool's whole buffer, and the title address. No host copy, nothing to
+    /// declare written or compare.
+    Pool(ID3D12Resource, u64, usize),
+}
+
+/// What [`record`] does for a pool of card memory the CPU maps, beyond what the buffers it is
+/// given say (the whole pool buffer is read in the common state and its destination buffer
+/// written in it, both promoted by their use; aliases of one heap are not ordered by buffer
+/// barriers, so those are of all resources or of aliasing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PoolSteps {
+    /// First: a UAV barrier on all resources (what earlier lists' shaders wrote into the pool
+    /// through other buffers, or read there before this list writes it). Once for the list, at
+    /// its first level, whichever level touches the pool.
+    all: bool,
+    /// First: an aliasing barrier, before and after none: an earlier level wrote the pool
+    /// through the destination buffer, and this level reads or writes it again.
+    alias_before: bool,
+}
+
+/// Why a title copy into a pool is left to the CPU (counted, [`crate::rebar_pool::copies_lost`]).
+const POOL_EDGE: &str = "a title copy across a pool's edge (part of it has no pool buffer)";
+const POOL_GONE: &str = "the pool's destination buffer is gone (the title freed the pool)";
+const POOL_CLASH: &str = "a level reads and writes the same pool bytes";
+const POOL_NOT_ASKED: &str = "not asked: nothing held it up or read what it writes";
+
+/// Whether a level does what [`PoolSteps`] counts: reads out of a pool's whole buffer, writes
+/// into a pool's destination buffer.
+fn pool_touched(reads: &[(&ID3D12Resource, u64, u64, u64)], writes: &[(&ID3D12Resource, u64, u64, u64)]) -> (bool, bool) {
+    (
+        reads.iter().any(|&(buffer, ..)| crate::rebar_pool::is_buffer(buffer)),
+        writes.iter().any(|&(buffer, ..)| crate::rebar_pool::is_dest_buffer(buffer)),
+    )
+}
+
+/// An aliasing barrier with no resource before and none after: every resource sharing memory
+/// with another is ordered after what went before.
+fn aliasing_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// A UAV barrier on all resources (none named: the pool's aliases included).
+fn all_uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    }
+}
+
+/// Whether, among the levels of a submission's steps, a level reads pool bytes that the same
+/// level writes. `reads`, `writes`: (level, title address start, end) of what is read out of a
+/// pool and written into one. Reads come before writes within a level in [`record`] with
+/// nothing between them, so overlapping bytes would be read after they were written or not:
+/// the plan's levels should never put them together, and a submission that does is refused.
+fn pool_clash(reads: &[(u32, usize, usize)], writes: &[(u32, usize, usize)]) -> bool {
+    writes.iter().any(|&(level, from, to)| reads.iter().any(|&(l, a, b)| l == level && meet((a, b), (from, to))))
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -1357,12 +1579,22 @@ enum To {
 /// Pass `first_uav = Some(extra)` for the first level to emit resource-scoped
 /// UAV barriers covering `reads`, `writes`, and any buffers touched only by
 /// later levels (`extra`). Pass `None` for subsequent levels.
+///
+/// `pool` (`DARNER_REBAR_POOLS=1`): what is done for a pool of card memory the CPU maps. A
+/// level may read its whole buffer and write its destination buffer ([`To::Pool`]); neither is
+/// moved between states, each is promoted from the common state by its use (as a copy source and
+/// a copy destination, the pool's two buffers never in one state), and they decay in the common
+/// state when the call is done. Both lie over the same bytes, which the buffer barriers do not
+/// know: bytes written through one are ordered before what reads or writes them again through
+/// the other by an aliasing barrier ([`PoolSteps::alias_before`]), and the end of the list by
+/// [`pool_done`].
 fn record(
     first_uav: Option<&[&ID3D12Resource]>,
     list: &ID3D12GraphicsCommandList,
     between: &ID3D12Resource,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
     writes: &[(&ID3D12Resource, u64, u64, u64)],
+    pool: PoolSteps,
 ) {
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1375,6 +1607,15 @@ fn record(
             }
         }
     }
+    // A pool of card memory the CPU maps (`DARNER_REBAR_POOLS`) is read in the common state, which
+    // promotes to a copy source and decays back by itself: no transition of its buffer (a resource
+    // in such a heap is not one to move between states). What earlier lists' shaders wrote
+    // into it through other buffers placed over the same heap is waited for by a UAV barrier on
+    // all resources, below (one resource's barrier does not cover its aliases).
+    let pooled = pool.all || sources.iter().any(|b| crate::rebar_pool::is_buffer(b));
+    sources.retain(|b| !crate::rebar_pool::is_buffer(b));
+    // (Its destination buffer is written in the common state the same way.)
+    dests.retain(|b| !crate::rebar_pool::is_dest_buffer(b));
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
     let mut barriers = vec![transition(between, dest, constants)];
@@ -1393,8 +1634,15 @@ fn record(
             if !uav.is_empty() {
                 crate::barstat::rb(list, &uav);
             }
+            if pooled {
+                // (No resource named: every resource, aliases of the pool's heap included.)
+                crate::barstat::rb(list, &[all_uav_barrier()]);
+            }
         } else {
             crate::barstat::rb(list, &[transition(between, constants, dest)]);
+        }
+        if pool.alias_before {
+            crate::barstat::rb(list, &[aliasing_barrier()]);
         }
         for &(buffer, offset, at, len) in reads {
             { let _m = crate::marks::copy(list, "ours: card steps, reads"); list.CopyBufferRegion(between, at, buffer, offset, len); }
@@ -1407,6 +1655,15 @@ fn record(
             crate::barstat::rb(list, &done);
         }
     }
+}
+
+/// The end of a list that wrote a pool through its destination buffer ([`To::Pool`]): an
+/// aliasing barrier and a UAV barrier on all resources, so that the submission's lists, which
+/// read the pool through other buffers placed over it, see the bytes (the writing list is ahead
+/// of them on the queue; the queue does not order aliases by itself).
+fn pool_done(list: &ID3D12GraphicsCommandList) {
+    // SAFETY: an open list.
+    unsafe { crate::barstat::rb(list, &[aliasing_barrier(), all_uav_barrier()]) };
 }
 
 /// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
@@ -1453,6 +1710,17 @@ pub(super) struct Taken {
     /// Copies of earlier flights it brought into other host copies, held
     /// so their host copies live as long as the list that copies them.
     _forwards: Vec<Forward>,
+    /// The pools' buffers fills were read out of on the card, held until the list has run.
+    _pools: Vec<ID3D12Resource>,
+    /// How many fills out of pools it took, and why the others of the submission were not
+    /// ([`fills_in_pools`]).
+    pool_fills: usize,
+    pool_why: Option<&'static str>,
+    /// The title buffer copies into pools it took ([`To::Pool`]), and where they write (title
+    /// addresses): no host copy holds those bytes, so later submissions find them as writers
+    /// with none ([`Taken::copied`]).
+    pool_copies: usize,
+    pool_copied: Vec<(usize, usize)>,
     /// The fills' places, lengths and places in the buffer between
     /// ([`late`]).
     sent: Vec<(usize, usize, u64)>,
@@ -1899,12 +2167,16 @@ impl Taken {
     }
 
     fn copied(&self) -> impl Iterator<Item = Writer> {
-        self.copied.iter().map(|(shadow, from, to)| Writer {
-            shadow: Some(shadow.clone()),
-            from: *from,
-            to: *to,
-            copy: true,
-        })
+        let pools = self.pool_copied.iter().map(|&(from, to)| Writer { shadow: None, from, to, copy: true });
+        self.copied
+            .iter()
+            .map(|(shadow, from, to)| Writer {
+                shadow: Some(shadow.clone()),
+                from: *from,
+                to: *to,
+                copy: true,
+            })
+            .chain(pools)
     }
 
     /// The submission has run and landed: the list and its buffer are free.
@@ -1942,9 +2214,12 @@ impl Host {
         }
         // ([`three`]: a buffer copy left to submission is reason enough to look.)
         let copying = three() && runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..))));
+        // (`DARNER_REBAR_POOLS=1`: so is a fill of the card's bytes out of a pool, [`fills_in_pools`].)
+        let pool_n = fills_in_pools(runs);
+        let pooled = pool_n > 0;
         let (written, copies) = {
             let line = line();
-            if line.blocking().is_empty() && !copying {
+            if line.blocking().is_empty() && !copying && !pooled {
                 return None;
             }
             (line.blocking().clone(), copies(&line))
@@ -1956,21 +2231,45 @@ impl Host {
             COPIED[usize::from(seen.host)].fetch_add(1, Ordering::Relaxed);
         }
         let stage2 = blocked || seen.is_some() || !forwards.is_empty();
-        if !stage2 && !copying {
+        if !stage2 && !copying && !pooled {
             return None;
         }
+        // Title buffer copies into pools: those the plan drags in are done on the card.
+        let copy_n = copies_in_pools(runs);
+        crate::rebar_pool::copies_seen(copy_n as u64);
         let taken = match seen {
             Some(seen) => Err(seen.why()),
-            None => self.take_steps(&written, runs, forwards, later, stage2),
+            None => self.take_steps(&written, runs, forwards, later, stage2, pool_n),
         };
+        match &taken {
+            Ok(taken) => {
+                let got = taken.as_ref().map_or(0, |t| t.pool_copies);
+                crate::rebar_pool::copies_lost(POOL_NOT_ASKED, copy_n.saturating_sub(got) as u64);
+            }
+            Err(why) => crate::rebar_pool::copies_lost(*why, copy_n as u64),
+        }
         match taken {
-            Ok(taken) => taken,
-            // Only [`three`]'s copies were looked at: nothing waits for it.
+            Ok(taken) => {
+                // The pool's fills left to the CPU, by why (`crate::rebar_pool`).
+                if pooled {
+                    let got = taken.as_ref().map_or(0, |t| t.pool_fills);
+                    let why = taken.as_ref().and_then(|t| t.pool_why).unwrap_or("not asked, or nothing chosen");
+                    crate::rebar_pool::fills_lost(why, pool_n.saturating_sub(got) as u64);
+                }
+                taken
+            }
+            // Only [`three`]'s copies, or the pool's fills, were looked at: nothing waits for it.
             Err(why) if !stage2 => {
+                if pooled {
+                    crate::rebar_pool::fills_lost(why, pool_n as u64);
+                }
                 count3(why);
                 None
             }
             Err(why) => {
+                if pooled {
+                    crate::rebar_pool::fills_lost(why, pool_n as u64);
+                }
                 DONE[3].fetch_add(1, Ordering::Relaxed);
                 count_refusal(why);
                 #[cfg(feature = "diagnostics")]
@@ -1982,7 +2281,8 @@ impl Host {
     }
 
     /// `stage2`: flights hold the submission up (what stage 1 and 2 do); without, only
-    /// [`three`]'s copies are looked at.
+    /// [`three`]'s copies are looked at. `pool_n`: how many fills out of a pool are asked for
+    /// ([`fills_in_pools`]), flights or not.
     fn take_steps(
         &self,
         written: &[(usize, usize)],
@@ -1990,9 +2290,13 @@ impl Host {
         forwards: Vec<Forward>,
         later: bool,
         stage2: bool,
+        pool_n: usize,
     ) -> Result<Option<Taken>, &'static str> {
+        let pooled = pool_n > 0;
+        // Why some of the pool's fills are not among the steps taken, if so.
+        let mut pool_why: Option<&'static str> = None;
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (mut does, steps) = does_of(written, runs);
+        let (mut does, steps) = does_of(written, runs, pooled);
         // Taken steps skip the submission's other waits (`Host::submit` asks `late_blocked`
         // only when none are), and a copy at its place is never asked for: refused here when
         // it would take its source on the CPU under a flight's writes, or leave title memory
@@ -2007,8 +2311,37 @@ impl Host {
             return Err(PLACED_READER);
         }
         let mut served = Vec::new();
-        let chosen = if stage2 {
-            plan_with(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served)?
+        let chosen = if stage2 || pooled {
+            match plan_with(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served) {
+                // Flights hold the submission up, and asking for the pool's fills too made the plan
+                // fail (a title copy into what they read cannot be done on the card): the plan as
+                // it was, without them. They are then done on the CPU, as before.
+                Err(why) if stage2 && pooled => {
+                    pool_why = Some(why);
+                    (does, _) = does_of(written, runs, false);
+                    if by_source {
+                        read_behind_placed(&mut does, written);
+                    }
+                    served.clear();
+                    plan_with(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served)?
+                }
+                // Nothing holds the submission up and the plan failed (a step of ours runs, a copy
+                // cannot be done on the card, ...): the pool's fills that stand alone, as many as
+                // are safe ([`pool_fills_alone`]); the rest stay with the CPU.
+                // (`DARNER_REBAR_FILLS_ALONE=1` only: run `rebar-8` with it on every submission
+                // had frames of 100 to 180 ms every 0.4 s and 1.9 ms a frame waiting on the card,
+                // `rebar-7` without it none: not understood yet.)
+                Err(why) if pooled && crate::asked_for!("DARNER_REBAR_FILLS_ALONE") => {
+                    let alone = pool_fills_alone(&does);
+                    if alone.is_empty() || alone.len() > MOST {
+                        return Err(why);
+                    }
+                    pool_why = Some(why);
+                    served.clear();
+                    alone
+                }
+                planned => planned?,
+            }
         } else {
             Vec::new()
         };
@@ -2113,8 +2446,8 @@ impl Host {
         // until then.
         let mut places: HashMap<(usize, usize, usize, u32), usize> = HashMap::default();
         let mut read_at: Vec<Place> = Vec::new();
-        // The host copy each of `read_at` reads.
-        let mut read_from: Vec<Arc<Shadow>> = Vec::new();
+        // What each of `read_at` reads: a host copy, or a pool's buffer.
+        let mut read_from: Vec<Src> = Vec::new();
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
@@ -2129,15 +2462,52 @@ impl Host {
             if len == 0 {
                 return Err("nothing to read");
             }
-            let from = match held.get(&(src, len)) {
-                Some(from) => from.clone(),
-                None => {
-                    let from = holder(&writers, src, src + len)?;
-                    held.insert((src, len), from.clone());
-                    from
-                }
+            // A title copy into a pool of card memory the CPU maps (`DARNER_REBAR_POOLS=1`) is a
+            // copy on the card into the pool's destination buffer: no host copy of the
+            // destination to ask for ([`holder`] would refuse, the pool being in place), and no
+            // write declared (nothing to compare: the pool is the title's memory itself). One
+            // across a pool's edge is left as it was, refused.
+            //
+            // Why the pool holds what the CPU copy would have left. The CPU copied at submission,
+            // our list copies when it runs, in front of the submission's lists and after
+            // every earlier submission of the queue; the title reads those bytes only after its
+            // fence, which the relay signals when the card is done with them (the console's
+            // semantics, where the GPU does the copy), and anything of this submission that reads
+            // them is behind the copy by the plan's levels. A step left to the CPU that reads
+            // them is refused by the "reads what it writes" rule of [`plan_with`], and a later
+            // submission's CPU read of them by [`Taken::copied`] (writers with no host copy).
+            let pool_dst = matches!(does[i], Does::Copy { .. }) && crate::rebar_pool::overlaps(dst, len);
+            if pool_dst && !crate::rebar_pool::contains(dst as u64, len as u64) {
+                return Err(POOL_EDGE);
+            }
+            // A fill out of a pool of card memory the CPU maps reads the pool itself, which holds
+            // the title's bytes where it wrote them (and what flights wrote there through their
+            // placed buffers, ahead of this list on the queue): no host copy, no refresh. So does
+            // a copy into a pool out of one: no CPU read of either.
+            let pool = ((matches!(does[i], Does::Fill { .. }) || pool_dst) && crate::rebar_pool::contains(src as u64, len as u64))
+                .then(|| crate::rebar_pool::buffer_of(src, len))
+                .flatten()
+                .map(|(buffer, base)| Src::Pool(buffer, base));
+            let from = match pool {
+                Some(from) => from,
+                None => Src::Copy(match held.get(&(src, len)) {
+                    Some(from) => from.clone(),
+                    None => {
+                        let from = holder(&writers, src, src + len)?;
+                        held.insert((src, len), from.clone());
+                        from
+                    }
+                }),
             };
             let to = match does[i] {
+                Does::Copy { .. } if pool_dst => {
+                    let (buffer, base) = crate::rebar_pool::dest_buffer_of(dst, len).ok_or(POOL_GONE)?;
+                    // (Later steps of the submission that read these bytes through a host copy
+                    // find a writer with none and are refused; fills out of the pool read it.)
+                    writers.push(Writer { shadow: None, from: dst, to: dst + len, copy: true });
+                    held.clear();
+                    To::Pool(buffer, (dst - base) as u64, dst)
+                }
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
@@ -2163,11 +2533,12 @@ impl Host {
                     None => continue,
                 },
             };
-            let place = (Arc::as_ptr(&from) as usize, src, len, level);
+            let place = (from.key(), src, len, level);
             let number = match places.get(&place) {
                 Some(&number) => number,
                 None => {
-                    if !mapped(src, src + len, &mut room) {
+                    // (A pool is all there: no page of it to ask about, which would read it.)
+                    if !from.pool() && !mapped(src, src + len, &mut room) {
                         return Err("not all of what it reads is mapped");
                     }
                     let number = read_at.len();
@@ -2194,6 +2565,22 @@ impl Host {
         }
         for op in &mut ops {
             op.at = read_at[op.at as usize].at;
+        }
+        // A level that reads pool bytes and writes the same ones is not recorded (the plan's
+        // levels keep them apart, so this stays a check; before anything is recorded).
+        if ops.iter().any(|op| matches!(op.to, To::Pool(..))) {
+            let reads: Vec<(u32, usize, usize)> =
+                read_spans.iter().filter(|s| read_from[s.first].pool()).map(|s| (s.level, s.src, s.src + s.len)).collect();
+            let writes: Vec<(u32, usize, usize)> = ops
+                .iter()
+                .filter_map(|op| match op.to {
+                    To::Pool(_, _, dst) => Some((op.level, dst, dst + op.len)),
+                    _ => None,
+                })
+                .collect();
+            if pool_clash(&reads, &writes) {
+                return Err(POOL_CLASH);
+            }
         }
         // Copies of earlier flights brought into another host copy
         // ([`forward_on`]): their places in the buffer between, after the
@@ -2222,7 +2609,12 @@ impl Host {
                 To::Copy(to, dst) => Some((to, *dst)),
                 _ => None,
             };
-            for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
+            // (A pool is read live: nothing to bring up to date.)
+            let from = match &op.from.0 {
+                Src::Copy(shadow) => Some((shadow, op.from.1)),
+                Src::Pool(..) => None,
+            };
+            for (shadow, at) in from.into_iter().chain(to) {
                 let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
                 (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
             }
@@ -2281,16 +2673,21 @@ impl Host {
         let mut later_uav: Vec<&ID3D12Resource> = Vec::new();
         if levels > 1 {
             for s in read_spans.iter().filter(|s| s.level > 0) {
-                later_uav.push(&read_from[s.first].buffer);
+                later_uav.push(read_from[s.first].buffer());
             }
             for op in ops.iter().filter(|op| op.level > 0) {
                 match &op.to {
                     To::Copy(to, _) => later_uav.push(&to.buffer),
                     To::Buffer(buffer, _) => later_uav.push(buffer),
-                    To::Slot(..) => {}
+                    To::Slot(..) | To::Pool(..) => {}
                 }
             }
         }
+        // A pool read or written by any level (the all-resources UAV barrier is once, first), and
+        // whether an earlier level wrote it through its destination buffer and no barrier since
+        // orders that against the levels behind.
+        let pool_used = read_spans.iter().any(|s| read_from[s.first].pool()) || ops.iter().any(|op| matches!(op.to, To::Pool(..)));
+        let mut pool_dirty = false;
         for level in 0..levels {
             // One copy for each span of places of this level.
             let mut reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
@@ -2298,7 +2695,7 @@ impl Host {
                 .filter(|s| s.level == level)
                 .map(|s| {
                     let from = &read_from[s.first];
-                    (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
+                    (from.buffer(), from.offset(s.src as u64), s.at, s.len as u64)
                 })
                 .collect();
             let mut writes = Vec::new();
@@ -2314,11 +2711,20 @@ impl Host {
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
                     To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
+                    To::Pool(buffer, offset, _) => writes.push((buffer, *offset, op.at, len)),
                     To::Slot(..) => {}
                 }
             }
             let first_uav = (level == 0).then_some(later_uav.as_slice());
-            record(first_uav, &own.list.list, &own.between, &reads, &writes);
+            let (reads_pool, writes_pool) = if pool_used { pool_touched(&reads, &writes) } else { (false, false) };
+            let pool = PoolSteps { all: level == 0 && pool_used, alias_before: pool_dirty && (reads_pool || writes_pool) };
+            record(first_uav, &own.list.list, &own.between, &reads, &writes, pool);
+            pool_dirty = (pool_dirty && !pool.alias_before) || writes_pool;
+        }
+        // The submission's lists read what was written into the pool through the other buffers
+        // placed over it.
+        if pool_dirty {
+            pool_done(&own.list.list);
         }
         // [`three`]'s, behind stage 2's (whose steps ahead of them that read a destination read
         // it before), card copy to card copy.
@@ -2332,7 +2738,7 @@ impl Host {
             // SAFETY: an open list; both buffers live and `BETWEEN` long.
             { let _m = crate::marks::copy(&*own.list.list, "ours: card steps, back"); unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, end) }; }
             let mut seen: HashMap<(usize, usize), ()> = HashMap::default();
-            for op in ops.iter().filter(|op| !matches!(op.to, To::Copy(..))) {
+            for op in ops.iter().filter(|op| !matches!(op.to, To::Copy(..) | To::Pool(..))) {
                 if seen.insert((op.from.1, op.len), ()).is_none() {
                     sent.push((op.from.1, op.len, op.at));
                 }
@@ -2380,7 +2786,38 @@ impl Host {
         for s in &shown {
             crate::descriptor::constant_slot(s.heap, s.index, &s.shadow.buffer, s.gpu, s.len);
         }
-        let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
+        let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..) | To::Pool(..))).count();
+        // Fills out of pools: counted, and their buffers held until the list has run (those of
+        // copies into pools too, and the pools' destination buffers).
+        let mut pools_read: Vec<ID3D12Resource> = Vec::new();
+        let (mut pool_fills, mut pool_bytes) = (0u64, 0u64);
+        let (mut pool_copies, mut pool_copy_bytes) = (0usize, 0u64);
+        let mut pool_copied = Vec::new();
+        let mut hold = |buffer: &ID3D12Resource| {
+            if !pools_read.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+                pools_read.push(buffer.clone());
+            }
+        };
+        for op in &ops {
+            if let To::Pool(buffer, _, dst) = &op.to {
+                pool_copies += 1;
+                pool_copy_bytes += op.len as u64;
+                pool_copied.push((*dst, *dst + op.len));
+                hold(buffer);
+            } else if op.from.0.pool() {
+                pool_fills += 1;
+                pool_bytes += op.len as u64;
+            }
+            if op.from.0.pool() {
+                hold(op.from.0.buffer());
+            }
+        }
+        if pool_fills > 0 {
+            crate::rebar_pool::fills_taken(pool_fills, pool_bytes);
+        }
+        if pool_copies > 0 {
+            crate::rebar_pool::copies_taken(pool_copies as u64, pool_copy_bytes);
+        }
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
@@ -2427,6 +2864,11 @@ impl Host {
             steps,
             copied,
             _forwards: forwards,
+            _pools: pools_read,
+            pool_fills: pool_fills as usize,
+            pool_why,
+            pool_copies,
+            pool_copied,
             sent,
             cpu,
             put_off: later,
@@ -2465,7 +2907,7 @@ fn noted(ops: &[Op]) {
     for op in ops {
         let (to, dst) = match &op.to {
             To::Copy(to, dst) => (to.span(), *dst),
-            To::Slot(..) | To::Buffer(..) => ((0, 0), 0),
+            To::Slot(..) | To::Buffer(..) | To::Pool(..) => ((0, 0), 0),
         };
         let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
@@ -3236,9 +3678,10 @@ mod tests {
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
+            PoolSteps::default(),
         );
         // A level behind it, of what it wrote.
-        record(None, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(None, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)], PoolSteps::default());
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
@@ -3267,6 +3710,206 @@ mod tests {
         POOL.lock().unwrap().push(own);
         let own = host.own_list().unwrap();
         own.list.close();
+    }
+
+    /// A fill out of a pool (asked for whatever the flights do) is taken alone: no other fill, no
+    /// copy elsewhere comes with it, nor a fill the card cannot be given the bytes of. A title
+    /// copy into what it reads does, behind it, at stage 2, and at stage 1 the plan fails (the
+    /// caller then plans again without the pool's fills).
+    #[test]
+    fn a_fill_out_of_a_pool_is_taken_alone() {
+        let pool = Does::Fill { src: 0x1000, len: 0x100, asked: true, to: true, slot: true };
+        let other = Does::Fill { src: 0x9000, len: 0x100, asked: false, to: true, slot: true };
+        let cpu = Does::Fill { src: 0x5000, len: 0x100, asked: false, to: false, slot: false };
+        let elsewhere = Does::Copy { dst: 0x2_0000, src: 0x3_0000, len: 0x100, asked: false };
+        let at = |does: &[Does], stage| plan(does, stage, false, &mut None).map(|p| p.into_iter().map(|(i, _)| i).collect::<Vec<_>>());
+        assert_eq!(at(&[other, pool, cpu, elsewhere], 2), Ok(vec![1]));
+        assert_eq!(at(&[other, pool, cpu, elsewhere], 1), Ok(vec![1]));
+        let into = Does::Copy { dst: 0x1040, src: 0x3_0000, len: 0x20, asked: false };
+        assert_eq!(plan(&[pool, into], 2, false, &mut None), Ok(vec![(0, 0), (1, 1)]));
+        assert!(plan(&[pool, into], 1, false, &mut None).is_err());
+    }
+
+    /// A fill out of a pool of card memory the CPU maps is done by card steps, with no flight in
+    /// the air and no CPU read: the pool's bytes land in the fill's buffer. In a process of its
+    /// own with the relay on: `DARNER_RELAY=2 DARNER_CARD_STEPS=2 cargo test --release --locked
+    /// --offline -p darner-gpu --lib card_steps::tests::a_fill_out_of_a_pool_is_done_on_the_card
+    /// -- --ignored --test-threads=1` (the game must not be running).
+    #[test]
+    #[ignore = "wants DARNER_RELAY=2 DARNER_CARD_STEPS=2, the card, and a process of its own"]
+    fn a_fill_out_of_a_pool_is_done_on_the_card() {
+        let Some(host) = host() else {
+            return;
+        };
+        assert!(relay_exact() && stage() == 2, "set DARNER_RELAY=2 DARNER_CARD_STEPS=2");
+        const POOL: usize = 64 << 20;
+        let base = crate::rebar_pool::make_on(&host.device, 4usize << 30, (1usize << 37) - 1, POOL, 0).expect("a pool");
+        // What the title's CPU wrote: two places of the constants' ring.
+        let pattern = |at: usize, i: usize| (at * 31 + i * 7 + i / 13) as u8;
+        let places = [(0x1234usize, 480usize), (0x4_0000 + 8, 96)];
+        for &(at, len) in &places {
+            let bytes: Vec<u8> = (0..len).map(|i| pattern(at, i)).collect();
+            // SAFETY: inside the pool's mapping; written, not read.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + at) as *mut u8, len) };
+        }
+        let (buffer, data) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: a mapping of 64 KiB.
+        unsafe { std::ptr::write_bytes(data, 0xee, 1 << 16) };
+        let dst = vec![0xddu8; 1024];
+        let list = host.new_list().unwrap();
+        for (k, &(at, len)) in places.iter().enumerate() {
+            list.deferred().copies.push(Step::Fill(dst.as_ptr() as usize + k * 512, base + at, len, Some(FillTo::Buffer(buffer.clone(), 256 + 1024 * k as u64))));
+        }
+        // One into plain upload memory: the card cannot take it, the CPU does it.
+        list.deferred().copies.push(Step::Fill(dst.as_ptr() as usize + 900, base + 0x8000, 16, None));
+        let before = DONE[0].load(Ordering::Relaxed);
+        let taken = host.card_steps(&[&list], false).expect("steps on the card, nothing in the air");
+        assert!(taken.takes(&list, 0) && taken.takes(&list, 1), "both fills with a target are taken");
+        assert!(!taken.takes(&list, 2), "the one with none is left to the CPU");
+        assert_eq!(DONE[0].load(Ordering::Relaxed) - before, 2);
+        host.execute(&[taken.list()]);
+        assert_eq!(host.log_messages(), None);
+        // SAFETY: the mapping, which the list wrote and has run.
+        let got = unsafe { std::slice::from_raw_parts(data, 1 << 16) };
+        for (k, &(at, len)) in places.iter().enumerate() {
+            let from = 256 + 1024 * k;
+            let want: Vec<u8> = (0..len).map(|i| pattern(at, i)).collect();
+            assert!(got[from..from + len] == want[..], "the bytes of place {k}");
+            assert!(got[from + len..from + 1024].iter().all(|&b| b == 0xee), "nothing past them, place {k}");
+        }
+        taken.landed();
+        // A step of ours runs before the fill: the plan fails, the fill still stands alone.
+        let b = host.new_list().unwrap();
+        b.deferred().copies.push(Step::Run(Box::new(|| {})));
+        b.deferred().copies.push(Step::Fill(dst.as_ptr() as usize + 600, base + places[0].0, places[0].1, Some(FillTo::Buffer(buffer.clone(), 4096))));
+        let taken = host.card_steps(&[&b], false).expect("the fill alone, a step of ours before it");
+        assert!(taken.takes(&b, 1) && !taken.takes(&b, 0));
+        host.execute(&[taken.list()]);
+        assert_eq!(host.log_messages(), None);
+        let want: Vec<u8> = (0..places[0].1).map(|i| pattern(places[0].0, i)).collect();
+        // SAFETY: the mapping, which the list wrote and has run.
+        assert!(unsafe { std::slice::from_raw_parts(data.add(4096), want.len()) } == &want[..], "the fill behind a step of ours");
+        taken.landed();
+        // After the fill the step may write what it reads: left to the CPU.
+        let c = host.new_list().unwrap();
+        c.deferred().copies.push(Step::Fill(dst.as_ptr() as usize + 600, base + places[0].0, places[0].1, Some(FillTo::Buffer(buffer.clone(), 8192))));
+        c.deferred().copies.push(Step::Run(Box::new(|| {})));
+        assert!(host.card_steps(&[&c], false).is_none(), "a step of ours behind the fill may write its bytes");
+        assert!(crate::rebar_pool::free(base));
+    }
+
+    /// A title copy into a pool and a fill reading the copied bytes out of the pool are planned
+    /// on the card, the copy first: a fill asked for drags in the copy that writes what it reads
+    /// (at stage 2), a copy out of what another copy wrote waits for it, and nothing unrelated
+    /// comes along. At stage 1 the plan fails (copies are not done on the card there).
+    #[test]
+    fn a_title_copy_into_a_pool_is_planned_before_the_fill_that_reads_it() {
+        let fill = |src| Does::Fill { src, len: 0x20, asked: true, to: true, slot: false };
+        let copy = |dst, src| Does::Copy { dst, src, len: 0x100, asked: false };
+        let at = |does: &[Does], stage| plan(does, stage, false, &mut None);
+        // Into the pool, then read out of it: copy at level 0, fill at 1.
+        assert_eq!(at(&[copy(0x1000, 0x9_0000), fill(0x1040)], 2), Ok(vec![(0, 0), (1, 1)]));
+        // A copy elsewhere does not come along.
+        assert_eq!(at(&[copy(0x7_0000, 0x9_0000), copy(0x1000, 0x9_0000), fill(0x1040)], 2), Ok(vec![(1, 0), (2, 1)]));
+        // A chain: A to B, B to C, C read: three levels.
+        assert_eq!(at(&[copy(0x2000, 0x1000), copy(0x3000, 0x2000), fill(0x3040)], 2), Ok(vec![(0, 0), (1, 1), (2, 2)]));
+        // A fill ahead of the copy reads the old bytes: the copy stands behind it.
+        assert_eq!(at(&[fill(0x1040), copy(0x1000, 0x9_0000)], 2), Ok(vec![(0, 0), (1, 1)]));
+        assert!(at(&[copy(0x1000, 0x9_0000), fill(0x1040)], 1).is_err());
+    }
+
+    /// A level that reads pool bytes it also writes is a clash; other levels, other bytes, are not.
+    #[test]
+    fn a_level_that_reads_and_writes_the_same_pool_bytes_clashes() {
+        assert!(pool_clash(&[(0, 100, 200)], &[(0, 150, 160)]));
+        assert!(pool_clash(&[(1, 100, 200)], &[(1, 199, 300)]));
+        assert!(!pool_clash(&[(0, 100, 200)], &[(1, 150, 160)]));
+        assert!(!pool_clash(&[(0, 100, 200)], &[(0, 200, 300)]));
+        assert!(!pool_clash(&[], &[(0, 0, 10)]));
+        assert!(!pool_clash(&[(0, 0, 10)], &[]));
+    }
+
+    /// A title copy into a pool of card memory the CPU maps is done on the card, in front of the
+    /// submission's lists, with no CPU read or write of the pool: a copy out of the pool into it,
+    /// a copy of that, and a fill that reads the last one's bytes (three levels, the pool written
+    /// through its destination buffer and read through its whole buffer in turn). The fill's
+    /// buffer, and the pool as the CPU's mapping shows it, hold the copied bytes; the debug
+    /// layer is silent. A copy across the pool's edge is left to the CPU. In a process of its own
+    /// with the relay on: `DARNER_RELAY=2 DARNER_CARD_STEPS=2 cargo test --release --locked
+    /// --offline -p darner-gpu --lib card_steps::tests::a_title_copy_into_a_pool_is_done_on_the_card
+    /// -- --ignored --nocapture --test-threads=1` (the game must not be running).
+    #[test]
+    #[ignore = "wants DARNER_RELAY=2 DARNER_CARD_STEPS=2, the card, and a process of its own"]
+    fn a_title_copy_into_a_pool_is_done_on_the_card() {
+        let Some(host) = host() else {
+            return;
+        };
+        assert!(relay_exact() && stage() == 2, "set DARNER_RELAY=2 DARNER_CARD_STEPS=2");
+        const POOL: usize = 64 << 20;
+        let base = crate::rebar_pool::make_on(&host.device, 4usize << 30, (1usize << 37) - 1, POOL, 0).expect("a pool");
+        let pattern = |i: usize| (i * 29 + i / 7 + 3) as u8;
+        // What the title's CPU wrote (it never reads the pool here).
+        const LEN: usize = 1000;
+        let bytes: Vec<u8> = (0..LEN).map(pattern).collect();
+        // SAFETY: inside the pool's mapping; written, not read.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + 0x2000) as *mut u8, LEN) };
+        let (buffer, data) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: a mapping of 64 KiB.
+        unsafe { std::ptr::write_bytes(data, 0xee, 1 << 16) };
+        let cpu = vec![0xddu8; 1024];
+        let list = host.new_list().unwrap();
+        {
+            let mut steps = list.deferred();
+            // (Destination, source, bytes.) A, B, C at 0x2000, 0x5003, 0x9000 (B off the 16).
+            steps.copies.push(Step::Copy(base + 0x5003, base + 0x2000, LEN));
+            steps.copies.push(Step::Copy(base + 0x9000, base + 0x5003, LEN));
+            steps.copies.push(Step::Fill(cpu.as_ptr() as usize, base + 0x9000 + 8, 480, Some(FillTo::Buffer(buffer.clone(), 256))));
+        }
+        let before = DONE[1].load(Ordering::Relaxed);
+        let taken = host.card_steps(&[&list], false).expect("steps on the card, nothing in the air");
+        assert!(taken.takes(&list, 0) && taken.takes(&list, 1) && taken.takes(&list, 2), "both copies and the fill are taken");
+        assert_eq!(taken.pool_copies, 2);
+        assert_eq!(DONE[1].load(Ordering::Relaxed) - before, 2);
+        host.execute(&[taken.list()]);
+        assert_eq!(host.log_messages(), None);
+        // SAFETY: the mapping, which the list wrote and has run.
+        let got = unsafe { std::slice::from_raw_parts(data, 1 << 16) };
+        assert!(got[256..256 + 480] == bytes[8..488], "the fill read what the copies wrote");
+        assert!(got[256 + 480..1024].iter().all(|&b| b == 0xee), "nothing past it");
+        // The title's mapping shows what the card wrote (a few words: reads of it are slow).
+        for (at, from) in [(0x5003usize, 0usize), (0x9000, 0), (0x9000 + LEN - 1, LEN - 1)] {
+            // SAFETY: inside the pool, which the card wrote and has finished.
+            assert_eq!(unsafe { ((base + at) as *const u8).read_volatile() }, bytes[from], "the pool at {at:#x}");
+        }
+        taken.landed();
+        // Across the pool's edge: the copy is not taken, and with it nothing is (the fill reads
+        // what it writes).
+        let edge = host.new_list().unwrap();
+        {
+            let mut steps = edge.deferred();
+            steps.copies.push(Step::Copy(base + POOL - 8, base + 0x2000, 16));
+            steps.copies.push(Step::Fill(cpu.as_ptr() as usize + 512, base + POOL - 8, 8, Some(FillTo::Buffer(buffer.clone(), 4096))));
+        }
+        assert!(host.card_steps(&[&edge], false).is_none(), "a copy across the pool's edge is left to the CPU");
+        assert!(crate::rebar_pool::free(base));
+    }
+
+    /// Of the pool's fills a plan did not take, the ones that stand alone: a step of ours or a title
+    /// copy onto the fill's bytes after it takes it out, before it does not.
+    #[test]
+    fn pool_fills_stand_alone_unless_something_behind_them_writes_their_bytes() {
+        let fill = |src| Does::Fill { src, len: 0x100, asked: true, to: true, slot: true };
+        let copy = |dst| Does::Copy { dst, src: 0x9_0000, len: 0x40, asked: false };
+        let alone = |does: &[Does]| pool_fills_alone(does).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(alone(&[Does::Run, fill(0x1000), fill(0x2000)]), vec![1, 2]);
+        assert_eq!(alone(&[fill(0x1000), Does::Run, fill(0x2000)]), vec![2]);
+        assert_eq!(alone(&[fill(0x1000), fill(0x2000), Does::Run]), Vec::<usize>::new());
+        assert_eq!(alone(&[copy(0x1040), fill(0x1000)]), vec![1]);
+        assert_eq!(alone(&[fill(0x1000), copy(0x1040), fill(0x3000)]), vec![2]);
+        // Not asked (plain upload memory, or not a pool's): never.
+        let other = Does::Fill { src: 0x1000, len: 0x100, asked: false, to: true, slot: true };
+        let none = Does::Fill { src: 0x1000, len: 0x100, asked: true, to: false, slot: false };
+        assert!(alone(&[other, none]).is_empty());
     }
 
     /// The whole way, in a process of its own with the relay on:
@@ -3466,7 +4109,7 @@ void main() {
         // Plan check: stage 1 takes the two UAV-overlapping fills (0 and 2)
         // with 0 refusals and leaves the middle CPU-filled slot (1) on CPU.
         let written = [(uav_base, uav_base + uav_title.len())];
-        let (does, steps) = does_of(&written, &[&list]);
+        let (does, steps) = does_of(&written, &[&list], false);
         assert_eq!(does.len(), 3);
         assert_eq!(plan(&does, 1, true, &mut None), Ok(vec![(0, 0), (2, 0)]));
         // A buffer fill (`slot: false`) behind a `Placed` copy must report `BEHIND_PLACED`
@@ -3541,9 +4184,10 @@ void main() {
             &own.between,
             &[(&uav_buf, 0x10, 0, 0x20), (&uav_buf, 0x200, 256, 0x20)],
             &[(&chunk0, 0, 0, 0x20), (&uav_buf, 0x50, 256, 0x20)],
+            PoolSteps::default(),
         );
         // Level 1: fill slot 2 (`+512`) in the SAME shared_scratch chunk from `+0x50`.
-        record(None, &own.list.list, &own.between, &[(&uav_buf, 0x50, 512, 0x20)], &[(&chunk1, 512, 512, 0x20)]);
+        record(None, &own.list.list, &own.between, &[(&uav_buf, 0x50, 512, 0x20)], &[(&chunk1, 512, 512, 0x20)], PoolSteps::default());
         own.list.close();
 
         let (out_buf, out_data) = host.shared_buffer(256).unwrap();
@@ -3840,9 +4484,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
             &own.between,
             &[(&src_l0, 0, 0, 16)],
             &[(&dst_l0, 0, 0, 16)],
+            PoolSteps::default(),
         );
         // Level 1 reads `src_l1` (not in level 0's reads/writes) into `dst_l1`.
-        record(None, &own.list.list, &own.between, &[(&src_l1, 0, 256, 16)], &[(&dst_l1, 0, 256, 16)]);
+        record(None, &own.list.list, &own.between, &[(&src_l1, 0, 256, 16)], &[(&dst_l1, 0, 256, 16)], PoolSteps::default());
         own.list.close();
 
         // Submit `writer` and `own.list` in back-to-back `ExecuteCommandLists`

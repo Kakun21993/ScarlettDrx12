@@ -37,6 +37,17 @@ fn strides_wb(scratch_wb: impl FnOnce() -> bool) -> bool {
     *ON.get_or_init(|| strides_wb_of(std::env::var("DARNER_STRIDES_WB").ok().as_deref(), scratch_wb))
 }
 
+/// Whether a view heap's table of strides and guest addresses lies in card
+/// memory the CPU maps (`DARNER_STRIDES_CARD=1`, off by default). Every shader
+/// that picks buffers from the view heap by an index it computes reads this
+/// table: in a mesh program of 740 loads, 111 are from it, and from the PC's
+/// memory each crosses the bus. The CPU only writes it (but see
+/// [`HostHeap::write_stride`]).
+fn strides_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_STRIDES_CARD").is_some_and(|v| v == "1"))
+}
+
 /// [`strides_wb`] for the switch's value `set` (`None`: unset).
 fn strides_wb_of(set: Option<&str>, scratch_wb: impl FnOnce() -> bool) -> bool {
     set == Some("1") && scratch_wb()
@@ -80,13 +91,15 @@ impl Slots {
         Slots(bits)
     }
 
-    fn put(&self, slot: u32) {
+    /// Whether this call set the bit.
+    fn put(&self, slot: u32) -> bool {
         if let Some(bits) = self.0.get(slot as usize / 64) {
             let bit = 1u64 << (slot % 64);
             if bits.load(std::sync::atomic::Ordering::Acquire) & bit == 0 {
-                bits.fetch_or(bit, std::sync::atomic::Ordering::AcqRel);
+                return bits.fetch_or(bit, std::sync::atomic::Ordering::AcqRel) & bit == 0;
             }
         }
+        false
     }
 
     fn contains(&self, slot: u32) -> bool {
@@ -801,6 +814,11 @@ fn record_key(handle: u64) -> u64 {
     // SAFETY: the handle is a descriptor slot in title memory.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
+}
+
+/// Whether the slot at `handle` holds a view's record (`DARNER_SUBMIT_DETAIL`).
+pub(crate) fn has_record(handle: u64) -> bool {
+    record_key(handle) != 0
 }
 
 /// Levels on demand (`crate::tiles`): where the placed textures start
@@ -2906,7 +2924,7 @@ impl<'a> QueueFlusher<'a> {
 
     /// [`HostHeap::mirror_for_pass`], batched as [`QueueFlusher::mirror`].
     pub(crate) fn mirror_for_pass(&mut self, index: u32, handle: u64) -> Option<View> {
-        if !crate::asked_for!("DARNER_HEAP_LOOK_QUIET") {
+        if !crate::asked_for!("DARNER_HEAP_LOOK_QUIET") && !crate::host::submit_detail::slots() {
             return self.mirror(index, handle, true);
         }
         FOR_PASS.set(true);
@@ -3603,7 +3621,15 @@ impl HostHeap {
             .then(|| {
                 // Header, one address per fitted title slot, and a null sentinel.
                 let bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + 2) * 8;
-                let (buffer, data, wb) = host.upload_buffer_maybe_wb(bytes, strides_wb(|| crate::host::scratch_wb(host)))?;
+                let on_card = strides_card().then(|| host.mapped_card_buffer(bytes, false)).flatten();
+                let card = on_card.is_some();
+                let (buffer, data, wb) = match on_card {
+                    Some((buffer, data)) => (buffer, data, false),
+                    None => host.upload_buffer_maybe_wb(bytes, strides_wb(|| crate::host::scratch_wb(host)))?,
+                };
+                if card {
+                    tracing::info!(bytes, "view strides and guest addresses in card memory (DARNER_STRIDES_CARD=1)");
+                }
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
@@ -5572,6 +5598,12 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::buffer_slots_of`], in slot order, whatever
+    /// `DARNER_RYZEN_PREP` says (`DARNER_HEAP_GATHER_QUICK`).
+    pub(crate) fn buffer_slots_part(&self, part: u32, parts: u32) -> Vec<u32> {
+        self.buffers.partition(part, parts)
+    }
+
     /// [`HostHeap::mirror`] for a draw, asked by the heap's buffer-view
     /// pass. With `DARNER_HEAP_LOOK_QUIET=1` what it finds does not put the
     /// slot back in the written set, which would have the next pass look at
@@ -5579,7 +5611,7 @@ impl HostHeap {
     /// and the pass's own look makes it).
     #[allow(dead_code)]
     pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
-        if !crate::asked_for!("DARNER_HEAP_LOOK_QUIET") {
+        if !crate::asked_for!("DARNER_HEAP_LOOK_QUIET") && !crate::host::submit_detail::slots() {
             return self.mirror(index, handle, true);
         }
         FOR_PASS.set(true);
@@ -5736,8 +5768,15 @@ impl HostHeap {
         } else {
             self.buffers.remove(index)
         };
-        if was && !FOR_PASS.get() {
-            self.changed.put(index);
+        let for_pass = FOR_PASS.get();
+        if was && !(for_pass && crate::asked_for!("DARNER_HEAP_LOOK_QUIET")) && self.changed.put(index) && crate::host::submit_detail::slots() {
+            // Who put it there, for `DARNER_SUBMIT_DETAIL`.
+            crate::host::submit_detail::changed_by(match (for_pass, seen, stride.is_some()) {
+                (true, ..) => 0,
+                (_, true, _) => 1,
+                (_, _, true) => 2,
+                _ => 3,
+            });
         }
         stale
     }
@@ -5754,7 +5793,8 @@ impl HostHeap {
             // dynamic slots are exclusively owned until submission finishes).
             unsafe {
                 let entry = (*data as *mut u32).add(index as usize);
-                if index < self.count && darner_shader::emit::view_start_remainder() {
+                // (A census only, and a read of card memory is slow: not there.)
+                if index < self.count && darner_shader::emit::view_start_remainder() && !strides_card() {
                     if self.published_strides.contains(index) {
                         let old = entry.read_volatile();
                         if (old ^ word) & darner_shader::emit::VIEW_START_MASK != 0 {
@@ -5857,6 +5897,7 @@ impl HostHeap {
         let _held = self.made.lock(index);
         let mut record = [[0u8; 4]; 3];
         let read_ok = if in_place && crate::safecopy::on() {
+            crate::rebar_pool::read(crate::rebar_pool::Read::Safecopy, handle as usize, 12);
             // SAFETY: 12 writable stack bytes; `safecopy::copy` handles unmapped pages cleanly.
             unsafe { crate::safecopy::copy(record.as_mut_ptr().cast::<u8>(), handle as *const u8, 12) }
         } else {
@@ -6118,6 +6159,17 @@ fn list_views_frame() -> bool {
     *ON.get_or_init(|| crate::switch::on("DARNER_LIST_VIEWS_FRAME"))
 }
 
+/// Whether a thread's `ListViews` are kept from frame to frame, until half its slots
+/// are taken (`DARNER_LIST_VIEWS_KEEP=1`, off by default; only with
+/// `DARNER_LIST_VIEWS_FRAME=1` and `DARNER_FAST_LIST_VIEWS=1`, whose per-entry check
+/// of the backing copy then holds across frames). A record's words (tag, index,
+/// generation) name one view: made through the driver once, not every frame by every
+/// thread (about 13,000 a frame).
+fn list_views_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_LIST_VIEWS_KEEP").is_some_and(|v| v == "1"))
+}
+
 /// Whether dynamic-slot CBVs (`index >= self.count`, exclusively owned by the
 /// unsubmitted list) are created directly in the shader-visible heap instead
 /// of staging + `CopyDescriptorsSimple(1)` (`DARNER_DIRECT_DYNAMIC_CBV=1`; off by default, #311).
@@ -6187,7 +6239,7 @@ impl HostHeap {
             if list_views_frame() {
                 let frame = crate::frame::current();
                 let need_clear = if fast {
-                    views.frame != frame || (2 * views.made.len() as u32) >= ListViews::SLOTS
+                    (views.frame != frame && !list_views_keep()) || (2 * views.made.len() as u32) >= ListViews::SLOTS
                 } else {
                     views.frame != frame
                         || views.shadow_gen != shadow_gen
@@ -7190,6 +7242,13 @@ impl HostHeap {
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {
         self.made.get(index).is_some_and(|key| key != 0)
+    }
+
+    /// Whether host slot `index` is made from the record at `handle`, as the
+    /// title's heap holds it now (`DARNER_SUBMIT_DETAIL`).
+    pub(crate) fn made_from(&self, index: u32, handle: u64) -> bool {
+        let key = record_key(handle);
+        key != 0 && self.made.get(index) == Some(key)
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no

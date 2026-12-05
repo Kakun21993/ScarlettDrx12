@@ -575,6 +575,24 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// The host lists of `this` (a list translated whole, which nobody else has
+/// yet) in the order they run, each with the waits the queue stands at first.
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn each_part(this: This, mut f: impl FnMut(&[ValueWait], &crate::host::HostList)) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the caller's: one of our lists, nothing records into it.
+    let list = unsafe { &*this.cast::<List>() };
+    for part in &list.earlier {
+        f(&part.waits, &part.host);
+    }
+    if let Some(host) = &list.host {
+        f(&list.gate, host);
+    }
+}
+
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 #[cfg(windows)]
@@ -2704,6 +2722,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
+        crate::watch::step_writes(dst as usize, len);
         list.defer(move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)

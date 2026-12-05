@@ -233,7 +233,37 @@ fn mirror_in_heaps(heaps: &[(u64, u64, usize)], handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    if !heap.samplers() {
+        note_write_chunk(index, 1);
+    }
     mirror_slots(heap, [(index, handle)]);
+}
+
+/// Slots of shader-visible view heaps the title wrote (views made, descriptors
+/// copied), by 65,536-slot chunk (the last: that chunk and above), for
+/// `crate::draw`'s `DARNER_REF_STATS` lines.
+pub(crate) static WRITE_CHUNKS: [std::sync::atomic::AtomicU64; 24] = [const { std::sync::atomic::AtomicU64::new(0) }; 24];
+
+/// Slots of view heaps the heap sync found changed (the title's own writes into
+/// heap memory), by 65,536-slot chunk; only slots the host heap holds are looked at.
+pub(crate) static SYNC_CHUNKS: [std::sync::atomic::AtomicU64; 24] = [const { std::sync::atomic::AtomicU64::new(0) }; 24];
+
+fn note_write_chunk(first: u32, count: u32) {
+    if count == 0 {
+        return;
+    }
+    let (a, b) = ((first >> 16) as usize, ((first + count - 1) >> 16) as usize);
+    let last = WRITE_CHUNKS.len() - 1;
+    if a == b {
+        WRITE_CHUNKS[a.min(last)].fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+    } else {
+        for c in a..=b {
+            let lo = (c as u32) << 16;
+            let hi = lo.saturating_add(1 << 16);
+            let n = hi.min(first + count).saturating_sub(lo.max(first));
+            WRITE_CHUNKS[c.min(last)].fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -290,6 +320,9 @@ fn mirror_ranges(step: u64, ranges: impl Iterator<Item = (u64, u32)>) {
         dst: u64,
         count: u32,
     ) {
+        if !heap.samplers() {
+            note_write_chunk(first, count);
+        }
         if let Some(batch) = batch.as_mut() {
             for i in 0..count {
                 let index = first + i;
@@ -616,6 +649,13 @@ pub(crate) fn round_mark() -> u64 {
     rounds.0 + 1
 }
 
+/// The title memory of the placed shader-visible heaps of descriptors, as
+/// `[start, end)` (for the pool census).
+#[cfg(windows)]
+pub(crate) fn shader_heap_ranges() -> Vec<(u64, u64)> {
+    SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|&(start, end, _)| (start, end)).collect()
+}
+
 /// Whether `[at, at + len)` touches the title memory of a placed
 /// shader-visible heap of descriptors.
 #[cfg(windows)]
@@ -798,6 +838,10 @@ pub(crate) fn sync_heaps() {
                     records
                 };
                 for &index in &changed {
+                    if !samplers {
+                        let c = ((index >> 16) as usize).min(SYNC_CHUNKS.len() - 1);
+                        SYNC_CHUNKS[c].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
                         records
@@ -2077,7 +2121,14 @@ static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
+/// Counts what may change the host descriptor a record makes: a texture's host
+/// copy made late, slots evicted, a resource released. `crate::draw`'s tables
+/// kept across frames (`DARNER_KEEP_TABLES`) are used again only while it and
+/// `crate::shadow::changes` stay as they were when the table was made.
+pub(crate) static VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn texture_made(resource: usize) {
+    VIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
     made.push(resource);
     HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
@@ -2601,6 +2652,7 @@ pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u
 /// changed ([`HostHeap::texture_slot_evicted`]). In that case the copy stays.
 #[cfg(windows)]
 pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[EvictionSlot]) -> (u64, bool) {
+    VIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let (mut n, mut changed) = (0, false);
     for slot in slots {
         let EvictionSlot { heap: at, index, indexed, .. } = *slot;
@@ -2788,6 +2840,7 @@ pub(crate) fn forget(resource: usize) {
     if !views_read().by_resource.contains_key(&resource) {
         return;
     }
+    VIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;

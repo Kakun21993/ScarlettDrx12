@@ -78,14 +78,20 @@ pub const WIDE: u32 = 64;
 pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
+/// [`LOADS`] across blocks: in a program that writes no resource memory, an
+/// explicit read of the same place as one every path here has made gives that
+/// one's result, whichever blocks they are in. Only programs with an output
+/// (pixel, vertex, mesh): a compute program may wait in a loop for a place
+/// another thread writes. Off unless asked: `1023`.
+pub const ACROSS: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | ACROSS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`DARNER_SHADER_OPT=511` asks
 /// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+pub const DEFAULT: u32 = ALL & !WIDE & !ACROSS;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -1593,6 +1599,36 @@ impl Module {
         }
     }
 
+    /// For [`ACROSS`]: whether the program has an output, and nothing in it can
+    /// change what a resource read gives (no resource store, atomic or call of
+    /// unknown effect).
+    fn reads_stay(&self, effects: &[Effect], order: &[usize]) -> bool {
+        let mut has_output = false;
+        for &b in order {
+            for &i in &self.blocks[b].body {
+                match &self.insts[i as usize].op {
+                    Op::VolatileLoad(_) => return false,
+                    Op::Call(f, _) if effects[*f as usize] == Effect::Writes => {
+                        match write_kind(&self.funcs[*f as usize]) {
+                            WriteKind::OutputOnly => has_output = true,
+                            WriteKind::All if self.funcs[*f as usize].name == "dx.op.discard" => {}
+                            _ => return false,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        has_output
+    }
+
+    /// For [`ACROSS`]: whether a call of `f` reads memory at a place and level
+    /// its arguments give (no implicit derivatives, no lanes).
+    fn explicit_read(&self, f: u32) -> bool {
+        let name = self.funcs[f as usize].name.strip_prefix("dx.op.").unwrap_or("");
+        ["rawBufferLoad", "bufferLoad", "textureLoad", "sampleLevel", "textureGather"].iter().any(|n| name.starts_with(n))
+    }
+
     fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
@@ -1632,6 +1668,7 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let escaped = self.escaped_globals(&tree.order);
+        let across = passes & ACROSS != 0 && self.reads_stay(&effects, &tree.order);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -2080,7 +2117,18 @@ impl Module {
                     }
                     Op::Call(f, args) => match class {
                         Effect::Reads => {
-                            if passes & LOADS != 0
+                            if across
+                                && self.explicit_read(f)
+                                && let Some(key) = self.key(i)
+                            {
+                                if let Some(&first) = known.get(&key) {
+                                    repl[i as usize] = Some(first);
+                                    changed = true;
+                                    continue;
+                                }
+                                known.insert(key.clone(), V::Inst(i));
+                                added.push(key);
+                            } else if passes & LOADS != 0
                                 && let Some(key) = self.key(i)
                             {
                                 if let Some(&first) = read_mem.get(&key) {

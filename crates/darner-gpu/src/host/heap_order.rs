@@ -95,11 +95,24 @@ fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
     (steps, bytes)
 }
 
+/// Whether a submission waits only for passes that its lists may have
+/// skipped (`DARNER_HEAP_WAIT_NEEDED=1`; off by default: it waits for every
+/// pass not ended, also one begun for lists translated ahead of it).
+fn wait_needed() -> bool {
+    crate::asked_for!("DARNER_HEAP_WAIT_NEEDED")
+}
+
 /// At a submission, under its lock, before anything looks at its steps:
 /// what passes queued (waiting for those this submission's lists may have
-/// skipped) goes in front of `first`'s steps.
-pub(crate) fn take_into(first: &HostList) {
-    let taken = QUEUED.take(crate::texture::hoist::wait_limit());
+/// skipped) goes in front of `first`'s steps. `needed`: as `waits_for` says.
+pub(super) fn take_into(first: &HostList, needed: bool) {
+    let taken = if needed || !wait_needed() {
+        QUEUED.take(crate::texture::hoist::wait_limit())
+    } else {
+        // No pass its lists depend on is still to end: what has ended is
+        // claimed, what has not is a later submission's.
+        crate::texture::hoist::Taken { items: QUEUED.take_ready(), waited: Default::default(), timed_out: false }
+    };
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -115,6 +128,88 @@ pub(crate) fn take_into(first: &HostList) {
     STATS[3].fetch_add(steps.len() as u64, Ordering::Relaxed);
     STATS[4].fetch_add(bytes, Ordering::Relaxed);
     first.deferred().copies.splice(0..0, steps);
+}
+
+/// Which passes a submission's lists may have skipped (`DARNER_SUBMIT_DETAIL`
+/// to count it, `DARNER_HEAP_WAIT_NEEDED` to act on it): the passes begun so
+/// far, numbered, and those of them not ended. A pass takes its number and
+/// is put among those not ended before its frame is marked as having one; a
+/// list that finds the mark (and skips it) reads a number not below it, and
+/// remembers that. So a submission whose lists' latest is below every pass
+/// not ended cannot have skipped any of those, and what those that ended
+/// queued is there (they are taken from the set after it is queued). A list
+/// that asks for no pass picks no buffer from the heap, so it skips none.
+static BEGUN: AtomicU64 = AtomicU64::new(0);
+static NOT_ENDED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether passes are numbered.
+fn numbered() -> bool {
+    submit_detail::on() || wait_needed()
+}
+
+/// A pass counted as not ended until this is dropped.
+pub(crate) struct Counted(Option<u64>);
+
+impl Counted {
+    pub(crate) fn number(&self) -> Option<u64> {
+        self.0
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        if let Some(n) = self.0 {
+            NOT_ENDED.lock().unwrap_or_else(|e| e.into_inner()).remove(&n);
+        }
+    }
+}
+
+/// The number of a pass about to be marked, if its frame has none yet (a
+/// list that then finds the mark drops it).
+pub(crate) fn reserve() -> Counted {
+    if !numbered() {
+        return Counted(None);
+    }
+    let mut not_ended = NOT_ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let n = BEGUN.fetch_add(1, Ordering::SeqCst) + 1;
+    not_ended.insert(n);
+    Counted(Some(n))
+}
+
+/// `list` depends on passes up to `pass`, or up to the latest begun.
+pub(crate) fn stamp(list: &HostList, pass: Option<u64>) {
+    if numbered() {
+        list.heap_pass.fetch_max(pass.unwrap_or_else(|| BEGUN.load(Ordering::SeqCst)), Ordering::Relaxed);
+    }
+}
+
+/// Whether passes were not ended when a submission came to wait, and whether
+/// its lists may have skipped one of them.
+#[derive(Default)]
+pub(super) struct Waits(Option<(bool, bool)>);
+
+pub(super) fn waits_for(runs: &[&HostList]) -> Waits {
+    if !numbered() {
+        return Waits(None);
+    }
+    let latest = runs.iter().map(|l| l.heap_pass.load(Ordering::Relaxed)).max().unwrap_or(0);
+    let first = NOT_ENDED.lock().unwrap_or_else(|e| e.into_inner()).first().copied();
+    Waits(Some((first.is_some(), first.is_some_and(|n| n <= latest))))
+}
+
+impl Waits {
+    /// Whether the submission has to wait (unknown: it has).
+    pub(super) fn needed(&self) -> bool {
+        self.0.is_none_or(|(_, needed)| needed)
+    }
+
+    pub(super) fn ended(self, ns: u64) {
+        if let Waits(Some((open, needed))) = self
+            && submit_detail::on()
+        {
+            submit_detail::heap_waited(open, needed, ns);
+        }
+    }
 }
 
 /// The five-second line (when on).

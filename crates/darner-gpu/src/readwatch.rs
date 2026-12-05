@@ -308,7 +308,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 }
 
 /// Where our own code lies: from, to.
-fn ours() -> (usize, usize) {
+pub(crate) fn ours() -> (usize, usize) {
     static OURS: OnceLock<(usize, usize)> = OnceLock::new();
     *OURS.get_or_init(|| module_of(ours as fn() -> (usize, usize) as usize).map_or((0, 0), |(base, size, _)| (base, base + size)))
 }

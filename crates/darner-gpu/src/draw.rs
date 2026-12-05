@@ -146,6 +146,163 @@ impl TableGroup {
     }
 }
 
+/// Counts of [`State::tables`] since the last [`table_line`]: groups, of them needing a
+/// table of their own, direct entries, known tables found ready, known tables checked
+/// again, tables made, their entries, entries a view of the list served, entries made
+/// otherwise, tables made of more than 64, entries of tables checked again.
+pub(crate) static TABLES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// For the frame-rate line: [`TABLES`] per frame.
+pub(crate) fn table_line(frames: f64) {
+    let t: Vec<f64> = TABLES.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    tracing::info!(
+        "descriptor tables per frame: {:.0} groups, {:.0} needing their own table; {:.0} entries mirrored at their place; tables of their own: {:.0} found ready, {:.0} known and checked again ({:.0} entries), {:.0} made ({:.0} of more than 64) with {:.0} entries, of which {:.0} from the list's views, {:.0} made",
+        t[0], t[1], t[2], t[3], t[4], t[10], t[5], t[9], t[6], t[7], t[8]
+    );
+    if keep_tables() {
+        let used = KEPT[0].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
+        let stale = KEPT[1].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
+        tracing::info!(
+            "tables kept across frames (DARNER_KEEP_TABLES) per frame: {used:.0} used again, {stale:.0} dropped as stale; buffer copy changes {}, view epoch {}",
+            crate::shadow::changes(),
+            crate::descriptor::VIEW_EPOCH.load(Ordering::Relaxed)
+        );
+    }
+    ref_line(frames);
+}
+
+/// `DARNER_REF_STATS=1` (off by default): where the buffer references draws and
+/// dispatches resolve lie, in the graphics heap's twin or elsewhere, and why tables
+/// get tables of their own ([`ref_line`]). For the address-offset design: a
+/// reference in the twin is its twin address plus an offset.
+fn ref_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_REF_STATS").is_some_and(|v| v == "1"))
+}
+
+const REF_ROOT_CBV: usize = 0;
+const REF_ROOT_VIEW: usize = 1;
+const REF_VERTEX: usize = 2;
+const REF_INDEX: usize = 3;
+const REF_INDIRECT: usize = 4;
+const REF_TABLE_CBV: usize = 5;
+const REF_TABLE_BUFFER: usize = 6;
+const REF_TABLE_TEXTURE: usize = 7;
+const REF_KINDS: usize = 8;
+
+/// Per kind of reference: [in a table mirrored at its place or no table: twin,
+/// elsewhere; in a table of its own: twin, elsewhere].
+static REFS: [AtomicU64; REF_KINDS * 4] = [const { AtomicU64::new(0) }; REF_KINDS * 4];
+
+/// Table groups: 0 of their own for constant buffers, 1 of their own for another
+/// reason, 2 of 0 with every constant buffer in the twin, 3 of 2 with every one on
+/// 16 bytes, 4 groups whose table lies in the twin, 5 constant buffers in the twin
+/// on 256 bytes, 6 in the twin not on 256, 7 constant buffers' bytes in the twin,
+/// 8 constant buffers' bytes elsewhere.
+static REF_GROUPS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Table groups by the 65,536-slot chunk of the title's view heap their table
+/// begins in (the last: that chunk and above).
+static REF_CHUNKS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+
+/// Pages of 1,024 slots of the title's view heap tables touched, by the frame
+/// the title had presented when they were translated: one bitmap per frame of
+/// the last four ([`note_ref_page`]); sums of distinct pages per frame and per
+/// four frames, and how many frames were summed.
+const REF_PAGES: usize = 1 << 11;
+struct RefPages {
+    frames: [u64; 4],
+    maps: [[u64; REF_PAGES / 64]; 4],
+}
+static REF_PAGE_MAPS: std::sync::Mutex<RefPages> =
+    std::sync::Mutex::new(RefPages { frames: [u64::MAX; 4], maps: [[0; REF_PAGES / 64]; 4] });
+static REF_PAGE_SUMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Marks the pages of a table at slot `first` of `n` slots in this frame's map;
+/// when a frame's map is reused, adds what it and the four held up to.
+fn note_ref_page(first: u32, n: u32) {
+    let frame = crate::queue::presented();
+    let mut p = REF_PAGE_MAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = (frame % 4) as usize;
+    if p.frames[i] != frame {
+        if p.frames[i] != u64::MAX {
+            let one: u32 = p.maps[i].iter().map(|w| w.count_ones()).sum();
+            let mut all = [0u64; REF_PAGES / 64];
+            for m in &p.maps {
+                for (a, w) in all.iter_mut().zip(m) {
+                    *a |= w;
+                }
+            }
+            let four: u32 = all.iter().map(|w| w.count_ones()).sum();
+            REF_PAGE_SUMS[0].fetch_add(u64::from(one), Ordering::Relaxed);
+            REF_PAGE_SUMS[1].fetch_add(u64::from(four), Ordering::Relaxed);
+            REF_PAGE_SUMS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        p.frames[i] = frame;
+        p.maps[i] = [0; REF_PAGE_MAPS_WORDS];
+    }
+    let last = first.saturating_add(n.max(1) - 1);
+    for page in (first >> 10)..=(last >> 10) {
+        let page = (page as usize).min(REF_PAGES - 1);
+        p.maps[i][page / 64] |= 1 << (page % 64);
+    }
+}
+const REF_PAGE_MAPS_WORDS: usize = REF_PAGES / 64;
+
+/// Every 500th table start past chunk 5, in the order lists were translated:
+/// (frames the title had presented then, slot).
+static REF_SAMPLES: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn note_ref(kind: usize, address: u64, len: u64, own_table: bool) {
+    let twin = crate::heap_twin::contains(address, len.max(1));
+    REFS[kind * 4 + usize::from(own_table) * 2 + usize::from(!twin)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// For [`table_line`]: [`REFS`] and [`REF_GROUPS`] per frame.
+fn ref_line(frames: f64) {
+    if !ref_stats() {
+        return;
+    }
+    let r: Vec<f64> = REFS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    let g: Vec<f64> = REF_GROUPS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    let k = |kind: usize| format!("{:.0}/{:.0} own {:.0}/{:.0}", r[kind * 4], r[kind * 4 + 1], r[kind * 4 + 2], r[kind * 4 + 3]);
+    tracing::info!(
+        "buffer references per frame (twin/elsewhere; in tables of their own twin/elsewhere): root constant buffers {}, root views {}, vertex {}, index {}, indirect arguments {}, table constant buffers {}, table buffers {}, table textures {}",
+        k(REF_ROOT_CBV), k(REF_ROOT_VIEW), k(REF_VERTEX), k(REF_INDEX), k(REF_INDIRECT), k(REF_TABLE_CBV), k(REF_TABLE_BUFFER), k(REF_TABLE_TEXTURE)
+    );
+    tracing::info!(
+        "tables of their own per frame: {:.0} for constant buffers ({:.0} with all in the twin, {:.0} of them all on 16 bytes), {:.0} for another reason; {:.0} groups' tables in the twin; constant buffers in the twin {:.0} on 256 bytes, {:.0} not; constant buffer bytes {:.0} KB in the twin, {:.0} KB elsewhere",
+        g[0], g[2], g[3], g[1], g[4], g[5], g[6], g[7] / 1024.0, g[8] / 1024.0
+    );
+    let c: Vec<String> = REF_CHUNKS
+        .iter()
+        .map(|a| format!("{:.0}", a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)))
+        .collect();
+    tracing::info!("table groups per frame by 64K-slot chunk of the title's view heap: {}", c.join(" "));
+    let w: Vec<String> = crate::descriptor::WRITE_CHUNKS
+        .iter()
+        .map(|a| format!("{:.0}", a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)))
+        .collect();
+    tracing::info!("view slots the title wrote per frame by 64K-slot chunk: {}", w.join(" "));
+    let w: Vec<String> = crate::descriptor::SYNC_CHUNKS
+        .iter()
+        .map(|a| format!("{:.0}", a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)))
+        .collect();
+    tracing::info!("view slots the heap sync found changed per frame by 64K-slot chunk: {}", w.join(" "));
+    let s: Vec<String> = {
+        let mut s = REF_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+        s.drain(..).map(|(frame, slot)| format!("{frame}:{slot}")).collect()
+    };
+    tracing::info!("table starts past chunk 5, every 500th (presented:slot): {}", s.join(" "));
+    let n = REF_PAGE_SUMS[2].swap(0, Ordering::Relaxed).max(1) as f64;
+    tracing::info!(
+        "pages of 1,024 view slots tables touched: {:.0} a frame, {:.0} in four frames",
+        REF_PAGE_SUMS[0].swap(0, Ordering::Relaxed) as f64 / n,
+        REF_PAGE_SUMS[1].swap(0, Ordering::Relaxed) as f64 / n
+    );
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default, PartialEq)]
 enum Root {
@@ -1024,6 +1181,119 @@ fn heap_spread() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_HEAP_SPREAD").is_none_or(|v| v != "0"))
 }
 
+/// Whether the spans of the pass's copies are made from an id each copy keeps
+/// in [`HeapRanges`], not from a table of all the views
+/// (`DARNER_HEAP_COPY_IDS=1`; off by default).
+fn heap_copy_ids() -> bool {
+    crate::asked_for!("DARNER_HEAP_COPY_IDS")
+}
+
+/// Whether the part of the others a pass looks at again is found by the
+/// list of its slots, not forgotten and made again (`DARNER_HEAP_GATHER_QUICK=1`;
+/// off by default).
+fn heap_gather_quick() -> bool {
+    crate::asked_for!("DARNER_HEAP_GATHER_QUICK")
+}
+
+/// What tells host copies apart in [`HeapRanges`].
+trait CopyKey {
+    fn copy_key(&self) -> usize;
+}
+
+impl<S> CopyKey for std::sync::Arc<S> {
+    fn copy_key(&self) -> usize {
+        std::sync::Arc::as_ptr(self) as usize
+    }
+}
+
+#[cfg(test)]
+impl CopyKey for () {
+    fn copy_key(&self) -> usize {
+        0
+    }
+}
+
+#[cfg(test)]
+impl CopyKey for u8 {
+    fn copy_key(&self) -> usize {
+        usize::from(*self)
+    }
+}
+
+#[cfg(test)]
+impl CopyKey for bool {
+    fn copy_key(&self) -> usize {
+        usize::from(*self)
+    }
+}
+
+/// The span of one copy in a pass, by id.
+#[derive(Clone, Copy, Default)]
+struct IdSpan {
+    /// The call of `spans` that made it.
+    stamp: u64,
+    from: u64,
+    to: u64,
+    /// Index into `dense` of the first entry found with the copy.
+    first: u32,
+}
+
+/// A small number per host copy that some slot holds (`DARNER_HEAP_COPY_IDS`).
+/// The copy's entries hold it (an `Arc`), so its address, the key, is not
+/// another copy's while its id is in use.
+#[derive(Default)]
+struct CopyIds {
+    on: bool,
+    /// The id of each entry of `dense`, parallel to it.
+    of: Vec<u32>,
+    /// By id: the key, and the number of entries that have it.
+    table: Vec<(usize, u32)>,
+    by_key: crate::host::ByCopy<u32>,
+    free: Vec<u32>,
+    /// By id, for `spans`.
+    spans: Vec<IdSpan>,
+    stamp: u64,
+}
+
+impl CopyIds {
+    /// One more entry has `key`.
+    fn take(&mut self, key: usize) -> u32 {
+        if let Some(&id) = self.by_key.get(&key) {
+            self.table[id as usize].1 += 1;
+            return id;
+        }
+        let id = match self.free.pop() {
+            Some(id) => {
+                self.table[id as usize] = (key, 1);
+                id
+            }
+            None => {
+                self.table.push((key, 1));
+                (self.table.len() - 1) as u32
+            }
+        };
+        self.by_key.insert(key, id);
+        id
+    }
+
+    /// One entry less has `id`; call it while that entry is still held.
+    fn release(&mut self, id: u32) {
+        let entry = &mut self.table[id as usize];
+        entry.1 -= 1;
+        if entry.1 == 0 {
+            self.by_key.remove(&entry.0);
+            self.free.push(id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.of.clear();
+        self.table.clear();
+        self.by_key.clear();
+        self.free.clear();
+    }
+}
+
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
 struct HeapRanges<T> {
@@ -1031,11 +1301,12 @@ struct HeapRanges<T> {
     index: Vec<u32>,
     /// Tightly packed `(slot, (T, from, to))` for active slots only.
     dense: Vec<(u32, (T, u64, u64))>,
+    ids: CopyIds,
 }
 
 impl<T> Default for HeapRanges<T> {
     fn default() -> Self {
-        Self { index: Vec::new(), dense: Vec::new() }
+        Self { index: Vec::new(), dense: Vec::new(), ids: CopyIds::default() }
     }
 }
 
@@ -1049,10 +1320,23 @@ pub(crate) struct BufferSweep {
     last_spans: usize,
 }
 
-impl<T> HeapRanges<T> {
+impl<T: CopyKey> HeapRanges<T> {
+    /// Keeps an id for each copy from now on (`DARNER_HEAP_COPY_IDS`): only
+    /// while nothing is held, and for good.
+    fn enable_ids(&mut self) {
+        if !self.ids.on && self.dense.is_empty() {
+            self.ids.on = true;
+        }
+    }
+
+    fn ids_on(&self) -> bool {
+        self.ids.on
+    }
+
     fn clear(&mut self) {
         self.index.fill(u32::MAX);
         self.dense.clear();
+        self.ids.clear();
     }
 
     fn remove(&mut self, slot: usize) {
@@ -1065,6 +1349,12 @@ impl<T> HeapRanges<T> {
         }
         self.index[slot] = u32::MAX;
         let idx = idx as usize;
+        if self.ids.on {
+            // (The entry is still held.)
+            let id = self.ids.of[idx];
+            self.ids.release(id);
+            self.ids.of.swap_remove(idx);
+        }
         self.dense.swap_remove(idx);
         if let Some((moved_slot, _)) = self.dense.get(idx) {
             self.index[*moved_slot as usize] = idx as u32;
@@ -1083,9 +1373,23 @@ impl<T> HeapRanges<T> {
         let idx = self.index[slot_idx];
         if idx == u32::MAX {
             self.index[slot_idx] = self.dense.len() as u32;
+            if self.ids.on {
+                let id = self.ids.take(range.0.copy_key());
+                self.ids.of.push(id);
+            }
             self.dense.push((slot, range));
         } else {
-            self.dense[idx as usize].1 = range;
+            let idx = idx as usize;
+            if self.ids.on {
+                let key = range.0.copy_key();
+                // The same copy keeps its id; another takes the new one first.
+                if self.dense[idx].1.0.copy_key() != key {
+                    let id = self.ids.take(key);
+                    self.ids.release(self.ids.of[idx]);
+                    self.ids.of[idx] = id;
+                }
+            }
+            self.dense[idx].1 = range;
         }
     }
 
@@ -1100,8 +1404,38 @@ impl<T> HeapRanges<T> {
         }
     }
 
+    /// Forgets the slots of one of `parts` parts that `listed` (ascending)
+    /// does not name; the others keep what they hold until they are set.
+    fn keep_part(&mut self, part: u32, parts: u32, listed: &[u32]) {
+        let mut slot = part as usize;
+        let step = parts as usize;
+        let mut next = 0;
+        while slot < self.index.len() {
+            if self.index[slot] != u32::MAX {
+                while next < listed.len() && (listed[next] as usize) < slot {
+                    next += 1;
+                }
+                if listed.get(next).is_none_or(|&s| s as usize != slot) {
+                    self.remove(slot);
+                }
+            }
+            slot += step;
+        }
+    }
+
+    /// What slot `slot` holds now.
+    fn get(&self, slot: u32) -> Option<&(T, u64, u64)> {
+        let idx = *self.index.get(slot as usize)?;
+        if idx == u32::MAX { None } else { self.dense.get(idx as usize).map(|(_, r)| r) }
+    }
+
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
         self.dense.iter().map(|(_, r)| r)
+    }
+
+    /// The kept ranges with their slots, packed, in no order.
+    fn packed(&self) -> &[(u32, (T, u64, u64))] {
+        &self.dense
     }
 
     #[cfg(test)]
@@ -1115,6 +1449,37 @@ impl<T> HeapRanges<T> {
         // (`dense` is in no order once a slot was removed.)
         slots.sort_unstable();
         slots
+    }
+}
+
+impl<S> HeapRanges<std::sync::Arc<S>> {
+    /// Per host copy, the span its views cover, from the ids (only with
+    /// them on).
+    fn spans(&mut self) -> Vec<(std::sync::Arc<S>, u64, u64)> {
+        let HeapRanges { dense, ids, .. } = self;
+        ids.stamp += 1;
+        let stamp = ids.stamp;
+        if ids.spans.len() < ids.table.len() {
+            ids.spans.resize(ids.table.len(), IdSpan::default());
+        }
+        let mut order = Vec::with_capacity(ids.by_key.len());
+        for (i, ((_, (_, from, to)), &id)) in dense.iter().zip(&ids.of).enumerate() {
+            let span = &mut ids.spans[id as usize];
+            if span.stamp == stamp {
+                span.from = span.from.min(*from);
+                span.to = span.to.max(*to);
+            } else {
+                *span = IdSpan { stamp, from: *from, to: *to, first: i as u32 };
+                order.push(id);
+            }
+        }
+        order
+            .into_iter()
+            .map(|id| {
+                let span = &ids.spans[id as usize];
+                (dense[span.first as usize].1.0.clone(), span.from, span.to)
+            })
+            .collect()
     }
 }
 
@@ -1148,6 +1513,28 @@ mod heap_range_tests {
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
     }
 
+    /// A slot's range is found by its number, and not once it is removed
+    /// (or set to nothing), moved or past the end.
+    #[test]
+    fn a_slot_holds_what_was_set() {
+        let mut ranges = HeapRanges::default();
+        assert!(ranges.get(0).is_none());
+        ranges.set(3, Some((1u8, 10, 20)));
+        ranges.set(8, Some((2u8, 30, 40)));
+        ranges.set(5, Some((3u8, 50, 60)));
+        assert_eq!(ranges.get(3), Some(&(1, 10, 20)));
+        assert_eq!(ranges.get(8), Some(&(2, 30, 40)));
+        assert!(ranges.get(4).is_none());
+        assert!(ranges.get(1000).is_none());
+        ranges.set(3, Some((4u8, 11, 21)));
+        assert_eq!(ranges.get(3), Some(&(4, 11, 21)));
+        // The last of `dense` takes the place of a removed one.
+        ranges.set(3, None);
+        assert!(ranges.get(3).is_none());
+        assert_eq!(ranges.get(5), Some(&(3, 50, 60)));
+        assert_eq!(ranges.get(8), Some(&(2, 30, 40)));
+    }
+
     /// The slots whose kept copy is a window taken over are found, and
     /// those forgotten for this pass's part are not.
     #[test]
@@ -1162,6 +1549,50 @@ mod heap_range_tests {
         // Part 1 of 4 is 1, 5, 9: the pass looks at those anyway.
         ranges.forget_part(1, 4);
         assert!(ranges.slots_where(|&taken| taken).is_empty());
+    }
+
+    /// A part kept by the list of its slots and then set from the looks
+    /// holds what the part forgotten and set from the same looks holds.
+    #[test]
+    fn a_part_kept_by_its_list_is_a_part_forgotten() {
+        const PARTS: u32 = 16;
+        for ids in [false, true] {
+            for part in [0, 3, 15] {
+                let start = || {
+                    let mut ranges = HeapRanges::default();
+                    if ids {
+                        ranges.enable_ids();
+                    }
+                    for slot in (0..300u32).filter(|slot| slot % 3 != 1) {
+                        ranges.set(slot, Some(((slot % 5) as u8, u64::from(slot), u64::from(slot) + 10)));
+                    }
+                    ranges
+                };
+                // Listed: some held, some not held; the held odd ones are not.
+                let listed: Vec<u32> = (0..320u32).filter(|slot| slot % PARTS == part && (slot % 2 == 0 || slot % 3 == 1)).collect();
+                let looks = |slot: u32| match slot % 4 {
+                    0 => None,
+                    1 => Some(((slot % 5) as u8, u64::from(slot) + 1, u64::from(slot) + 20)),
+                    2 => Some((7, u64::from(slot), u64::from(slot) + 30)),
+                    _ => Some(((slot % 5) as u8, u64::from(slot), u64::from(slot) + 10)),
+                };
+                let (mut forgot, mut kept) = (start(), start());
+                forgot.forget_part(part, PARTS);
+                kept.keep_part(part, PARTS, &listed);
+                for &slot in &listed {
+                    forgot.set(slot, looks(slot));
+                    kept.set(slot, looks(slot));
+                }
+                for slot in 0..330 {
+                    assert_eq!(forgot.get(slot), kept.get(slot), "slot {slot}, part {part}, ids {ids}");
+                }
+                assert_eq!(forgot.ranges().count(), kept.ranges().count());
+                if ids {
+                    let counted: u32 = kept.ids.table.iter().map(|entry| entry.1).sum();
+                    assert_eq!(counted as usize, kept.packed().len());
+                }
+            }
+        }
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -1202,6 +1633,81 @@ mod heap_range_tests {
             best(&mut || join::<std::hash::RandomState>(&mut table.values())),
             best(&mut || join::<std::hash::BuildHasherDefault<crate::host::AddressHash>>(&mut slots.ranges())),
         );
+    }
+}
+
+#[cfg(test)]
+mod heap_copy_ids_tests {
+    use super::HeapRanges;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// The spans by id are those of one look at the ranges, and the ids add up.
+    fn check(ranges: &mut HeapRanges<Arc<u32>>) {
+        let mut want: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for (copy, from, to) in ranges.ranges() {
+            let span = want.entry(**copy).or_insert((*from, *to));
+            *span = (span.0.min(*from), span.1.max(*to));
+        }
+        let got: BTreeMap<u32, (u64, u64)> = ranges.spans().into_iter().map(|(copy, from, to)| (*copy, (from, to))).collect();
+        assert_eq!(got, want);
+        let ids = &ranges.ids;
+        assert_eq!(ids.of.len(), ranges.dense.len());
+        let counted: u32 = ids.table.iter().map(|entry| entry.1).sum();
+        assert_eq!(counted as usize, ranges.dense.len());
+        assert_eq!(ids.by_key.len(), ids.table.iter().filter(|entry| entry.1 != 0).count());
+        for (&key, &id) in &ids.by_key {
+            assert_eq!(ids.table[id as usize].0, key);
+            assert!(ids.table[id as usize].1 > 0);
+        }
+        for ((_, (copy, ..)), &id) in ranges.dense.iter().zip(&ids.of) {
+            assert_eq!(ids.table[id as usize].0, Arc::as_ptr(copy) as usize);
+        }
+        assert!(ids.free.iter().all(|&id| ids.table[id as usize].1 == 0));
+    }
+
+    #[test]
+    fn heap_copy_ids_give_the_spans_of_one_look() {
+        let copies: Vec<Arc<u32>> = (0..12).map(Arc::new).collect();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut ranges: HeapRanges<Arc<u32>> = HeapRanges::default();
+        ranges.enable_ids();
+        assert!(ranges.ids_on());
+        check(&mut ranges);
+        for step in 0..4000 {
+            let slot = (next() % 200) as u32;
+            let from = next() % 1000;
+            let range = (from, from + 1 + next() % 100);
+            match next() % 20 {
+                0..=7 => ranges.set(slot, Some((copies[(next() % 12) as usize].clone(), range.0, range.1))),
+                8..=12 => {
+                    // The copy the slot holds, if any, with another range.
+                    let copy = ranges.get(slot).map_or_else(|| copies[0].clone(), |held| held.0.clone());
+                    ranges.set(slot, Some((copy, range.0, range.1)));
+                }
+                13..=16 => ranges.set(slot, None),
+                17 | 18 => ranges.forget_part((next() % 8) as u32, 8),
+                _ => {
+                    if next() % 4 == 0 {
+                        ranges.clear();
+                    }
+                }
+            }
+            if step % 24 == 0 {
+                check(&mut ranges);
+            }
+        }
+        check(&mut ranges);
+        ranges.clear();
+        check(&mut ranges);
+        // (No entry, no id holds a copy any more.)
+        assert!(copies.iter().all(|copy| Arc::strong_count(copy) == 1));
     }
 }
 
@@ -1935,6 +2441,79 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) -> bool {
 const CONSTANTS: usize = 0;
 const OTHERS: usize = 1;
 
+/// With `DARNER_SUBMIT_DETAIL=1`, what a pass keeps to class its slots: the
+/// written ones, and what its part held before it was forgotten.
+struct SlotWatch {
+    /// The slots of the changed list, a bit each.
+    changed: Vec<u64>,
+    /// This pass's part and the number of parts, if it has one.
+    part: Option<(u32, u32)>,
+    /// What the slots of the part held: copy, from, to.
+    before: std::collections::HashMap<u32, (usize, u64, u64)>,
+}
+
+impl SlotWatch {
+    fn new(
+        changed: &[u32],
+        ranges: &HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+        part: Option<(u32, u32)>,
+    ) -> Self {
+        let mut bits = Vec::new();
+        for &slot in changed {
+            let word = slot as usize / 64;
+            if word >= bits.len() {
+                bits.resize(word + 1, 0u64);
+            }
+            bits[word] |= 1 << (slot % 64);
+        }
+        let before = part.map_or_else(Default::default, |(part, parts)| {
+            ranges
+                .packed()
+                .iter()
+                .filter(|(slot, _)| slot % parts == part)
+                .map(|(slot, (copy, from, to))| (*slot, (std::sync::Arc::as_ptr(copy) as usize, *from, *to)))
+                .collect()
+        });
+        SlotWatch { changed: bits, part, before }
+    }
+
+    fn is_changed(&self, slot: u32) -> bool {
+        self.changed.get(slot as usize / 64).is_some_and(|w| w & (1 << (slot % 64)) != 0)
+    }
+
+    /// What the look found for `slot` against what it held before (see
+    /// `submit_detail::heap_slots_found`). The first look of a slot in this
+    /// pass's part compares with what the part held; any other, with what
+    /// `ranges` holds (for a slot looked at twice, what the first look
+    /// found). `done`: the slots noted in this pass, a bit each.
+    fn class(
+        &self,
+        slot: u32,
+        now: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        ranges: &HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+        done: &mut Vec<u64>,
+    ) -> usize {
+        let word = slot as usize / 64;
+        if word >= done.len() {
+            done.resize(word + 1, 0);
+        }
+        let again = done[word] & (1 << (slot % 64)) != 0;
+        done[word] |= 1 << (slot % 64);
+        let kept = |(copy, from, to): &(std::sync::Arc<crate::shadow::Shadow>, u64, u64)| (std::sync::Arc::as_ptr(copy) as usize, *from, *to);
+        let before = match self.part {
+            Some((part, parts)) if slot % parts == part && !again => self.before.get(&slot).copied(),
+            _ => ranges.get(slot).map(kept),
+        };
+        match (now.map(kept), before) {
+            (None, None) => 0,
+            (None, Some(_)) => 1,
+            (Some(_), None) => 3,
+            (Some(now), Some(before)) if now == before => 2,
+            (Some(_), Some(_)) => 4,
+        }
+    }
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -1947,20 +2526,52 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+    let detail = crate::host::submit_detail::on();
+    let slotted = crate::host::submit_detail::slots();
+    let locked = detail.then(std::time::Instant::now);
     let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
+    if heap_copy_ids() {
+        ranges.enable_ids();
+    }
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    // What the details below take from the gather figure: the slots'
+    // classes are made here, outside it.
+    let mut watched = std::time::Duration::ZERO;
+    let mut lists = [0u64; 3];
+    let mut watch = None;
     let mut slots = if all {
         ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
-        let mut slots = host.buffer_slots_of(part, parts);
+        let begun = detail.then(std::time::Instant::now);
+        watch = slotted.then(|| SlotWatch::new(&changed, ranges, Some((part, parts))));
+        watched += begun.map_or_else(Default::default, |at| at.elapsed());
+        let mut slots = if heap_gather_quick() && !crate::shadow::grow() {
+            // What the part holds stays until its slot is looked at
+            // again; what is no longer a buffer slot goes now.
+            let slots = host.buffer_slots_part(part, parts);
+            ranges.keep_part(part, parts, &slots);
+            slots
+        } else {
+            ranges.forget_part(part, parts);
+            host.buffer_slots_of(part, parts)
+        };
+        let begun = detail.then(std::time::Instant::now);
+        if let Some(watch) = &watch {
+            let overlap = slots.iter().filter(|&&slot| watch.is_changed(slot)).count();
+            lists = [changed.len() as u64, slots.len() as u64, overlap as u64];
+        }
+        watched += begun.map_or_else(Default::default, |at| at.elapsed());
         slots.extend(changed);
         slots
     } else {
+        let begun = detail.then(std::time::Instant::now);
+        watch = slotted.then(|| SlotWatch::new(&changed, ranges, None));
+        lists[0] = changed.len() as u64;
+        watched += begun.map_or_else(Default::default, |at| at.elapsed());
         changed
     };
     *passes += 1;
@@ -1996,7 +2607,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
-    let look = |batch: &mut crate::descriptor::host::QueueFlusher<'_>, index: u32| {
+    // `find`: where the nanoseconds in `buffer_copy` are added, if asked.
+    let look = |batch: &mut crate::descriptor::host::QueueFlusher<'_>, index: u32, mut find: Option<&mut u64>| {
         #[cfg(feature = "diagnostics")]
         if crate::shadow::grow() {
             HEAP_LOOKS[0].fetch_add(1, Ordering::Relaxed);
@@ -2019,7 +2631,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
-        let (mut shadow, mut address, mut len) = crate::descriptor::host::buffer_copy(&view)?;
+        let found_at = find.is_some().then(std::time::Instant::now);
+        let copy = crate::descriptor::host::buffer_copy(&view);
+        if let (Some(find), Some(at)) = (find.as_deref_mut(), found_at) {
+            *find += at.elapsed().as_nanos() as u64;
+        }
+        let (mut shadow, mut address, mut len) = copy?;
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -2043,7 +2660,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if crate::shadow::grow() && host.shows(index, &shadow.buffer) == Some(false) {
             host.make_again(index);
             view = host.mirror(index, heap.handle(index)?, true)?;
-            (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+            let found_at = find.is_some().then(std::time::Instant::now);
+            let copy = crate::descriptor::host::buffer_copy(&view);
+            if let (Some(find), Some(at)) = (find.as_deref_mut(), found_at) {
+                *find += at.elapsed().as_nanos() as u64;
+            }
+            (shadow, address, len) = copy?;
             #[cfg(feature = "diagnostics")]
             if host.shows(index, &shadow.buffer) == Some(false) {
                 HEAP_VIEWS_STILL_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -2052,15 +2674,44 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
     };
+    let gathered = detail.then(std::time::Instant::now);
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     crate::land::each_view(false, parts.len(), &|n| {
         let mut batch = crate::descriptor::host::QueueFlusher::new(host);
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(&mut batch, index))).collect();
+        let Some(watch) = &watch else {
+            let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(&mut batch, index, None))).collect();
+            let _ = found[n].set(looked);
+            return;
+        };
+        // Per kind of slot (rota, changed), by what the look did: nothing
+        // (in a table a draw reads), found it made from the record it
+        // looked at, made it, had no record to make it from. And the
+        // nanoseconds in `buffer_copy`.
+        let (mut counts, mut ns, mut find) = ([[0u64; 4]; 2], [[0u64; 4]; 2], [0u64; 2]);
+        let looked: Vec<_> = parts[n]
+            .iter()
+            .map(|&index| {
+                let kind = usize::from(watch.is_changed(index));
+                let tabled = host.copied_tabled(index, frame);
+                let handle = if tabled { None } else { heap.handle(index) };
+                let current = handle.is_some_and(|handle| host.made_from(index, handle));
+                let recorded = handle.is_some_and(crate::descriptor::host::has_record);
+                let at = std::time::Instant::now();
+                let shows = look(&mut batch, index, Some(&mut find[kind]));
+                let took = at.elapsed().as_nanos() as u64;
+                let how = if tabled { 0 } else if current { 1 } else if recorded { 2 } else { 3 };
+                counts[kind][how] += 1;
+                ns[kind][how] += took;
+                (index, shows)
+            })
+            .collect();
+        crate::host::submit_detail::heap_slots_looked(&counts, &ns, find);
         let _ = found[n].set(looked);
     });
+    let seen_slots = detail.then(std::time::Instant::now);
     if alive
         && let Some(why) = crate::descriptor::host::device_removed()
         && !GONE.swap(true, Ordering::Relaxed)
@@ -2068,6 +2719,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::error!(why, "the host device went while buffer views of the heap were made");
         crate::host::log_removal_context();
     }
+    let (mut done, mut classes) = (Vec::new(), [[0u64; 5]; 2]);
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
@@ -2075,35 +2727,101 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
+        if let Some(watch) = &watch {
+            classes[usize::from(watch.is_changed(index))][watch.class(index, range.as_ref(), ranges, &mut done)] += 1;
+        }
         ranges.set(index, range);
+    }
+    if watch.is_some() {
+        crate::host::submit_detail::heap_slots_found(lists, &classes);
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
     }
+    let noted = detail.then(std::time::Instant::now);
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
     let measured = crate::winreads::on();
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        // Each view shaders may pick (whether one does is not known): `crate::winreads`' wide.
-        if measured {
-            crate::winreads::read(shadow, *from, to - from, crate::winreads::Kind::Wide);
+    let (copies, bytes, found);
+    // (`every` and the loops that use it are in `heap_listing`.)
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("DARNER_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+    });
+    if ranges.ids_on() && !measured {
+        views = ranges.packed().len() as u32;
+        let spans = ranges.spans();
+        spans.iter().for_each(|(shadow, ..)| crate::shadow::heap_used(shadow));
+        copies = spans.len();
+        bytes = spans.iter().map(|s| s.2 - s.1).sum::<u64>();
+        *last_spans = copies;
+        found = heap_listing(spans.into_iter(), unwatched, frame, every);
+    } else {
+        let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+            std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
+        for (shadow, from, to) in ranges.ranges() {
+            views += 1;
+            // Each view shaders may pick (whether one does is not known): `crate::winreads`' wide.
+            if measured {
+                crate::winreads::read(shadow, *from, to - from, crate::winreads::Kind::Wide);
+            }
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let span = spans.entry(key).or_insert_with(|| {
+                crate::shadow::heap_used(shadow);
+                (shadow.clone(), *from, *to)
+            });
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
         }
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| {
-            crate::shadow::heap_used(shadow);
-            (shadow.clone(), *from, *to)
-        });
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+        copies = spans.len();
+        *last_spans = copies;
+        bytes = spans.values().map(|s| s.2 - s.1).sum::<u64>();
+        found = heap_listing(spans.into_values(), unwatched, frame, every);
     }
-    let copies = spans.len();
-    *last_spans = copies;
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    let listed = detail.then(std::time::Instant::now);
+    drop(kept);
+    #[cfg(feature = "diagnostics")]
+    let refreshed = std::time::Instant::now();
+    crate::watch::look_at_holes();
+    if let (Some(locked), Some(gathered), Some(seen_slots), Some(noted), Some(listed)) = (locked, gathered, seen_slots, noted, listed) {
+        crate::host::submit_detail::heap_pass(
+            slots.len() as u64,
+            u64::from(views),
+            [locked - started, (gathered - locked).saturating_sub(watched), seen_slots - gathered, noted - seen_slots, listed - noted, listed.elapsed()],
+        );
+    }
+    #[cfg(feature = "diagnostics")]
+    for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
+        sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
+    }
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    // The first pass and every growth of the set by half.
+    let seen = LOGGED.load(Ordering::Relaxed);
+    if u64::from(views) > seen + seen / 2 {
+        LOGGED.store(u64::from(views), Ordering::Relaxed);
+        tracing::info!(
+            slots = slots.len(),
+            views,
+            copies,
+            mb = bytes >> 20,
+            ms = started.elapsed().as_millis(),
+            "buffer views of the heap made ready for shaders that pick them by index"
+        );
+    }
+    found
+}
+
+/// What the pass hands on: per host copy, the span its picked views cover,
+/// cut to what the copy has, and (with `every` above 1) not again for the
+/// copies that are not write-watched, within `every` frames.
+fn heap_listing(
+    spans: impl ExactSizeIterator<Item = (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    unwatched: &mut std::collections::HashMap<u64, (u64, u64, u64)>,
+    frame: u64,
+    every: u64,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -2111,14 +2829,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // the garbage ended runs (the card stopped answering 14-90 frames
     // into the opening cutscene; with every frame it ran on). The pass
     // costs some 30 ms a frame this way.
-    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let every = *EVERY.get_or_init(|| {
-        std::env::var("DARNER_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
-    });
     let mut found = Vec::with_capacity(spans.len());
     if every > 1 {
         let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
-        for (_, (shadow, from, to)) in spans {
+        for (shadow, from, to) in spans {
             if shadow.unwatched() {
                 let id = shadow.id();
                 if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -2137,32 +2851,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if !unwatched.is_empty() {
             unwatched.clear();
         }
-        for (_, (shadow, from, to)) in spans {
+        for (shadow, from, to) in spans {
             let end = to.min(from + shadow.left(from));
             found.push((shadow, from, end));
         }
-    }
-    drop(kept);
-    #[cfg(feature = "diagnostics")]
-    let refreshed = std::time::Instant::now();
-    crate::watch::look_at_holes();
-    #[cfg(feature = "diagnostics")]
-    for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
-        sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
-    }
-    static LOGGED: AtomicU64 = AtomicU64::new(0);
-    // The first pass and every growth of the set by half.
-    let seen = LOGGED.load(Ordering::Relaxed);
-    if u64::from(views) > seen + seen / 2 {
-        LOGGED.store(u64::from(views), Ordering::Relaxed);
-        tracing::info!(
-            slots = slots.len(),
-            views,
-            copies,
-            mb = bytes >> 20,
-            ms = started.elapsed().as_millis(),
-            "buffer views of the heap made ready for shaders that pick them by index"
-        );
     }
     found
 }
@@ -2898,6 +3590,9 @@ impl State {
             if v.address == 0 || v.size == 0 {
                 continue;
             }
+            if ref_stats() {
+                note_ref(REF_VERTEX, v.address, u64::from(v.size), false);
+            }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
@@ -2916,6 +3611,9 @@ impl State {
         }
         if indexed {
             let v = self.index;
+            if ref_stats() {
+                note_ref(REF_INDEX, v.address, u64::from(v.size), false);
+            }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
             };
@@ -3578,6 +4276,9 @@ impl State {
     /// when nothing it looks at has moved since (`root_views`). Draws mostly
     /// bind the root views the draw before bound.
     fn root_view(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
+        if ref_stats() {
+            note_ref(if srv { REF_ROOT_VIEW } else { REF_ROOT_CBV }, address, 16, false);
+        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| crate::switch::on("DARNER_ROOT_SAME")) {
             return root_view(list, address, srv);
@@ -3675,14 +4376,22 @@ impl State {
         // marked done, held until what it finds is queued for the next
         // submission, `crate::host::heap_order`.)
         let ordered = crate::host::heap_order::on().then(crate::host::heap_order::open);
-        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+        // (Numbered before the mark: a list that finds the mark reads a number
+        // not below this pass's, `heap_order::stamp`.)
+        let counted = crate::host::heap_order::reserve();
+        if host.buffer_frame.swap(frame, Ordering::AcqRel) == frame {
+            crate::host::heap_order::stamp(list, None);
             return Some(gpu);
         }
+        crate::host::heap_order::stamp(list, counted.number());
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
+            let begun = crate::host::submit_detail::on().then(std::time::Instant::now);
             list.refreshes_coming(move || {
+                crate::host::submit_detail::heap_pass_begins(begun);
+                let _counted = counted;
                 let found = crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
@@ -3696,6 +4405,7 @@ impl State {
                 found
             });
         } else {
+            let _counted = counted;
             let found = heap_buffer_pass(heap, host, frame);
             if let Some(open) = ordered {
                 crate::host::heap_order::push(open, &found);
@@ -6400,6 +7110,81 @@ impl State {
         }
     }
 
+    /// [`ref_stats`]: what the table entries of `plan` hold and where it lies;
+    /// `fresh` the slots of tables of their own, `cbv_own` those of them made
+    /// for their constant buffers. Only counts: reads the title's slots.
+    fn note_table_refs(&self, plan: &TablePlan, compute: bool, fresh: &[u64; 4], cbv_own: &[u64; 4]) {
+        let bit = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        for group in &plan.groups {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                continue;
+            };
+            let own = bit(fresh, group.slot);
+            if crate::heap_twin::contains(table, 32) {
+                REF_GROUPS[4].fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(first) = self.heap_of(table).and_then(|heap| heap.index(table)) {
+                let chunk = (first >> 16) as usize;
+                REF_CHUNKS[chunk.min(REF_CHUNKS.len() - 1)].fetch_add(1, Ordering::Relaxed);
+                note_ref_page(first, group.max_dword / 8 + 1);
+                // Every 500th table start past chunk 5, in order, with the frame.
+                static EVERY: AtomicU64 = AtomicU64::new(0);
+                if chunk >= 6 && EVERY.fetch_add(1, Ordering::Relaxed) % 500 == 0 {
+                    let mut s = REF_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.len() >= 256 {
+                        s.pop_front();
+                    }
+                    s.push_back((crate::queue::presented(), first));
+                }
+            }
+            let (mut all_twin, mut all16) = (true, true);
+            for u in &group.entries {
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                match crate::descriptor::view(handle) {
+                    Some(View::Constant(address, size)) => {
+                        let len = u64::from(size);
+                        let twin = crate::heap_twin::contains(address, len.max(1));
+                        note_ref(REF_TABLE_CBV, address, len, own);
+                        if twin {
+                            REF_GROUPS[if address.is_multiple_of(256) { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
+                            REF_GROUPS[7].fetch_add(len, Ordering::Relaxed);
+                        } else {
+                            REF_GROUPS[8].fetch_add(len, Ordering::Relaxed);
+                        }
+                        all_twin &= twin;
+                        all16 &= address.is_multiple_of(16);
+                    }
+                    Some(view) => {
+                        let bytes = crate::descriptor::host::placed_buffer_bytes(&view)
+                            .map(|(start, len, _)| (start, len))
+                            .or_else(|| match &view {
+                                View::Shader(r, _) | View::Unordered(r, _, _) => {
+                                    crate::resource::buffer_bytes(*r as This).map(|(at, len)| (at as u64, len))
+                                }
+                                _ => None,
+                            });
+                        match bytes {
+                            Some((start, len)) => note_ref(REF_TABLE_BUFFER, start, len, own),
+                            None => note_ref(REF_TABLE_TEXTURE, 0, 1, own),
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if bit(cbv_own, group.slot) {
+                REF_GROUPS[0].fetch_add(1, Ordering::Relaxed);
+                if all_twin {
+                    REF_GROUPS[2].fetch_add(1, Ordering::Relaxed);
+                    if all16 {
+                        REF_GROUPS[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else if own {
+                REF_GROUPS[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -6411,6 +7196,7 @@ impl State {
     /// once: its constant data is copied at submission either way, and the
     /// big tables the world binds would otherwise take hundreds of slots per
     /// draw, wrapping the dynamic slots onto lists not yet submitted.
+    /// See [`table_line`].
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
@@ -6420,14 +7206,19 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let mut fresh = [0u64; 4];
+        let mut cbv_own = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        TABLES[0].fetch_add(plan.groups.len() as u64, Ordering::Relaxed);
+        TABLES[2].fetch_add(plan.direct.len() as u64, Ordering::Relaxed);
         for group in &plan.groups {
             let slot = group.slot;
             // (A table whose constant buffers all read in the graphics heap's
             // twin, `DARNER_CBV_ALIGN`, is mirrored at its place like others.)
             let cbvs_fresh = group.has_cbv
                 && !(crate::heap_twin::cbv_direct()
-                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_direct(group, table)));
+                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_direct(group, table)))
+                && !(tables_raw_cbv()
+                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_raw(group, table)));
             let needs_snapshot = cbvs_fresh
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
@@ -6437,8 +7228,15 @@ impl State {
                     _ => false,
                 };
             if needs_snapshot {
+                TABLES[1].fetch_add(1, Ordering::Relaxed);
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                if cbvs_fresh {
+                    cbv_own[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                }
             }
+        }
+        if ref_stats() {
+            self.note_table_refs(plan, compute, &fresh, &cbv_own);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);
@@ -6532,6 +7330,7 @@ impl State {
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once && let Some(depth) = known.find_ready(list.epoch(), &reader) {
+                    TABLES[3].fetch_add(1, Ordering::Relaxed);
                     if depth {
                         TESTED_DEPTH.set((reader.tested_depth, true));
                     }
@@ -6542,6 +7341,8 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                TABLES[4].fetch_add(1, Ordering::Relaxed);
+                TABLES[10].fetch_add(entries.len() as u64, Ordering::Relaxed);
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
@@ -6665,6 +7466,9 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
+            TABLES[5].fetch_add(1, Ordering::Relaxed);
+            TABLES[6].fetch_add(u64::from(n), Ordering::Relaxed);
+            TABLES[9].fetch_add(u64::from(n > 64), Ordering::Relaxed);
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             // A constant view's bytes are this list's (copied at its
             // submission), so a table holding one is not shared.
@@ -6723,6 +7527,7 @@ impl State {
                         &mut copy_batch,
                     )
                 {
+                    TABLES[7].fetch_add(1, Ordering::Relaxed);
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -6778,6 +7583,7 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
+                TABLES[8].fetch_add(1, Ordering::Relaxed);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
@@ -7411,6 +8217,9 @@ impl State {
         // records around it are not followed argument by argument, so what
         // the host list held before it and after it is not known.)
         self.root_args.clear();
+        if ref_stats() {
+            note_ref(REF_INDIRECT, arguments, 16, false);
+        }
         let ran = self.execute_indirect_inner(list, signature, arguments, count);
         self.root_args.clear();
         ran
@@ -8124,12 +8933,72 @@ struct SharedTables {
     /// Parked runs of past frames, to go back once the lock is let go:
     /// (title heap, host heap id, first dynamic slot, slot count).
     gone: Vec<(usize, u64, u32, u32)>,
+    /// With [`keep_tables`]: the [`table_epoch`] each run was made at, and the
+    /// epoch the runs were last checked against.
+    born: std::collections::HashMap<(usize, u64, u32), u64>,
+    checked: u64,
 }
 
 static SHARED_TABLES: std::sync::Mutex<Option<SharedTables>> = std::sync::Mutex::new(None);
 
+/// `DARNER_KEEP_TABLES=1` (with [`shared_tables`]; off by default): tables made
+/// afresh with no constant views are kept across frames (parked while no list
+/// uses them) and used again while nothing their host descriptors depend on
+/// changed ([`table_epoch`]). Most of them are tables past the host heap's
+/// title slots, whose records the title wrote once and binds every frame
+/// (runs `rs-chunks-1`, `rs-sync-1`). A run goes back once no list uses it, as
+/// with [`park_tables`], so a slot is never written while a list reads it.
+fn keep_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| shared_tables() && crate::switch::on("DARNER_KEEP_TABLES"))
+}
+
+/// What a kept table's host descriptors depend on: buffer copies
+/// (`crate::shadow::changes`) and views remade or released
+/// (`crate::descriptor::VIEW_EPOCH`). Both only grow.
+fn table_epoch() -> u64 {
+    crate::shadow::changes().wrapping_add(crate::descriptor::VIEW_EPOCH.load(Ordering::SeqCst) << 32)
+}
+
+/// Counts for the frame-rate line: kept tables used again, dropped as stale.
+static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 impl SharedTables {
+    /// With [`keep_tables`]: runs made at another [`table_epoch`] are no longer
+    /// found; those no list uses go back.
+    fn drop_stale(&mut self) {
+        let now = table_epoch();
+        if self.checked == now {
+            return;
+        }
+        self.checked = now;
+        let stale: Vec<(usize, u64, u32)> = self.born.iter().filter(|&(_, &e)| e != now).map(|(&k, _)| k).collect();
+        for (at, id, first) in stale {
+            self.born.remove(&(at, id, first));
+            let Some(&(n, users, key)) = self.held.get(&(at, id, first)) else {
+                continue;
+            };
+            KEPT[1].fetch_add(1, Ordering::Relaxed);
+            if self.made.get(&((at, key), id)) == Some(&first) {
+                self.made.remove(&((at, key), id));
+            }
+            if self.same.get(&(at, id, key.1, key.2)) == Some(&first) {
+                self.same.remove(&(at, id, key.1, key.2));
+            }
+            if users == 0 {
+                self.held.remove(&(at, id, first));
+                self.parked -= 1;
+                self.gone.push((at, id, first, n));
+            }
+        }
+    }
+
     fn this_frame(&mut self, frame: u64) {
+        if keep_tables() {
+            self.frame = frame;
+            self.drop_stale();
+            return;
+        }
         if self.frame != frame {
             self.frame = frame;
             self.made.clear();
@@ -8145,11 +9014,12 @@ impl SharedTables {
             return false;
         }
         let before = self.gone.len();
-        let (made, same, gone) = (&mut self.made, &mut self.same, &mut self.gone);
+        let (made, same, gone, born) = (&mut self.made, &mut self.same, &mut self.gone, &mut self.born);
         self.held.retain(|&(at, id, first), &mut (n, users, key)| {
             if users > 0 || heap.is_some_and(|h| h != (at, id)) {
                 return true;
             }
+            born.remove(&(at, id, first));
             if made.get(&((at, key), id)) == Some(&first) {
                 made.remove(&((at, key), id));
             }
@@ -8169,6 +9039,9 @@ impl SharedTables {
     fn found(&mut self, frame: u64, key: FreshKey, id: u64) -> Option<u32> {
         self.this_frame(frame);
         let first = *self.made.get(&(key, id))?;
+        if keep_tables() {
+            KEPT[0].fetch_add(1, Ordering::Relaxed);
+        }
         self.used(key.0, id, first)
     }
 
@@ -8195,6 +9068,9 @@ impl SharedTables {
         self.made.insert((key, id), first);
         self.same.insert((key.0, id, key.1.1, key.1.2), first);
         self.held.insert((key.0, id, first), (n, 1, key.1));
+        if keep_tables() {
+            self.born.insert((key.0, id, first), table_epoch());
+        }
     }
 
     /// One list less uses the run at `first`: its slot count once none does
@@ -8211,6 +9087,7 @@ impl SharedTables {
             return None;
         }
         let (n, _, key) = self.held.remove(&(heap, id, first))?;
+        self.born.remove(&(heap, id, first));
         if self.made.get(&((heap, key), id)) == Some(&first) {
             self.made.remove(&((heap, key), id));
         }
@@ -8280,7 +9157,7 @@ impl SharedTables {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-            .and_then(|shared| shared.dropped(heap, id, first, park_tables()));
+            .and_then(|shared| shared.dropped(heap, id, first, park_tables() || keep_tables()));
         if let Some(n) = n {
             crate::descriptor::release_dynamic(heap, id, first, n, retire_resources);
         }
@@ -8326,6 +9203,32 @@ fn constant_direct(view: &View) -> bool {
     };
     let bytes = u64::from(size).next_multiple_of(256).max(256);
     address.is_multiple_of(256) && crate::heap_twin::constants_at(address, bytes).is_some_and(|(_, gpu)| gpu.is_multiple_of(256))
+}
+
+/// HARMFUL, do not turn on (run rc-raw, 2026-12-04: materials read the wrong constants;
+/// the title rewrites a table's slots between draws of one list, so a table mirrored at
+/// its place shows the last write to every draw).
+/// `DARNER_TABLES_RAW_CBV=1` (off by default; needs renderer port 5,
+/// `DARNER_PORT_CBV=1`): a table whose constant buffers all lie in buffer copies on
+/// 16 bytes is mirrored at its place like any other ([`cbvs_raw`]). With port 5
+/// shaders read them as raw bytes through the slots' twins, which the mirror
+/// makes raw views of the copy, and each draw refreshes what it reads
+/// ([`readable`]); before, such a table was made afresh in dynamic slots for
+/// every draw that bound it (about 9,200 tables and 64,000 entries a frame).
+fn tables_raw_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::port_cbv::on() && std::env::var_os("DARNER_TABLES_RAW_CBV").is_some_and(|v| v == "1"))
+}
+
+/// Whether every constant buffer view of `group`'s table at `table` lies in a
+/// buffer copy on 16 bytes, where the mirror makes a raw view of it.
+fn cbvs_raw(group: &TableGroup, table: u64) -> bool {
+    group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        matches!(crate::descriptor::view(handle), Some(View::Constant(address, size))
+            if address.is_multiple_of(16)
+                && crate::shadow::find(address, u64::from(size)).is_some_and(|s| s.gpu(address).is_multiple_of(16)))
+    })
 }
 
 /// Whether every constant buffer view of `group`'s table at `table` reads in

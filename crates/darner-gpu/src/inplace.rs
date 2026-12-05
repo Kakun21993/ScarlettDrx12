@@ -170,6 +170,8 @@ static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 pub(crate) enum PlacementBacking {
     TitleMemory,
     HeapTwin,
+    /// A pool of the title's memory that is card memory the CPU maps (`crate::rebar_pool`).
+    RebarPool,
 }
 
 /// A buffer placed over title memory or in its GPU-upload twin, and its heap.
@@ -783,6 +785,7 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    crate::touch_audit::view(at, len, section, offset);
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -1490,7 +1493,7 @@ impl Rig {
 
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
-    fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
+    pub(crate) fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
         const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; then the
