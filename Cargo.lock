@@ -243,6 +243,7 @@ dependencies = [
 name = "darner-hle"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "darner-core",
  "darner-formats",
  "darner-gpu",

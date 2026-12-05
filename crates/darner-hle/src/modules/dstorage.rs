@@ -201,9 +201,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // Only with the decoded-result store on (`DARNER_DSTORAGE_CACHE=1`).
+    let id = store::global().and_then(|_| store::FileId::of(&kept, &file));
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone() };
+    let file = File { files, path, name: kept.clone(), id };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -419,6 +421,36 @@ struct File {
     name: String,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
+    /// What the decoded-result store knows it by (`None`: the store is off,
+    /// or the file's size and time could not be read; nothing of it is
+    /// stored or served).
+    id: Option<store::FileId>,
+}
+
+/// The decoded-result store's name for a request's file (none for a memory
+/// source).
+fn file_id(request: &Request) -> Option<&store::FileId> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.id.as_ref()
+}
+
+mod store;
+
+/// `DARNER_DSTORAGE_CACHE=1` (off by default): BCPack requests' decoded
+/// bytes are kept in the cache folder across runs and read back instead of
+/// decoded again ([`store`]).
+pub fn cache_on() -> bool {
+    store::enabled()
+}
+
+/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
+/// across runs. Called once at start, only with [`cache_on`].
+pub fn use_cache(dir: std::path::PathBuf) {
+    store::open(dir);
 }
 
 /// The path of the file `request` reads from; empty for a request whose
@@ -2480,6 +2512,32 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // The decoded-result store (`DARNER_DSTORAGE_CACHE=1`; `None` when off):
+    // a BCPack request from a file it holds, checked, is written from there
+    // through the same destination path as a decode.
+    let wanted = store::global().and_then(|store| store.wanted(request, file_id(request)));
+    if let Some(wanted) = &wanted
+        && let Some(stored) = wanted.get()
+    {
+        landed();
+        let bytes = stored.bytes();
+        if store::check() {
+            let decoded = tables.and_then(|tables| decode_for_check(request, bc, tables));
+            wanted.checked(request, bytes, decoded.as_deref());
+        }
+        into_destination(request, size, |out| {
+            out.copy_from_slice(&bytes[..out.len()]);
+            Ok(out.len())
+        })
+        .map_err(|hr| fail(hr, "writing a stored result"))?;
+        tracing::trace!(
+            options = format_args!("{options:#x}"),
+            offset = request.offset,
+            size,
+            "dstorage: request done from the cache"
+        );
+        return Ok(());
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
     // The console's order: zlib first, then BCPack.
@@ -2491,12 +2549,23 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     } else {
         source
     };
+    let mut kept = None;
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            bcpack::decode(bc, &source, out, tables).map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+            if let Some(wanted) = &wanted
+                && kept.is_none()
+            {
+                kept = wanted.keep(out);
+            }
+            Ok(out.len())
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
+    // Only a request whose decode and destination both went through.
+    if let (Some(wanted), Some(kept)) = (wanted, kept) {
+        wanted.put(kept);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -2504,6 +2573,23 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// A BCPack request decoded as without the store, into a buffer of its own
+/// (`DARNER_DSTORAGE_CACHE_CHECK`); `None` if any stage fails.
+fn decode_for_check(request: &Request, bc: u8, tables: &Tables) -> Option<Vec<u8>> {
+    let source = read_source(request).ok()?;
+    let mut packed;
+    let source: &[u8] = if request.options & ZLIB != 0 {
+        packed = vec![0; request.intermediate_size as usize];
+        let n = inflate(&source, &mut packed).ok()?;
+        &packed[..n]
+    } else {
+        &source
+    };
+    let mut out = vec![0; request.destination_size as usize];
+    bcpack::decode(bc, source, &mut out, tables).ok()?;
+    Some(out)
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -4313,6 +4399,38 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// With the decoded-result store on, a zlib+BCPack request decoded once
+    /// is served from the store the next time, with the same bytes. (The
+    /// store is the process's: files other tests open after this one may be
+    /// served from it too, with their own decoded bytes.)
+    #[test]
+    fn a_decoded_request_is_served_from_the_cache_the_second_time() {
+        with_test_tables();
+        let cache = tempfile::tempdir().unwrap().keep();
+        use_cache(cache.join("dstorage"));
+        let store = store::global().unwrap();
+        store.ready_for_test();
+        let packed = compress_zlib(&BC4_STREAM);
+        let (_dir, file) = file_with(&packed);
+        let mut out = [0u8; 16];
+        let mut r = request(ZLIB | 4 << 1, out.as_mut_ptr().cast(), 16, file, 0, packed.len());
+        r.intermediate_size = BC4_STREAM.len() as u32;
+        let (hits, entries) = store.counts_for_test();
+        assert_eq!(execute(&r, || ()), Ok(()));
+        assert_eq!(out, bc4_blocks());
+        let began = std::time::Instant::now();
+        while store.counts_for_test().1 == entries {
+            assert!(began.elapsed() < Duration::from_secs(10), "never stored");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        out = [0; 16];
+        let mut landed = false;
+        assert_eq!(execute(&r, || landed = true), Ok(()));
+        assert!(landed);
+        assert_eq!(out, bc4_blocks());
+        assert!(store.counts_for_test().0 > hits);
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,
