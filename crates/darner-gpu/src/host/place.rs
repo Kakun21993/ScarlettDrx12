@@ -1062,6 +1062,7 @@ mod tests {
     #[test]
     fn place_constant_reads_what_place_copy_wrote() {
         use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _one = crate::watch::one_view_test();
         let Some(host) = super::host() else {
             return;
         };
@@ -1122,6 +1123,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use windows::core::Interface;
         use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _one = crate::watch::one_view_test();
         let Some(host) = super::host() else {
             return;
         };

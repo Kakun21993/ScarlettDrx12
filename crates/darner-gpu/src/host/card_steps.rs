@@ -3216,6 +3216,7 @@ mod tests {
     /// the buffers are usable in the lists that follow in the same call.
     #[test]
     fn the_card_copies_what_is_recorded() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             return; // no host GPU
         };
@@ -3436,6 +3437,7 @@ void main() {
     /// `SetComputeRootConstantBufferView` on the host GPU.
     #[test]
     fn shared_scratch_root_constants_plan_and_record_on_gpu() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             return;
         };
@@ -3770,6 +3772,7 @@ void main() {
 
     #[test]
     fn scoped_uav_barriers_sync_multilevel_uav_writes_on_gpu() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             return;
         };

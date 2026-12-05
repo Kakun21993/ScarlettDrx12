@@ -351,6 +351,7 @@ mod tests {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
+        let _one = crate::watch::one_view_test();
         let mut f = std::ptr::null();
         assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
         assert_eq!(slot::<extern "system" fn(This) -> u64>(f, 0x40)(f), 1);
@@ -396,6 +397,8 @@ mod tests {
     fn a_null_event_blocks_until_the_value_is_reached() {
         type Wait = extern "system" fn(This, u64, *mut c_void) -> HRESULT;
         type Signal = extern "system" fn(This, u64) -> HRESULT;
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
         let mut f = std::ptr::null();
         assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
         let wait = slot::<Wait>(f, 0x48);
@@ -468,6 +471,7 @@ mod tests {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
+        let _one = crate::watch::one_view_test();
         let mut f = std::ptr::null();
         assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
         let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);

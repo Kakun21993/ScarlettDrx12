@@ -4604,6 +4604,7 @@ mod alias_copy_tests {
         read: (DXGI_FORMAT, D3D12_RESOURCE_FLAGS),
         direct: bool,
     ) -> Vec<Vec<u32>> {
+        let _one = crate::watch::one_view_test();
         let host = crate::host::host().unwrap();
         let device = &host.device;
         let from = texture(device, written.0, written.1);

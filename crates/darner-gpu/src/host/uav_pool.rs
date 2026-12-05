@@ -465,6 +465,7 @@ mod tests {
 
     #[test]
     fn host_list_uav_pool_lifecycle_retire_trim_and_info_queue() {
+        let _one = crate::watch::one_view_test();
         let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = host() else {
             return;

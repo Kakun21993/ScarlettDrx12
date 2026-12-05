@@ -4954,6 +4954,7 @@ mod tests {
     fn a_cleared_target_of_a_kind_copied_back_reaches_title_memory() {
         use crate::object::guid;
         use crate::resource::{create_committed, target_readback_test_descriptions};
+        let _one = crate::watch::one_view_test();
         let Some(device) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -5168,6 +5169,7 @@ mod tests {
         };
         use windows::core::{GUID, Interface};
 
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return;
         };

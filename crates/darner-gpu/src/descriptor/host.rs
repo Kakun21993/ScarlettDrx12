@@ -10156,6 +10156,8 @@ mod tests {
     /// copied view by executing a shader rather than reading private bytes.
     #[test]
     fn views_are_made_beside_the_heap_and_copied_in() {
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             eprintln!("no D3D12 host; skipped");
             return;
@@ -11399,6 +11401,8 @@ void main() {
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
     fn remapped_memory_makes_its_texture_slots_due() {
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };

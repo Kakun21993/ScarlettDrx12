@@ -1246,6 +1246,7 @@ mod tests {
     }
 
     fn check_composite(base_format: DXGI_FORMAT) {
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             eprintln!("skipping display-plane readback: no D3D12 device");
             return;
@@ -1361,6 +1362,7 @@ mod tests {
     /// rectangle), then all of it in the right half of the screen.
     #[test]
     fn shows_a_planes_source_rectangle_in_its_place() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             eprintln!("skipping display-plane readback: no D3D12 device");
             return;

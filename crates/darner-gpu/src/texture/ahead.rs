@@ -638,6 +638,7 @@ mod tests {
     #[test]
     fn a_placed_texture_is_filled_ahead_of_the_lists() {
         use crate::memcalls::sys::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else { return };
         // 256x256 BC7, nine levels.
         let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];

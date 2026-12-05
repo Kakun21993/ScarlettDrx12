@@ -1618,6 +1618,8 @@ mod tests {
     /// `OMSetDepthBounds` (including across a command-list cut).
     #[test]
     fn depth_bounds_pipeline_loads_and_filters_draws() {
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             return;
         };
@@ -2208,6 +2210,8 @@ mod tests {
         use darner_shader::{HwStage, RootType};
         use windows::core::{HSTRING, Interface, PCWSTR};
 
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             return;
         };

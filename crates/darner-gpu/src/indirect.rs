@@ -2876,6 +2876,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// the host device.
     #[test]
     fn host_list_reuses_and_grows_scratch_across_submissions() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = super::host() else {
             return;
         };
@@ -3059,6 +3060,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// small record still runs.
     #[test]
     fn host_list_budget_starts_empty_at_each_submission() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = super::host() else {
             return;
         };
@@ -3252,6 +3254,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// diagnostics build) no barrier names a state the buffer is not in.
     #[test]
     fn host_list_window_executions_need_no_barrier_of_their_own() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = super::host() else {
             return;
         };
@@ -3685,6 +3688,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// the debug layer on no barrier names a state the buffer is not in.
     #[test]
     fn host_list_batches() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = super::host() else {
             return;
         };
@@ -3751,6 +3755,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// debug layer on, nothing recorded is invalid.
     #[test]
     fn host_list_records_held_runs() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = super::host() else {
             return;
         };

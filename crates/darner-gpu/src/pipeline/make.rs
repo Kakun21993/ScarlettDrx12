@@ -3404,6 +3404,9 @@ mod tests {
     /// for the rest of the compile (whichever budget it waits with).
     #[test]
     fn a_capped_draw_waits_once_then_drops() {
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
+        PRESENTED_US.store(0, Ordering::Relaxed);
         let cap = Duration::from_millis(100);
         let p = of_shaders(&["bbbbbbbbbbbbbbb1", "bbbbbbbbbbbbbbb2"], false, 3);
         // A worker has it (and never ends it here): only the wait runs.

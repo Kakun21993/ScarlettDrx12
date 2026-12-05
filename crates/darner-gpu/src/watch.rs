@@ -6578,6 +6578,7 @@ mod tests {
             )
         } as usize;
         assert_ne!(p, 0);
+        title_memory_freed(p, 0);
         let (start, end) = (p, p + 4 * PAGE);
         // The journal may hold pages of another test's memory that was here.
         let (none, before) = writes(start, end, false).expect("watched");
@@ -6610,6 +6611,7 @@ mod tests {
             )
             .is_none()
         );
+        title_memory_freed(p, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -6958,6 +6960,7 @@ mod tests {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
         } as usize;
         assert_ne!(p, 0);
+        title_memory_freed(p, 0);
         // One range: `ask_ahead` leaves it.
         let ranges = [(p, p + 4 * PAGE)];
         ask_ahead(&ranges);
@@ -6968,6 +6971,7 @@ mod tests {
         let last = journal().written.get(&(p / PAGE + 1)).copied();
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+        title_memory_freed(p, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -6977,15 +6981,35 @@ mod tests {
     #[test]
     fn ask_rest_falls_back_per_piece_when_touching_unwatched_neighbour() {
         let _view = one_view_test();
-        // SAFETY: a fresh write-watched allocation and optional touching
-        // unwatched allocation, freed at the end.
-        let p = unsafe {
-            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
-        } as usize;
-        assert_ne!(p, 0);
-        let q = unsafe {
-            VirtualAlloc((p + 2 * PAGE) as *mut _, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
-        } as usize;
+        // Find a write-watched `p` with a fresh unwatched neighbour `q` directly
+        // after it; another test's unfreed write-watched allocation may sit at
+        // `p + 2 * PAGE`, so hold rejected slots until `q` succeeds.
+        let mut held = Vec::new();
+        let (mut p, mut q) = (0usize, 0usize);
+        for _ in 0..64 {
+            // SAFETY: fresh write-watched allocation, freed below or at the end.
+            let cand_p = unsafe {
+                VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            assert_ne!(cand_p, 0);
+            // SAFETY: optional touching unwatched allocation, freed at the end if allocated.
+            let cand_q = unsafe {
+                VirtualAlloc((cand_p + 2 * PAGE) as *mut _, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            } as usize;
+            if cand_q != 0 {
+                p = cand_p;
+                q = cand_q;
+                break;
+            }
+            held.push(cand_p);
+        }
+        for h in held {
+            // SAFETY: temporary allocations made above.
+            unsafe { VirtualFree(h as *mut _, 0, MEM_RELEASE) };
+        }
+        assert!(p != 0 && q != 0, "could not allocate adjacent watched and unwatched pages");
+        title_memory_freed(p, 0);
+        title_memory_freed(q, 0);
         // Clear initial write-watch bits, then write page 1 of `p`.
         let _ = writes(p, p + 2 * PAGE, false).expect("watched");
         // SAFETY: committed page of `p`.
@@ -7002,11 +7026,11 @@ mod tests {
             "write to watched piece was not recorded"
         );
         assert!(unwatched.is_none());
+        title_memory_freed(q, 0);
+        title_memory_freed(p, 0);
         // SAFETY: our allocations.
         unsafe {
-            if q != 0 {
-                VirtualFree(q as *mut _, 0, MEM_RELEASE);
-            }
+            VirtualFree(q as *mut _, 0, MEM_RELEASE);
             VirtualFree(p as *mut _, 0, MEM_RELEASE);
         }
     }
@@ -7024,6 +7048,9 @@ mod tests {
             VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         } as usize;
         assert!(a != 0 && b != 0 && unwatched != 0);
+        title_memory_freed(a, 0);
+        title_memory_freed(b, 0);
+        title_memory_freed(unwatched, 0);
         let _ = writes(a, a + 4 * PAGE, false).expect("watched a");
         let _ = writes(b, b + 2 * PAGE, false).expect("watched b");
         unsafe {
@@ -7045,6 +7072,9 @@ mod tests {
         assert!(asked(unwatched, unwatched + 2 * PAGE).is_none());
         ask_once_end();
         assert!(!is_kept());
+        title_memory_freed(unwatched, 0);
+        title_memory_freed(b, 0);
+        title_memory_freed(a, 0);
         unsafe {
             VirtualFree(unwatched as *mut _, 0, MEM_RELEASE);
             VirtualFree(b as *mut _, 0, MEM_RELEASE);
@@ -7059,6 +7089,7 @@ mod tests {
         // SAFETY: fresh test memory, released below.
         let at = unsafe { VirtualAlloc(std::ptr::null_mut(), SIZE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
         assert_ne!(at, 0);
+        title_memory_freed(at, 0);
         let middle = at + SIZE / 2;
         // SAFETY: inside the fresh writable allocation.
         unsafe { (middle as *mut u8).write_volatile(1) };
@@ -7069,6 +7100,7 @@ mod tests {
         let (_, dirty) = writes(middle, middle + PAGE, false).expect("write-watched memory");
         assert!(dirty.iter().any(|&(page, _)| page == middle / PAGE));
         ask_once_end();
+        title_memory_freed(at, 0);
         // SAFETY: the same allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
@@ -7106,6 +7138,7 @@ mod tests {
                 VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
             } as usize;
             assert_ne!(p, 0);
+            title_memory_freed(p, 0);
             p
         };
         let (p, q) = (fresh(), fresh());
@@ -7121,6 +7154,8 @@ mod tests {
         // An empty asking is waited for like any other.
         ask_first(Vec::new()).wait();
         ask_once_end();
+        title_memory_freed(p, 0);
+        title_memory_freed(q, 0);
         // SAFETY: our allocations.
         unsafe {
             VirtualFree(p as *mut _, 0, MEM_RELEASE);
@@ -8264,6 +8299,7 @@ mod tests {
     /// written since; where they are not known, all of it.
     #[test]
     fn memory_its_owner_tells_of_is_answered_without_the_kernel() {
+        let _one = crate::watch::one_view_test();
         // No memory is there: nothing may ask the kernel or read it.
         let start = 0x7e00_0000_0000usize;
         let len = 4 * PAGE;
@@ -8306,6 +8342,7 @@ mod tests {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
         } as usize;
         assert_ne!(p, 0);
+        title_memory_freed(p, 0);
         let write = |at: usize| {
             // SAFETY: committed pages of ours.
             unsafe { ((p + at) as *mut u8).write_volatile(1) }
@@ -8328,6 +8365,7 @@ mod tests {
         assert!(writes(p, p + 4 * PAGE, false).is_some());
         write(2 * PAGE + 9000);
         assert_eq!(tracked.take(p, p + 4 * PAGE), [(p + 2 * PAGE, p + 2 * PAGE + 4096), (p + 2 * PAGE + 8192, p + 2 * PAGE + 12288)]);
+        title_memory_freed(p, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -8932,6 +8970,7 @@ mod many_askers_tests {
             VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
         } as usize;
         assert!(at != 0 && at.is_multiple_of(PAGE));
+        super::title_memory_freed(at, 0);
         std::thread::scope(|s| {
             for t in 0..THREADS {
                 s.spawn(move || {
@@ -8958,6 +8997,7 @@ mod many_askers_tests {
                 });
             }
         });
+        super::title_memory_freed(at, 0);
         // SAFETY: the reservation made above.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
@@ -9435,6 +9475,7 @@ mod ask_holds {
                 VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
             } as usize;
             assert_ne!(p, 0);
+            super::title_memory_freed(p, 0);
             p
         };
         let (p, q) = (alloc(), alloc());
@@ -9465,6 +9506,8 @@ mod ask_holds {
         ask_ahead_done();
         assert!(asked(q, q + 2 * PAGE).is_none(), "ask_ahead_done did not clear unkept ranges");
 
+        super::title_memory_freed(p, 0);
+        super::title_memory_freed(q, 0);
         // SAFETY: freeing allocations created above.
         unsafe {
             VirtualFree(p as *mut _, 0, MEM_RELEASE);
@@ -9685,6 +9728,7 @@ mod blocks_all_tests {
 
     #[test]
     fn ahead_snapshot_cached_reuses_until_gen_bumps() {
+        let _one = super::one_view_test();
         let mut snap = Vec::new();
         let mut cached = 0u64;
         super::ahead_snapshot_cached(&mut snap, &mut cached);
@@ -9778,6 +9822,7 @@ mod watch_pipe_epoch_tests {
             )
         } as usize;
         assert_ne!(at, 0);
+        super::title_memory_freed(at, 0);
 
         let base = at / PAGE;
         let page2 = base + 2;
@@ -9823,6 +9868,7 @@ mod watch_pipe_epoch_tests {
         assert!(verified, "delta/reask must preserve ahead ranges and observe new writes");
 
         ask_once_end();
+        super::title_memory_freed(at, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
