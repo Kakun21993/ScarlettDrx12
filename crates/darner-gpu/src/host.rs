@@ -2305,6 +2305,8 @@ fn create() -> anyhow::Result<Host> {
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
         require_direct_heaps(&device);
+        // Before anything is made with it (`DARNER_MEM_OWNERS`).
+        crate::memhook::install(&device);
         // Before anything is made with it (`DARNER_RECORD`).
         #[cfg(any(feature = "diagnostics", feature = "record"))]
         crate::replay::record::from_env(&device);

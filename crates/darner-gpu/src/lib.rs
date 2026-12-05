@@ -326,6 +326,7 @@ mod shadow;
 mod tiles;
 #[cfg(windows)]
 mod texdiscard;
+mod memhook;
 #[cfg(windows)]
 pub use texdiscard::{GiveUp as TextureGiveUp, Restore as TextureRestore, texture_discard_on, use_texture_discard};
 #[cfg(windows)]
