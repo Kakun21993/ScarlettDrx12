@@ -103,6 +103,28 @@ extern "system" fn title_id(_: This, out: *mut u32) -> HRESULT {
     put(out, runtime::title().id)
 }
 
+/// A narrow string the title wrote in the ANSI code page — its own path from
+/// `GetModuleFileNameA`, or the argument line it builds for the new process —
+/// as a `String`. [`text`] reads UTF-8, which no A-suffix string is; decoding
+/// an ANSI path as UTF-8 would lose every non-ASCII character in it and the
+/// relaunch would start a path that does not exist.
+fn narrow_text(s: *const c_char) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+    if s.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a NUL-terminated string.
+    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: sizing call, then a call with room for `n` units.
+    unsafe {
+        let n = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        let mut wide = vec![0u16; usize::try_from(n).ok()?];
+        MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
+        Some(String::from_utf16_lossy(&wide))
+    }
+}
+
 /// As documented: the title ends (suspended first, as on any end) and the
 /// game starts again in a new process; this never returns.
 /// The title relaunches itself (its own path from `GetModuleFileNameA`) with
@@ -115,7 +137,10 @@ extern "system" fn launch_new_game(
     args: *const c_char,
     _user: *const c_void,
 ) {
-    let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
+    let (exe, args) = (
+        narrow_text(exe).unwrap_or_default(),
+        narrow_text(args).unwrap_or_default(),
+    );
     tracing::info!(exe, args, "XLaunchNewGame");
     let current = runtime::main_image()
         .and_then(runtime::image_path)

@@ -183,9 +183,42 @@ pub(crate) enum C {
     UavOnResources,
     UavFolded,
     UavQuiet,
+    /// Per-draw descriptor tables (`draw.rs` `State::tables`; the `desc
+    /// tables:` line): nanoseconds in the function and its calls; building
+    /// the `RecordHash` keys and the records hashed; the fill loop and the
+    /// slots it filled; `fresh_tables` hits and misses; views the fill made
+    /// (calls of `make_at` and `constant_at`) against slots `make_listed`
+    /// served; root SRV/UAV one-slot tables made. The time inside
+    /// `host.dynamic` is `DynamicNs`.
+    TablesNs,
+    TablesCalls,
+    HashNs,
+    HashRecords,
+    FillNs,
+    FillSlots,
+    TableHits,
+    TableMisses,
+    CreateViews,
+    ListedHits,
+    RootTables,
+    /// The fill's cost split (the `desc fill split:` line): time and calls
+    /// inside the `Create*View`/`CreateSampler` calls; inside
+    /// `CopyDescriptors`/`CopyDescriptorsSimple`, calls and descriptors
+    /// copied; in `make_listed` calls, less the two before (and how many of
+    /// those made a view); the rest of the fill.
+    FillCreateNs,
+    FillCreateCalls,
+    FillCopyNs,
+    FillCopyCalls,
+    FillCopyDescs,
+    FillListNs,
+    FillListCalls,
+    FillListCold,
+    FillRestNs,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
+const _: () = assert!((C::FillRestNs as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -214,6 +247,162 @@ fn bank() -> usize {
 
 pub(crate) fn add(c: C, n: u64) {
     COUNT[bank()].0[c as usize].fetch_add(n, Relaxed);
+}
+
+/// What one thread spent inside the fill loop of `State::tables`
+/// (`desc fill split:`): kept in the thread and added to the counters once
+/// per fill by [`fill_end`], not with an atomic per call.
+#[derive(Default, Clone, Copy)]
+struct FillSplit {
+    on: bool,
+    create_ns: u64,
+    create_calls: u64,
+    copy_ns: u64,
+    copy_calls: u64,
+    copy_descs: u64,
+    list_ns: u64,
+    list_calls: u64,
+    list_cold: u64,
+}
+
+thread_local!(static FILL: std::cell::Cell<FillSplit> = const { std::cell::Cell::new(FillSplit {
+    on: false, create_ns: 0, create_calls: 0, copy_ns: 0, copy_calls: 0, copy_descs: 0,
+    list_ns: 0, list_calls: 0, list_cold: 0,
+}) });
+
+fn fill_with(f: impl FnOnce(&mut FillSplit)) {
+    let _ = FILL.try_with(|c| {
+        let mut v = c.get();
+        f(&mut v);
+        c.set(v);
+    });
+}
+
+fn fill_on() -> bool {
+    FILL.try_with(|c| c.get().on).unwrap_or(false)
+}
+
+/// The fill loop of one table starts: calls of [`create`], [`copied`] and
+/// [`listed`] on this thread count until [`fill_end`].
+pub(crate) fn fill_begin() {
+    fill_with(|v| *v = FillSplit { on: true, ..FillSplit::default() });
+}
+
+/// The fill took `fill_ns`: adds its split to the counters.
+pub(crate) fn fill_end(fill_ns: u64) {
+    let mut done = FillSplit::default();
+    fill_with(|v| {
+        done = *v;
+        *v = FillSplit::default();
+    });
+    if !done.on {
+        return;
+    }
+    add(C::FillCreateNs, done.create_ns);
+    add(C::FillCreateCalls, done.create_calls);
+    add(C::FillCopyNs, done.copy_ns);
+    add(C::FillCopyCalls, done.copy_calls);
+    add(C::FillCopyDescs, done.copy_descs);
+    add(C::FillListNs, done.list_ns);
+    add(C::FillListCalls, done.list_calls);
+    add(C::FillListCold, done.list_cold);
+    add(C::FillRestNs, fill_ns.saturating_sub(done.create_ns + done.copy_ns + done.list_ns));
+}
+
+/// Runs `f`, a `Create*View`/`CreateSampler` call (or a few), and, inside a
+/// fill, counts its time and call.
+#[inline]
+pub(crate) fn create<R>(f: impl FnOnce() -> R) -> R {
+    if !fill_on() {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let r = f();
+    let ns = started.elapsed().as_nanos() as u64;
+    fill_with(|v| {
+        v.create_ns += ns;
+        v.create_calls += 1;
+    });
+    r
+}
+
+/// Runs `f`, a `CopyDescriptors`/`CopyDescriptorsSimple` call that copies
+/// `descs` descriptors, and, inside a fill, counts its time, call and
+/// descriptors.
+#[inline]
+pub(crate) fn copied<R>(descs: u64, f: impl FnOnce() -> R) -> R {
+    if !fill_on() {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let r = f();
+    let ns = started.elapsed().as_nanos() as u64;
+    fill_with(|v| {
+        v.copy_ns += ns;
+        v.copy_calls += 1;
+        v.copy_descs += descs;
+    });
+    r
+}
+
+/// Runs `f`, a `make_listed` lookup, and, inside a fill, counts its time
+/// less what [`create`] and [`copied`] took inside it, and whether it made
+/// a view (a miss of the list's own views).
+#[inline]
+pub(crate) fn listed<R>(f: impl FnOnce() -> R) -> R {
+    let mut before = FillSplit::default();
+    fill_with(|v| before = *v);
+    if !before.on {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let r = f();
+    let ns = started.elapsed().as_nanos() as u64;
+    fill_with(|v| {
+        let inner = (v.create_ns - before.create_ns) + (v.copy_ns - before.copy_ns);
+        v.list_ns += ns.saturating_sub(inner);
+        v.list_calls += 1;
+        v.list_cold += u64::from(v.create_calls > before.create_calls);
+    });
+    r
+}
+
+/// `DARNER_DIAG_SUBMIT_DELAY_US`: microseconds [`submit_delay`] spins per
+/// frame (unset, 0 or not a number: none). A causal test of whether CPU time
+/// on the submit thread moves the frame rate. Numeric switches have no
+/// `toggled!`/`asked_for!` form; this is read through `hot` like the other
+/// values (the `DARNER_HOT_AB` file can change it while the title runs, else
+/// the environment, once).
+fn submit_delay_us() -> u64 {
+    const NAME: &str = "DARNER_DIAG_SUBMIT_DELAY_US";
+    let parse = |v: String| v.trim().parse::<u64>().ok();
+    if let Some(us) = crate::hot::over(NAME).and_then(parse) {
+        return us;
+    }
+    static ENV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        let us = std::env::var(NAME).ok().and_then(parse).unwrap_or(0);
+        if us > 0 {
+            tracing::info!("diag: submit delay {us} us per frame");
+        }
+        us
+    })
+}
+
+/// Busy-waits `DARNER_DIAG_SUBMIT_DELAY_US` microseconds (spinning on the
+/// clock, no sleep). Called once per frame, at the start of
+/// `queue::show_planes`, just before `Host::present_placed` copies the
+/// frame to the back buffer and presents it.
+pub(crate) fn submit_delay() {
+    let us = submit_delay_us();
+    if us == 0 {
+        return;
+    }
+    let until = std::time::Duration::from_micros(us);
+    let started = std::time::Instant::now();
+    while started.elapsed() < until {
+        std::hint::spin_loop();
+    }
 }
 
 /// The counter, all sets together, as it is now (it goes back to 0 with
@@ -1752,6 +1941,102 @@ fn page_faults() -> u64 {
     u64::from(c.PageFaultCount)
 }
 
+/// `part` as a percentage of `whole` (0 when `whole` is 0).
+fn percent(part: f64, whole: f64) -> f64 {
+    if whole > 0.0 { part / whole * 100.0 } else { 0.0 }
+}
+
+/// The `desc tables:` line from the per-frame counters.
+fn desc_tables_line(c: &[f64]) -> String {
+    let g = |x: C| c[x as usize];
+    let ms = |x: C| g(x) / 1e6;
+    format!(
+        "desc tables: per frame {:.0} tables() calls {:.2} ms ({:.1}% of {:.1} ms list calls); \
+         hash {:.2} ms for {:.0} records; dynamic() {:.2} ms; fill {:.2} ms for {:.0} slots; \
+         fresh_tables {:.0} hits {:.0} misses; {:.0} views created, {:.0} slots from make_listed; \
+         {:.0} root tables",
+        g(C::TablesCalls),
+        ms(C::TablesNs),
+        percent(g(C::TablesNs), g(C::RecordNs)),
+        ms(C::RecordNs),
+        ms(C::HashNs),
+        g(C::HashRecords),
+        ms(C::DynamicNs),
+        ms(C::FillNs),
+        g(C::FillSlots),
+        g(C::TableHits),
+        g(C::TableMisses),
+        g(C::CreateViews),
+        g(C::ListedHits),
+        g(C::RootTables),
+    )
+}
+
+/// The `desc fill split:` line: where the fill's time of `desc tables:` went.
+fn fill_split_line(c: &[f64]) -> String {
+    let g = |x: C| c[x as usize];
+    let ms = |x: C| g(x) / 1e6;
+    format!(
+        "desc fill split: per frame fill {:.2} ms = create {:.2} ms in {:.0} calls + copy {:.2} ms in {:.0} calls \
+         ({:.0} descriptors) + make_listed {:.2} ms in {:.0} calls ({:.0} made a view) + rest {:.2} ms",
+        ms(C::FillNs),
+        ms(C::FillCreateNs),
+        g(C::FillCreateCalls),
+        ms(C::FillCopyNs),
+        g(C::FillCopyCalls),
+        g(C::FillCopyDescs),
+        ms(C::FillListNs),
+        g(C::FillListCalls),
+        g(C::FillListCold),
+        ms(C::FillRestNs),
+    )
+}
+
+#[cfg(test)]
+mod desc_tables_tests {
+    use super::*;
+
+    #[test]
+    fn percent_handles_zero_whole() {
+        assert_eq!(percent(5.0, 0.0), 0.0);
+        assert_eq!(percent(1.0, 4.0), 25.0);
+    }
+
+    #[test]
+    fn the_split_adds_up() {
+        fill_begin();
+        let a = create(|| 7);
+        let b = copied(3, || 8);
+        let l = listed(|| create(|| 9));
+        assert_eq!((a, b, l), (7, 8, 9));
+        fill_end(1_000_000_000);
+        let mut c = vec![0.0; COUNTERS];
+        for i in 0..COUNTERS {
+            c[i] = taken(i) as f64;
+        }
+        assert_eq!(c[C::FillCreateCalls as usize], 2.0);
+        assert_eq!(c[C::FillCopyDescs as usize], 3.0);
+        assert_eq!(c[C::FillListCalls as usize], 1.0);
+        assert_eq!(c[C::FillListCold as usize], 1.0);
+        let line = fill_split_line(&c);
+        assert!(line.starts_with("desc fill split: per frame fill 0.00 ms = create "), "{line}");
+        // Outside a fill nothing counts.
+        create(|| ());
+        fill_end(5);
+        assert_eq!(taken(C::FillCreateCalls as usize), 0);
+    }
+
+    #[test]
+    fn the_line_shows_the_share() {
+        let mut c = vec![0.0; COUNTERS];
+        c[C::TablesNs as usize] = 6e6;
+        c[C::RecordNs as usize] = 10e6;
+        c[C::TablesCalls as usize] = 100.0;
+        let line = desc_tables_line(&c);
+        assert!(line.starts_with("desc tables: per frame 100 tables() calls 6.00 ms (60.0% of 10.0 ms"), "{line}");
+    }
+}
+
 /// Logs the counters per frame, and the ranges that took most bytes. The
 /// counters run from line to line, so they are divided by the frames
 /// presented since the last line, not by `frames` (the frames of the last
@@ -1824,6 +2109,8 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
+    tracing::info!("{}", desc_tables_line(&c));
+    tracing::info!("{}", fill_split_line(&c));
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(

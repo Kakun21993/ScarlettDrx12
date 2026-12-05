@@ -1100,4 +1100,39 @@ mod tests {
         assert_eq!(s.release(8, 4), 4);
         assert_eq!(s.too_long, u32::MAX);
     }
+
+    /// The plain scan is what runs outside tests ([`plain`] is off under `cfg!(test)`, so every
+    /// other test here is of the bitmaps): it gives the reference's slots, counts and cursor.
+    /// (`too_long` is not compared: a release that frees nothing resets it in the plain scan,
+    /// which only costs the next long request its search.)
+    #[test]
+    fn plain_scan_matches_the_reference() {
+        for len in [1u32, 2, 63, 64, 65, 300] {
+            let mut slots = DynamicSlots::new(len);
+            slots.plain = Some(vec![false; len as usize]);
+            let mut oracle = ReferenceSlots::new(len);
+            let mut rng = Rng::new(0x9E37_79B9_7F4A_7C15 ^ u64::from(len));
+            let mut held: Vec<(u32, u32)> = Vec::new();
+            for step in 0..4000 {
+                if rng.range(3) != 0 {
+                    let n = rng.range(len.min(9) + 2);
+                    let got = slots.alloc(n);
+                    assert_eq!(got, oracle.alloc(n), "alloc({n}) of {len} at step {step}");
+                    held.extend(got.map(|at| (at, n)));
+                } else {
+                    // A run that was given, or any range at all (free slots and ranges past the end too).
+                    let (at, n) = if !held.is_empty() && rng.range(4) != 0 {
+                        held.swap_remove(rng.range(held.len() as u32) as usize)
+                    } else {
+                        (rng.range(len + 2), rng.range(len + 2))
+                    };
+                    assert_eq!(slots.release(at, n), oracle.release(at, n), "release({at}, {n}) of {len} at step {step}");
+                }
+                assert_eq!((slots.free, slots.cursor), (oracle.free, oracle.next), "{len} at step {step}");
+            }
+            for i in 0..len {
+                assert_eq!(slots.is_taken(i), Some(oracle.taken[i as usize]), "slot {i} of {len}");
+            }
+        }
+    }
 }

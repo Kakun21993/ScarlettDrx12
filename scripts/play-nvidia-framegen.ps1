@@ -7,7 +7,7 @@
 #  3b. on a card without DLSS frame generation, gets AMD's FSR 3 files once (scripts\get-amd-fsr.ps1, from
 #      github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK): the layer uses FSR 3 there, and without those
 #      files frame generation stays off ("FRAME GEN OFF: AMD FSR 3 FILES NOT FOUND" on the start's notice)
-#   4. starts scripts\play-nvidia.ps1, which builds the layer the first time (a few minutes)
+#   4. starts scripts\build-darner.ps1, which builds the layer the first time (a few minutes)
 # Modes: 1 Series X 1440p + DLSS Quality + frame generation 2x (default)
 #        2 same without frame generation
 #        3 Series S + DLSS Quality + frame generation 2x (faster, softer)
@@ -78,10 +78,13 @@ function Test-DlssFrameGenCard([string]$name) {
 }
 $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
 # Which frame generation is asked for: NVIDIA_FG_TYPE, then what was last chosen in the F1 menu, which wins
-# because play-nvidia.ps1 reads that same file over anything passed to it.
+# because build-darner.ps1 reads that same file over anything passed to it.
 $fgType = 'auto'
 if ($env:NVIDIA_FG_TYPE -in 'auto', 'dlss', 'fsr') { $fgType = $env:NVIDIA_FG_TYPE }
-$menuFile = Join-Path $repo 'darner-settings.txt'
+# Where build-darner.ps1 reads it: in DARNER_HOME (a relative one from here) when that is set, else in this
+# folder. (Not Join-Path: it stops this script when DARNER_HOME is on a drive that is not there.)
+$menuDir = if ($env:DARNER_HOME) { [IO.Path]::Combine((Get-Location).ProviderPath, $env:DARNER_HOME) } else { $repo }
+$menuFile = [IO.Path]::Combine($menuDir, 'darner-settings.txt')
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
         if ($line -match '^\s*DARNER_MENU_FG_TYPE\s*=\s*(\w*)' -and $Matches[1] -in 'auto', 'dlss', 'fsr') { $fgType = $Matches[1] }
@@ -89,7 +92,7 @@ if (Test-Path -LiteralPath $menuFile) {
 }
 # AMD's files are wanted when FSR 3 was chosen outright, or when auto has no DLSS frame generation to use.
 $needsFsr = ($fgType -eq 'fsr') -or ($fgType -eq 'auto' -and $gpuName -and -not (Test-DlssFrameGenCard $gpuName))
-$hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
+$hasFsr = Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
 $fsrText = if ($hasFsr) {
     "present ($fx)"
 } elseif ($needsFsr) {
@@ -113,10 +116,10 @@ if ($Check) {
     Write-Host "repo:    $repo"
     Write-Host "game:    $gameExe"
     Write-Host "mode:    $Mode ($what)"
-    Write-Host "DLSS:    $(if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
+    Write-Host "DLSS:    $(if (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
     Write-Host "GPU:     $(if ($gpuName) { $gpuName } else { 'no NVIDIA card found' })"
     Write-Host "FSR 3:   $fsrText"
-    Write-Host "built:   $(if (Test-Path $darner) { 'yes' } else { 'no (built at first start)' })"
+    Write-Host "built:   $(if (Test-Path -LiteralPath $darner -PathType Leaf) { 'yes' } else { 'no (built at first start)' })"
     Write-Host "HAGS:    $hagsText"
     exit 0
 }
@@ -124,13 +127,13 @@ if (Get-Process darner -ErrorAction SilentlyContinue) { Write-Host 'The game is 
 
 # 2. Saves backup, verified file by file.
 if (-not $NoBackup) {
-    # Ask the runner in the same working directory as play-nvidia.ps1 so path overrides
+    # Ask the runner in the same working directory as build-darner.ps1 so path overrides
     # and darner.toml select the same saves for backup and play.
-    Push-Location $repo
+    Push-Location -LiteralPath $repo
     $encoding = [Console]::OutputEncoding
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $config = if (Test-Path $darner) { & $darner config }
+        $config = if (Test-Path -LiteralPath $darner -PathType Leaf) { & $darner config }
                   else { cargo run --quiet --locked --release -p darner -- config }
         $dataLine = $config | Select-String '^data_dir\s+: (.+)$'
         if ($LASTEXITCODE -ne 0 -or -not $dataLine) { throw 'Could not determine the save directory for backup.' }
@@ -159,7 +162,7 @@ if (-not $NoBackup) {
 }
 
 # 3. NVIDIA's DLSS and frame generation files, once.
-if (-not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll'))) {
     Write-Host 'Getting NVIDIA DLSS files (about 70 MB, once) ...'
     try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
     catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without DLSS and frame generation." }
@@ -175,19 +178,19 @@ if ($opts.FrameGen -and $needsFsr -and -not $hasFsr) {
     }
     try {
         & (Join-Path $PSScriptRoot 'get-amd-fsr.ps1')
-        $hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
+        $hasFsr = Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
     } catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without frame generation." }
     if (-not $hasFsr) { Write-Host "AMD's files are still not in ${fx}: frame generation stays off. Get-AMD-FSR.cmd gets them on its own." }
 }
 if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on.' }
 
-# 4. Start (play-nvidia.ps1 builds target\release\darner.exe the first time).
-if (-not (Test-Path $darner)) { Write-Host 'First start: building the layer, a few minutes ...' }
+# 4. Start (build-darner.ps1 builds target\release\darner.exe the first time).
+if (-not (Test-Path -LiteralPath $darner -PathType Leaf)) { Write-Host 'First start: building the layer, a few minutes ...' }
 Write-Host "Starting the game: $what"
 Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
 $env:DARNER_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
-# foxhound reads these but play-nvidia.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
+# foxhound reads these but build-darner.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
 # (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. NVIDIA_NO_TUNE=1: leave them out.
 $cpus = [Environment]::ProcessorCount
 $more = @{ DARNER_PLACED_ORDER = '1' }
@@ -226,4 +229,4 @@ if ($Mode -in @('5', '6')) {
     }
     Write-Host 'Extreme: the game process goes to High priority once it starts.'
 }
-& (Join-Path $PSScriptRoot 'play-nvidia.ps1') -Exe $gameExe -Build release @opts
+& (Join-Path $PSScriptRoot 'build-darner.ps1') -Exe $gameExe -Build release @opts

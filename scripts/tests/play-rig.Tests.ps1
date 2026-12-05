@@ -98,6 +98,25 @@ try {
         }
     }
 
+    Describe 'the card' {
+        It 'has its generation read from its name as the layer reads it (streamline::rtx_generation)' {
+            $ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$null, [ref]$null)
+            $rule = $ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Get-RtxGeneration' }, $true)
+            . ([scriptblock]::Create($rule.Extent.Text))
+            $cards = [ordered]@{
+                'NVIDIA GeForce RTX 2080 Ti' = 20; 'NVIDIA GeForce RTX 3070 Laptop GPU' = 30; 'NVIDIA GeForce RTX 4070 Ti' = 40
+                'NVIDIA GeForce RTX 5090 Laptop GPU' = 50; 'NVIDIA GeForce RTX(TM) 5080' = 50; "NVIDIA GeForce RTX$([char]0x2122) 3080" = 30
+                'Quadro RTX 3000' = 20; 'NVIDIA Quadro RTX 6000' = 20; 'NVIDIA RTX A2000 12GB' = 30; 'NVIDIA RTX A4500' = 30
+                'NVIDIA RTX 500 Ada Generation Laptop GPU' = 40; 'NVIDIA RTX 2000 Ada Generation' = 40; 'NVIDIA RTX 6000 Ada Generation' = 40
+                'NVIDIA RTX PRO 4000 Blackwell SFF Edition' = 50; 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition' = 50
+                'NVIDIA GeForce GTX 1080' = 0; 'AMD Radeon RX 9070 XT' = 0; '' = 0
+            }
+            $read = $cards.Keys | ForEach-Object { "$_ = $(Get-RtxGeneration $_)" }
+            $want = $cards.Keys | ForEach-Object { "$_ = $($cards[$_])" }
+            ($read -join '; ') | Should Be ($want -join '; ')
+        }
+    }
+
     Describe '-Summary' {
         It 'calls a run with out-of-memory errors and a crash record a crash' {
             $log = New-Log 'darner-play-20261128-120000-4196.log' @(33.3, 33.3, 400, 33.3) @('2026-11-28T12:00:05.0Z  WARN darner_gpu::host: no shared buffer error=Not enough memory (0x8007000E) size=4194304')
@@ -216,10 +235,21 @@ try {
         It 'records the run with its memory columns, keeping older rows' {
             New-Runs @((Row '' 29))
             $env:FAKE_PLAY_SECONDS = '12'
-            [void](Invoke-Launcher @('-Preload', 'no', '-Try', 'cores'))
+            $out = Invoke-Launcher @('-Preload', 'no', '-Try', 'cores')
             $rows = @(Import-Csv (Join-Path $home_ 'rig-runs.csv'))
             $rows.Count | Should Be 2
-            $rows[1].Variant | Should Match '^cores=(layer|pcores)$'
+            $hybrid = $out -match '(?m)^\s*CPU\s+.*:\s+\d+ fast cores \(\d+ threads\) \+ \d+ slow cores \(\d+ threads\)\s*$'
+            $uniform = $out -match '(?m)^\s*CPU\s+.*:\s+\d+ threads, all alike\s*$'
+            ($hybrid -xor $uniform) | Should Be $true
+            if ($hybrid) {
+                $rows[1].Variant | Should Be 'cores=layer'
+                $out | Should Match 'A/B test cores=layer this start'
+                $out | Should Not Match '-Try cores: this CPU has one kind of core'
+            } else {
+                $rows[1].Variant | Should Be ''
+                $out | Should Match '-Try cores: this CPU has one kind of core; nothing to compare'
+                $out | Should Not Match 'A/B test cores='
+            }
             $rows[1].GameSeconds | Should Be '90'
             $rows[1].CommitStartGB | Should Not BeNullOrEmpty
             $rows[1].PeakGameGB | Should Not BeNullOrEmpty

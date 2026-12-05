@@ -39,6 +39,13 @@ const DESKTOP_BUTTONS: [(u16, u32); 6] = [
     (0x92, RIGHT),
     (0x93, LEFT),
 ];
+/// The Simulation Controls page: Xbox pads over Bluetooth give their
+/// triggers as its Brake (left) and Accelerator (right), 0 to 1023.
+const SIMULATION: u16 = 0x02;
+const USAGE_BRAKE: u16 = 0xC5;
+const USAGE_ACCELERATOR: u16 = 0xC4;
+/// Left and right trigger, as [`Shape::pedals`] holds them.
+const PEDAL_USAGES: [u16; 2] = [USAGE_BRAKE, USAGE_ACCELERATOR];
 /// HID's button page: button 1 is usage 1, and so on.
 const BUTTON_PAGE: u16 = 0x09;
 /// The top-level collections of pads: joystick and gamepad (on the Generic
@@ -93,12 +100,18 @@ impl Layout {
     /// (Y), 4 north (X), then L, R, ZL, ZR, minus, plus and the sticks; by
     /// position, as the console's pad has its buttons.
     const NINTENDO: Layout = Layout([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0]);
+    /// Microsoft's Xbox pads over Bluetooth where XInput does not list them
+    /// (045E:0B13, Kotoma, 12-03): 1 A, 2 B, 4 X, 5 Y, 7 LB, 8 RB, 11 View,
+    /// 12 Menu, 14 and 15 the stick clicks; the triggers are axes
+    /// ([`SIMULATION`]).
+    const XBOX: Layout = Layout([1, 2, 4, 5, 7, 8, 0, 0, 11, 12, 14, 15, 0, 0, 0, 0]);
 
     /// The layout pads of this vendor have.
     fn for_pad(vendor: u16) -> Layout {
         match vendor {
             0x046D => Layout::DIRECTINPUT,
             0x057E => Layout::NINTENDO,
+            0x045E => Layout::XBOX,
             _ => Layout::PLAYSTATION,
         }
     }
@@ -191,6 +204,8 @@ impl Range {
 pub(super) struct Shape {
     axes: [Option<Range>; AXES],
     hat: Option<Range>,
+    /// The left and right trigger as Brake and Accelerator ([`SIMULATION`]).
+    pedals: [Option<Range>; 2],
 }
 
 impl Shape {
@@ -203,6 +218,12 @@ impl Shape {
             .collect();
         if self.hat.is_some() {
             names.push("hat");
+        }
+        if self.pedals[0].is_some() {
+            names.push("LT");
+        }
+        if self.pedals[1].is_some() {
+            names.push("RT");
         }
         if names.is_empty() {
             "no axes".to_owned()
@@ -219,6 +240,7 @@ impl Shape {
 pub(super) struct Raw {
     axes: [Option<i64>; AXES],
     hat: Option<i64>,
+    pedals: [Option<i64>; 2],
     buttons: Vec<u16>,
     desktop: Vec<u16>,
 }
@@ -295,10 +317,14 @@ pub(super) fn state(shape: &Shape, raw: &Raw, layout: &Layout) -> PadState {
         }
     }
     let pressed = |n: u16| if held(n) { 1.0 } else { 0.0 };
+    let pedal = |i: usize| match (shape.pedals[i], raw.pedals[i]) {
+        (Some(range), Some(value)) => range.trigger(value),
+        _ => 0.0,
+    };
     PadState {
         buttons,
-        left_trigger: left_trigger.max(pressed(layout.0[LEFT_TRIGGER])),
-        right_trigger: right_trigger.max(pressed(layout.0[RIGHT_TRIGGER])),
+        left_trigger: left_trigger.max(pressed(layout.0[LEFT_TRIGGER])).max(pedal(0)),
+        right_trigger: right_trigger.max(pressed(layout.0[RIGHT_TRIGGER])).max(pedal(1)),
         left_x: stick(0).unwrap_or(0.0),
         left_y: -stick(1).unwrap_or(0.0),
         right_x: right.0.unwrap_or(0.0),
@@ -377,6 +403,11 @@ fn line(shape: &Shape, raw: &Raw, pad: &PadState) -> String {
     if let (Some(_), Some(value)) = (shape.hat, raw.hat) {
         parts.push(format!("hat {value}"));
     }
+    for ((name, range), value) in ["LT", "RT"].iter().zip(shape.pedals).zip(raw.pedals) {
+        if let (Some(range), Some(value)) = (range, value) {
+            parts.push(format!("{name} {:.2}", range.trigger(value)));
+        }
+    }
     if !raw.desktop.is_empty() {
         parts.push(format!("desktop {:02X?}", raw.desktop));
     }
@@ -413,8 +444,9 @@ mod host {
 
     use super::super::playstation::{Sony, hid_paths};
     use super::{
-        AXES, AXIS_NAMES, BUTTON_PAGE, GENERIC_DESKTOP, ID, Layout, PAD_USAGES, PadState, Range,
-        Raw, Shape, USAGE_HAT, USAGE_X, layout, line, off_centre, state,
+        AXES, AXIS_NAMES, BUTTON_PAGE, GENERIC_DESKTOP, ID, Layout, PAD_USAGES, PEDAL_USAGES,
+        PadState, Range, Raw, SIMULATION, Shape, USAGE_HAT, USAGE_X, layout, line, off_centre,
+        state,
     };
 
     /// How often to look for newly connected pads.
@@ -528,15 +560,15 @@ mod host {
             unsafe { HidD_GetPreparsedData(handle.0, &mut data) }.then_some(Parser(data))
         }
 
-        /// The value of a Generic Desktop usage in this report, `None` when
-        /// the report does not hold it (it is in another report).
-        fn value(&self, usage: u16, report: &[u8]) -> Option<u32> {
+        /// The value of a usage of `page` in this report, `None` when the
+        /// report does not hold it (it is in another report).
+        fn value(&self, page: u16, usage: u16, report: &[u8]) -> Option<u32> {
             let mut value = 0;
             // SAFETY: this device's parser data and one of its reports.
             let status = unsafe {
                 HidP_GetUsageValue(
                     HidP_Input,
-                    GENERIC_DESKTOP,
+                    page,
                     0,
                     usage,
                     &mut value,
@@ -594,7 +626,10 @@ mod host {
                 return shape;
             }
             values.truncate(usize::from(count));
-            for cap in values.iter().filter(|cap| cap.UsagePage == GENERIC_DESKTOP) {
+            for cap in values
+                .iter()
+                .filter(|cap| cap.UsagePage == GENERIC_DESKTOP || cap.UsagePage == SIMULATION)
+            {
                 // SAFETY: `IsRange` says which of the two the union holds.
                 let (first, last) = unsafe {
                     if cap.IsRange {
@@ -607,6 +642,12 @@ mod host {
                     continue;
                 };
                 for usage in first..=last {
+                    if cap.UsagePage == SIMULATION {
+                        if let Some(i) = PEDAL_USAGES.iter().position(|&u| u == usage) {
+                            shape.pedals[i].get_or_insert(range);
+                        }
+                        continue;
+                    }
                     let slot = match usage {
                         USAGE_HAT => &mut shape.hat,
                         _ if (USAGE_X..USAGE_X + AXES as u16).contains(&usage) => {
@@ -833,7 +874,7 @@ mod host {
                 let report = report.as_mut_slice();
                 for (i, range) in self.shape.axes.iter().enumerate() {
                     if let Some(range) = range
-                        && let Some(value) = self.parser.value(USAGE_X + i as u16, report)
+                        && let Some(value) = self.parser.value(GENERIC_DESKTOP, USAGE_X + i as u16, report)
                     {
                         let value = range.value(value);
                         raw.axes[i] = Some(value);
@@ -851,9 +892,16 @@ mod host {
                     }
                 }
                 if let Some(range) = self.shape.hat
-                    && let Some(value) = self.parser.value(USAGE_HAT, report)
+                    && let Some(value) = self.parser.value(GENERIC_DESKTOP, USAGE_HAT, report)
                 {
                     raw.hat = Some(range.value(value));
+                }
+                for (i, usage) in PEDAL_USAGES.into_iter().enumerate() {
+                    if let Some(range) = self.shape.pedals[i]
+                        && let Some(value) = self.parser.value(SIMULATION, usage, report)
+                    {
+                        raw.pedals[i] = Some(range.value(value));
+                    }
                 }
                 if let Some(held) = self.parser.usages(BUTTON_PAGE, report, &mut buttons) {
                     raw.buttons = held;
@@ -957,6 +1005,7 @@ mod tests {
         Shape {
             axes: [Some(byte), Some(byte), Some(byte), None, None, Some(byte)],
             hat: Some(range(0, 7, 4)),
+            pedals: [None; 2],
         }
     }
 
@@ -964,6 +1013,7 @@ mod tests {
         Raw {
             axes: [Some(128), Some(128), Some(128), None, None, Some(128)],
             hat: Some(15),
+            pedals: [None; 2],
             ..Raw::default()
         }
     }
@@ -988,16 +1038,43 @@ mod tests {
     }
 
     #[test]
+    fn an_xbox_pad_over_bluetooth_has_its_triggers_and_buttons() {
+        // 045E:0B13: X Y Z Rz 0..65535, a hat 1..8, Brake and Accelerator 0..1023.
+        let word = range(0, 65535, 16);
+        let shape = Shape {
+            axes: [Some(word), Some(word), Some(word), None, None, Some(word)],
+            hat: Some(range(1, 8, 4)),
+            pedals: [Some(range(0, 1023, 10)), Some(range(0, 1023, 10))],
+        };
+        assert_eq!(shape.describe(), "X Y Z Rz hat LT RT");
+        let layout = Layout::for_pad(0x045E);
+        let raw = Raw {
+            axes: [Some(32768), Some(32768), Some(32768), None, None, Some(32768)],
+            hat: Some(0),
+            pedals: [Some(1023), Some(0)],
+            // A, X, Y, RB, View, RS
+            buttons: vec![1, 4, 5, 8, 11, 15],
+            ..Raw::default()
+        };
+        let pad = state(&shape, &raw, &layout);
+        assert_eq!(pad.buttons, A | X | Y | RIGHT_SHOULDER | VIEW | RIGHT_STICK);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
+        assert!(pad.right_x.abs() < 0.01);
+    }
+
+    #[test]
     fn rx_and_ry_are_the_right_stick_without_z_and_rz() {
         // A Switch Pro Controller over Bluetooth: X Y Rx Ry, 16 bits.
         let word = range(0, 65535, 16);
         let shape = Shape {
             axes: [Some(word), Some(word), None, Some(word), Some(word), None],
             hat: Some(range(0, 7, 4)),
+            pedals: [None; 2],
         };
         let raw = Raw {
             axes: [Some(32768), Some(32768), None, Some(0), Some(65535), None],
             hat: Some(8),
+            pedals: [None; 2],
             buttons: vec![1, 4],
             ..Raw::default()
         };
@@ -1020,6 +1097,7 @@ mod tests {
                 None,
             ],
             hat: None,
+            pedals: [None; 2],
         };
         let mut raw = Raw {
             axes: [Some(0), Some(0), Some(32767), Some(0), Some(0), None],
@@ -1035,6 +1113,7 @@ mod tests {
         let shape = Shape {
             axes: [Some(byte); AXES],
             hat: None,
+            pedals: [None; 2],
         };
         let raw = Raw {
             axes: [Some(128), Some(128), Some(255), Some(255), Some(0), Some(0)],
@@ -1120,6 +1199,7 @@ mod tests {
         let six = Shape {
             axes: [Some(byte); AXES],
             hat: None,
+            pedals: [None; 2],
         };
         assert!(!off_centre(&six, 3, 0) && !off_centre(&six, 4, 0));
         assert!(off_centre(&six, 5, 0));

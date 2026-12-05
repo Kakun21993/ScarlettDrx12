@@ -621,7 +621,10 @@ mod tests {
         // SAFETY: the host's own `CreateSourceVoice`, behind ours.
         let host: CreateSource = unsafe { original(engine, ENGINE_METHODS, CREATE_SOURCE_VOICE) };
         let mut voice = null;
-        assert!(host(engine, &mut voice, (&raw const format).cast(), 0, 2.0, null, null, null) < 0, "the host takes XMA2");
+        // Wine's XAudio2 (FAudio) decodes XMA2 itself, so only Windows' refuses it.
+        if !crate::modules::xmem::on_wine() {
+            assert!(host(engine, &mut voice, (&raw const format).cast(), 0, 2.0, null, null, null) < 0, "the host takes XMA2");
+        }
         // SAFETY: slot 5 of our engine is ours.
         let ours: CreateSource = unsafe { std::mem::transmute(*table(engine).add(CREATE_SOURCE_VOICE)) };
         let hr = ours(engine, &mut voice, (&raw const format).cast(), 0x0400, 2.0, null, null, null);
@@ -640,7 +643,11 @@ mod tests {
         let get_state: extern "system" fn(Ptr, *mut VoiceState, u32) = unsafe { std::mem::transmute(*table(voice).add(GET_STATE)) };
         let mut state = VoiceState { context: null, queued: 0, samples_played: 0 };
         get_state(voice, &mut state, NO_SAMPLES_PLAYED);
-        assert_eq!((state.queued, state.context as usize), (1, 0x1234));
+        assert_eq!({ state.queued }, 1);
+        // Wine's XAudio2 (FAudio) does not report the queued buffer's context.
+        if !crate::modules::xmem::on_wine() {
+            assert_eq!({ state.context } as usize, 0x1234);
+        }
 
         // SAFETY: slot 18 of the voice is ours, then the mastering voice's own.
         let destroy: extern "system" fn(Ptr) = unsafe { std::mem::transmute(*table(voice).add(DESTROY_VOICE)) };

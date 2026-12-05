@@ -22,7 +22,7 @@ pub fn set_main_image(base: usize) {
 }
 
 /// The `SizeOfImage` of the image mapped at `base`.
-fn image_size(base: usize) -> usize {
+pub(crate) fn image_size(base: usize) -> usize {
     // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
     // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
     unsafe {
@@ -346,38 +346,46 @@ pub fn title() -> Title {
 #[cfg(windows)]
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+    let efficiency = std::env::var_os("DARNER_EFFICIENCY_MODE").is_some_and(|v| v == "1");
+    if let Err(error) = set_console_power_throttling(efficiency) {
+        tracing::warn!(%error, "ProcessPowerThrottling opt-out failed");
+    }
+    // SAFETY: plain process timer setting.
+    unsafe { timeBeginPeriod(1) };
+    ahead_of_other_programs();
+    darner_gpu::place_process();
+}
+
+#[cfg(windows)]
+fn set_console_power_throttling(efficiency: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
-    // Also: the system does not run this process at reduced speed (its
-    // "efficiency mode": lower clock, the slow cores of a hybrid processor)
-    // when its window is not the one in front, as while its owner works in
-    // another window or streams. The console has eight cores alike and no
-    // such mode. `DARNER_EFFICIENCY_MODE=1` leaves the system its choice.
-    let execution = if std::env::var_os("DARNER_EFFICIENCY_MODE").is_some_and(|v| v == "1") {
-        0
-    } else {
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+
+    // An explicit efficiency-mode choice leaves execution speed under system control.
+    let execution = if efficiency { 0 } else { PROCESS_POWER_THROTTLING_EXECUTION_SPEED };
+    let set = |mask| {
+        let keep = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        };
+        // SAFETY: plain settings for this process; `keep` outlives the call.
+        let ok = unsafe {
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const keep).cast(), size_of_val(&keep) as u32)
+        };
+        if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution,
-        StateMask: 0,
-    };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+    match set(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution) {
+        // Windows 10 rejects the timer-resolution bit used on Windows 11.
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+            if efficiency { Ok(()) } else { set(execution) }
+        }
+        result => result,
     }
-    ahead_of_other_programs();
-    darner_gpu::place_process();
 }
 
 /// The title's streaming thread runs below normal priority (on the console

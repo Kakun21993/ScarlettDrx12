@@ -939,6 +939,7 @@ fn sampled_marks_restore_early_depth_only_when_safe_in_pixel_shaders() {
         0x06 << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (256 + vsrc0 as u32)
     };
     let exp_mrt0_done = [0xF800_180Fu32, 0x0404_0404]; // exp mrt0, v4, v4, v4, v4 done vm
+    let exp_mrtz = [0xF800_0081u32, 0x0000_0004]; // exp mrtz, v4, off, off, off
     let buf_store: [u32; 2] = [0x38 << 26 | 0x1C << 18, 0x80 << 24 | (20u32 >> 2) << 16 | 4 << 8];
     let buf_load: [u32; 2] = [0x38 << 26 | 0x0C << 18, 0x80 << 24 | (20u32 >> 2) << 16 | 5 << 8];
     let samp: [u32; 4] = [0x0000_0092, 0x00C0_0000, 0x1850_0000, 0];
@@ -1161,7 +1162,17 @@ fn sampled_marks_restore_early_depth_only_when_safe_in_pixel_shaders() {
     assert!(!lower_ps(&opaque, EARLY_Z, vec![target.clone()], true, true, false).1);
 
     // 5. PS exporting SV_Depth: must NOT force Early-Z.
-    assert!(!lower_ps(&opaque, EARLY_Z, vec![target.clone(), depth_out], true, false, false).1);
+    let mut with_depth = ps_preamble();
+    with_depth.extend_from_slice(&sample_lz(4, 8));
+    with_depth.extend_from_slice(&sample_lz(5, 24));
+    with_depth.push(v_add_f32(4, 4, 5));
+    with_depth.extend_from_slice(&exp_mrtz);
+    with_depth.extend_from_slice(&exp_mrt0_done);
+    with_depth.push(0xBF81_0000);
+    let (depth_ps, early_depth, _, _, _) =
+        lower_ps(&with_depth, EARLY_Z, vec![target.clone(), depth_out], true, false, false);
+    assert!(!early_depth);
+    assert!(depth_ps.root_uavs.contains(&SLOT_SAMPLED));
 
     // 6. PS with a real discard branch (LaneExit::End without done export): must NOT force Early-Z.
     let mut discarding = ps_preamble();

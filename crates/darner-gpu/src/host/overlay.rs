@@ -1,7 +1,8 @@
-//! A box of ours drawn see-through over the picture: the stats panel with
-//! `DARNER_PANEL_SEE` (25, 50 or 75: how much of the picture shows through its
-//! background). Its text stays solid. Without this the box is copied over the
-//! picture as it is (`CopyTextureRegion`), which cannot blend.
+//! A box of ours drawn see-through over the picture: the stats panel and the
+//! frame-rate line with `DARNER_PANEL_SEE` (25, 50, 75, or 100: how much of
+//! the picture shows through its background). Its text stays solid. Without
+//! this the box is copied over the picture as it is (`CopyTextureRegion`),
+//! which cannot blend.
 //!
 //! The box is painted on the CPU as 8-bit RGBA (sRGB), its alpha 255 where
 //! there is text and 0 for the background, into a buffer in the card's

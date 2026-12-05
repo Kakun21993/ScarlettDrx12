@@ -1,18 +1,22 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
-  echo Usage: Play-Darner.cmd pareto-residency 1>&2
-  exit /b 2
+if /i "%~1"=="pareto-residency" shift
+if /i "%~1"=="-Language" (
+  if "%~2"=="" goto usage
+  set "DARNER_MENU_LANGUAGE=%~2"
+  shift
+  shift
 )
+if not "%~1"=="" goto usage
 if not defined DARNER_GAME_DIR set "DARNER_GAME_DIR=%~dp0..\NVIDIA.Xbox.v1.0.2.1"
 if not exist "%DARNER_GAME_DIR%\game_scarlett_master.exe" (
-  echo Set DARNER_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
+  call :show_error "launcher.batch.game_missing" "Set DARNER_GAME_DIR to your own dump folder containing game_scarlett_master.exe."
   exit /b 2
 )
 set "runner=%~dp0darner-3d-rtx-pareto-residency.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\darner.exe"
 if not exist "%runner%" (
-  echo Extract the Windows release or run cargo build --release --locked -p darner. 1>&2
+  call :show_error "launcher.batch.runner_missing" "Extract the Windows release or run cargo build --release --locked -p darner."
   exit /b 2
 )
 if not defined DARNER_AMBIENT_AIR set "DARNER_AMBIENT_AIR=1.5"
@@ -39,3 +43,17 @@ if not defined DARNER_CARD_BUFFERS_MIN_KB set "DARNER_CARD_BUFFERS_MIN_KB=64"
 if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=warn"
 "%runner%" run "%DARNER_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
 exit /b %errorlevel%
+
+:usage
+call :show_error "launcher.batch.usage" "Usage: Play-Darner.cmd [pareto-residency] [-Language LANG]"
+exit /b 2
+
+:show_error
+if not exist "%~dp0scripts\locale.ps1" goto fallback_error
+if not exist "%~dp0locales\en.json" goto fallback_error
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\locale.ps1" -DarnerKey "%~1"
+exit /b
+
+:fallback_error
+echo %~2 1>&2
+exit /b

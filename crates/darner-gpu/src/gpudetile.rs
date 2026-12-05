@@ -179,39 +179,11 @@ pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
 
 /// [`make`] of the shader `source` (the detiler's, or [`TILE_SOURCE`]).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Detiler> {
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-    use windows::Win32::Graphics::Direct3D::ID3DBlob;
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out
-    // pointers are ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            windows::core::s!("texture detile"),
-            None,
-            None,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe { std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize()) };
-            tracing::warn!("the texture detile shader: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
+    // The system's compiler, then DXC (Wine's own d3dcompiler_47 leaves out the root signature).
+    let code = crate::hlsl::compile_compute("texture detile", source)?;
     // SAFETY: the blob's own bytes; the root signature is inside the shader.
     unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let bytes = code.as_slice();
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),

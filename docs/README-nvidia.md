@@ -55,13 +55,16 @@ What is known to be wrong:
 ## Build
 
 ```powershell
-git clone https://codefloe.com/TrustNo1/Darner
+git clone https://git.gtahub.st/TrustNo1/Darner
 cd Darner
 cargo build --release --locked -p darner
 ```
 
 The diagnostics build (frame timelines, captures, GPU timing) is optional:
 `cargo build --locked --profile diag -p darner --features diagnostics`.
+
+Optional too: the release build with profile-guided optimisation, where the compiler is told which code ran
+in a run of yours (`scripts\pgo.ps1`; its header has the three steps and how long the last one can take).
 
 ## Set up
 
@@ -95,7 +98,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 ## Run
 
 ```powershell
-.\scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+.\scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 | Option | What |
@@ -128,7 +131,7 @@ The NVIDIA driver keeps its compiled pipelines **per program path**: a build run
 ## Switches worth knowing
 
 Every `DARNER_...` switch is described in a comment where the code reads it. The launcher's full set is in
-`scripts/play-nvidia.ps1`; these are the ones Darner added or changed:
+`scripts/build-darner.ps1`; these are the ones Darner added or changed:
 
 | Switch | Launcher | What |
 |---|---|---|

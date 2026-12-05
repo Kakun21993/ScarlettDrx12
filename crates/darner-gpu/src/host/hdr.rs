@@ -129,19 +129,46 @@ pub fn hdr_display_info() -> Option<[f32; 3]> {
 }
 
 /// The first output's DXGI description: of the card we run on, or before
-/// there is one, of the first card.
+/// there is one, of the first card. A card with no display of its own (the
+/// monitor on the CPU's graphics while the card draws, or a laptop's hybrid
+/// graphics) left HDR off with "could not be asked" (#129, an RTX 3070 Ti
+/// beside a Ryzen 7950X's graphics): the displays of every card are asked
+/// then, one in HDR first ([`pick_output`]).
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     // SAFETY: DXGI calls on interfaces we own.
     unsafe {
-        let output: IDXGIOutput = match host().and_then(|h| h.adapter.as_ref()) {
-            Some(adapter) => adapter.EnumOutputs(0).ok()?,
-            None => {
-                let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-                factory.EnumAdapters1(0).ok()?.EnumOutputs(0).ok()?
+        let own = host().and_then(|h| h.adapter.as_ref()).map(|adapter| adapter.EnumOutputs(0));
+        if let Some(Ok(output)) = &own
+            && let Some(d) = desc1(output)
+        {
+            return Some(d);
+        }
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut all = Vec::new();
+        for a in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+            for o in 0.. {
+                let Ok(output) = adapter.EnumOutputs(o) else { break };
+                all.extend(desc1(&output));
             }
-        };
-        output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok()
+        }
+        let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+        if own.is_some() {
+            tracing::info!(displays = all.len(), "HDR: the card we draw on has no display of its own; asked the displays of every card");
+        }
+        Some(all[picked])
     }
+}
+
+/// `IDXGIOutput6::GetDesc1` of an output.
+fn desc1(output: &IDXGIOutput) -> Option<DXGI_OUTPUT_DESC1> {
+    // SAFETY: a live output.
+    unsafe { output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok() }
+}
+
+/// Which of the displays to go by: the first in HDR, else the first.
+fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
+    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
 }
 
 /// What the display can do and does about HDR, for the F1 menu.
@@ -380,6 +407,27 @@ mod tests {
         }
     }
 
+    /// The composer's PQ exposure step (decode, scale, encode, clamp) in f64: an EV offset
+    /// scales nits by 2^EV, and the round trip with no offset gives the signal back.
+    #[test]
+    fn pq_exposure_round_trip() {
+        let decode = |n: f64| {
+            let p = n.powf(1.0 / PQ_M2);
+            ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1) * 10000.0
+        };
+        for nits in [0.5, 10.0, 100.0, 203.0, 1000.0] {
+            let signal = pq_encode(nits);
+            assert!((decode(signal) - nits).abs() / nits < 1e-6, "{nits}");
+            for ev in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+                let scaled = pq_encode(decode(signal) * f64::from(crate::compose::exposure_scale(ev)));
+                assert!((scaled - pq_encode(nits * 2f64.powf(f64::from(ev)))).abs() < 1e-5, "{nits} {ev}");
+                assert_eq!(ev > 0.0, scaled > signal + 1e-9, "{nits} {ev}");
+            }
+        }
+        // Scaled past the top of the range it clamps to the PQ maximum.
+        assert!((pq_encode(10000.0 * 2.0) - 1.0).abs() < 1e-9);
+    }
+
     /// The shaders carry the matrix's seven digits and the curve's constants.
     #[test]
     fn the_shaders_carry_the_same_numbers() {
@@ -392,5 +440,17 @@ mod tests {
                 assert!(source.contains(&format!("{constant} = {value}")), "{name} lost {constant} = {value}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod output_pick_tests {
+    use super::pick_output;
+
+    #[test]
+    fn a_display_in_hdr_is_picked_before_the_first() {
+        assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
+        assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
+        assert_eq!(pick_output::<bool>(&[], |&h| h), None);
     }
 }

@@ -406,7 +406,7 @@ const QUADS: i32 = 32;
 /// PR #493). `DARNER_ROOT_SRV_DIRECT=1` goes back to root descriptors.
 pub(crate) fn bounded_root_srvs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_ROOT_SRV_DIRECT").is_none())
+    *ON.get_or_init(|| !crate::switch::on("DARNER_ROOT_SRV_DIRECT"))
 }
 
 /// One root view in the title and its parameter in the host root signature.
@@ -3156,10 +3156,13 @@ mod tests {
         root_signature(&host.device, &[], &clamped, true)
             .expect("clamped static samplers serialize");
 
-        // Confirm D3D12 itself rejects the unclamped -24.0 value.
-        let mut unclamped = clamped[0];
-        unclamped.MipLODBias = raw_samplers[0].mip_lod_bias;
-        assert!(root_signature(&host.device, &[], &[unclamped], true).is_err());
+        // Confirm D3D12 itself rejects the unclamped -24.0 value. vkd3d-proton
+        // does not check the range, so under Wine there is nothing to see.
+        if !crate::resource::on_wine() {
+            let mut unclamped = clamped[0];
+            unclamped.MipLODBias = raw_samplers[0].mip_lod_bias;
+            assert!(root_signature(&host.device, &[], &[unclamped], true).is_err());
+        }
     }
 
     #[repr(C, align(8))]

@@ -105,6 +105,7 @@ const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0)), UAV(u1), UAV(u2)"
 #define CELLS (64 * 36)
 #define PX 160
+#define POINTS_READY (PX * 90 * 3)
 cbuffer Set : register(b0) { float level; float decode; float constant; float spare; };
 Texture2D<float4> colour : register(t0);
 RWStructuredBuffer<float4> cells : register(u1);
@@ -124,14 +125,23 @@ Corner corner(uint i : SV_VertexID) {
         c.around = float3(1.0, 0.98, 0.94) * constant;
         return c;
     }
+    float4 room = cells[CELLS];
+    if (room.a == 0.0) {
+        c.around = 0.0;
+        return c;
+    }
+    float3 mean = room.rgb;
+    mean = any(isnan(mean)) || any(isinf(mean)) ? 0.0 : max(mean, 0.0);
+    if (points[POINTS_READY].x == 0.0) {
+        c.around = mean * level;
+        return c;
+    }
     float3 sum = 0.0;
     for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
         uint at0 = ((y * 10 + 5) * PX + x * 10 + 5) * 3;
         float3 l = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
         sum += any(isnan(l)) || any(isinf(l)) ? 0.0 : max(l, 0.0);
     }
-    float3 mean = cells[CELLS].rgb;
-    mean = any(isnan(mean)) || any(isinf(mean)) ? 0.0 : max(mean, 0.0);
     c.around = lerp(sum / 144.0, mean, 0.2) * level;
     return c;
 }

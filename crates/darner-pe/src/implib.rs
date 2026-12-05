@@ -4,6 +4,7 @@
 //! console title may link against. That is the map the runtime needs to
 //! decide which of our implementations answers which import.
 
+use object::Architecture;
 use object::read::archive::ArchiveFile;
 use object::read::coff::{ImportFile, ImportName, ImportType};
 
@@ -41,6 +42,17 @@ impl ImportLibrary {
             let member = member?;
             let bytes = member.data(data)?;
             match ImportFile::parse(bytes) {
+                // The PE path refuses a foreign machine (`image.rs`), and this
+                // map has to agree with it: the SDK's x86 sibling libraries
+                // (`um\x86`) describe the same DLLs with `__stdcall` linker
+                // symbols that are not export names, so their members would
+                // turn into bogus, duplicate export keys.
+                Ok(import) if import.architecture() != Architecture::X86_64 => {
+                    return Err(PeError::Unsupported(format!(
+                        "import library member for {:?} is not AMD64",
+                        import.architecture()
+                    )));
+                }
                 Ok(import) => lib.imports.push(LibImport {
                     dll: String::from_utf8_lossy(import.dll()).into_owned(),
                     export: match import.import() {
@@ -541,6 +553,43 @@ mod tests {
         assert_eq!(parsed.other_members, 3);
         assert_eq!(parsed.imports.len(), 1);
         assert_eq!(parsed.imports[0].dll, "a.dll");
+    }
+
+    #[test]
+    fn an_import_object_of_another_machine_is_refused() {
+        // The machine is the fourth `u16` of the 20-byte short-format header,
+        // after `Sig1`, `Sig2` and `Version`. The SDK's `um\x86` libraries
+        // hold these same DLLs with x86 `__stdcall` symbols, which the
+        // linker decorates and which are not export names, so accepting such
+        // a member would put bogus keys in the map beside the real ones.
+        const MACHINE_I386: u16 = 0x014c; // `IMAGE_FILE_MACHINE_I386`
+        let mut foreign = import_object(
+            import_type::CODE,
+            name_type::NAME,
+            0,
+            "_ExitProcess@4",
+            "kernel32.dll",
+            None,
+        );
+        foreign[6..8].copy_from_slice(&MACHINE_I386.to_le_bytes());
+        let lib = archive(vec![
+            (
+                "kernel32.dll/",
+                import_object(
+                    import_type::CODE,
+                    name_type::NAME,
+                    0,
+                    "ExitProcess",
+                    "kernel32.dll",
+                    None,
+                ),
+            ),
+            ("kernel32.dll/", foreign),
+        ]);
+        match ImportLibrary::parse(&lib) {
+            Err(PeError::Unsupported(message)) => assert!(message.contains("I386"), "{message}"),
+            other => panic!("a foreign import object must be refused, got {other:?}"),
+        }
     }
 
     #[test]

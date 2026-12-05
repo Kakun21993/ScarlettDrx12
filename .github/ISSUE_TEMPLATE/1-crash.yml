@@ -17,10 +17,29 @@ body:
       description: Where you were in the game, what you did, and whether it happens every time.
     validations:
       required: true
+  - type: checkboxes
+    id: known
+    attributes:
+      label: Before you post
+      options:
+        - label: I read the pinned known-issues thread at the top of the issue list (https://git.gtahub.st/TrustNo1/Darner/issues). If my problem is listed there, I reply in that thread instead of opening this.
+          required: true
+        - label: This issue is about one problem.
+          required: true
+        - label: I verified the game files and run no mods.
+          required: false
+  - type: dropdown
+    id: rt
+    attributes:
+      label: RAY TRACING in F1
+      options: ["Off", "Software", "Hardware", "Don't know"]
+    validations:
+      required: true
   - type: input
     id: gpu
     attributes:
       label: GPU and driver
+      description: The driver's version number (NVIDIA app or Control Panel > System Information, AMD Software > System), not "latest".
       placeholder: RTX 4070 12 GB, driver 621.24
     validations:
       required: true
@@ -35,7 +54,7 @@ body:
     id: release
     attributes:
       label: Darner release or commit
-      description: F3 shows it on the panel (BUILD ...).
+      description: The BUILD row on the F3 panel, not "latest".
       placeholder: v2026.11.28.03
     validations:
       required: true
@@ -43,13 +62,16 @@ body:
     id: settings
     attributes:
       label: Settings
-      description: Series X or S, resolution, DLSS mode, frame generation, ray tracing, and anything else you changed in F1.
+      description: Series X or S, resolution, DLSS mode, frame generation, ray tracing, and anything else you changed in F1. Then every DARNER_ line you added yourself (in darner-settings.txt or the start line), or "none".
+    validations:
+      required: true
   - type: textarea
     id: logs
     attributes:
-      label: Logs
+      label: Log files attached
+      placeholder: darner-play-20261204-101500-1234.log, crashes.log
       description: |
-        Drag both files into this box so they are attached. Please do not paste the text of a log: long pasted logs make the page slow to load for everyone. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
+        Drag both files into this box so they are attached. On this host, attached files have so far been saved for the maintainer but then removed from the page, so others helping may not be able to open them. Write the file names here; there is no need to upload them again. Please do not paste the text of a log: long pasted logs make the page slow to load for everyone. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there. With `DARNER_HOME` set, read it in place of `%LOCALAPPDATA%\darner` (the play log is in `DARNER_HOME\logs`, the crash log in `DARNER_HOME\data\<title id>\`).
         1. The play log, in `%LOCALAPPDATA%\darner\logs\`: the newest `darner-play-<date>-<time>-<number>.log`. The window shows its path at the start, on the line `Log: ...`.
         2. The crash log: `%LOCALAPPDATA%\Darner\data\<title id>\crashes.log`, and the newest `darner-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\Darner\data\<title id>\temp\` if there is one from that run.
     validations:

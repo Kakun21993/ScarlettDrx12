@@ -58,8 +58,27 @@ pub(super) static CONSTANTS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 
 /// The buffers of placed constants ([`HostList::place_constant`]) that went
 /// back to the card's scratch pool once their list had run, and those still
-/// shown by a descriptor slot then, which were let go as before.
-pub(super) static PLACED_POOL: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// shown by a descriptor slot then, which were let go as before, and of those
+/// the ones that went back to the pool later, once no slot showed them
+/// (`DARNER_PLACED_REUSE=1`).
+pub(super) static PLACED_POOL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `DARNER_PLACED_REUSE=1` (off, under test): a placed constants' buffer a
+/// descriptor slot still shows when its list is reset is kept aside, and goes
+/// back to the card's scratch pool once the slot is written again and holds it
+/// no more, instead of being let go then. Without it nearly every placed
+/// constant took a new buffer: a 10-minute RX 6700 XT run made 34,454 buffers
+/// for lists (126 s of making, 37 s waiting for them to be resident) with 640
+/// taken from the pool and 32,196 let go as held by a slot; RDNA 2 cards lost
+/// the device in such runs (a lead, after a player's report).
+fn placed_reuse() -> bool {
+    crate::asked_for!("DARNER_PLACED_REUSE")
+}
+
+/// The buffers [`placed_back`] keeps aside under [`placed_reuse`], until no slot
+/// shows them. At most [`HELD_MOST`]: past it the oldest are let go as before.
+static HELD: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new());
+const HELD_MOST: usize = 8192;
 
 /// Whether constant buffers reading bytes written earlier in the same list by
 /// [`HostList::place_copy`] are snapshotted on the GPU (`DARNER_PLACED_CONSTANTS=0`: off).
@@ -875,14 +894,38 @@ impl HostList {
 /// is written again (`HostHeap::keep_ref`): such a one is not given to
 /// another list while the slot may still be read.
 pub(super) fn placed_back(done: Vec<(ID3D12Resource, u64)>) {
+    placed_back_with(done, placed_reuse(), uav_pool::retire_uavs);
+}
+
+/// [`placed_back`], with [`placed_reuse`] given.
+fn placed_back_with(done: Vec<(ID3D12Resource, u64)>, reuse: bool, retire: impl FnOnce(Vec<(ID3D12Resource, u64)>)) {
     if done.is_empty() {
         return;
     }
     let (free, held): (Vec<_>, Vec<_>) = done.into_iter().partition(|(b, _)| references(b) == 1);
     PLACED_POOL[0].fetch_add(free.len() as u64, Ordering::Relaxed);
     PLACED_POOL[1].fetch_add(held.len() as u64, Ordering::Relaxed);
-    uav_pool::retire_uavs(free);
-    drop(held);
+    if !reuse {
+        retire(free);
+        drop(held);
+        return;
+    }
+    // A slot written again let its buffer go: only this list holds it now, and the
+    // title does not write a slot a running list still reads. `retire_uavs` still
+    // waits for the submissions started so far before the pool gives it out.
+    let (later, overflow) = {
+        let mut kept = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        kept.extend(held);
+        let (later, still): (Vec<_>, Vec<_>) = std::mem::take(&mut *kept).into_iter().partition(|(b, _)| references(b) == 1);
+        *kept = still;
+        let over = kept.len().saturating_sub(HELD_MOST);
+        (later, kept.drain(..over).collect::<Vec<_>>())
+    };
+    PLACED_POOL[2].fetch_add(later.len() as u64, Ordering::Relaxed);
+    let mut back = free;
+    back.extend(later);
+    retire(back);
+    drop(overflow);
 }
 
 #[cfg(test)]
@@ -989,6 +1032,32 @@ mod tests {
             after.saturating_sub(before)
         );
         drop((card, pc));
+    }
+
+    /// Under `DARNER_PLACED_REUSE`, a buffer a slot still shows waits aside and goes
+    /// to the pool once the slot lets it go; one no slot shows goes at once.
+    #[test]
+    fn a_placed_buffer_a_slot_showed_goes_back_once_the_slot_lets_go() {
+        use windows::core::Interface;
+        let Some(host) = super::host() else {
+            return;
+        };
+        // What goes back is collected here, not looked for in the shared pool:
+        // other tests take from that pool meanwhile.
+        const SIZE: u64 = 64 << 10;
+        let shown = host.uav_buffer(SIZE).expect("a buffer");
+        let slot = shown.clone();
+        let raw = shown.as_raw() as usize;
+        let mut first = Vec::new();
+        super::placed_back_with(vec![(shown, SIZE)], true, |out| first.extend(out.iter().map(|(b, _)| b.as_raw() as usize)));
+        assert!(!first.contains(&raw), "kept aside while the slot shows it");
+        drop(slot);
+        let other = host.uav_buffer(SIZE).expect("a buffer");
+        let other_raw = other.as_raw() as usize;
+        let mut second = Vec::new();
+        super::placed_back_with(vec![(other, SIZE)], true, |out| second.extend(out.iter().map(|(b, _)| b.as_raw() as usize)));
+        assert!(second.contains(&other_raw), "one no slot shows goes back at once");
+        assert!(second.contains(&raw), "the slot let it go: back to the pool");
     }
 
     #[test]

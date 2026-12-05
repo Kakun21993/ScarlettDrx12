@@ -189,6 +189,22 @@ function Set-StateValue($state, [string]$name, $value) {
 # ---------------------------------------------------------------------------------------------------------------
 # The PC
 # ---------------------------------------------------------------------------------------------------------------
+# An RTX card's generation, as the GeForce series of the same architecture (0: no RTX name), by the layer's own rule
+# (rtx_generation in crates\darner-gpu\src\streamline.rs). A workstation card's number does not say it: "Quadro RTX
+# 5000" is a 20, "RTX A4500" a 30, "RTX 2000 Ada Generation" a 40 and "RTX PRO 4000 Blackwell" a 50.
+function Get-RtxGeneration([string]$name) {
+    # Letters and digits only, so that marks ("RTX(TM) 5080") do not hide the number.
+    $n = ' ' + ($name -creplace '[^A-Za-z0-9]+', ' ').ToUpperInvariant() + ' '
+    if ($n -cnotmatch ' RTX') { return 0 }
+    if ($n -cmatch ' BLACKWELL | RTX\S* PRO ') { return 50 }
+    if ($n -cmatch ' ADA ') { return 40 }
+    if ($n -cmatch ' RTX\S* A[0-9]') { return 30 }
+    if ($n -cnotmatch 'RTX ?(?:TM )?(?:R )?([0-9]{2})[0-9]{2}(?![0-9])') { return 0 }
+    $series = [int]$Matches[1]
+    if ($n.Contains(' QUADRO ')) { return 20 }
+    return $series
+}
+
 function Get-Rig([string]$gameExe, [string]$darnerExe) {
     $os = Get-CimInstance Win32_OperatingSystem
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -226,9 +242,12 @@ function Get-Rig([string]$gameExe, [string]$darnerExe) {
             }
         }
     }
-    $generation = if ($gpu.Name -match 'RTX\s*(\d{2})\d{2}') { [int]$Matches[1] } else { 0 }
+    $generation = Get-RtxGeneration $gpu.Name
 
-    $hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode -eq 2
+    # No value on Windows 11: on, as play-nvidia-framegen.ps1 reads it (a PC with scheduling on had none, and
+    # frame generation was left off for it). The game asks Windows itself at its start and says so if it is off.
+    $hagsMode = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode
+    $hags = ($hagsMode -eq 2) -or ($null -eq $hagsMode -and $build -ge 22000)
 
     $sticks = @(Get-CimInstance Win32_PhysicalMemory)
     $ramSpeed = ($sticks | ForEach-Object { if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed } } | Measure-Object -Minimum).Minimum
@@ -813,7 +832,7 @@ Save-State $state
 # While it runs: the window, and the title's threads on the fast cores
 # ---------------------------------------------------------------------------------------------------------------
 $sync = [hashtable]::Synchronized(@{ Stop = $false; Notes = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
-    PreloadExit = $null; MinCommitMB = $null; PeakGameMB = 0 })
+    PreloadExit = $null; MinCommitMB = $null; PeakGameMB = 0; Began = $null })
 $pin = if ($Cores -eq 'pcores' -and $rig.Hybrid) { $rig.FastIds } else { $null }
 # (Not $watch: names are not case-sensitive, and -Watch is the script's switch; assigned to it, this
 # script block became the word False.)
@@ -822,11 +841,11 @@ $watchScript = {
     $seen = @{}
     $tick = 0
     while (-not $Sync.Stop) {
+        $started = $Sync.Began
+        if ($null -eq $started) { Start-Sleep -Milliseconds 100; continue }
         $gameMB = 0; $games = 0
         foreach ($p in @(Get-Process darner -ErrorAction SilentlyContinue)) {
-            $path = $null
-            try { $path = $p.Path } catch { }
-            if ($path -ne $RunnerPath) { continue }
+            try { if ($p.Path -ne $RunnerPath -or $p.StartTime -lt $started) { continue } } catch { continue }
             $st = $seen[$p.Id]
             if (-not $st) {
                 $cmd = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue).CommandLine
@@ -886,7 +905,6 @@ $handle = $ps.BeginInvoke()
 # ---------------------------------------------------------------------------------------------------------------
 # The run
 # ---------------------------------------------------------------------------------------------------------------
-$began = Get-Date
 $preloadOk = $false
 if ($Watch) {
     $watcher = Join-Path $PSScriptRoot 'watch-rig.ps1'
@@ -897,14 +915,16 @@ if ($Watch) {
 }
 Write-Host ''
 Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -ForegroundColor Cyan
+$began = Get-Date
+$sync.Began = $began
 & $runner @playArgs 2>&1 | ForEach-Object {
     $line = "$_"
     if ($line -match '^Shaders preloaded in') { $preloadOk = $true }
     $line
 }
 $code = $LASTEXITCODE
-# A restart from the F1 menu (or the first start's warm-up) is a new darner.exe: wait for it as well.
-while (@(Get-Process darner -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
+# Wait for this launch's F1 and warm-up restarts without attaching to older runs.
+while (@(Get-Process darner -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner -and $_.StartTime -ge $began } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
 $sync.Stop = $true
 [void]$ps.EndInvoke($handle)
 # The watcher runs in a runspace of its own; an error there would otherwise go unseen.
@@ -935,7 +955,7 @@ $extra = @{ Variant = $variant; CommitStartGB = $rig.CommitFreeGB; CommitLimitGB
 if ($null -ne $sync.MinCommitMB) {
     Write-Host ("  memory: {0:N1} GB of commit free at the start, {1:N1} GB at the least; the game held up to {2:N1} GB" -f $rig.CommitFreeGB, ($sync.MinCommitMB / 1024), ($sync.PeakGameMB / 1024))
 }
-$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'darner-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $began } | Sort-Object LastWriteTime)
+$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'darner-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -ge $began } | Sort-Object LastWriteTime)
 foreach ($l in $logs) {
     $s = Get-RunSummary $l.FullName
     Show-RunSummary $s
@@ -943,3 +963,6 @@ foreach ($l in $logs) {
 }
 if ($logs.Count) { Write-Host ''; Write-Host "Runs so far: $runsFile (-Compare compares them by settings)" }
 else { Write-Host "darner.exe ended (code $code) without a new log in $(Join-Path $vhome 'logs')." }
+
+# Pass the runner result to callers after the run summary.
+exit $code

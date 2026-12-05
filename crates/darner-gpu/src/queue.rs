@@ -212,12 +212,16 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute_late(taken, order));
+        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || {
+            crate::streamline::render_submit_begin(presented().wrapping_add(1));
+            host.execute_late(taken, order);
+        });
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        crate::streamline::render_submit_begin(presented().wrapping_add(1));
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -290,6 +294,7 @@ fn submit_split(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        crate::streamline::render_submit_begin(presented().wrapping_add(1));
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // in `submit_cut` (which does this after the same call, for the
@@ -498,13 +503,17 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            crate::host::two_queues::for_title(kind_of(q), 0, || host.execute_late(lists, order));
+                            crate::host::two_queues::for_title(kind_of(q), 0, || {
+                                crate::streamline::render_submit_begin(presented().wrapping_add(1));
+                                host.execute_late(lists, order);
+                            });
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
+                                        crate::streamline::render_submit_begin(presented().wrapping_add(1));
                                         host.execute(&runs);
                                         true
                                     }
@@ -883,6 +892,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        crate::streamline::render_submit_begin(presented().wrapping_add(1));
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
@@ -1390,9 +1400,11 @@ extern "system" fn present(
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
-    crate::texture::ahead::presented();
-    #[cfg(windows)]
-    crate::chain::present_called(frame);
+    {
+        crate::streamline::simulation_end(frame as u32);
+        crate::texture::ahead::presented();
+        crate::chain::present_called(frame);
+    }
     // An outside tool's pins, patches to the title's code (put in and taken
     // out on this thread) and screenshot requests (`DARNER_REMOTE`).
     #[cfg(windows)]
@@ -1655,7 +1667,10 @@ fn show_planes(
         return;
     }
     crate::host::set_plane_color_space(what.color_space);
-    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
+    let composition = crate::host::PresentComposition { placement: what.placement, ..Default::default() };
+    // Diagnostics: `DARNER_DIAG_SUBMIT_DELAY_US` spins here, once per shown frame.
+    crate::copystat::submit_delay();
+    let shown = host.present_placed(texture, state, overlay, composition, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

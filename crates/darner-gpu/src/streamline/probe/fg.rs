@@ -149,7 +149,13 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
                 *lock(&SUBMITTED) = Some(Noted { id:token.unwrap_or_else(||NEXT_ID.fetch_add(1,Relaxed)+1),
                     depth:Source::Fixed(s.depth.clone(),SHADER_READ),
                     motion:Source::Fixed(s.motion.clone(),SHADER_READ),camera:s.camera,frame_ms:16.7,view_space_to_meters:1.0,pose:None });
-                host.present_planes(&s.out, SHADER_READ, Some((&s.overlay, SHADER_READ)), frame, false)
+                // DLSS-G needs a supported back-buffer format. Keep SR and the
+                // HUD-less input in FP16 while composing into an RGBA8 back buffer.
+                let composition = crate::host::PresentComposition {
+                    output_format: Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+                    ..Default::default()
+                };
+                host.present_placed(&s.out, SHADER_READ, Some((&s.overlay, SHADER_READ)), composition, frame, false)
                     .ok_or("combined present/resize failed")?;
             } else if let Some(fixture) = &fixture {
             let camera = plan::Camera { jitter:[0.0;2], motion_scale:[1.0;2], render:output, output,

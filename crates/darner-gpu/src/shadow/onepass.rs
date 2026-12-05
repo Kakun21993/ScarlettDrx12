@@ -64,20 +64,25 @@ pub(crate) fn mode() -> Mode {
 
 pub(crate) fn on() -> bool {
     #[cfg(test)]
-    if FORCE.load(Ordering::Relaxed) {
+    if FORCE.get() {
         return true;
     }
     mode() != Mode::Off
 }
 
-/// Tests: the refreshes write into a window when one is open, whatever the
-/// environment says (the take, which reads [`mode`], stays as it says).
+// Tests: the refreshes of the thread that asked write into a window when
+// one is open, whatever the environment says (the take, which reads
+// [`mode`], stays as it says). Only that thread's: other tests' refreshes,
+// run beside it, wrote into its window and took their runs from the
+// copies both checked (a few full-suite runs in ten failed).
 #[cfg(test)]
-static FORCE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 pub(crate) fn force_on() {
-    FORCE.store(true, Ordering::Relaxed);
+    FORCE.set(true);
 }
 
 /// Bytes of a run a refresh gathers before it writes them into the window:

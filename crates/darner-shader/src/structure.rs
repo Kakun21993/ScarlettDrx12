@@ -1804,6 +1804,99 @@ mod tests {
         assert_eq!(guarded(&s), 0);
     }
 
+    /// A branch on the SCC of a compare of two lane masks is a four-way
+    /// duality: `s_cmp_eq_u64` sets SCC when every lane's two bits are equal,
+    /// `s_cmp_lg_u64` when some lane's differ, and `s_cbranch_scc1` takes the
+    /// branch where SCC is set while `scc0` takes it where it is clear. Every
+    /// other `s_cmp_*` in the suite compares numbers, so the per-lane SCC of a
+    /// mask and its exclusion from `scc_some` were only ever reached by a title.
+    /// A lane that took the wrong way would run exactly the region the console
+    /// skips, and the wave would go with it: silent, and in the wrong direction.
+    #[test]
+    fn a_mask_compare_branch_is_taken_where_the_console_takes_it() {
+        for (scc1, every) in [(true, true), (false, true), (true, false), (false, false)] {
+            let p = build(
+                &[
+                    0x7D84_0080, // 0: v_cmp_eq_u32 vcc, 0, v0 -> first mask
+                    0xBE84_046A, // 4: s_mov_b64 s[4:5], vcc
+                    0x7D84_0280, // 8: v_cmp_eq_u32 vcc, 0, v1 -> second mask
+                    0xBE86_046A, // 12: s_mov_b64 s[6:7], vcc
+                    // 16: s_cmp_eq_u64 ("every lane's equal") or s_cmp_lg_u64 ("some differ")
+                    if every { 0xBF12_0604 } else { 0xBF13_0604 },
+                    // 20: s_cbranch_scc1 / scc0 over one dword. Not the
+                    // fallthrough: `ir` turns that into a jump and leaves no branch.
+                    if scc1 { 0xBF85_0001 } else { 0xBF84_0001 },
+                    0x7E02_0280, // 24: v_mov_b32 v1, 0
+                    S_ENDPGM,    // 28
+                ],
+                true,
+            );
+            let s = structure(&p).unwrap();
+            let block = (0..p.blocks.len())
+                .find(|&b| {
+                    p.blocks[b]
+                        .insts
+                        .last()
+                        .is_some_and(|i| i.name().starts_with("s_cbranch_scc"))
+                })
+                .expect("the branch");
+            let LaneExit::Branch { when, .. } = s.exits[block] else {
+                panic!("{:?}", s.exits[block])
+            };
+            let (first, second) = (
+                p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap(),
+                p.blocks[0].insts[2].write(Reg::S(VCC)).unwrap(),
+            );
+            let scc = p.blocks[0].insts[4].write(Reg::Scc).unwrap();
+            assert_ne!(first, second, "two compares, one value");
+            // The condition is the lane's own two bits, and nothing uniform:
+            // the branch found the per-lane SCC rather than an unknown value.
+            let support = s.bools.support(when);
+            assert_eq!(support.len(), 2, "{support:?}");
+            assert!(
+                support.iter().all(|a| matches!(a, Atom::Lane(_))),
+                "{support:?}"
+            );
+            let at = |b: Bool, first_bit: bool, second_bit: bool| {
+                let mut node = b;
+                while let Some((atom, lo, hi)) = s.bools.node(node) {
+                    let bit = match atom {
+                        Atom::Lane(v) if v == first => first_bit,
+                        Atom::Lane(v) if v == second => second_bit,
+                        other => panic!("{other:?} in a branch on two mask bits"),
+                    };
+                    node = if bit { hi } else { lo };
+                }
+                node == Bool::TRUE
+            };
+            // As data an SCC of `s_cmp_eq` is "every lane's bits are equal", so
+            // it is not exported as "some lane's are"; the "some" SCC of
+            // `s_cmp_lg` is, with the lane's own "these two bits differ".
+            assert_eq!(s.scc_some.contains_key(&scc), !every, "scc1 {scc1}");
+            if !every {
+                let set = s.scc_some[&scc];
+                for first_bit in [false, true] {
+                    for second_bit in [false, true] {
+                        assert_eq!(at(set, first_bit, second_bit), first_bit != second_bit);
+                    }
+                }
+            }
+            // `scc1` takes the branch where SCC is set, `scc0` where it is
+            // clear; the wave follows every lane for `eq`, some lane for `lg`.
+            assert_eq!(s.wave_any[block], Some(scc1 != every), "scc1 {scc1}");
+            let agree = scc1 == every;
+            for first_bit in [false, true] {
+                for second_bit in [false, true] {
+                    assert_eq!(
+                        at(when, first_bit, second_bit),
+                        (first_bit == second_bit) == agree,
+                        "{first_bit} {second_bit}: scc1 {scc1}, every {every}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_mask_whose_high_dword_is_rewritten_is_not_the_compare() {
         for reader in [

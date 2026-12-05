@@ -239,7 +239,14 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         let Ok(offset) = usize::from_str_radix(offset.trim_start_matches("0x"), 16) else {
             continue;
         };
-        if !image.eq_ignore_ascii_case(name) || offset + 16 > size || !seen.insert(offset) {
+        // The offset comes from a text file, so it can be any `usize`; a plain
+        // `offset + 16` wrapped for one in `usize::MAX - 15 ..= usize::MAX`,
+        // passed the bound and read sixteen bytes below the image. The site
+        // tables of `heap_sites` bound theirs the same way.
+        if !image.eq_ignore_ascii_case(name)
+            || offset.checked_add(16).is_none_or(|end| end > size)
+            || !seen.insert(offset)
+        {
             continue;
         }
         let at = base + offset;
@@ -333,6 +340,26 @@ mod tests {
             .collect();
         assert_eq!(offsets, [0x4e9_d2ae, 0x10]);
         assert!(known_list("x", &[]).is_empty());
+    }
+
+    /// An offset near the top of the address space is not read. In the release
+    /// profiles `offset + 16` wrapped to a small value, so the `> size` guard
+    /// passed and sixteen bytes were read one byte below the image.
+    #[test]
+    fn an_offset_past_the_end_of_the_address_space_is_not_read() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        };
+        // SAFETY: fresh memory of ours, and every line of the list is refused
+        // before anything is read from it.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(place, 0);
+            let list = "t.dll ffffffffffffffff\nt.dll fffffffffffffff8\n";
+            // Nothing is patched: both offsets are outside the image, and
+            // neither is read.
+            assert_eq!(apply("t.dll", place, 0x10000, list), 0);
+        }
     }
 
     #[test]

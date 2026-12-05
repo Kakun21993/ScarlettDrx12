@@ -2485,7 +2485,7 @@ extern "system" fn clear_dsv(
 /// What a clear of an unordered access view sets: four integers or four
 /// floats.
 #[derive(Clone, Copy)]
-enum ClearValues {
+pub(crate) enum ClearValues {
     Uint([u32; 4]),
     Float([f32; 4]),
 }
@@ -2602,7 +2602,7 @@ impl ClearViews {
 }
 
 #[cfg(windows)]
-fn clear_uav_on_host(
+pub(crate) fn clear_uav_on_host(
     list: &crate::host::HostList,
     resource: This,
     desc: Option<[u32; 10]>,
@@ -3090,6 +3090,39 @@ mod state {
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
 
+    /// `D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`: the most render targets one
+    /// `OMSetRenderTargets` call names. D3D12 refuses more, `BoundTargets::restore`
+    /// (`draw.rs`) binds at most this many, and `thin::targets` already takes
+    /// the same count `min(8)`.
+    pub(super) const RENDER_TARGETS: usize = 8;
+
+    /// The render target handles of an `OMSetRenderTargets` call: the first
+    /// [`RENDER_TARGETS`] of the title's array, or with one range (the PC's
+    /// `RTsSingleHandleToDescriptorRange`) that many following the first at
+    /// the render target view size (128 bytes). A count past that is refused
+    /// as `thin::targets` refuses it: a count of `u32::MAX` used to size a
+    /// heap vector here (`collect()`, 32 GB, and a refused allocation aborts
+    /// the process) and any count past eight reached the host list, whose
+    /// command D3D12 then refused, costing the run.
+    pub(super) fn target_handles(
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        range: &mut [u64; RENDER_TARGETS],
+    ) -> &[u64] {
+        let count = (count as usize).min(RENDER_TARGETS);
+        if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            for (i, slot) in range[..count].iter_mut().enumerate() {
+                *slot = first + 128 * i as u64;
+            }
+            &range[..count]
+        } else {
+            items(handles, count as u32)
+        }
+    }
+
     pub(super) extern "system" fn topology(this: This, topology: u32) {
         with_set_state(this, |list, s| s.set_topology(list, topology));
     }
@@ -3181,7 +3214,8 @@ mod state {
         });
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
-    /// follow the first at the render target view size (128 bytes).
+    /// follow the first at the render target view size (128 bytes). At most
+    /// [`RENDER_TARGETS`], as D3D12 takes (`target_handles`).
     pub(super) extern "system" fn targets(
         this: This,
         count: u32,
@@ -3189,24 +3223,8 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let mut range_buf = [0u64; 8];
-        let handles_vec: Vec<u64>;
-        let handles: &[u64] = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            let n = count as usize;
-            if n <= range_buf.len() {
-                for (i, slot) in range_buf[..n].iter_mut().enumerate() {
-                    *slot = first + 128 * i as u64;
-                }
-                &range_buf[..n]
-            } else {
-                handles_vec = (0..u64::from(count)).map(|i| first + 128 * i).collect();
-                &handles_vec
-            }
-        } else {
-            items(handles, count)
-        };
+        let mut range = [0u64; RENDER_TARGETS];
+        let handles = target_handles(count, handles, one_range, &mut range);
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_set_state(this, |list, s| s.set_targets(list, handles, depth));
@@ -4703,6 +4721,34 @@ mod tests {
         shading_rate(list, 0x5, std::ptr::null());
     }
 
+    /// `OMSetRenderTargets` takes at most `D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`
+    /// (8) targets, as D3D12 does: a count past that is refused, not sized
+    /// into a heap vector (32 GB for a count of `u32::MAX`, which aborts on a
+    /// refused allocation) and not bound on the host list, whose command
+    /// D3D12 refuses.
+    #[cfg(windows)]
+    #[test]
+    fn render_target_counts_past_eight_take_the_first_eight() {
+        let mut range = [0u64; 8];
+        // One range: the eight views that follow the first, not nine.
+        let first = 0x4000u64;
+        let taken = state::target_handles(9, &first, 1, &mut range);
+        let expected: Vec<u64> = (0..8).map(|i| first + 128 * i).collect();
+        assert_eq!(taken, expected.as_slice());
+        // The title's own array: the first eight handles of sixteen.
+        let title: Vec<u64> = (0..16).map(|i| 0x1000 + 128 * i).collect();
+        let taken = state::target_handles(16, title.as_ptr(), 0, &mut range);
+        assert_eq!(taken.len(), 8);
+        assert_eq!(taken, &title[..8]);
+        // A count no array could hold, as a half-written walk leaves it:
+        // eight handles are read, not 4,294,967,295.
+        let taken = state::target_handles(u32::MAX, title.as_ptr(), 0, &mut range);
+        assert_eq!(taken, &title[..8]);
+        // No handles at all: nothing is bound.
+        assert!(state::target_handles(8, std::ptr::null(), 0, &mut range).is_empty());
+        assert!(state::target_handles(8, std::ptr::null(), 1, &mut range).is_empty());
+    }
+
     /// Only the oldest idle lists, those past the age, are stale (memory
     /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
     #[cfg(windows)]
@@ -5516,7 +5562,10 @@ mod twin_family_tests {
         let across = copy(&texture(&device, 256, LEVELS as u16, TWIN_FORMAT));
         let within = copy(&texture(&device, 256, LEVELS as u16, SOURCE_FORMAT));
         eprintln!("BC3 -> BC7: {across:?}; BC3 -> BC3: {within:?}");
-        assert_eq!(across.map_err(|e| e.code().0 as u32), Err(0x8007_0057), "D3D12 refuses a copy between format families");
+        // vkd3d-proton does not refuse the copy, so only Windows' runtime is checked.
+        if !crate::resource::on_wine() {
+            assert_eq!(across.map_err(|e| e.code().0 as u32), Err(0x8007_0057), "D3D12 refuses a copy between format families");
+        }
         assert!(within.is_ok(), "a copy within one family closes");
     }
 

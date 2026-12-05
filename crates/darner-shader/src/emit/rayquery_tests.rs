@@ -250,6 +250,10 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
         Ok(mut v) => v.validate(&mut cs.dxil).expect("dxil.dll accepts the RayQuery program"),
         Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
     }
+    if super::host::on_wine() {
+        eprintln!("skipping: Wine has no WARP adapter");
+        return;
+    }
     let host = super::host::Host::new(true).expect("WARP");
     let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: the query writes the structure of the given size.

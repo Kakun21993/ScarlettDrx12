@@ -118,9 +118,11 @@
 //! odd/even rule; a torn copy or an odd seq reuses the last good copy, at
 //! first all off). Every entry with bit 0 of on set is refused (status 2) outside the
 //! window or with len 0 or over 64; otherwise its first len bytes are written
-//! to address with `WriteProcessMemory` on our own process, which fails
-//! cleanly on memory that is not there and behaves as the outside tool's
-//! writes did: status 1 and applied + 1 when written, status 3 when not.
+//! to address with the guarded copy ([`crate::safecopy::copy`]), or, where
+//! that fails (a page that is not writable), with `WriteProcessMemory` on our
+//! own process, which fails cleanly on memory that is not there and behaves
+//! as the outside tool's writes did: status 1 and applied + 1 when written,
+//! status 3 when not.
 //! Entries with on == 0 keep their last status. A pin stays on until the tool
 //! turns it off, so it is written again at every Present. With bit 1 of on
 //! set the same is done at every pad poll too (the layer's poll thread, every
@@ -980,10 +982,25 @@ fn inside_source_tree(path: &std::path::Path) -> bool {
     path.ancestors().any(|a| a.join(".darner-root").is_file())
 }
 
-/// Writes `bytes` at `address` in our own process the way the outside tool
-/// did: `WriteProcessMemory`, which reports memory that is not there or not
-/// writable instead of faulting.
+/// Writes `bytes` at `address` in our own process: the guarded copy first,
+/// then the way the outside tool did, `WriteProcessMemory`, which reports
+/// memory that is not there or not writable instead of faulting.
+///
+/// Why the copy first: `WriteProcessMemory` asks the kernel about each page
+/// (`NtQueryVirtualMemory`) under the process's address-space lock, which
+/// `GetWriteWatch` (crate::watch) takes exclusively. Pins written at every
+/// Present and every 8 ms poll kept the submitting threads waiting there
+/// (cam-city, RTX 2080 Ti: median frame 115 -> 95 ms). The guarded copy is a
+/// plain copy with a fault exit, no kernel call; a page it cannot write
+/// (read-only image data, say) still goes through the kernel as before.
 fn write_own(address: u64, bytes: &[u8]) -> bool {
+    // SAFETY: `safecopy::copy` fails cleanly on memory that is not there or
+    // not writable; the source is our own slice.
+    if crate::safecopy::on()
+        && unsafe { crate::safecopy::copy(address as *mut u8, bytes.as_ptr(), bytes.len()) }
+    {
+        return true;
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;

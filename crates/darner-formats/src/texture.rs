@@ -519,10 +519,10 @@ impl XorAxes {
         }
         let byte = |shift: usize| {
             let mut t = [0u64; 256];
-            for (v, out) in t.iter_mut().enumerate() {
-                *out = (0..8)
-                    .filter(|k| (v >> k) & 1 != 0)
-                    .fold(0, |acc, k| acc ^ columns[0][shift + k]);
+            for v in 1usize..t.len() {
+                // Clearing the lowest set bit gives an entry already built.
+                let bit = v.trailing_zeros() as usize;
+                t[v] = t[v & (v - 1)] ^ columns[0][shift + bit];
             }
             t
         };
@@ -1663,6 +1663,20 @@ mod tests {
     /// `offset` says, and `detile` gives the rows back, for arrays, thick
     /// and thin 3D textures, mip tails, and 1- to 16-byte elements.
     #[test]
+    fn xor_x_tables_match_pattern_parity() {
+        for pattern in XOR_PATTERNS.iter().flatten().flatten() {
+            for bits in [12, 16] {
+                let axes = XorAxes::new(pattern, bits);
+                for byte in 0..256 {
+                    for x in [byte, byte << 8] {
+                        assert_eq!(axes.x(x), xor_offset(pattern, bits, x, 0, 0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn xor_modes_tile_where_offset_points() {
         let cases = [
             (Dimension::Tex2d, 300u32, 200u32, 3u32, 0u32, 4u32, Swizzle::SW_64KB_R_X),
@@ -1989,6 +2003,49 @@ mod tests {
         swizzle: Swizzle::LINEAR,
         ..RGBA8_TEXTURE
     };
+
+    /// A description that asks for the whole chain (`mips: 0`, the D3D12
+    /// default) gets `floor(log2(largest side)) + 1` mips, and a 3D texture's
+    /// depth is a side too. Every allocation described that way takes its
+    /// offsets and its size from this count.
+    #[test]
+    fn zero_mips_means_the_full_chain() {
+        let linear = TextureDesc {
+            swizzle: Swizzle::LINEAR,
+            ..RGBA8_TEXTURE
+        };
+        let flat = Texture::new(&TextureDesc {
+            width: 64,
+            height: 16,
+            mips: 0,
+            ..linear
+        })
+        .unwrap();
+        // 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1.
+        assert_eq!(flat.planes[0].layout.mips.len(), 7);
+        let tall = Texture::new(&TextureDesc {
+            width: 16,
+            height: 64,
+            mips: 0,
+            ..linear
+        })
+        .unwrap();
+        assert_eq!(tall.planes[0].layout.mips.len(), 7, "the height is a side too");
+        let volume = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex3d,
+            width: 16,
+            height: 16,
+            depth_or_array: 64,
+            mips: 0,
+            ..linear
+        })
+        .unwrap();
+        // One more than the 16x16 face alone would give (5): the depth counts.
+        assert_eq!(volume.planes[0].layout.mips.len(), 7);
+        // A description that names the count keeps it.
+        let single = Texture::new(&linear).unwrap();
+        assert_eq!(single.planes[0].layout.mips.len(), 1);
+    }
 
     #[test]
     fn bc_1d_formats_are_rejected() {

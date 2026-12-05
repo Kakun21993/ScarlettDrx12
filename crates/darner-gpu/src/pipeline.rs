@@ -537,6 +537,9 @@ struct Pipeline {
     /// `None` without a pixel shader.
     #[cfg(windows)]
     masked: OnceLock<Option<Arc<make::Pending>>>,
+    /// A draw asked for the masked variant (noted for the next run once).
+    #[cfg(windows)]
+    masked_noted: std::sync::atomic::AtomicBool,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -606,17 +609,30 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
         return None;
     }
     let p = pipeline(this);
-    let masked = p
-        .masked
-        .get_or_init(|| {
-            let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
-            let mut shaders = p.shaders.clone();
-            shaders[ps] = shaders[ps].masked();
-            let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            Some(Arc::new(make::Pending::new(shaders, graphics)))
-        })
-        .as_ref()?;
+    let masked = p.masked_pending(true)?;
     make::made_or_start(masked)
+}
+
+#[cfg(windows)]
+impl Pipeline {
+    /// The sample-mask variant's pending host pipeline (`None` without a pixel shader). `drawn`:
+    /// asked for by a draw, which notes it for the next run ([`make::masked_drawn`]).
+    fn masked_pending(&self, drawn: bool) -> Option<&Arc<make::Pending>> {
+        let masked = self
+            .masked
+            .get_or_init(|| {
+                let ps = self.shaders.iter().position(|s| s.stage == "pixel")?;
+                let mut shaders = self.shaders.clone();
+                shaders[ps] = shaders[ps].masked();
+                let graphics = self.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+                Some(Arc::new(make::Pending::new(shaders, graphics)))
+            })
+            .as_ref();
+        if drawn && masked.is_some() && !self.masked_noted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            make::masked_drawn(&self.host);
+        }
+        masked
+    }
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -798,12 +814,21 @@ fn hand_out(
         #[cfg(windows)]
         masked: OnceLock::new(),
         #[cfg(windows)]
+        masked_noted: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
         trace_creation: trace.as_ref().map_or(0, loose_trace::Created::seq),
     });
+    // Drawn under a sample mask in an earlier run: its masked variant is started now too.
+    #[cfg(windows)]
+    if make::masked_wanted(&pipeline.host)
+        && let Some(masked) = pipeline.masked_pending(false)
+    {
+        make::early(masked);
+    }
     #[cfg(windows)]
     let pointer = std::ptr::from_ref(&*pipeline) as usize;
     let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
@@ -1267,6 +1292,14 @@ pub(crate) mod host;
 pub mod known;
 #[cfg(windows)]
 mod library;
+
+/// Saves the host pipeline library now (a process that is about to end at
+/// once, as the settings menu's save and close or restart ends it, would
+/// otherwise lose every pipeline made since the last save).
+pub(crate) fn save_library_now() {
+    #[cfg(windows)]
+    library::save(true);
+}
 #[cfg(windows)]
 pub(crate) mod loose_trace;
 #[cfg(windows)]
@@ -1283,6 +1316,13 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// For a crash report: the pipeline library calls running (the crashing thread's
+/// marked), or nothing. A driver's compiler that faults names no pipeline itself.
+#[cfg(windows)]
+pub fn running_calls_at_crash() -> String {
+    library::running_calls_at_crash()
+}
+
 /// The pipeline library's part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]
@@ -1294,7 +1334,15 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
-    library::use_pipeline_cache(dir);
+    // A title can change the working directory after the cache is configured.
+    library::use_pipeline_cache(std::path::absolute(&dir).unwrap_or(dir));
+}
+
+/// The configured cache root shared by the pipelines and shaders.
+#[cfg(windows)]
+pub(crate) fn cache_root() -> Option<std::path::PathBuf> {
+    let dir = library::folder()?;
+    dir.parent().filter(|root| root.is_absolute()).map(std::path::Path::to_path_buf)
 }
 
 /// Saves the pipeline cache now if anything was added (at the end of a

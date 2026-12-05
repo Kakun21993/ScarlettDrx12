@@ -15,8 +15,10 @@
 //! Anything missing (the folder, a signature, the swap chain) leaves our plain
 //! present as it was, with a warning in the log. Like DLSS Frame Generation,
 //! it needs the line of submissions (`DARNER_THIN=1` or
-//! `DARNER_ASYNC_SUBMIT=1`), and the title's upscaling has to run (its own
-//! FidelityFX at the Series S sizes, or DLSS).
+//! `DARNER_ASYNC_SUBMIT=1`), except with the PC FidelityFX upscaler, which
+//! copies depth and motion vectors at the upscaling without the line; and
+//! the title's upscaling has to run (its own FidelityFX at the Series S
+//! sizes, DLSS, or the PC FidelityFX upscaler).
 
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
@@ -304,9 +306,20 @@ struct Ffx {
 }
 
 static FFX: OnceLock<Ffx> = OnceLock::new();
+
+struct DeferredLoad {
+    dir: PathBuf,
+    attempt: OnceLock<()>,
+}
+static DEFERRED: OnceLock<DeferredLoad> = OnceLock::new();
 /// Our swap chain is FidelityFX's frame interpolation swap chain.
 static SWAP_CHAIN: AtomicBool = AtomicBool::new(false);
 static ML_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// AMD's name for the frame generation provider behind the last context made
+/// (such as "4.0.2" or "3.1.6"), for the F3 panel.
+static GENERATOR: Mutex<Option<String>> = Mutex::new(None);
+/// FSR 4 frame generation was asked for and left off for an HDR swap chain.
+static HDR_REFUSED: AtomicBool = AtomicBool::new(false);
 static GENERATED_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 /// Frame generation ran on the last present.
 static ON: AtomicBool = AtomicBool::new(false);
@@ -375,6 +388,16 @@ pub(crate) fn ml_active() -> bool {
     ML_ACTIVE.load(Acquire)
 }
 
+/// Whether FSR 4 frame generation was left off for an HDR swap chain.
+pub(crate) fn hdr_refused() -> bool {
+    HDR_REFUSED.load(Relaxed)
+}
+
+/// The frame generation provider's version, where AMD said which.
+pub(crate) fn generator_version() -> Option<String> {
+    GENERATOR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// `DARNER_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
 pub(crate) fn dir_from_env() -> PathBuf {
     match std::env::var_os("DARNER_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {
@@ -384,6 +407,18 @@ pub(crate) fn dir_from_env() -> PathBuf {
             .and_then(|exe| exe.parent().map(|d| d.join("fidelityfx")))
             .unwrap_or_else(|| PathBuf::from("fidelityfx")),
     }
+}
+
+/// Keeps the optional AUTO fallback available for swap-chain creation.
+pub(crate) fn defer(dir: &Path) {
+    if dir.join(LOADER).is_file() && dir.join(FRAMEGEN).is_file() {
+        let _ = DEFERRED.set(DeferredLoad { dir: dir.to_path_buf(), attempt: OnceLock::new() });
+    }
+}
+
+/// Whether the SDK is loaded or the deferred AUTO fallback can still load it.
+pub(crate) fn may_load() -> bool {
+    DEFERRED.get().is_some_and(|deferred| deferred.attempt.get().is_none()) || loaded()
 }
 
 /// Loads AMD's DLLs from `dir` (signatures checked first); whether they are in.
@@ -480,22 +515,33 @@ fn provider(query: Query, device: &ID3D12Device, effect: u64, wanted: &[u8]) -> 
     })
 }
 
-fn active_provider(query: Query, context: &mut Context, id: u64, version: &[u8]) -> bool {
+/// The provider behind a live context: its ID and AMD's name for it.
+fn provider_of(query: Query, context: &mut Context) -> Option<(u64, String)> {
     let mut asked = ProviderVersion {
         header: Header::new(GET_PROVIDER_VERSION), id: 0, name: std::ptr::null(),
     };
     // SAFETY: a live context slot and a writable version descriptor.
-    if unsafe { query(context, &mut asked.header) } != OK || asked.id != id || asked.name.is_null() {
-        return false;
+    if unsafe { query(context, &mut asked.header) } != OK || asked.name.is_null() {
+        return None;
     }
     // SAFETY: the query returned a static, nul-terminated name.
-    unsafe { CStr::from_ptr(asked.name) }.to_bytes() == version
+    Some((asked.id, unsafe { CStr::from_ptr(asked.name) }.to_string_lossy().into_owned()))
 }
 
-/// Whether the title's upscalings are to be noted for us: the DLLs are in and
-/// DLSS Frame Generation does not have the presents.
+/// Keep the upscale inputs while FSR can take the presents, including inputs
+/// recorded before the first present creates the deferred FSR swap chain.
 pub(crate) fn noting() -> bool {
-    FFX.get().is_some() && !super::FG_READY.load(Acquire)
+    may_load() && !super::FG_READY.load(Acquire) && !dlss_missing()
+}
+
+/// FSR 3 frame generation (not FSR 4, which has AMD's own upscaler) with DLSS
+/// asked for but not started (NGX failed on the PC: "Missing NGX context"). The
+/// title's FidelityFX then gets the full output on a context made for 1080p,
+/// draws no world, and frame generation showed only the interface (a
+/// player's RTX 3080, 2026-12-03). Frame generation stays off; the plain upscaling
+/// keeps the picture (`darner_hle`'s fidelityfx).
+fn dlss_missing() -> bool {
+    !ml_requested() && !super::DLSS_READY.load(Acquire)
 }
 
 /// Whether the presents go through FidelityFX's swap chain (frame generation
@@ -520,11 +566,22 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    let ffx = FFX.get()?;
+    HDR_REFUSED.store(false, Relaxed);
+    if !may_load() {
+        return None;
+    }
     if super::FG_READY.load(Acquire) {
         tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
         return None;
     }
+    if dlss_missing() {
+        tracing::warn!("FSR 3 frame generation stays off: DLSS did not start on this PC (it needs DLSS upscaling)");
+        return None;
+    }
+    if !loaded() && let Some(deferred) = DEFERRED.get() {
+        deferred.attempt.get_or_init(|| { init(&deferred.dir); });
+    }
+    let ffx = FFX.get()?;
     let ml = if ml_requested() {
         let selected = ffx.query.and_then(|query| {
             Some(MlProviders {
@@ -541,8 +598,9 @@ pub(crate) fn swap_chain(
                 tracing::warn!("FSR 4 frame generation: the adapter does not expose both the 4.0.2 generator and 4.0.0 swap chain; AMD's default frame generation instead");
                 None
             }
-            Some(_) if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM => {
-                tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: only the donor's SDR swap-chain format is supported; using ordinary presents");
+            Some(_) if !matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM) => {
+                tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: only the SDR (R8G8B8A8) and HDR10 (R10G10B10A2) swap-chain formats are supported; using ordinary presents");
+                HDR_REFUSED.store(true, Relaxed);
                 return None;
             }
             selected => selected,
@@ -612,9 +670,15 @@ fn make_swap_chain(
         }
     };
     if let Some(ml) = ml {
-        let valid = ffx.query.is_some_and(|query| active_provider(query, &mut context, ml.swap_chain, b"4.0.0"));
+        let active = ffx.query.and_then(|query| provider_of(query, &mut context));
+        let valid = active.as_ref().is_some_and(|(id, version)| *id == ml.swap_chain && version.as_bytes() == b"4.0.0");
         if !valid {
-            tracing::warn!("FSR 4 frame generation: the created proxy did not confirm provider 4.0.0; using ordinary presents");
+            // What answered instead (another provider, such as a driver's override, or none).
+            let (id, version) = active.map_or((None, None), |(id, version)| (Some(id), Some(version)));
+            tracing::warn!(
+                expected_id = ml.swap_chain, ?id, ?version,
+                "FSR 4 frame generation: the created proxy did not confirm provider 4.0.0; using ordinary presents"
+            );
             // SAFETY: the just-created proxy has no presents or callbacks queued.
             unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
             return None;
@@ -727,7 +791,7 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     code
 }
 
-/// Into `list` (the last list before our Present, on the same queue): with a
+/// Into `host_list` (the last list before our Present, on the same queue): with a
 /// fresh upscaling, the frame's prepare dispatch from its depth and motion
 /// vectors, and the frame's configuration (frame generation on or off), for
 /// the back buffer of `size` and `format`.
@@ -745,13 +809,14 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
-    list: &ID3D12GraphicsCommandList,
+    host_list: &crate::host::HostList,
     size: [u32; 2],
     format: DXGI_FORMAT,
     base: (&ID3D12Resource, u32),
     two_planes: bool,
     _video: bool,
 ) {
+    let list = &host_list.list;
     // Always generate: no movie retire, no held-off presents.
     let video = false;
     if !SWAP_CHAIN.load(Acquire) {
@@ -793,18 +858,19 @@ pub(crate) fn before_present(
         }
     }
     // The textures' states are those the submissions before this present
-    // left: only the line of submissions orders the two.
+    // left: only the line of submissions orders the two. Without it, the
+    // copies made at the upscaling are read instead (their state is ours).
     let line = crate::queue::line_on() || super::CHECKING.load(Relaxed);
     if !line {
-        once!(warn, "FSR 3 frame generation: the line of submissions did not start; frame generation stays off");
+        once!(info, "FSR 3 frame generation: no line of submissions; it reads copies of depth and motion vectors made at the upscaling");
     }
-    if video && line && super::framegen_wanted() != 0 {
+    if video && super::framegen_wanted() != 0 {
         once!(info, "FSR 3 frame generation: held off for a movie plane letterbox");
     }
-    let wanted = super::framegen_wanted() != 0 && line && !video && !crate::frame::pause_idle_active();
+    let wanted = super::framegen_wanted() != 0 && !video && !crate::frame::pause_idle_active();
     // Take the newest inputs even while held off: leaving them queued would
     // let the first present after the movie generate from stale movie frames.
-    let mut fresh = super::fresh_inputs().filter(|_| wanted);
+    let mut fresh = super::fresh_inputs().filter(|inputs| wanted && (line || inputs.snapshot.is_some()));
     if live.ml.is_some() {
         if let Some(inputs) = &fresh {
             once!(info, pose = inputs.pose.is_some(), view_space_to_meters = inputs.view_space_to_meters,
@@ -876,6 +942,13 @@ pub(crate) fn before_present(
         };
         let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
         let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
+        // The list keeps the snapshot from the moment it records a copy from it (the bar
+        // detector's, here), whether or not the prepare then succeeds: kept only on success, a
+        // failed prepare let a later upscale take the snapshot's slot before this list ran
+        // (tyr0nsur's check in #139, RTX 4060: the bars read the later frame's motion).
+        if let Some(snapshot) = &inputs.snapshot {
+            host_list.keep_fg_snapshot(snapshot.clone());
+        }
         live.bars.before_prepare(list, &camera, size, (&inputs.depth.0, inputs.depth.1), (&inputs.motion.0, inputs.motion.1));
         // SAFETY: live textures.
         let (depth_desc, motion_desc) = unsafe { (inputs.depth.0.GetDesc(), inputs.motion.0.GetDesc()) };
@@ -1047,15 +1120,22 @@ fn create_context(
         return None;
     }
     if let Some(ml) = ml {
-        let valid = ffx.query.is_some_and(|query| active_provider(query, &mut context, ml.generator, b"4.0.2"));
+        let active = ffx.query.and_then(|query| provider_of(query, &mut context));
+        let valid = active.as_ref().is_some_and(|(id, version)| *id == ml.generator && version.as_bytes() == b"4.0.2");
         if !valid {
-            tracing::warn!("FSR 4 frame generation: the created generator did not confirm provider 4.0.2; using ordinary presents");
+            // What answered instead (another provider, such as a driver's override, or none).
+            let (id, version) = active.map_or((None, None), |(id, version)| (Some(id), Some(version)));
+            tracing::warn!(
+                expected_id = ml.generator, ?id, ?version,
+                "FSR 4 frame generation: the created generator did not confirm provider 4.0.2; using ordinary presents"
+            );
             // SAFETY: no callback has been registered for this new context.
             unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
             return None;
         }
         tracing::info!("FSR 4 frame generation: FidelityFX confirmed generator provider 4.0.2");
     }
+    *GENERATOR.lock().unwrap_or_else(|e| e.into_inner()) = ffx.query.and_then(|query| provider_of(query, &mut context)).map(|(_, name)| name);
     Some(context)
 }
 

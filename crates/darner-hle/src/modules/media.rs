@@ -929,15 +929,20 @@ mod tests {
     fn readers_open_files_on_virtual_drives() {
         let letter = drive_with_a_clip();
         let clip = wide(&format!("{letter}:\\clip.wav\0"));
-        let mut reader = std::ptr::null_mut();
-        let hr = MFCreateSourceReaderFromURL(clip.as_ptr(), std::ptr::null_mut(), &mut reader);
-        assert_eq!(hr, S_OK, "{hr:#x}");
-        release(reader);
+        // Wine's Media Foundation has no source for this WAV file
+        // (MF_E_UNSUPPORTED_BYTESTREAM_TYPE), so there only the byte stream
+        // below is checked.
+        if !crate::modules::xmem::on_wine() {
+            let mut reader = std::ptr::null_mut();
+            let hr = MFCreateSourceReaderFromURL(clip.as_ptr(), std::ptr::null_mut(), &mut reader);
+            assert_eq!(hr, S_OK, "{hr:#x}");
+            release(reader);
 
-        let url = wide(&format!("file:///{letter}:/clip.wav\0"));
-        let hr = MFCreateSourceReaderFromURL(url.as_ptr(), std::ptr::null_mut(), &mut reader);
-        assert_eq!(hr, S_OK, "{hr:#x}");
-        release(reader);
+            let url = wide(&format!("file:///{letter}:/clip.wav\0"));
+            let hr = MFCreateSourceReaderFromURL(url.as_ptr(), std::ptr::null_mut(), &mut reader);
+            assert_eq!(hr, S_OK, "{hr:#x}");
+            release(reader);
+        }
 
         let mut stream = std::ptr::null_mut();
         // Read access (1), fail if the file does not exist (0), no flags.

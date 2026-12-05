@@ -661,8 +661,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             if writable(line, 64) {
                 // SAFETY: the 64-byte line is committed and writable.
                 unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
-            } else if !unsafe { zero_through_fault(line) } {
-                return 0; // free memory: the real instruction faults there too
+            } else {
+                // SAFETY: the line the instruction zeroes.
+                if !unsafe { zero_through_fault(line) } {
+                    return 0; // free memory: the real instruction faults there too
+                }
             }
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {

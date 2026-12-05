@@ -57,7 +57,17 @@ pub use darner_gpu::dxr;
 /// DLSS and frame generation (`DARNER_DLSS`, `DARNER_FRAMEGEN`).
 #[cfg(windows)]
 pub use darner_gpu::streamline;
+#[cfg(windows)]
+pub use darner_gpu::pipeline::running_calls_at_crash;
+/// The PC's card, memory and monitor, and the F1 settings picked from them (`darner rig`).
+#[cfg(windows)]
+pub use darner_gpu::rig;
+/// The F1 menu's rows, presets and settings file, for a launcher.
+#[cfg(windows)]
+pub use darner_gpu::settings;
 pub use darner_gpu::save_share;
+/// The logs for a report in one zip (`darner zip-logs`).
+pub use darner_gpu::log_zip;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use darner_gpu::start_notice;

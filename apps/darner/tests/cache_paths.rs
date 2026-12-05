@@ -42,6 +42,7 @@ fn a_play_error_before_tracing_is_saved_under_the_configured_home() {
         .arg(&title)
         .env("LOCALAPPDATA", tmp.path().join("AppData"))
         .env("DARNER_HOME", &home)
+        .env("DARNER_MENU_LANGUAGE", "en")
         .output()
         .unwrap();
 

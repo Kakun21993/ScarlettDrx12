@@ -36,7 +36,7 @@
 //! the address space's lock, which the submitting thread's own calls wait
 //! for: the line is made only with `DARNER_PROCESS_MEMORY=1`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 /// Console addresses lie below this; everything the host allocates, above.
 const HOST: usize = 1 << 40;
@@ -325,7 +325,7 @@ fn heap_walk() -> Option<String> {
 
 /// Whether the line is made (`DARNER_PROCESS_MEMORY=0`: not).
 /// Off unless `DARNER_PROCESS_MEMORY=1`: the walk holds the address space's
-/// lock (see [`walk_due`]), so in play it was a hitch of 0.3-1.1 s every five
+/// lock (see [`walk_interval_ms`]), so in play it was a hitch of 0.3-1.1 s every five
 /// seconds for every player (#4315). It is for memory work, not for play.
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -335,6 +335,40 @@ fn on() -> bool {
         std::env::var_os("DARNER_PROCESS_MEMORY").is_some_and(|v| v == "1")
             || std::env::var("DARNER_TITLE_MEMORY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("own"))
     })
+}
+
+/// One report at a time. Only its owner changes the last-start time.
+struct WalkSchedule {
+    walking: AtomicBool,
+    last: AtomicU64,
+}
+
+impl WalkSchedule {
+    const fn new() -> Self {
+        Self { walking: AtomicBool::new(false), last: AtomicU64::new(0) }
+    }
+
+    fn claim(&self, now: u64, interval: u64) -> Option<u64> {
+        if self.walking.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+            return None;
+        }
+        let previous = self.last.load(Relaxed);
+        if previous != 0 && now.saturating_sub(previous) < interval {
+            self.finish();
+            return None;
+        }
+        self.last.store(now, Relaxed);
+        Some(previous)
+    }
+
+    fn cancel(&self, previous: u64) {
+        self.last.store(previous, Relaxed);
+        self.finish();
+    }
+
+    fn finish(&self) {
+        self.walking.store(false, Release);
+    }
 }
 
 /// Whether the walk is due: at most every `DARNER_PROCESS_MEMORY_S`
@@ -347,35 +381,28 @@ fn on() -> bool {
 /// `VirtualProtect` and `VirtualAlloc` calls, made in every submission,
 /// wait behind it (a timeline of the diagnostics build showed a frame's
 /// present waiting in `VirtualQuery`).
-fn walk_due() -> bool {
+fn walk_interval_ms() -> u64 {
     static EVERY_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let every = *EVERY_MS.get_or_init(|| {
+    *EVERY_MS.get_or_init(|| {
         std::env::var("DARNER_PROCESS_MEMORY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60) * 1000
-    });
-    let now = crate::host::now_ms().max(1);
-    let last = LAST.load(Relaxed);
-    if last != 0 && now.saturating_sub(last) < every {
-        return false;
-    }
-    LAST.store(now, Relaxed);
-    true
+    })
 }
 
 /// Starts the line on a thread of its own; called with the frame-rate
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
 pub(crate) fn line() {
-    static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || !walk_due() || WALKING.swap(true, Relaxed) {
+    static SCHEDULE: WalkSchedule = WalkSchedule::new();
+    if !on() {
         return;
     }
+    let Some(previous) = SCHEDULE.claim(crate::host::now_ms().max(1), walk_interval_ms()) else { return };
     let started = std::thread::Builder::new().name("darner-process-memory".into()).spawn(|| {
         log();
-        WALKING.store(false, Relaxed);
+        SCHEDULE.finish();
     });
     if started.is_err() {
-        WALKING.store(false, Relaxed);
+        SCHEDULE.cancel(previous);
     }
 }
 
@@ -522,6 +549,23 @@ fn log() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_and_failed_walks_do_not_consume_the_interval() {
+        let schedule = WalkSchedule::new();
+        assert_eq!(schedule.claim(1, 60_000), Some(0));
+        assert_eq!(schedule.claim(65_000, 60_000), None);
+        schedule.finish();
+
+        let previous = schedule.claim(65_000, 60_000).expect("busy call left the sample due");
+        assert_eq!(previous, 1);
+        schedule.cancel(previous);
+
+        assert_eq!(schedule.claim(70_000, 60_000), Some(1));
+        schedule.finish();
+        assert_eq!(schedule.claim(70_001, 60_000), None);
+        assert_eq!(schedule.claim(130_000, 60_000), Some(70_000));
+    }
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
         Region { base, size, kind, wc: false }

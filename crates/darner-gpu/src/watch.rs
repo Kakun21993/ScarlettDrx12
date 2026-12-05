@@ -3643,11 +3643,22 @@ fn publish_range(first: usize, last: usize) {
     }
 }
 
+/// `DARNER_FAST_GUARD=0` disables the lock-free clean/held fast path in [`guard`].
+#[inline]
+fn fast_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_FAST_GUARD").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+
+#[inline]
 fn clean_or_held_lockfree(first: usize, last: usize) -> bool {
-    (first / 64..last.div_ceil(64)).all(|word| {
+    for word in first / 64..last.div_ceil(64) {
         let mask = in_word(word * 64, first, last);
-        (CLEAN_BITS.word(word) | HELD_BITS.word(word)) & mask == mask
-    })
+        if (CLEAN_BITS.word(word) | HELD_BITS.word(word)) & mask != mask {
+            return false;
+        }
+    }
+    true
 }
 
 fn clean_or_held(g: &Guards, first: usize, last: usize) -> bool {
@@ -4690,10 +4701,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     if crate::gpu_owned::any_in(first, last) {
         crate::gpu_owned::ensure_cpu_accessible(start, end.saturating_sub(start));
     }
-    // Nothing written since the range was last taken, by the lock-free copies
-    // of the sets (upstream's 0e6fd994, `DARNER_FAST_GUARD=0`: off).
     if fast_publish()
-        && crate::toggled!("DARNER_FAST_GUARD")
+        && fast_guard()
         && !unsettled(first, last)
         && clean_or_held_lockfree(first, last)
         && !unsettled(first, last)
@@ -5363,6 +5372,12 @@ pub fn writing(at: usize, len: usize) {
     if epochs_on() {
         record_write_epoch(at, len);
     }
+    open_for_kernel_write(at, len);
+    // A placed texture there changes with no descriptor written.
+    crate::descriptor::host::remapped(at, len);
+}
+
+fn open_for_kernel_write(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -5375,8 +5390,6 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
 }
 
 /// DirectStorage has finished writing bytes into `[at, at + len)` (either
@@ -5394,24 +5407,43 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     if epochs_on() {
         record_write_epoch(at, len);
     }
-    if !light() {
-        writing(at, len);
-        return;
+    let light = light();
+    if !light {
+        open_for_kernel_write(at, len);
     }
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    for block in first..last {
-        BESIDE.set(block);
-        PUBLISHED.clear(block);
-        if !all_views {
-            for other in crate::inplace::pages_of(block * BLOCK) {
-                let b = other / BLOCK;
-                BESIDE.set(b);
-                PUBLISHED.clear(b);
+    let end = at.saturating_add(len);
+    let mut aliases = Vec::new();
+    if light || !all_views {
+        for block in at / BLOCK..end.div_ceil(BLOCK) {
+            if light {
+                BESIDE.set(block);
+                PUBLISHED.clear(block);
+            }
+            // Physical destinations already report each view separately.
+            if all_views {
+                continue;
+            }
+            let page = block * BLOCK;
+            let offset = at.saturating_sub(page);
+            let bytes = (end - page).min(BLOCK) - offset;
+            for other in crate::inplace::pages_of(page) {
+                if other != page {
+                    if light {
+                        BESIDE.set(other / BLOCK);
+                        PUBLISHED.clear(other / BLOCK);
+                    }
+                    // A placed SRV can name this view of the written bytes. Do not
+                    // invalidate an unrelated texture sharing the rest of its page.
+                    aliases.push((other + offset, bytes));
+                }
             }
         }
     }
-    // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
+    if aliases.is_empty() {
+        crate::descriptor::host::remapped(at, len);
+    } else {
+        crate::descriptor::host::remapped_ranges(std::iter::once((at, len)).chain(aliases));
+    }
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -5930,7 +5962,61 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// end at once (`crate::descriptor::host::remapped_gathered`). Everything
 /// else they do is done at once, as without it.
 pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    let _freed = FreedGathered::begin();
     crate::descriptor::host::remapped_gathered(f)
+}
+
+/// Runs `f`, a page-mapping copy of the runtime's (`CopyPageMappingsBatchX`,
+/// with or without `DARNER_MAP_ONCE`): the ranges [`title_memory_unmapping`]
+/// is told in it leave the ray tracing's tables once, at its end, before the
+/// call returns to the title (`crate::hwrt::freed_gathered`).
+pub fn title_memory_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    let _freed = FreedGathered::begin();
+    f()
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// While [`title_memory_notes_gathered`] runs on this thread (how deep),
+    /// the ranges [`title_memory_unmapping`] was told, for the ray tracing's
+    /// tables at its end at once (`crate::hwrt::freed_gathered`).
+    static FREED: std::cell::RefCell<(usize, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// [`FREED`] for the time it lives; the outermost hands the ranges to the
+/// ray tracing as it goes, after the copy's changes and before its call
+/// returns to the title.
+#[cfg(windows)]
+struct FreedGathered(bool);
+
+#[cfg(windows)]
+impl FreedGathered {
+    fn begin() -> Self {
+        let on = crate::hwrt::freed_gathered();
+        if on {
+            FREED.with(|f| f.borrow_mut().0 += 1);
+        }
+        Self(on)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FreedGathered {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let freed = FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            f.0 -= 1;
+            if f.0 == 0 { std::mem::take(&mut f.1) } else { Vec::new() }
+        });
+        if !freed.is_empty() {
+            crate::hwrt::title_memory_freed_many(&freed);
+        }
+    }
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -5949,8 +6035,20 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     }
     crate::texback::remapped(at, len);
     crate::readwatch::remapped(at, len);
+    // Inside a page-mapping copy: at its end, with the rest of its ranges.
     #[cfg(windows)]
-    crate::hwrt::title_memory_freed(at, len);
+    if len != 0
+        && !FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            let inside = f.0 > 0;
+            if inside {
+                f.1.push((at as u64, len as u64));
+            }
+            inside
+        })
+    {
+        crate::hwrt::title_memory_freed(at, len);
+    }
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -7038,6 +7136,7 @@ mod tests {
     /// piece must not prevent `ask_rest` from caching the watched piece.
     #[test]
     fn ask_rest_falls_back_per_piece_when_touching_unwatched_neighbour() {
+        let _view = one_view_test();
         // SAFETY: a fresh write-watched allocation and optional touching
         // unwatched allocation, freed at the end.
         let p = unsafe {
@@ -7160,6 +7259,7 @@ mod tests {
     /// here is what the askings noted, which stays.)
     #[test]
     fn an_asking_begun_first_is_made_and_more_is_asked_for() {
+        let _view = one_view_test();
         let fresh = || {
             // SAFETY: a fresh write-watched allocation, freed at the end.
             let p = unsafe {
@@ -7556,6 +7656,150 @@ mod tests {
         }
         // SAFETY: the section's last reference.
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
+    }
+
+    #[test]
+    fn streamed_texture_written_through_an_alias_reaches_a_full_queue() {
+        use crate::memcalls::sys::{
+            MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, UnmapViewOfFile2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let _one = one_view_test();
+        let Some(card) = crate::host::host() else { return };
+        const BACKLOG: u32 = 8192;
+        const OFFSET: usize = KERNEL_PAGE;
+        let (section, sampled, other) = two_views(2 * BLOCK);
+        let written = placeholder(1);
+        let (handle, _) = crate::descriptor::test_view_heap(BACKLOG + 2);
+        let heap = crate::descriptor::heap(handle);
+        let host = heap.host().expect("D3D12 view heap");
+        let desc = [3, 0, 0, 0, 32, 0, 32, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        let bytes = crate::resource::placed_bytes(&desc).expect("tiled RGBA8") as usize;
+        assert!(bytes <= BLOCK / 2);
+        assert!(OFFSET + bytes <= BLOCK);
+        let bind = |slot, at: usize| {
+            let mut view = [0; 16];
+            view[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 1]);
+            (view[10], view[11]) = (at as u32, (at as u64 >> 32) as u32);
+            crate::descriptor::create_placed_srv(std::ptr::null(), &desc, &view, heap.handle(slot).unwrap());
+        };
+        let upload = |resource| {
+            let list = card.new_list().unwrap();
+            let previous = crate::texture::PICKING.replace(Some(bytes as u64));
+            crate::texture::upload_from(&list, resource, 0);
+            crate::texture::PICKING.set(previous);
+            // The bindless pass drops its one-use staging buffer after recording.
+            crate::texture::unstage(resource);
+            list.close();
+            card.execute(&[&list]);
+        };
+        let mut textures = Vec::new();
+        for slot in 0..2 {
+            let offset = slot as usize * BLOCK + OFFSET;
+            // SAFETY: this section and its two writable views are owned by the test.
+            unsafe { std::ptr::write_bytes((other + offset) as *mut u8, 0x31, bytes) };
+            bind(slot, sampled + offset);
+            let resource = crate::resource::texture_at((sampled + offset) as u64, &desc).unwrap();
+            crate::resource::want_level(resource, 0);
+            let copy = crate::resource::host_copy(resource).unwrap();
+            let write = host.texture_slot_write(slot).unwrap();
+            upload(resource);
+            host.texture_slot_done(slot, write, None);
+            let before = read_test_texture(card, resource, &copy.texture);
+            assert_eq!(before, vec![[0x31; 4]; 32 * 32], "initial GPU upload");
+            textures.push((resource, copy));
+        }
+        // One neighbour shares a page. Every other waiting texture has its own
+        // readable backing range. Windows supplies the zero pages on first read.
+        bind(2, sampled + OFFSET + BLOCK / 2);
+        let background_bytes = (BACKLOG as usize - 1) * bytes;
+        // SAFETY: a fresh test allocation retained until all descriptor checks finish.
+        let background = unsafe {
+            VirtualAlloc(std::ptr::null(), background_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(background, 0);
+        for slot in 3..BACKLOG + 2 {
+            bind(slot, background + (slot as usize - 3) * bytes);
+        }
+        let frame = crate::frame::current() + 10;
+        host.texture_slots_remapped(frame);
+        assert_eq!(host.texture_slots_due(frame, 0).1[0], u64::from(BACKLOG));
+        let neighbour = host.texture_slot_write(2);
+        let mut observations = Vec::new();
+        for (i, colour) in [0xb7, 0x4d].into_iter().enumerate() {
+            let offset = (i * BLOCK) as u64;
+            // SAFETY: replace our reserved block with the specified page of the live section.
+            let view = unsafe {
+                MapViewOfFile3(section as _, GetCurrentProcess(), written as _, offset, BLOCK,
+                    MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0)
+            };
+            assert_eq!(view.Value as usize, written);
+            crate::inplace::title_memory_view(written, BLOCK, section, offset);
+            // A plain-address DirectStorage completion, repeated before the next texture pass.
+            // SAFETY: the write is inside the newly mapped page.
+            unsafe { std::ptr::write_bytes((written + OFFSET) as *mut u8, colour, bytes) };
+            for _ in 0..64 {
+                stream_written(written + OFFSET, bytes, false);
+            }
+            let now = frame + 2 * i as u64 + 1;
+            host.texture_slots_remapped(now);
+            let (next, census) = host.texture_slots_due(now + 1, 1);
+            let first = next.first().map(|s| s.0);
+            if let Some(&(slot, generation)) = next.first()
+                && slot == i as u32
+            {
+                upload(textures[i].0);
+                host.texture_slot_done(slot, generation, None);
+            }
+            let (resource, copy) = &textures[i];
+            let pixels = read_test_texture(card, *resource, &copy.texture);
+            let correct = pixels.iter().filter(|&&pixel| pixel == [colour; 4]).count();
+            let pending = host.texture_slots_due(now + 1, 0).1[0];
+            observations.push((census[0], first, correct, pending));
+            eprintln!("page {i}: {BACKLOG} pending, {} after write, first slot {first:?}, GPU pixels {correct}/1024, {pending} left", census[0]);
+            title_memory_unmapping(written, BLOCK);
+            // SAFETY: retain the same virtual address for the next page of the section.
+            unsafe { assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER), 0) };
+        }
+        let (first_resource, first_copy) = &textures[0];
+        let original = read_test_texture(card, *first_resource, &first_copy.texture);
+        let neighbour_after = host.texture_slot_write(2);
+        crate::descriptor::test_release_heap(handle);
+        // SAFETY: the descriptor heap has been released and all lists have finished.
+        unsafe { assert_ne!(VirtualFree(background as _, 0, MEM_RELEASE), 0) };
+        drop_views(section, &[sampled, other], 2 * BLOCK);
+        // SAFETY: both views of this placeholder were unmapped above.
+        unsafe { assert_ne!(VirtualFree(written as _, 0, MEM_RELEASE), 0) };
+
+        let pending = u64::from(BACKLOG);
+        assert_eq!(observations, [(pending + 1, Some(0), 1024, pending), (pending + 1, Some(1), 1024, pending)]);
+        assert_eq!(neighbour_after, neighbour, "unwritten neighbour was requeued");
+        assert_eq!(original, vec![[0xb7; 4]; 32 * 32], "writing the new page changed the old one");
+    }
+
+    fn read_test_texture(
+        card: &crate::host::Host, resource: crate::object::This,
+        texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) -> Vec<[u8; 4]> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let list = card.new_list().unwrap();
+        crate::list::ensure_state(&list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        let (back, layout) = crate::screenshot::read_back(&card.device, &list.list, texture, 0).unwrap();
+        list.close();
+        card.execute(&[&list]);
+        let mut addr = std::ptr::null_mut();
+        // SAFETY: the fence has completed and only the pixels in the returned footprints are read.
+        unsafe {
+            back.Map(0, None, Some(&mut addr)).unwrap();
+            let mut pixels = Vec::new();
+            for y in 0..layout.Footprint.Height as usize {
+                let row = addr.cast::<u8>().add(layout.Offset as usize + y * layout.Footprint.RowPitch as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(row.cast::<[u8; 4]>(), layout.Footprint.Width as usize));
+            }
+            back.Unmap(0, None);
+            pixels
+        }
     }
 
     /// The title wrote the pages of a guarded texture through another view
@@ -8672,7 +8916,7 @@ mod tests {
         };
         let (a, b, p) = (ww(PAGE), ww(PAGE), plain(PAGE));
         assert!(a != 0 && b != 0 && p != 0);
-        // A fresh address may have been another test's: clear what was noted of it.
+        // A previous test may have used these addresses. Invalidate the cached reservations.
         title_memory_freed(a, 0);
         title_memory_freed(b, 0);
         title_memory_freed(p, 0);
@@ -8694,7 +8938,8 @@ mod tests {
             let j = journal();
             assert_eq!(j.written.get(&(a / PAGE)), Some(&now));
             assert_eq!(j.written.get(&(b / PAGE)), Some(&now));
-            assert_eq!(j.written.get(&(p / PAGE)), None);
+            // A recycled address can retain a journal entry from an earlier asking.
+            assert_ne!(j.written.get(&(p / PAGE)), Some(&now));
         }
         let tagged = res_clip_pieces(&[(a / PAGE, a / PAGE + 1), (b / PAGE, b / PAGE + 1), (p / PAGE, p / PAGE + 1)]);
         assert_eq!(tagged.len(), 2);

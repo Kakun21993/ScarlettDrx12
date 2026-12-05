@@ -1,4 +1,4 @@
-//! A freeze report for release builds (`DARNER_STALL_REPORT=1`; off by default, under test). When frames had been
+//! A freeze report for release builds (on unless `DARNER_STALL_REPORT=0`: a sleeping thread and one store a frame). When frames had been
 //! shown and none has come for [`STALL_SECS`] seconds, it logs once which of the process's
 //! threads used the CPU over [`SAMPLE_MS`] milliseconds, by name: a thread spinning names
 //! itself, and none busy says every thread waits on another (a deadlock or a wait on the
@@ -22,7 +22,7 @@ static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_STALL_REPORT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_STALL_REPORT").is_none_or(|v| v != "0"))
 }
 
 /// A frame was shown: the clock starts again, and the first one starts the watch.
@@ -97,7 +97,7 @@ fn report(since_ms: u64, before: &[Thread], after: &[Thread]) {
         .collect();
     tracing::warn!(
         "no frame shown for {:.1} s: over {:.1} s the process's {} threads used {} ms of CPU; the busiest: [{}] \
-         (one thread near {} ms spins; none busy: every thread waits; DARNER_STALL_REPORT=1)",
+         (one thread near {} ms spins; none busy: every thread waits; DARNER_STALL_REPORT=0 turns this off)",
         since_ms as f64 / 1000.0,
         SAMPLE_MS as f64 / 1000.0,
         after.len(),

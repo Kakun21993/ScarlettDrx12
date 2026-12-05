@@ -103,16 +103,17 @@ fn wait_needed() -> bool {
 }
 
 /// At a submission, under its lock, before anything looks at its steps:
-/// what passes queued (waiting for those this submission's lists may have
-/// skipped) goes in front of `first`'s steps. `needed`: as `waits_for` says.
-pub(super) fn take_into(first: &HostList, needed: bool) {
-    let taken = if needed || !wait_needed() {
-        QUEUED.take(crate::texture::hoist::wait_limit())
-    } else {
-        // No pass its lists depend on is still to end: what has ended is
-        // claimed, what has not is a later submission's.
-        crate::texture::hoist::Taken { items: QUEUED.take_ready(), waited: Default::default(), timed_out: false }
-    };
+/// what passes queued goes in front of `first`'s steps. Only when one of its
+/// lists `skipped` the frame's pass does it wait for the passes still open
+/// (with `DARNER_HEAP_WAIT_NEEDED=1`: when `needed`, as `waits_for` says);
+/// else it takes what is queued, and the open passes stay for the next
+/// take. Every submission waited: pmfwiw's RTX 4070 Ti, .03 against the
+/// release, 63 ms a second, 3.2 ms a frame under the submission lock, the
+/// title 4.8 ms a frame longer at presents, five times as many frames over
+/// 50 ms ("feels heavy" at the same frame rate).
+pub(super) fn take_into(first: &HostList, needed: bool, skipped: bool) {
+    let wait = if wait_needed() { needed } else { skipped };
+    let taken = if wait { QUEUED.take(crate::texture::hoist::wait_limit()) } else { QUEUED.take_queued() };
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);

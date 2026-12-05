@@ -92,7 +92,7 @@ fn commit_dlss_frame_generation(
 }
 ```
 
-The launcher already uses `DARNER_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. With a live proxy the choice takes effect on the next present. Otherwise the launcher reads it on the next start. [NVIDIA fork DLL setup](https://codefloe.com/TrustNo1/Darner/src/branch/main/docs/dlss.md#setup)
+The launcher already uses `DARNER_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. With a live proxy the choice takes effect on the next present. Otherwise the launcher reads it on the next start. [NVIDIA fork DLL setup](https://git.gtahub.st/TrustNo1/Darner/src/branch/main/docs/dlss.md#setup)
 
 [F1 menu implementation](../crates/darner-gpu/src/host/menu.rs) ·
 Upstream prototype ·

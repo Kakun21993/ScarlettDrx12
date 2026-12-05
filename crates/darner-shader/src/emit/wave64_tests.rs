@@ -1613,6 +1613,264 @@ fn buffer_store_uav(vdata: u8, vaddr_bytes: u8) -> [u32; 2] {
     ]
 }
 
+const EXACT64_ORDERED_LDS_HASH: &str = "34992f2b65a789a5";
+const EXACT64_ORDERED_LDS_TAG: u32 = 0xD267_0000;
+
+#[derive(Clone, Copy)]
+struct Exact64OrderedLdsCase {
+    label: &'static str,
+    lower: u32,
+    upper: u32,
+}
+
+impl Exact64OrderedLdsCase {
+    fn expected_counter(self) -> u32 {
+        self.upper - self.lower
+    }
+
+    fn expected_output(self, lane: u32) -> u32 {
+        EXACT64_ORDERED_LDS_TAG
+            | lane << 8
+            | u32::from(self.expected_counter() != 0) << 7
+            | self.expected_counter()
+    }
+}
+
+fn exact64_ordered_lds_cases() -> [Exact64OrderedLdsCase; 2] {
+    [
+        Exact64OrderedLdsCase { label: "lower-0-upper-33", lower: 0, upper: 33 },
+        Exact64OrderedLdsCase { label: "lower-32-upper-64", lower: 32, upper: 64 },
+    ]
+}
+
+/// One guest wave64 is one 64-thread group. Guest program order is the contract:
+///
+/// 1. Lane 0 clears LDS dword 0.
+/// 2. Lanes in `lower..upper` atomically add one.
+/// 3. Both divergent regions reconverge.
+/// 4. Every guest lane reads the counter and stores a tagged, lane-specific result.
+///
+/// Folding maps two guest lanes to each of 32 host threads, so `with_exact_lds` must retain
+/// ordering across the clear, masked adds and all-lane reads. The nonzero tag also makes an
+/// unwritten output fail independently of the expected counter.
+fn exact64_ordered_lds_native() -> NativeProgram {
+    let v_mov_k = |d: u8, k: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(128 + k);
+    let v_lshlrev_k = |d: u8, sh: u8, s: u8| {
+        0x3400_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + sh)
+    };
+    let v_add_vv = |d: u8, a: u8, b: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(b) << 9) | (256 + u32::from(a))
+    };
+    let v_add_lit = |d: u8, lit: u32, s: u8| {
+        [
+            0x4A00_00FF | (u32::from(d) << 17) | (u32::from(s) << 9),
+            lit,
+        ]
+    };
+
+    let mut clear = vec![v_mov_k(2, 0), v_mov_k(3, 0)];
+    clear.extend(ds_enc_w(0x0d, 0, 0, 2, 3, 0, 0)); // ds_write_b32 lds[0], 0
+
+    let mut add = vec![
+        0xBE86_0381, // s_mov_b32 s6, 1: observable "some lane entered" flag
+        v_mov_k(2, 0),
+        v_mov_k(3, 1),
+    ];
+    add.extend(ds_enc_w(0x00, 0, 0, 2, 3, 0, 0)); // ds_add_u32 lds[0], 1
+
+    let mut upper = vec![
+        0x7D88_0000,                         // v_cmp_gt_u32 vcc, s0, v0: lane < upper
+        0xBE8E_246A,                         // s_and_saveexec_b64 s[14:15], vcc
+        0xBF88_0000 | (add.len() as u32), // s_cbranch_execz past the add
+    ];
+    upper.extend(add);
+    upper.push(0xBEFE_040E); // s_mov_b64 exec, s[14:15]
+
+    let mut words = vec![
+        0x7D84_0080,                           // v_cmp_eq_u32 vcc, 0, v0: lane 0
+        0xBE8C_246A,                           // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | (clear.len() as u32), // s_cbranch_execz past the clear
+    ];
+    words.extend(clear);
+    words.extend([
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBE86_0380, // s_mov_b32 s6, 0: no masked lane has entered yet
+        0x7D86_0001, // v_cmp_le_u32 vcc, s1, v0: lower <= lane
+        0xBE8C_246A,                            // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | (upper.len() as u32), // s_cbranch_execz past upper/add
+    ]);
+    words.extend(upper);
+    words.extend([
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]: all 64 guest lanes reconverge
+        v_mov_k(2, 0),
+    ]);
+    words.extend(ds_enc_w(0x36, 0, 0, 2, 0, 0, 6)); // v6 = ds_read_b32 lds[0]
+    words.push(0x7E12_0206); // v_mov_b32 v9, s6: observable branch flag
+    words.push(v_lshlrev_k(9, 7, 9));
+    words.push(v_add_vv(6, 6, 9));
+    words.push(v_lshlrev_k(7, 8, 0)); // lane marker in bits 8..13
+    words.push(v_add_vv(6, 6, 7));
+    words.extend(v_add_lit(6, EXACT64_ORDERED_LDS_TAG, 6));
+    words.push(v_lshlrev_k(8, 2, 0)); // one dword per guest lane
+    words.extend(buffer_store_uav(6, 8));
+
+    native_lds64(&words, 1)
+}
+
+/// Translate through the production `emit` ladder, then compare its bytes with explicit exact
+/// and plain folds. This proves the selected path is `with_exact_lds`, rather than merely proving
+/// that an explicitly requested exact fold can execute.
+fn exact64_ordered_lds_shader() -> HostShader {
+    let native = exact64_ordered_lds_native();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::Container::parse(&bytes).expect("container");
+
+    let host_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let selected = super::with_program(EXACT64_ORDERED_LDS_HASH, || {
+        assert!(lower::wide_fallback_skipped(), "fixture hash must take the strict skip-list path");
+        assert!(lower::exact64(), "fixture hash must opt in to the EXACT64 path");
+        super::emit(&c, &native, &p, &st, &io, &res)
+    });
+    let plain =
+        super::with_program(EXACT64_ORDERED_LDS_HASH, || super::folded(&c, &native, false));
+    let exact = super::with_program(EXACT64_ORDERED_LDS_HASH, || {
+        lower::with_exact_lds(|| super::folded(&c, &native, false))
+    });
+    lower::TEST_HOST_WAVE.set(host_wave);
+
+    let selected = selected.expect("production exact64 selection");
+    let plain = plain.expect("plain fold");
+    let exact = exact.expect("explicit with_exact_lds fold");
+    assert_ne!(
+        plain.dxil,
+        exact.dxil,
+        "ordered LDS added no synchronization ({} bytes)",
+        exact.dxil.len()
+    );
+    assert_eq!(
+        selected.dxil,
+        exact.dxil,
+        "production ladder did not select with_exact_lds: selected={} bytes {}, exact={} bytes {}",
+        selected.dxil.len(),
+        blake3::hash(&selected.dxil),
+        exact.dxil.len(),
+        blake3::hash(&exact.dxil)
+    );
+    println!("\nDARNER_EXACT64_ORDERED_LDS_SELECTOR selected=with_exact_lds");
+    selected
+}
+
+#[test]
+#[ignore = "requires exact64 opt-in, DARNER_REQUIRE_HW_GPU=1 and a native wave32 hardware rig"]
+fn exact64_ordered_lds_readback_on_native_wave32() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+
+    assert_eq!(
+        std::env::var("DARNER_EXACT64").ok().as_deref(),
+        Some(EXACT64_ORDERED_LDS_HASH),
+        "set DARNER_EXACT64 to the synthetic fixture hash"
+    );
+    assert_eq!(
+        std::env::var("DARNER_WAVE_WIDE_FALLBACK_SKIP").ok().as_deref(),
+        Some(EXACT64_ORDERED_LDS_HASH),
+        "set DARNER_WAVE_WIDE_FALLBACK_SKIP to the synthetic fixture hash"
+    );
+    assert_eq!(
+        std::env::var("DARNER_REQUIRE_HW_GPU").ok().as_deref(),
+        Some("1"),
+        "set DARNER_REQUIRE_HW_GPU=1"
+    );
+    assert!(std::env::var_os("DARNER_WARP").is_none(), "DARNER_WARP must be absent");
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let shader = exact64_ordered_lds_shader();
+    let path = validator::Validator::default_path().expect("Windows SDK dxil.dll is required");
+    let mut validator = validator::Validator::load(Some(&path))
+        .unwrap_or_else(|e| panic!("load {}: {e}", path.display()));
+    let mut copy = shader.dxil.clone();
+    validator
+        .validate(&mut copy)
+        .unwrap_or_else(|e| panic!("native DXIL validation failed: {e}"));
+
+    let host = Host::new(false).expect("DARNER_REQUIRE_HW_GPU=1 requires a hardware D3D12 device");
+    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the feature, output type and size agree.
+    unsafe {
+        host.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            )
+            .expect("D3D12_OPTIONS1");
+    }
+    assert!(waves.WaveOps.as_bool(), "adapter has no native wave operations");
+    assert_eq!(
+        (waves.WaveLaneCountMin, waves.WaveLaneCountMax),
+        (32, 32),
+        "this qualification requires native wave32"
+    );
+    println!(
+        "\nDARNER_EXACT64_ORDERED_LDS_DEVICE wave_min={} wave_max={}",
+        waves.WaveLaneCountMin, waves.WaveLaneCountMax
+    );
+
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .expect("hardware must accept exact64 ordered-LDS DXIL");
+    for case in exact64_ordered_lds_cases() {
+        let constants = [case.upper, case.lower];
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
+                ud[u.index as usize] = constants[d as usize];
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{} dispatch failed: {e}", case.label));
+        let actual = &out[0];
+        assert_eq!(actual.len(), 64, "{} readback length", case.label);
+        let expected: Vec<u32> = (0..64).map(|lane| case.expected_output(lane)).collect();
+        if let Some(lane) = actual
+            .iter()
+            .zip(&expected)
+            .position(|(actual, expected)| actual != expected)
+        {
+            panic!(
+                "{} first wrong lane {}: expected {:#010x}, actual {:#010x}; expected counter {}",
+                case.label,
+                lane,
+                expected[lane],
+                actual[lane],
+                case.expected_counter()
+            );
+        }
+        println!(
+            "\nDARNER_EXACT64_ORDERED_LDS_DISPATCH case={} lower={} upper={} counter={} lanes=64",
+            case.label,
+            case.lower,
+            case.upper,
+            case.expected_counter()
+        );
+    }
+    println!("\nDARNER_EXACT64_ORDERED_LDS_PASS dispatches=2 lanes_per_dispatch=64");
+}
 fn run_wave32_lds_on_hardware(
     label: &str,
     native: &NativeProgram,
@@ -1926,6 +2184,8 @@ fn lds_lane_private_with_rtn_atomic_executes_wave32_on_hardware() {
 /// A producer with an unused atomic result is an integer sum across both host waves.
 #[test]
 fn lds_shared_atomic_add_producer_executes_wave32_on_hardware() {
+    // The wave32 form is behind DARNER_LDS_ISOLATED_ADD=1 (off by default, #187).
+    let _on = OnTill::new();
     let seed = u32::MAX - 25;
     let mut words = vec![
         0x3404_0082, // v_lshlrev_b32 v2, 2, v0 (tid * 4)
@@ -3989,5 +4249,20 @@ fn wave64_uav_order_negative_controls_and_divergent_safety() {
             .expect("divergent dispatch must not deadlock");
         let expected: Vec<u32> = (0..64).map(|i| if i < 16 { i } else { 0 }).collect();
         assert_eq!(out[0], expected);
+    }
+}
+
+/// Turns [`lower::lds_isolated_add`] on for this thread until dropped.
+struct OnTill(Option<bool>);
+
+impl OnTill {
+    fn new() -> Self {
+        Self(lower::TEST_LDS_ISOLATED_ADD.replace(Some(true)))
+    }
+}
+
+impl Drop for OnTill {
+    fn drop(&mut self) {
+        lower::TEST_LDS_ISOLATED_ADD.set(self.0);
     }
 }

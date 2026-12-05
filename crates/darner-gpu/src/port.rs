@@ -1,5 +1,5 @@
 //! Renderer port #1: the title's 32-bit graphics heap as the card's own
-//! memory (`DARNER_PORT_CONSTANTS`, off by default).
+//! memory (`DARNER_PORT_CONSTANTS`; unset, nothing is placed: see `parse_mode`).
 //!
 //! What the title does (game_scarlett_master.exe, the routine at image
 //! +0x1e86440, reached at its start): one `XMemVirtualAlloc` of the five
@@ -71,8 +71,10 @@ const MOST: u64 = 512 << 20;
 
 /// `DARNER_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
 /// and windows of title memory in the title's 32-bit graphics memory, view
-/// memory that is one stretch of a section, used in place); unset or
-/// anything else: off, everything as before.
+/// memory that is one stretch of a section, used in place); `0` turns it
+/// off; unset or anything else leaves the choice to `resolve_port_mode`
+/// (on, except on Ampere cards). xmem takes unset as off and does not
+/// arrange the heap, so unset this side is on and finds nothing to place.
 fn parse_mode(raw: Option<&str>) -> Option<bool> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("1" | "true" | "on") => Some(true),
@@ -375,7 +377,7 @@ pub(crate) fn log(frames: f64) {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "renderer port 1 (DARNER_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
+        "renderer port 1 (DARNER_PORT_CONSTANTS): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
          forgotten (other pages mapped there)",

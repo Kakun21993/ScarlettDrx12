@@ -25,6 +25,10 @@ pub(crate) const FORMAT: u32 = 1;
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Translations that were not kept: the cache write failed, or there is no cache.
+static UNSTORED: AtomicU64 = AtomicU64::new(0);
+/// The prune thread of `use_shader_cache`, for [`wait_for_prune`].
+static PRUNE: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
 
 /// Keeps translated shaders in `dir` from now on.
 /// `DARNER_SHADER_CACHE_DAYS=n`: entries not used for `n` days are removed,
@@ -39,11 +43,13 @@ pub fn use_shader_cache(dir: PathBuf) {
             if let Some(days) = days.filter(|&d| d > 0) {
                 let cache = cache.clone();
                 let max_age = std::time::Duration::from_secs(days * 24 * 60 * 60);
-                let _ = std::thread::Builder::new()
+                let handle = std::thread::Builder::new()
                     .name("shader cache prune".into())
                     .spawn(move || {
                         cache.prune(max_age);
-                    });
+                    })
+                    .ok();
+                let _ = PRUNE.set(Mutex::new(handle));
             }
             let _ = CACHE.set(cache);
         }
@@ -51,11 +57,44 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// Waits for the prune `use_shader_cache` started (`DARNER_SHADER_CACHE_DAYS`), if any, so
+/// that [`cache_generation`] is read after it. `DARNER_PRECOMPILE_SKIP_DONE` does.
+pub fn wait_for_prune() {
+    let handle = PRUNE.get().and_then(|h| h.lock().unwrap_or_else(|e| e.into_inner()).take());
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
+/// Which generation of entries the cache folder holds: it changes whenever a prune removed
+/// some ([`Cache::pruned_at`]). `None` without a cache. A list that vouches for stored
+/// entries must be made and read under one generation.
+pub fn cache_generation() -> Option<String> {
+    CACHE.get().map(Cache::pruned_at)
+}
+
+/// How many translations since the start were not kept in the cache (the write failed, or
+/// there is no cache): the caller stored nothing for them.
+pub fn unstored() -> u64 {
+    UNSTORED.load(Ordering::Relaxed)
+}
+
 /// What this build translates shaders with: the hash of the translator's
 /// sources and the entry form. A cache made under another one holds nothing
 /// this build reads (every key differs), so play mode clears it at the start.
 pub fn translator_id() -> String {
     format!("{} {FORMAT}", env!("DARNER_TRANSLATOR"))
+}
+
+/// The key every stored translation of this run is made under, before its
+/// container: the translator, the switches that pick the form of a translation
+/// and what the host told it (`build`), as hex. `darner shaders` stamps the
+/// files it finished with it (`DARNER_PRECOMPILE_SKIP_DONE`), so a stamp from
+/// other switches, another translator or another GPU never counts.
+pub fn build_key() -> String {
+    // (The host's view limit is part of it: probed once the host is up.)
+    let _ = crate::host::host();
+    blake3::Hash::from_bytes(build()).to_hex().to_string()
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -71,7 +110,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 56] = [
+const KEYED: [&str; 62] = [
+    "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
     "DARNER_VIEW_START_REMAINDER",
@@ -128,6 +168,11 @@ const KEYED: [&str; 56] = [
     "DARNER_GUARD_LIVENESS",
     "DARNER_LDS_BATCH",
     "DARNER_PAIR_FIRST",
+    "DARNER_LEGACY_FINITE",
+    "DARNER_LEGACY_MIN",
+    "DARNER_MOVREL_WATERFALL",
+    "DARNER_LICM_CBUF",
+    "DARNER_MESH_COUNTS",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -192,6 +237,11 @@ fn build() -> [u8; 32] {
         if darner_shader::emit::sampled_marks_on() {
             bytes.extend_from_slice(b"DARNER_SAMPLED_MARKS=1");
             bytes.push(0);
+        }
+        // (Programs with loop limits of their own are keyed apart, `host_shader`.)
+        let named = darner_shader::emit::program_loop_limits();
+        if !named.is_empty() {
+            tracing::warn!(programs = ?named, "DARNER_SHADER_LOOP_LIMIT_OF: these programs' loops stop sooner");
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&darner_shader::emit::shader_opt().to_le_bytes());
@@ -380,9 +430,50 @@ fn variant_key(
     key
 }
 
+/// The PostFX effects left out of the translations: `DARNER_NO_VIGNETTE=1`,
+/// `DARNER_NO_SCREEN_OVERLAY=1`, `DARNER_NO_SCREEN_GRADIENT=1`,
+/// `DARNER_NO_DOF=1` (`darner_shader::emit::Strips`).
+fn postfx_asked() -> darner_shader::emit::Strips {
+    static ASKED: OnceLock<darner_shader::emit::Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        let asked = darner_shader::emit::Strips {
+            vignette: on("DARNER_NO_VIGNETTE"),
+            overlay: on("DARNER_NO_SCREEN_OVERLAY"),
+            gradient: on("DARNER_NO_SCREEN_GRADIENT"),
+            dof: on("DARNER_NO_DOF"),
+        };
+        if asked.any() {
+            tracing::info!(?asked, "PostFX effects are left out");
+        }
+        asked
+    })
+}
+
+/// The key of a program translated without some of its effects: apart from
+/// the plain one, which stays as it was. No other shader's key changes.
+fn postfx_key(key: [u8; 32], strips: darner_shader::emit::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return key;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&key);
+    hasher.update(b"postfx strips");
+    hasher.update(&[u8::from(strips.vignette), u8::from(strips.overlay), u8::from(strips.gradient)]);
+    // (only when set, so the keys made before it stay as they were)
+    if strips.dof {
+        hasher.update(b"dof");
+    }
+    *hasher.finalize().as_bytes()
+}
+
 fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
+    let strips = emit::postfx_strips_for(container, postfx_asked());
+    if strips.any() {
+        tracing::debug!(?strips, "a program translated without PostFX effects");
+    }
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let _turn = worker_turn();
@@ -393,7 +484,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
         emit::with_program(&hash[..16], || {
-            let out = if masked { emit::with_pixel_mask(run) } else { run() };
+            let out = emit::with_postfx_strips(strips, || if masked { emit::with_pixel_mask(run) } else { run() });
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -409,10 +500,24 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &key, container, translate),
-        None => translate(container),
+        // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
+        // key, the variant's with the limit; every other program keeps the one it had.
+        Some(cache) => match darner_shader::emit::program_loop_limit(container) {
+            Some(limit) => {
+                let mut named = blake3::Hasher::new();
+                named.update(&key);
+                named.update(b"DARNER_SHADER_LOOP_LIMIT_OF=");
+                named.update(&limit.to_le_bytes());
+                cached(cache, named.finalize().as_bytes(), container, translate)
+            }
+            None => cached(cache, &key, container, translate),
+        },
+        None => {
+            UNSTORED.fetch_add(1, Ordering::Relaxed);
+            translate(container)
+        }
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
@@ -420,8 +525,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     Ok(shader)
 }
 
-/// The cache entry's converter: the build and the container in, the
-/// encoded translation out, retaining the shader for the caller.
+/// Encodes the translated container, retaining the shader for the caller.
 struct Translate<F> {
     translate: F,
     produced: Mutex<Option<HostShader>>,
@@ -436,7 +540,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         let encoded = encode(&shader);
         *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
         Ok(encoded)
@@ -449,12 +553,11 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let mut converter = Translate {
         translate,
         produced: Mutex::new(None),
     };
-    let key = CacheKey::new(&converter, &input);
+    let key = CacheKey::from_parts(&converter, &[build, container]);
     let path = cache.path_for(&key);
     if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
         if !darner_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&darner_shader::emit::SLOT_SAMPLED) {
@@ -471,12 +574,15 @@ fn cached(
         }
     }
 
-    let published = cache.convert_and_store(&key, &converter, &input);
+    let published = cache.convert_and_store(&key, &converter, container);
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
         match published {
             Ok(()) => tracing::debug!(entry = %entry_name(&path), "shader translated and cached"),
-            Err(error) => tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed"),
+            Err(error) => {
+                UNSTORED.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed");
+            }
         }
         return Ok(shader);
     }
@@ -852,13 +958,32 @@ mod tests {
     }
 
     #[test]
+    fn reads_shader_cache_entries_written_with_concatenated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = [0x5a; 2048];
+        let translate = |_: &[u8]| -> Result<HostShader, String> {
+            panic!("an existing entry should not be translated");
+        };
+        let converter = Translate { translate, produced: Mutex::new(None) };
+        let legacy_input = [&build[..], &container[..]].concat();
+        let path = cache.path_for(&CacheKey::new(&converter, &legacy_input));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, encode(&shader())).unwrap();
+
+        assert_eq!(cached(&cache, &build, &container, translate), Ok(shader()));
+    }
+
+    #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         let build = [7u8; 32];
         let container = b"a console container".as_slice();
         let runs = AtomicU64::new(0);
-        let translate = |_: &[u8]| {
+        let translate = |input: &[u8]| {
+            assert_eq!(input, container);
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
@@ -1045,6 +1170,22 @@ mod tests {
         assert_ne!(default_key, opt_in_on, "DARNER_BVH_NO_HIT=1 must use a distinct key");
     }
 
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        use darner_shader::emit::Strips;
+        let none = Strips::default();
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { overlay: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+        ];
+        assert!(keys[..3].iter().all(|&k| k != keys[3] && k != [7; 32]));
+        assert!(keys.iter().all(|&k| k != [7; 32]));
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
+    }
+
     /// Every switch the translator reads (`darner_shader::emit::SWITCHES`,
     /// gathered from its sources at build time) is in the key by name
     /// ([`KEYED`]), in it another way, or changes no translation. A new one
@@ -1064,6 +1205,8 @@ mod tests {
             "DARNER_RDNA_FLOAT",
             // #404: keyed only when on, beside DARNER_BVH_NO_HIT.
             "DARNER_PORT_CBV",
+            // Keyed only when set, as above (program_loop_limit: the named programs' own key).
+            "DARNER_SHADER_LOOP_LIMIT_OF",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).
             "DARNER_PARTICLE_KNEE",
             // Hardware ray tracing: keyed only when on, as DARNER_PORT_CBV.
@@ -1147,6 +1290,26 @@ mod tests {
         let default = key_with(ME, &[SWITCH], &[]);
         let disabled = key_with(ME, &[SWITCH], &[(SWITCH, "0")]);
         assert_ne!(default, disabled);
+    }
+
+    /// `DARNER_PRECOMPILE_SKIP_DONE` keys its list by `build`: one keyed switch, and the loop
+    /// limit, must each move it.
+    #[test]
+    fn the_key_a_preload_list_is_made_under_follows_the_switches() {
+        const ME: &str = "the_key_a_preload_list_is_made_under_follows_the_switches";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("
+cache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = ["DARNER_WAVE_WIDE", "DARNER_SHADER_LOOP_LIMIT"];
+        let plain = key_with(ME, &clear, &[]);
+        assert_eq!(plain, key_with(ME, &clear, &[]), "the same run makes the same key");
+        assert_ne!(plain, key_with(ME, &clear, &[("DARNER_WAVE_WIDE", "0")]));
+        // (Only a build with diagnostics reads the limit from the switch.)
+        if cfg!(feature = "diagnostics") {
+            assert_ne!(plain, key_with(ME, &clear, &[("DARNER_SHADER_LOOP_LIMIT", "77")]));
+        }
     }
 
     /// `darner play` sets `DARNER_BVH_MISS=1` in every run, and the menu's
