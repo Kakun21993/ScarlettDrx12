@@ -221,6 +221,7 @@ fn make(start: usize, end: usize) -> Result<(), String> {
     if TWIN.set(twin).is_err() {
         return Err("a twin is made already".into());
     }
+    crate::heap_announce::twin_made(start, end);
     RANGE[0].store(start as u64, SeqCst);
     RANGE[1].store(end as u64, SeqCst);
     ahead();
@@ -271,6 +272,7 @@ static OURS: AtomicBool = AtomicBool::new(false);
 pub(crate) fn ours(at: usize, len: usize) {
     if active() && (len == usize::MAX || contains(at as u64, len as u64)) {
         OURS.store(true, SeqCst);
+        crate::heap_announce::layer_wrote(at, len);
     }
 }
 
@@ -375,6 +377,12 @@ fn chunk_span(start: usize, chunks: usize, at: usize, len: usize) -> (usize, usi
     (first, last)
 }
 
+/// Whether the chunk holding `at` is kept up to date (the kernel is asked of
+/// it): `DARNER_HEAP_ANNOUNCE=check` compares only those.
+pub(crate) fn kept_up(at: usize) -> bool {
+    TWIN.get().is_some_and(|t| (t.start..t.end).contains(&at) && t.used[(at - t.start) / CHUNK].load(Relaxed))
+}
+
 /// The card reads `[at, at + len)` from now on: its chunks are kept up to
 /// date.
 pub(crate) fn note_used(at: u64, len: u64) {
@@ -443,11 +451,14 @@ fn sync_one(t: &Twin, parallel: bool, most: Option<usize>) -> bool {
     let pieces = pieces(t.used.len(), |c| t.used[c].load(SeqCst), most);
     let done: Vec<AtomicU64> = pieces.iter().map(|_| AtomicU64::new(0)).collect();
     let seen: &[u64] = &after;
+    // (`DARNER_HEAP_ANNOUNCE=replace`: a write of ours somewhere since the last
+    // sync has every run of this one ask the kernel.)
+    let unknown = crate::heap_announce::take_unknown();
     let one = |k: usize| {
         let (first, end) = pieces[k];
         let since = seen[first..end].iter().copied().min().unwrap_or(0);
         let (from, to) = (t.start + first * CHUNK, (t.start + end * CHUNK).min(t.end));
-        if let Some(now) = sync_run(t, from, to, since) {
+        if let Some(now) = sync_run(t, from, to, since, unknown) {
             let now = if joined { now.max(since) } else { now };
             done[k].store(now, SeqCst);
         }
@@ -498,7 +509,21 @@ fn copy_runs(pages: &[usize], parts: &[u16], from: usize, to: usize) -> Vec<(usi
 /// Copies up what the CPU wrote in `[from, to)` of the twin since asking
 /// `since`; the asking it stands under now (`None`: the kernel could not
 /// answer).
-fn sync_run(t: &Twin, from: usize, to: usize, since: u64) -> Option<u64> {
+fn sync_run(t: &Twin, from: usize, to: usize, since: u64, unknown: bool) -> Option<u64> {
+    // `DARNER_HEAP_ANNOUNCE=replace`: the parts the title announced since, not
+    // asked of the kernel (but a run's first sync, `since` 0, is).
+    if since == 0 {
+        crate::heap_announce::first_sync();
+    } else if let Some(runs) = crate::heap_announce::replacing(from, to, unknown) {
+        let mut copied = 0u64;
+        for (a, b) in runs {
+            // SAFETY: as below; the runs lie in `[from, to)`.
+            unsafe { std::ptr::copy_nonoverlapping(a as *const u8, (t.mapped + (a - t.start)) as *mut u8, b - a) };
+            copied += ((b - a) / 4096) as u64;
+        }
+        STATS[1].fetch_add(copied, Relaxed);
+        return Some(since);
+    }
     let asking = std::time::Instant::now();
     let Some((now, pages)) = crate::watch::writes_after(from, to, false, since) else {
         STATS[3].fetch_add(1, Relaxed);
@@ -510,6 +535,7 @@ fn sync_run(t: &Twin, from: usize, to: usize, since: u64) -> Option<u64> {
     let pages: Vec<usize> = pages.iter().map(|&(p, _)| p).collect();
     let mut copied = 0u64;
     for (a, b) in copy_runs(&pages, &parts, from, to) {
+        crate::heap_announce::kernel_found(a, b - a);
         // SAFETY: the title's committed private memory and the twin, mapped,
         // at the same offset; `[a, b)` lies in `[t.start, t.end)`.
         unsafe { std::ptr::copy_nonoverlapping(a as *const u8, (t.mapped + (a - t.start)) as *mut u8, b - a) };
@@ -609,6 +635,7 @@ pub(crate) fn log(frames: f64) {
         s[8],
         s[9] / 1000.0,
     );
+    crate::heap_announce::log(frames);
 }
 
 /// A buffer over `size` bytes of `heap` from `offset`, which shaders may

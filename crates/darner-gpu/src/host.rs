@@ -17796,6 +17796,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::rebar_pool::read_by(std::panic::Location::caller().file(), src as usize, len);
     if title_dst {
         crate::rebar_pool::wrote(dst as usize, len);
+        crate::heap_announce::layer_wrote(dst as usize, len);
     }
 }
 

@@ -1231,6 +1231,10 @@ impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at` (for
     /// [`Written::From`], `bytes` bytes from there).
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        // (Into the graphics heap's twin's range: as if the title announced it,
+        // `DARNER_HEAP_ANNOUNCE`.)
+        #[cfg(windows)]
+        crate::heap_announce::layer_wrote(at as usize, bytes);
         let value = match self {
             Written::From(src) => {
                 // As a copy at submission is done (`Step::Copy`): pages that

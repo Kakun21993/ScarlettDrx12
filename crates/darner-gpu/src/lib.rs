@@ -228,6 +228,10 @@ pub fn port_constants_on() -> bool {
 mod port_cbv;
 #[cfg(windows)]
 mod heap_twin;
+/// The title's announcements of graphics heap writes (`DARNER_HEAP_ANNOUNCE`), for the
+/// heap's twin; told by `apps/darner`'s detours.
+#[cfg(windows)]
+pub mod heap_announce;
 /// The title's large write-combined pool as card memory the CPU maps (`DARNER_REBAR_POOLS=1`);
 /// `xmem` asks it for the pool.
 #[cfg(windows)]
