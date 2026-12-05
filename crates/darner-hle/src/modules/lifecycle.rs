@@ -438,19 +438,26 @@ fn is_alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     }
 }
 
-fn english_input() {
+fn english_input(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
     if !enabled("DARNER_IME_ENGLISH") {
         return;
     }
-    // SAFETY: enumerate loaded layouts; activate only on the window's thread.
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // SAFETY: detaches IME from the game window only (leaves other apps intact) so CJK IMEs
+    // (Sogou, MS Pinyin, etc.) never pop up candidate boxes during WASD/Shift gameplay.
     unsafe {
+        if !hwnd.is_null() {
+            let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+        }
         static ENGLISH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let layout = *ENGLISH.get_or_init(|| {
             let mut layouts = vec![std::ptr::null_mut(); kb::GetKeyboardLayoutList(0, std::ptr::null_mut()).max(0) as usize];
             let count = kb::GetKeyboardLayoutList(layouts.len() as i32, layouts.as_mut_ptr()).max(0) as usize;
             let found = layouts.iter().take(count).find(|&&h| h as usize & 0xffff_ffff == 0x0409_0409).copied();
-            if found.is_none() { tracing::warn!("en-US keyboard layout unavailable; keeping current input language"); }
             found.unwrap_or(std::ptr::null_mut()) as usize
         });
         if layout != 0 { kb::ActivateKeyboardLayout(layout as kb::HKL, 0); }
@@ -811,7 +818,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if on_screen_top_level {
             fullscreen(hwnd, orig_w, orig_h);
-            english_input();
+            english_input(hwnd);
             super::icon::start(hwnd);
             super::theme::apply(hwnd);
             capture_mouse(hwnd, true);
@@ -887,7 +894,7 @@ extern "system" fn window_proc(
         return 1;
     }
     if message == wm::WM_SETFOCUS {
-        english_input();
+        english_input(hwnd);
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
