@@ -347,3 +347,29 @@ mod tests {
         assert_eq!(g.overlapping(0x8000, 0x8001), vec![(0x1000, 0x9000)]);
     }
 }
+
+/// Why textures were or were not given up (`DARNER_TEX_DISCARD`), counted
+/// per check and logged every 5 s while counting: which check stops them.
+pub(crate) static GATES: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+const GATE_NAMES: [&str; 20] = [
+    "skip_path", "may:on_demand", "may:once", "may:exact", "may:never_detiled", "may:too_recent",
+    "once_path", "entered", "given_or_not_uploaded_or_dirty", "not_mine", "no_hash", "not_asked_or_dirty",
+    "not_committed", "written_since", "runtime_gave_0", "given", "pending_dropped", "may:ok", "", "",
+];
+static GATES_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts check `i` and logs the counts at most every 5 s.
+pub(crate) fn gate(i: usize) {
+    GATES[i].fetch_add(1, Relaxed);
+    let now = crate::host::now_ms();
+    let last = GATES_LOGGED.load(Relaxed);
+    if now >= last + 5000 && GATES_LOGGED.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let s: Vec<String> = GATES
+            .iter()
+            .zip(GATE_NAMES)
+            .filter(|(g, n)| !n.is_empty() && g.load(Relaxed) != 0)
+            .map(|(g, n)| format!("{n}={}", g.load(Relaxed)))
+            .collect();
+        tracing::info!(gates = %s.join(" "), given_kb = STATS[1].load(Relaxed) >> 10, "texture discard checks (DARNER_TEX_DISCARD)");
+    }
+}

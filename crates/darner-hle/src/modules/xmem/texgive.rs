@@ -129,10 +129,15 @@ pub(crate) fn written(pages: &[usize], offset: usize, len: usize, replay: Option
         let table = page_table();
         numbers.iter().map(|n| table.pages.get(n).map(key)).collect()
     };
+    why(if replay.is_some() { 4 } else { 5 });
     let replay = replay.filter(|r| r.len() >= len).map(Arc::new);
     let mut book = book();
     for (i, k) in keys.into_iter().enumerate() {
-        let Some(k) = k else { continue };
+        let Some(k) = k else {
+            why(6);
+            continue;
+        };
+        why(7);
         let page_start = (first + i) * PAGE;
         let lo = offset.max(page_start) - page_start;
         let hi = end.min(page_start + PAGE) - page_start;
@@ -248,6 +253,7 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
     let held = physical();
     let pieces = pieces(&held, a, b);
     if pieces.is_empty() {
+        why(0);
         return 0;
     }
     let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
@@ -255,13 +261,18 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
     let (mut given, mut refused) = (0u64, 0u64);
     for (_, slice, lo, hi) in &pieces {
         let k = key(slice);
-        let Some(spans) = book.spans.get(&k) else { continue };
+        let Some(spans) = book.spans.get(&k) else {
+            why(1);
+            continue;
+        };
         let bits = (0..SUBS)
             .filter(|&i| inside(*lo, *hi) & 1 << i != 0 && covered(spans, i * SUB, (i + 1) * SUB))
             .fold(0u16, |bits, i| bits | 1 << i);
         if bits == 0 {
+            why(2);
             continue;
         }
+        why(3);
         let title: Vec<usize> = shown.at(slice).into_iter().map(|(v, _)| v).collect();
         let window = slice.section.window.get().copied().filter(|&w| w != 0).map(|w| w + slice.index * PAGE);
         let mut done = 0u16;
@@ -452,5 +463,31 @@ mod tests {
         assert!(covered(&spans, 0, super::PAGE));
         trim(&mut spans, 0, super::PAGE);
         assert!(spans.is_empty());
+    }
+}
+
+/// Why pages were or were not given up, counted, logged every 5 s.
+static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static WHY_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+fn why(i: usize) {
+    WHY[i].fetch_add(1, Relaxed);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let last = WHY_LOGGED.load(Relaxed);
+    if now >= last + 5000 && WHY_LOGGED.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let w: Vec<u64> = WHY.iter().map(|w| w.load(Relaxed)).collect();
+        tracing::info!(
+            give_no_physical_pieces = w[0],
+            give_page_without_record = w[1],
+            give_no_whole_4k_recorded = w[2],
+            give_page_tried = w[3],
+            written_with_replay = w[4],
+            written_without_replay = w[5],
+            written_page_not_in_table = w[6],
+            written_page_recorded = w[7],
+            given_kb = COUNTS[1].load(Relaxed) >> 10,
+            refused_kb = COUNTS[4].load(Relaxed) >> 10,
+            "texture discard, title side (DARNER_TEX_DISCARD)"
+        );
     }
 }

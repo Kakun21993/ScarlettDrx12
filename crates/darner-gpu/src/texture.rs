@@ -1889,7 +1889,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         // Final for a while: its title memory may be given up once the
         // check at this list's submission found nothing new.
-        let give_up = (crate::texdiscard::on() && staging.may_give_up()).then(|| staging.clone());
+        let give_up = (crate::texdiscard::on() && {
+            crate::texdiscard::gate(0);
+            staging.may_give_up_why()
+        })
+        .then(|| staging.clone());
         list.defer_texture(staging);
         if let Some(staging) = give_up {
             let key = resource as usize;
@@ -1942,7 +1946,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(on_demand) = on_demand else {
         // A one-shot upload of a texture picked by index: its title memory
         // may be given up a while after (`DARNER_TEX_DISCARD`).
-        let once = (crate::texdiscard::on() && staging.once.load(Relaxed) && !baking).then(|| staging.clone());
+        let once = (crate::texdiscard::on() && staging.once.load(Relaxed) && !baking).then(|| {
+            crate::texdiscard::gate(6);
+            staging.clone()
+        });
         // Once per submission however many of its lists sample the texture.
         list.defer_texture(staging);
         // Then what the list's copy puts in the host copy is known.
@@ -2082,6 +2089,14 @@ impl PreludeUpload {
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+            // Unchanged at this submission: final for a while, its title
+            // memory may be given up (`DARNER_TEX_DISCARD`).
+            if crate::texdiscard::on() && {
+                crate::texdiscard::gate(0);
+                self.staging.may_give_up_why()
+            } {
+                final_at_submission(self.resource, &self.staging);
+            }
             return None;
         };
         #[cfg(feature = "diagnostics")]
@@ -2105,7 +2120,15 @@ impl PreludeUpload {
                     crate::descriptor::host::levels_waiting(self.staging.memory as u64);
                 }
             }
-            None => self.staging.note_held(),
+            None => {
+                self.staging.note_held();
+                // A one-shot upload of a texture picked by index: its title
+                // memory may be given up a while after (`DARNER_TEX_DISCARD`).
+                if crate::texdiscard::on() && self.staging.once.load(Relaxed) {
+                    crate::texdiscard::gate(6);
+                    once_uploaded(self.resource, &self.staging);
+                }
+            }
         }
         Some(first_upload)
     }
@@ -2665,7 +2688,9 @@ const GIVE_UP_AFTER_FRAMES: u64 = 128;
 /// texture is kept, and the staging buffer is let go.
 fn give_up_staging(resource: usize, staging: &Arc<Staging>, once: bool) {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::texdiscard::gate(7);
     if staging.given.load(Relaxed) || !staging.uploaded.load(Relaxed) || !once && staging.dirty.load(Relaxed) {
+        crate::texdiscard::gate(8);
         return;
     }
     // The texture's staging buffer still (a one-shot one may have been let
@@ -2675,20 +2700,24 @@ fn give_up_staging(resource: usize, staging: &Arc<Staging>, once: bool) {
         now.is_some_and(|s| Arc::ptr_eq(s, staging)) || once && now.is_none()
     };
     if !mine(&STAGING.lock().unwrap_or_else(|e| e.into_inner())) {
+        crate::texdiscard::gate(9);
         return;
     }
     // Held while the memory goes: no refresh of this staging buffer reads
     // it meanwhile, and the ones after see `given`.
     let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
     if last.hash.is_none() {
+        crate::texdiscard::gate(10);
         return;
     }
     if !once && (last.asked == 0 || staging.dirty.load(Relaxed) || !staging.may_give_up()) {
+        crate::texdiscard::gate(11);
         return;
     }
     let (start, len) = staging.memory();
     let end = start + len;
     if !committed(staging.memory, len) {
+        crate::texdiscard::gate(12);
         return;
     }
     // The guards' asking from which the title's own writes are watched; a
@@ -2697,14 +2726,19 @@ fn give_up_staging(resource: usize, staging: &Arc<Staging>, once: bool) {
         crate::watch::writes_since(start, end, true, u64::MAX).map_or(0, |(now, _)| now)
     } else {
         match crate::watch::writes_since(start, end, true, last.asked) {
-            Some((_, true)) => return,
+            Some((_, true)) => {
+                crate::texdiscard::gate(13);
+                return;
+            }
             Some((now, false)) => now,
             None => last.asked,
         }
     };
     if crate::texdiscard::give_up(start, len).is_none() {
+        crate::texdiscard::gate(14);
         return;
     }
+    crate::texdiscard::gate(15);
     staging.given.store(true, Relaxed);
     crate::texdiscard::keep(resource, staging.serial, staging.first, start, end, asked);
     drop(last);
@@ -2725,7 +2759,7 @@ const ONCE_GIVE_UP_MS: u64 = 3000;
 /// Textures picked by index uploaded once, waiting for [`ONCE_GIVE_UP_MS`]:
 /// when they may be given up (`crate::host::now_ms`), the resource, the
 /// staging buffer the upload read.
-static ONCE_DUE: Mutex<std::collections::VecDeque<(u64, usize, Arc<Staging>)>> =
+static ONCE_DUE: Mutex<std::collections::VecDeque<(u64, usize, Arc<Staging>, bool)>> =
     Mutex::new(std::collections::VecDeque::new());
 static ONCE_DUE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2738,7 +2772,28 @@ fn once_uploaded(resource: usize, staging: &Arc<Staging>) {
     let (start, len) = staging.memory();
     crate::texdiscard::pending(resource, staging.serial, start, start + len);
     let mut due = ONCE_DUE.lock().unwrap_or_else(|e| e.into_inner());
-    due.push_back((crate::host::now_ms() + ONCE_GIVE_UP_MS, resource, staging.clone()));
+    due.push_back((crate::host::now_ms() + ONCE_GIVE_UP_MS, resource, staging.clone(), true));
+    ONCE_DUE_N.store(due.len(), Relaxed);
+}
+
+/// Textures in [`ONCE_DUE`] as found unchanged at a prelude upload's
+/// submission (`DARNER_PRELUDE_UPLOADS=1`), once each until handled.
+static FINAL_QUEUED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// At a prelude upload's submission (`DARNER_PRELUDE_UPLOADS=1`), the
+/// texture found unchanged and final for a while: its title memory is
+/// given up from [`once_due`], as the recorded path gives it up after its
+/// list's submission.
+fn final_at_submission(resource: usize, staging: &Arc<Staging>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if staging.given.load(Relaxed) {
+        return;
+    }
+    if !FINAL_QUEUED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(resource) {
+        return;
+    }
+    let mut due = ONCE_DUE.lock().unwrap_or_else(|e| e.into_inner());
+    due.push_back((crate::host::now_ms(), resource, staging.clone(), false));
     ONCE_DUE_N.store(due.len(), Relaxed);
 }
 
@@ -2751,22 +2806,31 @@ fn once_due() {
         return;
     }
     let now = crate::host::now_ms();
-    let ready: Vec<(usize, Arc<Staging>)> = {
+    let ready: Vec<(usize, Arc<Staging>, bool)> = {
         let Ok(mut due) = ONCE_DUE.try_lock() else { return };
         let mut ready = Vec::new();
         while ready.len() < 16
-            && let Some(&(at, _, _)) = due.front()
+            && let Some(&(at, _, _, _)) = due.front()
             && at <= now
         {
-            let (_, resource, staging) = due.pop_front().expect("a front entry");
-            ready.push((resource, staging));
+            let (_, resource, staging, once) = due.pop_front().expect("a front entry");
+            ready.push((resource, staging, once));
         }
         ONCE_DUE_N.store(due.len(), Relaxed);
         ready
     };
-    for (resource, staging) in ready {
+    for (resource, staging, once) in ready {
+        if !once {
+            if let Some(q) = FINAL_QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                q.remove(&resource);
+            }
+            give_up_staging(resource, &staging, false);
+            continue;
+        }
         if crate::texdiscard::take_pending(resource, staging.serial) {
             give_up_staging(resource, &staging, true);
+        } else {
+            crate::texdiscard::gate(16);
         }
     }
 }
@@ -2777,6 +2841,27 @@ impl Staging {
     /// (not levels on demand, not a one-shot upload), not detiled for
     /// [`GIVE_UP_AFTER_FRAMES`]. (Movie planes never get here: their
     /// uploads return before the check that asks.)
+    /// [`Staging::may_give_up`], counting which check stops it.
+    fn may_give_up_why(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let at = self.detiled_at.load(Relaxed);
+        let why = if self.on_demand {
+            1
+        } else if self.once.load(Relaxed) {
+            2
+        } else if self.exact.load(Relaxed) {
+            3
+        } else if at == 0 {
+            4
+        } else if crate::frame::current() < at + GIVE_UP_AFTER_FRAMES {
+            5
+        } else {
+            17
+        };
+        crate::texdiscard::gate(why);
+        why == 17
+    }
+
     fn may_give_up(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let at = self.detiled_at.load(Relaxed);
