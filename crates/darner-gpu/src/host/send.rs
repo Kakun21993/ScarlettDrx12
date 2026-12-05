@@ -1484,7 +1484,7 @@ impl Own {
                 (|| -> windows::core::Result<()> {
                     ahead.allocator.Reset()?;
                     ahead.list.Reset(&ahead.allocator, None)?;
-                    self.record(host, &ahead.list, dirty, |_| false, None, |_| false);
+                    self.record(host, &ahead.list, dirty, |_| false, None, |_| false, false);
                     ahead.list.Close()?;
                     before_send(&host.queue);
                     host.queue.ExecuteCommandLists(&[Some(ahead.list.cast()?)]);
@@ -1523,6 +1523,7 @@ impl Own {
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
         hashed: impl Fn(&Shadow) -> bool,
+        fed: bool,
     ) {
         let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1531,7 +1532,9 @@ impl Own {
         let mut scratch = RecordScratchGuard::take();
         let (first, last) = (&mut scratch.0.first, &mut scratch.0.last);
         for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies) {
-            let copy_runs = self.plan.copy_runs(copy);
+            // (`fed`: the runs went on the heap feed's copy queue
+            // ([`Own::fed_copies`]); the copy is in the common state here.)
+            let copy_runs: &[(usize, u64, usize)] = if fed { &[] } else { self.plan.copy_runs(copy) };
             for &(a, from, n) in copy_runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 { let _m = crate::marks::copy(list, "ours: send, buffer refresh"); unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) }; }
@@ -1585,6 +1588,20 @@ impl Own {
                 crate::barstat::rb(list, last);
             }
         }
+    }
+
+    /// `DARNER_HEAP_FEED=1` ([`super::heapfeed`]): the long runs as copies
+    /// (destination, offset there, source, offset there, bytes) out of this
+    /// submission's memory, for the copy queue; [`Own::record`] is then told
+    /// `fed` and records only the pairs and the states.
+    pub(super) fn fed_copies<'a>(
+        &'a self,
+        dirty: &'a [(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    ) -> impl Iterator<Item = (&'a ID3D12Resource, u64, &'a ID3D12Resource, u64, u64)> + 'a {
+        let source = &self.memory.buffer;
+        dirty.iter().zip(&self.plan.copies).flat_map(move |((shadow, _), copy)| {
+            self.plan.copy_runs(copy).iter().map(move |&(a, from, n)| (&shadow.buffer, a as u64, source, from, n as u64))
+        })
     }
 
     /// `DARNER_SPLIT_CHECK=1` ([`super::split2::check`]): the bytes this

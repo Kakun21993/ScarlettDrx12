@@ -8923,6 +8923,7 @@ pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
+mod heapfeed;
 pub(crate) mod watch_pipe;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -9812,6 +9813,9 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut upload_slot = None;
+        // `DARNER_HEAP_FEED`: the sends' runs on a copy queue of their own,
+        // sent right before the sync list ([`heapfeed`]).
+        let mut fed_run: Option<heapfeed::Run> = None;
         // Whether this plan is counted out yet (`take_card_jobs`).
         let mut out_counted = false;
         let mut fallback_uploads = Vec::new();
@@ -9844,9 +9848,20 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
+                        // `DARNER_HEAP_FEED`: straight into the copies on the
+                        // copy queue; not while the upload check looks at the
+                        // sends, nor where tiles are mapped for this send (the
+                        // mappings go to the drawing queue with the sync list).
+                        if heapfeed::on() {
+                            if looks.is_none() && pages.is_empty() {
+                                fed_run = heapfeed::prepare(self, own.fed_copies(&dirty));
+                            } else {
+                                heapfeed::stayed();
+                            }
+                        }
                         // Only the private snapshot is immutable for the entire
                         // asynchronous transfer. Keep shared staging on DIRECT.
-                        if upq::on() && looks.is_none() {
+                        if fed_run.is_none() && upq::on() && looks.is_none() {
                             let (source, used) = own.source();
                             if upq::wants(used) {
                                 upload_slot = upq::send(self, &self.queue, source, used);
@@ -9856,7 +9871,7 @@ impl Host {
                             }
                         }
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
-                            upload_slot.as_ref().and_then(upq::Slot::bounce), |shadow| had(shadow));
+                            upload_slot.as_ref().and_then(upq::Slot::bounce), |shadow| had(shadow), fed_run.is_some());
                     }
                     for (dirty_at, (shadow, ranges)) in dirty.iter().enumerate() {
                         let Some((staging, before, _)) = shadow.card_sides() else {
@@ -10010,6 +10025,10 @@ impl Host {
                     // memory, on the queue ahead of the list that fills them whole.
                     for (shadow, plan) in &pages {
                         shadow.pages_map(&self.queue, &self.device, plan);
+                    }
+                    // (The long runs are in the memory: `own.copied()` above.)
+                    if let Some(run) = fed_run.take() {
+                        run.send(&self.queue);
                     }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -19445,6 +19464,7 @@ impl Meter {
         );
         crate::indirect::merge::line(frames);
         upq::line(frames);
+        heapfeed::line(frames);
         crate::shadow::exact_line(frames);
         crate::shadow::class_line(frames);
         crate::descriptor::sync_line(frames);
