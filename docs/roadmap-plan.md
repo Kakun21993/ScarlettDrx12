@@ -105,6 +105,11 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
      - Each refusal of a copy in place now names its backing on the card steps line. The first run shows how many of the 350 were the twin. If most were "title memory in place", this switch doesn't reach them.
      - Next: one run with the switch on and off. Compare `read_via_card` round trips and the pool fills taken. Then a picture check.
 3. **A texture read-back retiled by the card can't be skipped** if its ticket is invalidated before the flight runs. Watch for a reused pool texture showing an old result.
+   - **Fixed (`DARNER_REBAR_BACK_SKIP`, on; `=0` restores the old behaviour).**
+     - The retile runs under a predicate in upload memory. It takes a slot from the ring the upload guard uses (`texture::predicate_slot`).
+     - Invalidating the ticket sets every live slot of it to skip, so a list that hasn't reached the retile leaves the memory alone.
+     - `texback`'s ignored card test checks it: it records, invalidates, runs, and the pool keeps its bytes. It fails with the switch at 0.
+     - Counted as "called off before they ran" on the read-backs line. That slightly over-counts, because a ticket invalidated after its list ran but before landing is counted too.
 4. **Ordering gap.** A later submission's pool fill not taken by card steps reads through `read_via_card`, which doesn't wait for an earlier card copy into the pool still in flight. Track pool destinations in flight, or take all pool fills on the card (point 2).
    - **Code done, not run yet** (no switch: it only acts on copies into pools, which exist only with `DARNER_REBAR_POOLS=1`).
      - The destinations in flight were already tracked (`Taken::pool_copied`, writers with no host copy in `card_steps::copies`). Nothing looked at them for fills, buffer copies or textures.

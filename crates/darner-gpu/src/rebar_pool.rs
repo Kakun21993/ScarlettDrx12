@@ -943,7 +943,7 @@ pub(crate) unsafe fn read_via_card(reads: &[(usize, usize, *mut u8)]) -> bool {
 ///
 /// Also per frame: texture read-backs into a pool the card retiled into it itself ([`back_card`]),
 /// their bytes, and those left to the CPU ([`back_left`]).
-static CARD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static CARD: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A texture read-back of `bytes` (its title allocation) is landed by the card, in the list that
 /// writes it: no read of the pool, no CPU merge or write.
@@ -956,6 +956,12 @@ pub(crate) fn back_card(bytes: u64) {
 /// it, as before.
 pub(crate) fn back_left(_bytes: u64) {
     CARD[5].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `n` landings on the card of texture read-backs not run yet were called off: their ticket was
+/// invalidated, and their retile is skipped by the card if it has not begun (`crate::texback`).
+pub(crate) fn back_called_off(n: u64) {
+    CARD[6].fetch_add(n, Ordering::Relaxed);
 }
 static ELSE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
@@ -1121,12 +1127,14 @@ pub(crate) fn log(frames: f64) {
         CARD[1].swap(0, Ordering::Relaxed) as f64 / frames / (1 << 20) as f64,
         CARD[2].swap(0, Ordering::Relaxed) as f64 / frames,
     );
-    let backs: Vec<f64> = (3..6).map(|i| CARD[i].swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let backs: Vec<f64> = (3..7).map(|i| CARD[i].swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "ReBAR pools (DARNER_REBAR_POOLS=1): texture read-backs into a pool, per frame: {:.1} landed by the card itself ({:.2} MB; no CPU read, merge or write), {:.1} left to the CPU",
+        "ReBAR pools (DARNER_REBAR_POOLS=1): texture read-backs into a pool, per frame: {:.1} landed by the card itself ({:.2} MB; no CPU read, merge or write), {:.1} left to the CPU, \
+         {:.2} called off before they ran (the allocation changed)",
         backs[0],
         backs[1] / (1 << 20) as f64,
         backs[2],
+        backs[3],
     );
     let left: Vec<u64> = ELSE.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(

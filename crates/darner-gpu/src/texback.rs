@@ -317,13 +317,16 @@ struct Ticket {
     at: usize,
     end: usize,
     valid: AtomicBool,
+    /// The predicates of this allocation's landings on the card not run yet ([`arm`]): the
+    /// addresses of their values, set to skip when the ticket is invalidated.
+    skips: Mutex<Vec<usize>>,
 }
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), skips: Mutex::new(Vec::new()) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
@@ -339,9 +342,51 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
+            let skips = ticket.skips.lock().unwrap_or_else(|e| e.into_inner());
+            for &value in skips.iter() {
+                // SAFETY: a predicate's value in the mapped ring ([`arm`]), held until its list
+                // has run ([`CardLand`]'s drop takes it out).
+                unsafe { (value as *mut u64).write_volatile(1) };
+            }
+            if !skips.is_empty() {
+                crate::rebar_pool::back_called_off(skips.len() as u64);
+            }
         }
         true
     });
+}
+
+/// Whether a texture read-back landed by the card into a pool is predicated on its ticket
+/// (`DARNER_REBAR_BACK_SKIP=0`: not, as before).
+///
+/// Why: the card retiles the texels into the pool when the list runs ([`record_on_card`]). A
+/// ticket invalidated after the list was recorded (the texture released, its memory remapped or
+/// given to another resource) stops a CPU landing ([`land`]), but did not stop the card, which
+/// then wrote old texels over memory that is no longer the texture's: a reused pool texture showed
+/// an old result (the roadmap's open problem 3, `docs/roadmap-plan.md`). The retile is now
+/// predicated on a value in upload memory that the invalidation sets to skip: a list that has not
+/// reached the retile when the title changes the memory leaves it alone. Not covered: a retile
+/// already running when the CPU writes the value, which the title's own fences order on the
+/// console (the GPU writes the texture before the title is told its fence passed).
+fn back_skip() -> bool {
+    crate::toggled!("DARNER_REBAR_BACK_SKIP")
+}
+
+/// A predicate for one landing of `ticket` on the card, set to run, or at once to skip if the ticket
+/// is invalid already: its buffer, offset and value's address. `None`: no predicate (the landing
+/// runs whatever happens, as before).
+fn arm(ticket: &Ticket) -> Option<(&'static ID3D12Resource, u64, usize)> {
+    if !back_skip() {
+        return None;
+    }
+    let (buffer, offset, value) = crate::texture::predicate_slot()?;
+    // (Registered before the check: an invalidation either finds it, or comes before the check.)
+    ticket.skips.lock().unwrap_or_else(|e| e.into_inner()).push(value);
+    if !ticket.valid.load(Ordering::Acquire) {
+        // SAFETY: the slot just taken, in the mapped ring.
+        unsafe { (value as *mut u64).write_volatile(1) };
+    }
+    Some((buffer, offset, value))
 }
 
 pub(crate) fn released(owner: usize) {
@@ -495,6 +540,9 @@ struct CardLand {
     linear: Option<(ID3D12Resource, u64)>,
     /// The pool the allocation lies in: its buffer stays alive while the list may run.
     _pool: crate::rebar_pool::Source,
+    /// The ticket and the value of the predicate the retile runs under ([`arm`]): taken out of
+    /// the ticket's skips when the list has run, before the slot can come round again.
+    skip: Option<(Arc<Ticket>, usize)>,
 }
 
 /// The linear buffer of a [`CardLand`] dropped without [`Back::recycle`] (a list that is dropped
@@ -511,6 +559,9 @@ impl Drop for RetiredLinear {
 
 impl Drop for CardLand {
     fn drop(&mut self) {
+        if let Some((ticket, value)) = self.skip.take() {
+            ticket.skips.lock().unwrap_or_else(|e| e.into_inner()).retain(|&v| v != value);
+        }
         if let Some(linear) = self.linear.take() {
             crate::host::retire(RetiredLinear(Some(linear)));
         }
@@ -645,7 +696,7 @@ fn record_on_card(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
     layout: &darner_formats::texture::Layout,
-    ticket: &Ticket,
+    ticket: &Arc<Ticket>,
     footprints: &Footprints,
 ) -> Option<CardLand> {
     if layout.desc.swizzle.xor() {
@@ -678,8 +729,18 @@ fn record_on_card(
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
+    let skip = arm(ticket);
+    if let Some((buffer, offset, _)) = skip {
+        // SAFETY: an open list; a live upload buffer (GENERIC_READ holds PREDICATION). The title's
+        // lists set no predicate (the engine does not pass SetPredication on), so none is undone.
+        unsafe { list.SetPredication(buffer, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
+    }
     crate::gpudetile::record_tile(list, tiler, &linear, pool.gpu, &meta.buffer, &jobs);
-    Some(CardLand { linear: Some((linear, pooled)), _pool: pool })
+    if skip.is_some() {
+        // SAFETY: as above.
+        unsafe { list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+    }
+    Some(CardLand { linear: Some((linear, pooled)), _pool: pool, skip: skip.map(|(_, _, value)| (ticket.clone(), value)) })
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.
@@ -1485,7 +1546,7 @@ mod tests {
             // The list that writes the texture closes with the read-back.
             let ticket = track(1, at, at + size);
             let list = host.new_list().expect("a list");
-            let back = record_texture(host, &list.list, &texture, layout, ticket).expect("a back");
+            let back = record_texture(host, &list.list, &texture, layout.clone(), ticket).expect("a back");
             assert!(back.card.is_some(), "landed by the card: format {format:?}");
             list.close();
             host.execute(&[&list]);
@@ -1497,6 +1558,21 @@ mod tests {
             unsafe { std::ptr::copy_nonoverlapping(at as *const u8, got.as_mut_ptr(), size) };
             let first = got.iter().zip(&want).position(|(a, b)| a != b);
             assert!(first.is_none(), "{format:?} {width}x{height}: the pool differs from the CPU's tiling, first at {first:?}");
+            back.recycle();
+            // Recorded again, and the allocation changes before the list runs: the card leaves
+            // the memory as the title has it (`arm`; `DARNER_REBAR_BACK_SKIP`).
+            // SAFETY: inside the pool's mapping; written, not read.
+            unsafe { std::ptr::copy_nonoverlapping(old.as_ptr(), at as *mut u8, size) };
+            let ticket = track(2, at, at + size);
+            let list = host.new_list().expect("a list");
+            let back = record_texture(host, &list.list, &texture, layout, ticket).expect("a back");
+            list.close();
+            remapped(at, size);
+            host.execute(&[&list]);
+            assert_eq!(host.log_messages(), None);
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, got.as_mut_ptr(), size) };
+            assert!(got == old, "{format:?}: a landing called off before it ran wrote the pool");
             back.recycle();
         }
         assert!(crate::rebar_pool::free(base));
