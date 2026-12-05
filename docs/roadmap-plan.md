@@ -132,6 +132,19 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
    - Larp's sources: `tablefill.rs`, `descriptor/stage.rs`, `draw.rs` (`Built`, `stage_lists`, `stand`, `Memo`, `Sent`), the shader ABI in `larp-shader/src/emit/mod.rs`.
    - It removes tables of their own, record hashing and heap sync. It also answers why mirroring tables in place broke (`DARNER_TABLES_RAW_CBV`: slots rewritten between draws).
    - Bump the shader cache. Keep clear of host slots 230–241 and 250–255.
+   - **First slice done, not run in the game yet (`DARNER_TABLE_LISTS=1`, off by default, on `rebar-upstream`):**
+     - **Shader ABI:** a view loaded through a `Table` root at heap index `i ≥ TABLE_LIST_BASE` (2^24) is the slot in dword `i − 2^24` of the root SRV `t249` (`SLOT_TABLE_LISTS`). Below the base it's `i` itself.
+       - Mirrored tables keep their dword and cost one compare plus one load that isn't used.
+       - It lives in one place, `Lower::table_listed`, called from `heap_index` and `fetched_index`.
+       - The shader cache keys it only while the switch is on.
+       - GPU test: `a_listed_table_reads_its_views_at_the_slots_of_its_list`, a list that swaps two entries swaps the textures sampled, on hardware and WARP.
+     - **Host:** a table of its own only because it holds constant views becomes a list. Each constant view gets a dynamic slot of its own; every other entry is the title's slot, kept current by `table_entry` as for a mirrored table.
+       - The stage's lists go in the list's scratch. A stage with no lists binds 256 bytes of zeros.
+       - Counted on the "made as lists" frame line.
+     - Next:
+       - a run on and off, comparing dynamic slots per frame, `TABLES` made, and the "no free dynamic descriptor slots" warning;
+       - a picture check;
+       - then staging: one host view per 32-byte record, cached and invalidated by events (range registered/changed, texture made/evicted, resource forgotten), not by `VIEW_EPOCH`, so tables of their own for other reasons become lists too.
 3. **Announced heap writes** (parallel to 2): Larp's `heap_events.rs` and `heapfeed.rs` semantics feed Darner's `heap_twin` in place of its write-watch `sync`.
    - Copies ordered per submission, not written straight into the mapped twin.
    - Port Larp's heap model check with it.

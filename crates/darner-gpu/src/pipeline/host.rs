@@ -599,6 +599,7 @@ impl HostPipeline {
                     } else {
                         slot == darner_shader::emit::SLOT_STRIDES
                             || slot == darner_shader::emit::SLOT_TABLE_STRIDES
+                            || slot == darner_shader::emit::SLOT_TABLE_LISTS
                             || slot == darner_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == darner_shader::emit::SLOT_MEMORY
                             // (a hardware ray tracing structure, `DARNER_HW_RT`)
