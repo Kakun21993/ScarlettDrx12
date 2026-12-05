@@ -819,6 +819,14 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = darner_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    // `DARNER_RECORD_THREADS=6..8` (off by default): more render recording
+    // threads than the title's five (`subrender`, ported from CNF). First of
+    // every code change: it moves tables and re-aims the instructions that
+    // address them, which a hook placed earlier would have displaced.
+    #[cfg(windows)]
+    if execute {
+        crate::subrender::recording_threads(&hash, image.base());
+    }
     // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
     // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
     // or DARNER_PROMPTS is playstation, or a PlayStation pad is connected at

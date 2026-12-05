@@ -22,6 +22,8 @@ mod replay;
 mod rig;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod subrender;
 mod translate;
 #[cfg(windows)]
 mod warm;
