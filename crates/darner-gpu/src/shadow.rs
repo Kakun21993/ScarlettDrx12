@@ -8101,6 +8101,12 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Of a copy in place ([`Shadow::in_place`]), what its placed buffer lies over: title memory
+    /// itself, the graphics heap's twin in card memory, or a pool of card memory the CPU maps.
+    pub(crate) fn backing(&self) -> Option<crate::inplace::PlacementBacking> {
+        self.place.as_ref().map(|place| place.backing)
+    }
+
     /// Whether shaders read this copy over the bus, as a copy, and nothing
     /// on the card ever wrote it: no side in the card's memory (not one the
     /// CPU maps there, nor one held page by page), and never declared written

@@ -97,6 +97,13 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
 2. **About 350 pool fills a frame still go through `read_via_card`** (about 3 ms of round trips).
    - Card steps refuse them because a dragged title copy's *source* is an in-place shadow (`holder()` rejects `shadow.in_place()`).
    - Fix: let card steps use the placed buffer as the source for in-place shadows backed by card memory (heap twin, ReBAR pool). Check that the heap twin's sync runs before card steps' list.
+   - **Code done, not run yet: `DARNER_CARD_STEPS_IN_PLACE=1`** (`card_steps.rs`, `in_place_sources`).
+     - Twin sources are read through the placed buffer, with the all-resources UAV barrier first; the buffer is held until the list has run.
+     - Pool sources are read through the pool's whole buffer (`Src::Pool`), for a title copy whatever its destination.
+     - The sync check holds: both send paths call `heap_twin::sync` before `ExecuteCommandLists`, our list included, and steps of ours that write the twin force that sync.
+     - Destinations in place stay refused. So do sources over title memory in place.
+     - Each refusal of a copy in place now names its backing on the card steps line. The first run shows how many of the 350 were the twin. If most were "title memory in place", this switch doesn't reach them.
+     - Next: one run with the switch on and off. Compare `read_via_card` round trips and the pool fills taken. Then a picture check.
 3. **A texture read-back retiled by the card can't be skipped** if its ticket is invalidated before the flight runs. Watch for a reused pool texture showing an old result.
 4. **Ordering gap.** A later submission's pool fill not taken by card steps reads through `read_via_card`, which doesn't wait for an earlier card copy into the pool still in flight. Track pool destinations in flight, or take all pool fills on the card (point 2).
 

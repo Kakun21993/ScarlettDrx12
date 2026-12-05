@@ -1133,10 +1133,57 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
+/// Whether card steps may read a source held by a copy in place whose placed buffer is in card
+/// memory (`DARNER_CARD_STEPS_IN_PLACE=1`; off by default): the graphics heap's twin
+/// (`DARNER_HEAP_TWIN`) through the placed buffer, a pool of card memory the CPU maps
+/// (`DARNER_REBAR_POOLS`) through the pool's whole buffer ([`Src::Pool`]), for a title copy
+/// whatever its destination.
+///
+/// Why: a title copy into a pool whose source is such a copy was refused by [`holder`] (no host
+/// copy of its own), and with it the pool fills it was taken along for, about 350 a frame, which
+/// then went through `crate::rebar_pool::read_via_card` (about 3 ms of round trips a frame, the
+/// roadmap's open problem 2, `docs/roadmap-plan.md`).
+///
+/// Why the bytes read are the ones the CPU step would have read, or newer:
+/// - The twin. The CPU's writes since the last sync are copied up before every host submission
+///   is sent (`crate::heap_twin::sync`, on both the sender's path and the submitting thread's),
+///   and our list goes to the card in the same call, in front of the submission's lists. A step
+///   of ours that wrote title memory forces that sync (`heap_twin::ours`, `wrote_through`). The
+///   twin may hold bytes newer than at submission, where the title wrote again since, and holds
+///   what earlier flights' shaders wrote there, which the title's side of the heap never gets
+///   (`heap_twin`'s risks 1 and 2): the console reads one memory when the GPU runs, so newer is
+///   what it would read too, the same argument as for a fill out of a pool ([`fills_in_pools`]).
+///   Earlier lists' shader writes through other buffers placed over the twin's heap are waited
+///   for by a UAV barrier on all resources at our list's first level ([`PoolSteps::all`]).
+/// - A pool: read live, as fills out of pools are.
+///
+/// Only as a source: a step of ours that wrote into the twin would be overwritten by the next
+/// sync and never reach the title's side; a copy over title memory in place is read over the bus
+/// and is not asked for here (both still refused, each with its own reason on the frame line).
+fn in_place_sources() -> bool {
+    crate::asked_for!("DARNER_CARD_STEPS_IN_PLACE")
+}
+
+/// [`holder`]'s refusal of a copy in place with `backing`, read (`read`) or written, with
+/// [`in_place_sources`] as `asked`; `None`: it may serve. (A pool's bytes are read through
+/// [`Src::Pool`], never through a placed buffer of it.)
+fn in_place_refusal(backing: crate::inplace::PlacementBacking, read: bool, asked: bool) -> Option<&'static str> {
+    use crate::inplace::PlacementBacking as B;
+    match backing {
+        B::HeapTwin if read && asked => None,
+        B::HeapTwin if read => Some("its host copy is in the graphics heap's twin (DARNER_CARD_STEPS_IN_PLACE=1 reads it)"),
+        B::HeapTwin => Some("it writes the graphics heap's twin (the next sync would overwrite it)"),
+        B::RebarPool if read => Some("it reads a pool through a placed buffer, not the pool's own"),
+        B::RebarPool => Some("it writes a pool through a placed buffer, not the pool's own"),
+        B::TitleMemory => Some("its host copy is title memory in place"),
+    }
+}
+
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
-/// one shaders would be given.
-fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+/// one shaders would be given. `read`: a source (a copy in place in card memory may then serve,
+/// [`in_place_sources`]), else a destination.
+fn holder(writers: &[Writer], from: usize, to: usize, read: bool) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
         match (&w.shadow, found) {
@@ -1149,8 +1196,11 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         Some(s) => s.clone(),
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
+    if let Some(why) = shadow.backing().and_then(|backing| in_place_refusal(backing, read, in_place_sources())) {
+        return Err(why);
+    }
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    if (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
     Ok(shadow)
@@ -1468,6 +1518,11 @@ impl Src {
 
     fn pool(&self) -> bool {
         matches!(self, Src::Pool(..))
+    }
+
+    /// A host copy in place in the graphics heap's twin ([`in_place_sources`]).
+    fn in_twin(&self) -> bool {
+        matches!(self, Src::Copy(shadow) if shadow.backing() == Some(crate::inplace::PlacementBacking::HeapTwin))
     }
 
     /// The host copy's start and length (a pool: none).
@@ -2484,7 +2539,9 @@ impl Host {
             // the title's bytes where it wrote them (and what flights wrote there through their
             // placed buffers, ahead of this list on the queue): no host copy, no refresh. So does
             // a copy into a pool out of one: no CPU read of either.
-            let pool = ((matches!(does[i], Does::Fill { .. }) || pool_dst) && crate::rebar_pool::contains(src as u64, len as u64))
+            // With [`in_place_sources`], a copy out of a pool into a host copy too.
+            let pool_src = matches!(does[i], Does::Fill { .. }) || pool_dst || in_place_sources();
+            let pool = (pool_src && crate::rebar_pool::contains(src as u64, len as u64))
                 .then(|| crate::rebar_pool::buffer_of(src, len))
                 .flatten()
                 .map(|(buffer, base)| Src::Pool(buffer, base));
@@ -2493,7 +2550,7 @@ impl Host {
                 None => Src::Copy(match held.get(&(src, len)) {
                     Some(from) => from.clone(),
                     None => {
-                        let from = holder(&writers, src, src + len)?;
+                        let from = holder(&writers, src, src + len, true)?;
                         held.insert((src, len), from.clone());
                         from
                     }
@@ -2509,7 +2566,7 @@ impl Host {
                     To::Pool(buffer, (dst - base) as u64, dst)
                 }
                 Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
+                    let to = holder(&writers, dst, dst + len, false)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
@@ -2687,6 +2744,10 @@ impl Host {
         // whether an earlier level wrote it through its destination buffer and no barrier since
         // orders that against the levels behind.
         let pool_used = read_spans.iter().any(|s| read_from[s.first].pool()) || ops.iter().any(|op| matches!(op.to, To::Pool(..)));
+        // A read through a buffer placed in the graphics heap's twin ([`in_place_sources`]): what
+        // earlier lists' shaders wrote through other buffers placed over the same heap is waited
+        // for the same way, by the UAV barrier on all resources first.
+        let twin_read = read_from.iter().any(Src::in_twin);
         let mut pool_dirty = false;
         for level in 0..levels {
             // One copy for each span of places of this level.
@@ -2717,7 +2778,7 @@ impl Host {
             }
             let first_uav = (level == 0).then_some(later_uav.as_slice());
             let (reads_pool, writes_pool) = if pool_used { pool_touched(&reads, &writes) } else { (false, false) };
-            let pool = PoolSteps { all: level == 0 && pool_used, alias_before: pool_dirty && (reads_pool || writes_pool) };
+            let pool = PoolSteps { all: level == 0 && (pool_used || twin_read), alias_before: pool_dirty && (reads_pool || writes_pool) };
             record(first_uav, &own.list.list, &own.between, &reads, &writes, pool);
             pool_dirty = (pool_dirty && !pool.alias_before) || writes_pool;
         }
@@ -2804,11 +2865,14 @@ impl Host {
                 pool_copy_bytes += op.len as u64;
                 pool_copied.push((*dst, *dst + op.len));
                 hold(buffer);
-            } else if op.from.0.pool() {
+            } else if op.from.0.pool() && !matches!(op.to, To::Copy(..)) {
+                // (A copy out of a pool into a host copy, [`in_place_sources`], is no fill.)
                 pool_fills += 1;
                 pool_bytes += op.len as u64;
             }
-            if op.from.0.pool() {
+            // (A buffer placed in the twin too: its host copy asks for no refresh, so our list
+            // does not keep it alive, and a remap may drop it before the list has run.)
+            if op.from.0.pool() || op.from.0.in_twin() {
                 hold(op.from.0.buffer());
             }
         }
@@ -3615,7 +3679,27 @@ mod tests {
     #[test]
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
-        assert!(holder(&writers, 104, 120).is_err());
+        assert!(holder(&writers, 104, 120, true).is_err());
+    }
+
+    /// A copy in place serves card steps only as a source in the twin, and only when asked
+    /// (`DARNER_CARD_STEPS_IN_PLACE`); each refusal names its backing for the frame line.
+    #[test]
+    fn copies_in_place_serve_only_as_twin_sources_when_asked() {
+        use crate::inplace::PlacementBacking as B;
+        assert_eq!(in_place_refusal(B::HeapTwin, true, true), None);
+        for (backing, read, asked) in [
+            (B::HeapTwin, true, false),
+            (B::HeapTwin, false, true),
+            (B::RebarPool, true, true),
+            (B::RebarPool, false, true),
+            (B::TitleMemory, true, true),
+            (B::TitleMemory, false, true),
+        ] {
+            assert!(in_place_refusal(backing, read, asked).is_some(), "{read} {asked}");
+        }
+        // Asked or not, a twin destination is refused for the same reason.
+        assert_eq!(in_place_refusal(B::HeapTwin, false, false), in_place_refusal(B::HeapTwin, false, true));
     }
 
     /// A flight's `texture_back_ranges` reach title memory only when `texback::land`
@@ -3631,7 +3715,7 @@ mod tests {
         crate::shadow::register(start, start as u64, LEN as u64);
         let shadow = crate::shadow::find(start as u64, 64).expect("registered shadow");
         // Without an in-flight texture readback, the registered Shadow holds `[start + 256, start + 320)`.
-        assert!(holder(&[], start + 256, start + 320).is_ok());
+        assert!(holder(&[], start + 256, start + 320, true).is_ok());
 
         let items = [Late::Run(Flight {
             number: 1,
@@ -3649,9 +3733,9 @@ mod tests {
             "writers must record Writer {{ shadow: None }} for flight.texture_back_ranges"
         );
         // Overlapping the pending texture readback refuses the stale Shadow copy.
-        assert_eq!(holder(&active, start + 300, start + 364).err(), Some("a read-back or a value behind a flight is written there"));
+        assert_eq!(holder(&active, start + 300, start + 364, true).err(), Some("a read-back or a value behind a flight is written there"));
         // Non-overlapping bytes in the same Shadow remain accessible.
-        assert!(holder(&active, start + 1024, start + 1088).is_ok());
+        assert!(holder(&active, start + 1024, start + 1088, true).is_ok());
     }
 
     /// Reads are all before writes, between two buffers and within one, and
