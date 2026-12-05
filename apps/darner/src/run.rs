@@ -996,6 +996,27 @@ pub fn run(
             }
         }
     }
+    // DARNER_TABLEFILL=1 (experimental, off by default): the title's two
+    // descriptor table fills tell which tables a bind has just filled, so a
+    // draw's table entries known up to date are skipped as a group
+    // (`darner-gpu`'s `tablefill`). Another build, or a fill whose bytes
+    // differ: nothing changes.
+    #[cfg(windows)]
+    if execute && darner_hle::tablefill::wanted() {
+        match build.and_then(|b| b.table_fills) {
+            None => println!("table fills    not for this build (DARNER_TABLEFILL)"),
+            Some(fills) => {
+                let base = image.base();
+                let at = |f: darner_game::TitleFn| (base + f.rva as usize, f.entry);
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe { darner_hle::tablefill::install([at(fills[0]), at(fills[1])]) } {
+                    Ok(()) => println!("table fills    hooked: draws skip table entries known up to date (DARNER_TABLEFILL=1)"),
+                    Err(e) => println!("table fills    not placed: {e}"),
+                }
+            }
+        }
+    }
     // The frame rate. DARNER_FRAME_INTERVAL_MS, or else
     // DARNER_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):
     // our frame clock ticks at that interval (darner-gpu), and the title

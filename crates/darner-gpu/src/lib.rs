@@ -330,6 +330,9 @@ pub mod signature;
 pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
+/// Descriptor tables the title says it filled (`DARNER_TABLEFILL=1`).
+#[cfg(windows)]
+pub mod tablefill;
 /// The PC's card, memory and monitor, and the F1 settings picked from them.
 #[cfg(windows)]
 pub mod rig;

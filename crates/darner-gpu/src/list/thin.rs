@@ -666,8 +666,8 @@ plain! {
     TOPOLOGY topology = state::topology, (v: u32);
     STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
     DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
-    COMPUTE_TABLE compute_table = state::compute_table, (slot: u32, handle: u64);
-    GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
+    COMPUTE_TABLE compute_table_put = state::compute_table, (slot: u32, handle: u64);
+    GRAPHICS_TABLE graphics_table_put = state::graphics_table, (slot: u32, handle: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
@@ -695,6 +695,16 @@ plain! {
     BEGIN_QUERY record_begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
     END_QUERY record_end_query = super::end_query, (heap: This, kind: u32, index: u32);
     RESOLVE_QUERIES record_resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+}
+
+/// A table bind, written down with the slot tagged if the title's thread
+/// just filled the table (`crate::tablefill`, `DARNER_TABLEFILL=1`): the bind
+/// runs later on a thread of ours, which has no note of the fill.
+pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+    compute_table_put(this, crate::tablefill::tag(slot, handle), handle);
+}
+pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+    graphics_table_put(this, crate::tablefill::tag(slot, handle), handle);
 }
 
 fn hold_query_objects(this: This, heap: This, kind: u32, buffer: This) {
