@@ -19828,6 +19828,7 @@ impl Meter {
         crate::cardmeter::line(frames);
         two_queues::line(frames);
         crate::draw::table_line(frames);
+        crate::table_staging::log(frames);
         crate::fence::wait_line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);

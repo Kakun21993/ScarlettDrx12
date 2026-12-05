@@ -144,7 +144,20 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
      - Next:
        - a run on and off, comparing dynamic slots per frame, `TABLES` made, and the "no free dynamic descriptor slots" warning;
        - a picture check;
-       - then staging: one host view per 32-byte record, cached and invalidated by events (range registered/changed, texture made/evicted, resource forgotten), not by `VIEW_EPOCH`, so tables of their own for other reasons become lists too.
+       - then staging (below).
+   - **Staging, code done, never run (`DARNER_TABLE_STAGING=1` with `DARNER_TABLE_LISTS=1`; off by default, on `rebar-upstream`):**
+     - **What becomes a list:** a table that runs past the host's copy of the heap (`needs_snapshot`) and has no unordered views and no root-indexed entries.
+       - Entries inside the copy are the title's slots, kept current by `table_entry`.
+       - Constant views get slots of their own.
+       - Every other entry is the slot staged for its record. A slot with no view is staged as a null view.
+     - **The cache:** `darner-gpu` `table_staging` maps each record (tag, view, generation) to an immutable host slot, one cache per host heap.
+       - Each list holds the staged slots it names until its dynamic slots are given back.
+     - **Going stale:** when `VIEW_EPOCH` or `shadow::changes` moves, or the cache reaches 8,192 slots, every slot goes stale.
+       - A stale slot is never handed out again. It's given back once the last list holding it has run.
+       - A slot made while the counts moved, or a texture view not made yet (which takes `table_slot_unmade`'s path), stays the list's own.
+       - Not keyed per resource: the three `VIEW_EPOCH` sites name a resource, not a record range. Refine only if the "all stale" count on the frame line comes every frame.
+     - **Test:** the cache's life cycle (`table_staging`).
+     - **Next:** a run with the "staged views" line (asked for, found staged, staged anew, all stale) and the "made as lists" line, then a picture check.
 3. **Announced heap writes** (parallel to 2): Larp's `heap_events.rs` and `heapfeed.rs` semantics feed Darner's `heap_twin` in place of its write-watch `sync`.
    - Copies ordered per submission, not written straight into the mapped twin.
    - Port Larp's heap model check with it.

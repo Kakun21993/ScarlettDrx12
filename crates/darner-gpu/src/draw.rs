@@ -154,8 +154,9 @@ pub(crate) static TABLES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// `DARNER_TABLE_LISTS=1` ([`listed_table`](State::listed_table)), since the last
 /// [`table_line`]: tables made as lists, their entries, of those the slots of their own
-/// (constant views).
-static LISTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// (constant views); with `DARNER_TABLE_STAGING=1`, tables past the host's copy so made and
+/// their staged entries.
+static LISTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether tables that are tables of their own only for their constant views are made as
 /// lists of host slots ([`darner_shader::emit::SLOT_TABLE_LISTS`]): the constant views in
@@ -179,8 +180,8 @@ pub(crate) fn table_line(frames: f64) {
     if table_lists() {
         let l: Vec<f64> = LISTED.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
         tracing::info!(
-            "descriptor tables made as lists (DARNER_TABLE_LISTS) per frame: {:.0} tables, {:.0} entries, {:.0} slots of their own",
-            l[0], l[1], l[2]
+            "descriptor tables made as lists (DARNER_TABLE_LISTS) per frame: {:.0} tables, {:.0} entries, {:.0} slots of their own; past the host's copy (DARNER_TABLE_STAGING) {:.0} tables, {:.0} staged entries",
+            l[0], l[1], l[2], l[3], l[4]
         );
     }
     if keep_tables() {
@@ -1001,6 +1002,9 @@ pub(crate) struct State {
     /// ([`SharedTables`]): title heap, host heap id, first dynamic slot; let
     /// go when the dynamic slots are given back.
     shared: Vec<(usize, u64, u32)>,
+    /// Staged slots the list's table lists name (`crate::table_staging`): title heap, host
+    /// heap id, slot; let go when the dynamic slots are given back.
+    staged: Vec<(usize, u64, u32)>,
     /// Root views the list bound at a 256-aligned address (root SRVs, CBVs
     /// not copied to scratch): (address, SRV) → list epoch, count of buffer
     /// changes, GPU address, bytes. The same view again before either
@@ -1038,6 +1042,9 @@ impl Drop for State {
         for &(heap, id, first) in &self.shared {
             SharedTables::let_go(heap, id, first, true);
         }
+        for &(heap, id, slot) in &self.staged {
+            crate::table_staging::let_go(heap, id, slot);
+        }
     }
 }
 
@@ -1051,6 +1058,7 @@ impl State {
     }
 
     fn release_dynamic_slots(&mut self) {
+        self.let_go_staged();
         // On the relay, a landed flight's: with `DARNER_RELEASE_ASIDE`, given back by a thread
         // of their own (`crate::descriptor::release_aside`).
         if crate::descriptor::release_aside() {
@@ -1073,7 +1081,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self, retire_resources: bool) {
-        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() && self.staged.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -1086,6 +1094,7 @@ impl State {
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
+        self.let_go_staged();
         self.fresh_tables.trim();
         self.recording = 0;
         self.root_srv_slots.trim();
@@ -2958,6 +2967,7 @@ impl State {
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, true);
         }
+        self.let_go_staged();
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.graphics.clear();
@@ -7439,6 +7449,7 @@ impl State {
         let mut cbv_own = [0u64; 4];
         // `DARNER_TABLE_LISTS`: tables of their own only for their constant views.
         let mut listable = [0u64; 4];
+        let mut staged = [0u64; 4];
         self.table_lists_gpu = 0;
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         TABLES[0].fetch_add(plan.groups.len() as u64, Ordering::Relaxed);
@@ -7463,6 +7474,11 @@ impl State {
             if cbvs_fresh && !snapshot && group.indexed.is_empty() && table_lists() {
                 listable[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
+            // `DARNER_TABLE_STAGING`: one past the mirrored slots, its other entries staged.
+            if snapshot && group.indexed.is_empty() && !group.has_uav && crate::table_staging::on() {
+                listable[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                staged[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            }
             if needs_snapshot {
                 TABLES[1].fetch_add(1, Ordering::Relaxed);
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
@@ -7482,7 +7498,9 @@ impl State {
                 let group = &plan.groups[g];
                 let entry = &group.entries[e];
                 if !selected_slot(&fresh, group.slot)
-                    || (selected_slot(&listable, group.slot) && entry.kind != ResourceType::Cbv)
+                    || (selected_slot(&listable, group.slot)
+                        && entry.kind != ResourceType::Cbv
+                        && (!selected_slot(&staged, group.slot) || self.mirrored(entry, compute)))
                 {
                     self.table_entry(list, entry, compute, &mut flusher);
                 }
@@ -7536,7 +7554,7 @@ impl State {
                 continue;
             }
             if selected_slot(&listable, slot)
-                && let Some(entries) = self.listed_table(list, heap, host, table, n)
+                && let Some(entries) = self.listed_table(list, heap, host, table, n, selected_slot(&staged, slot).then_some(group))
             {
                 listed.push((slot, lists.len() as u32));
                 lists.extend_from_slice(&entries);
@@ -7937,12 +7955,35 @@ impl State {
         made
     }
 
+    /// The staged slots this list named are let go (its submission has run, or it is gone).
+    fn let_go_staged(&mut self) {
+        for (heap, id, slot) in self.staged.drain(..) {
+            crate::table_staging::let_go(heap, id, slot);
+        }
+    }
+
+    /// Whether the table entry `u` lies in the host's copy of its heap.
+    fn mirrored(&self, u: &UsedResource, compute: bool) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            return false;
+        };
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        self.heap_of(handle).is_some_and(|heap| {
+            heap.host().zip(heap.index(handle)).is_some_and(|(host, index)| index < host.count())
+        })
+    }
+
     /// `DARNER_TABLE_LISTS` ([`table_lists`]): the list of host slots of the `n` entries of the
     /// title's table at `table`, a table of its own only for its constant views. The constant
     /// views are made in dynamic slots of their own, as a table of its own makes them; every
     /// other entry is the title's slot, which [`State::table_entry`] keeps up to date as for a
     /// table at its place. `None`: the table is made as before (it does not lie inside the
     /// host's copy of the heap, or no dynamic slot was free).
+    ///
+    /// With `staged` (`DARNER_TABLE_STAGING`, a table that runs past the host's copy and has
+    /// no unordered views), an entry past the host's copy is the slot staged for its record
+    /// ([`crate::table_staging`]), brought up to date for the draw here; its other entries
+    /// are as above.
     fn listed_table(
         &mut self,
         list: &HostList,
@@ -7950,8 +7991,17 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         table: u64,
         n: u32,
+        staged: Option<&TableGroup>,
     ) -> Option<Vec<u32>> {
-        let title = heap.index(table).filter(|first| first + n <= host.count())?;
+        let title = heap.index(table).filter(|first| staged.is_some() || first + n <= host.count())?;
+        // (Past the host's copy: staged by record; a slot with no view, as a null one.)
+        let past = host.count().saturating_sub(title).min(n);
+        let records: Vec<crate::table_staging::Record> = (past..n)
+            .map(|k| match crate::descriptor::view(table + u64::from(k) * 32) {
+                Some(View::Constant(..)) => [0; 3],
+                _ => crate::descriptor::record_at(table + u64::from(k) * 32).unwrap_or(crate::table_staging::NULL),
+            })
+            .collect();
         let constants: Vec<(u32, u64, u32)> = (0..n)
             .filter_map(|k| match crate::descriptor::view(table + u64::from(k) * 32) {
                 Some(View::Constant(address, size)) => Some((k, address, size)),
@@ -7961,6 +8011,44 @@ impl State {
         let own = constants.len() as u32;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let mut entries: Vec<u32> = (title..title + n).collect();
+        if let Some(group) = staged.filter(|_| past < n) {
+            let views: Vec<(u32, crate::table_staging::Record)> =
+                (past..n).zip(records).filter(|(_, r)| *r != [0; 3]).collect();
+            let wanted: Vec<crate::table_staging::Record> = views.iter().map(|v| v.1).collect();
+            let slots = crate::table_staging::slots(heap_key, host, &wanted, |slot, i| {
+                let k = views[i].0;
+                match crate::descriptor::view(table + u64::from(k) * 32) {
+                    Some(view) => {
+                        // Not made (a texture without its host copy yet): as a table of its
+                        // own does, and the slot stays this list's.
+                        let made = host.make_at(slot, &view);
+                        if !made && crate::descriptor::host::is_texture_view(&view) {
+                            host.table_slot_unmade(slot, &view, group.entry(k).is_some());
+                        }
+                        made
+                    }
+                    None => {
+                        host.make_null(slot);
+                        true
+                    }
+                }
+            })?;
+            for (&(k, _), &(slot, held)) in views.iter().zip(&slots) {
+                entries[k as usize] = slot;
+                if held {
+                    self.staged.push((heap_key, host.id(), slot));
+                } else {
+                    self.dynamic.push((heap_key, host.id(), slot, 1));
+                }
+                if let Some(u) = group.entry(k)
+                    && let Some(view) = crate::descriptor::view(table + u64::from(k) * 32)
+                {
+                    readable(list, u.kind, &view);
+                }
+            }
+            LISTED[3].fetch_add(1, Ordering::Relaxed);
+            LISTED[4].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        }
         if own > 0 {
             let first = host.dynamic(own).or_else(|| unparked_room(heap_key, host, own)).or_else(|| {
                 crate::host::settle_for_fence();

@@ -232,6 +232,9 @@ mod heap_twin;
 /// heap's twin; told by `apps/darner`'s detours.
 #[cfg(windows)]
 pub mod heap_announce;
+/// Views made once per record in host slots of their own for table lists (`DARNER_TABLE_STAGING`).
+#[cfg(windows)]
+mod table_staging;
 /// The title's large write-combined pool as card memory the CPU maps (`DARNER_REBAR_POOLS=1`);
 /// `xmem` asks it for the pool.
 #[cfg(windows)]
