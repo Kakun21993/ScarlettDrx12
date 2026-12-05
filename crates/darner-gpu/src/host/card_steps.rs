@@ -721,7 +721,7 @@ pub(super) fn copies(line: &Line) -> Vec<Writer> {
 /// or read it in a step that flights are not waited for otherwise
 /// (`Step::Host`): that reads title memory, where the copy is not yet.
 pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
-    copied_reads(copies, runs, None).is_some()
+    copied_reads(copies, runs, None, Forwarding { copies: false, pools: pool_forward_on() }).is_some()
 }
 
 /// Whether a step of `runs` that `own` does not take (all of them without `own`) reads or writes
@@ -796,11 +796,80 @@ fn forward_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("DARNER_CARD_FORWARD"))
 }
 
+/// The same for a copy into a pool of card memory (`DARNER_REBAR_POOLS=1`,
+/// `DARNER_CARD_STEPS_IN_PLACE=1`; `DARNER_POOL_FORWARD=1`, off by default).
+/// Such a copy has no host copy: the pool's own buffer holds its bytes, so
+/// they are copied from there into the other host copy ([`Src::Pool`]).
+///
+/// Why: with the copies into pools done on the card, a later submission that
+/// refreshed another host copy over their bytes was refused ([`REFRESHED`])
+/// and its thread waited for the copies' flight.
+///
+/// Why that is what the CPU would have read after the wait: as for
+/// [`forward_on`]. The other host copy is not in the card's memory (system
+/// memory the CPU writes): its refresh is done by the CPU while the
+/// submission is prepared, from title memory, where the pool copy is not yet.
+/// Our list runs on the queue after the pool copy's flight, which wrote the
+/// pool through its destination buffer (the all-resources barrier first
+/// orders that against our read through the pool's other buffer), and before
+/// the submission's lists, and puts the pool's bytes `[at, end)` over the
+/// host copy; after the landing title memory holds the same bytes. Nothing is
+/// declared written. A later submission that refreshes it before the landing
+/// gets the same done again. Not: a host copy in the card's memory, in place,
+/// or one a flight's shaders may write in that range (all refused as before),
+/// nor a writer that is no copy done here (a read-back, a value).
+fn pool_forward_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_POOL_FORWARD"))
+}
+
+/// Which of the forwards are on.
+#[derive(Clone, Copy)]
+struct Forwarding {
+    /// From the host copy a copy wrote ([`forward_on`]).
+    copies: bool,
+    /// From a pool ([`pool_forward_on`]).
+    pools: bool,
+}
+
+impl Forwarding {
+    fn current() -> Self {
+        Forwarding { copies: forward_on(), pools: pool_forward_on() }
+    }
+
+    fn any(self) -> bool {
+        self.copies || self.pools
+    }
+}
+
+/// Where the bytes of a writer come from when a refresh of another host copy
+/// is given them on the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Brought {
+    Copy,
+    Pool,
+}
+
+/// Where a refresh is given its bytes from (`None`: the submission is
+/// refused as before). `target`: the refreshed host copy may be written on
+/// the card (nothing of it is touched, or it is not carded, in place or
+/// written by the CPU meanwhile); `shadow`: the writer goes through a host
+/// copy; `copy`: it is a copy done here; `in_pool`: its bytes lie in a pool.
+fn forward_from(how: Forwarding, target: bool, shadow: bool, copy: bool, in_pool: impl FnOnce() -> bool) -> Option<Brought> {
+    if !target {
+        return None;
+    }
+    if shadow {
+        return how.copies.then_some(Brought::Copy);
+    }
+    (how.pools && copy && in_pool()).then_some(Brought::Pool)
+}
+
 /// A copy of an earlier flight brought on the card from the host copy it
-/// wrote into another that the submission refreshes ([`forward_on`]):
-/// title memory `[at, end)`.
+/// wrote (or from the pool it wrote into: [`pool_forward_on`]) into another
+/// that the submission refreshes ([`forward_on`]): title memory `[at, end)`.
 pub(super) struct Forward {
-    from: Arc<Shadow>,
+    from: Src,
     to: Arc<Shadow>,
     at: usize,
     end: usize,
@@ -851,9 +920,14 @@ impl Seen {
 }
 
 /// [`copied_read`]: the first such read. With `forwards` a refresh that can
-/// be given the copy's bytes on the card ([`forward_on`]) is not one, and is
-/// added to them.
-fn copied_reads(copies: &[Writer], runs: &[&HostList], mut forwards: Option<&mut Vec<Forward>>) -> Option<Seen> {
+/// be given the copy's bytes on the card ([`forward_on`], [`pool_forward_on`]
+/// by `how`) is not one, and is added to them.
+fn copied_reads(
+    copies: &[Writer],
+    runs: &[&HostList],
+    mut forwards: Option<&mut Vec<Forward>>,
+    how: Forwarding,
+) -> Option<Seen> {
     if copies.is_empty() {
         return None;
     }
@@ -868,18 +942,69 @@ fn copied_reads(copies: &[Writer], runs: &[&HostList], mut forwards: Option<&mut
                         }
                         let (start, size) = shadow.span();
                         let (from, to) = (w.from.max(*at).max(start as usize), w.to.min(*at + *len).min((start + size) as usize));
-                        if let (Some(forwards), Some(copy)) = (forwards.as_deref_mut(), &w.shadow)
-                            && (from >= to || (!shadow.carded() && !shadow.in_place() && !shadow.writes_pending_in(from, to)))
+                        // A copy in place in the pool itself ([`pool_forward_on`]): its refresh
+                        // reads nothing on the CPU (`Shadow::update_ranges`, `refresh_as`), and the
+                        // lists read the pool on the card, behind the copy's flight, whose card-steps
+                        // list ends with the pool's barrier (`pool_done`). Nothing to bring, nothing
+                        // to wait for, on every path that asks (also without forwards).
+                        if how.pools
+                            && w.shadow.is_none()
+                            && w.copy
+                            && shadow.backing() == Some(crate::inplace::PlacementBacking::RebarPool)
+                            && crate::rebar_pool::contains(w.from as u64, (w.to - w.from) as u64)
                         {
-                            if from < to {
-                                forwards.push(Forward {
-                                    from: copy.clone(),
-                                    to: shadow.clone(),
-                                    at: from,
-                                    end: to,
-                                });
+                            if forwards.is_some() {
+                                POOL_IN_PLACE.fetch_add(1, Ordering::Relaxed);
                             }
                             continue;
+                        }
+                        if let Some(forwards) = forwards.as_deref_mut() {
+                            let target =from >= to || (!shadow.carded() && !shadow.in_place() && !shadow.writes_pending_in(from, to));
+                            let brought = forward_from(how, target, w.shadow.is_some(), w.copy, || {
+                                crate::rebar_pool::contains(w.from as u64, (w.to - w.from) as u64)
+                            });
+                            let source = match (brought, &w.shadow) {
+                                (Some(Brought::Copy), Some(copy)) => Some(Src::Copy(copy.clone())),
+                                (Some(Brought::Pool), _) if from >= to => None,
+                                (Some(Brought::Pool), _) => {
+                                    crate::rebar_pool::buffer_of(from, to - from).map(|(buffer, base)| Src::Pool(buffer, base))
+                                }
+                                _ => None,
+                            };
+                            if let Some(source) = source {
+                                if from < to {
+                                    forwards.push(Forward {
+                                        from: source,
+                                        to: shadow.clone(),
+                                        at: from,
+                                        end: to,
+                                    });
+                                }
+                                continue;
+                            }
+                            // (Nothing to give, whatever it comes from.)
+                            if brought.is_some() && from >= to {
+                                continue;
+                            }
+                            // Why it is refused, by the first condition that fails ([`log`]).
+                            let why = if w.shadow.is_some() {
+                                0
+                            } else if !w.copy {
+                                1
+                            } else if !crate::rebar_pool::contains(w.from as u64, (w.to - w.from) as u64) {
+                                2
+                            } else if shadow.carded() {
+                                3
+                            } else if shadow.in_place() {
+                                4
+                            } else if shadow.writes_pending_in(from, to) {
+                                5
+                            } else if brought.is_none() {
+                                6
+                            } else {
+                                7
+                            };
+                            REFUSED_WHY[why].fetch_add(1, Ordering::Relaxed);
                         }
                         return Some(Seen {
                             host: false,
@@ -916,7 +1041,14 @@ fn copied_reads(copies: &[Writer], runs: &[&HostList], mut forwards: Option<&mut
 /// Since the last frame-rate line: submissions refused for a copy done on
 /// the card refreshed through another host copy, for one read on the CPU;
 /// copies brought into another host copy ([`forward_on`]), their bytes.
-static COPIED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Those brought from a pool ([`pool_forward_on`]) are counted apart, their
+/// bytes too.
+static COPIED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// Since the last line: refreshes of another host copy over a copy done on the card that were
+/// not brought on the card, by why (`copied_reads`, only where forwards are asked for).
+static POOL_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// (Above: such refreshes of a copy in place in the pool itself, which need nothing.)
+static REFUSED_WHY: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// What a step of a submission does to title memory, as the plan sees it.
 /// `asked`: flights in the air stop it from being done on the CPU now.
@@ -2321,7 +2453,8 @@ impl Host {
         };
         let blocked = blocked_by(&written, runs, false).is_some();
         let mut forwards = Vec::new();
-        let seen = copied_reads(&copies, runs, forward_on().then_some(&mut forwards));
+        let how = Forwarding::current();
+        let seen = copied_reads(&copies, runs, how.any().then_some(&mut forwards), how);
         if let Some(seen) = seen {
             COPIED[usize::from(seen.host)].fetch_add(1, Ordering::Relaxed);
         }
@@ -2666,8 +2799,13 @@ impl Host {
         // A level that reads pool bytes and writes the same ones is not recorded (the plan's
         // levels keep them apart, so this stays a check; before anything is recorded).
         if ops.iter().any(|op| matches!(op.to, To::Pool(..))) {
-            let reads: Vec<(u32, usize, usize)> =
-                read_spans.iter().filter(|s| read_from[s.first].pool()).map(|s| (s.level, s.src, s.src + s.len)).collect();
+            // (A forward out of a pool reads at level 0.)
+            let reads: Vec<(u32, usize, usize)> = read_spans
+                .iter()
+                .filter(|s| read_from[s.first].pool())
+                .map(|s| (s.level, s.src, s.src + s.len))
+                .chain(forwards.iter().filter(|f| f.from.pool()).map(|f| (0, f.at, f.end)))
+                .collect();
             let writes: Vec<(u32, usize, usize)> = ops
                 .iter()
                 .filter_map(|op| match op.to {
@@ -2783,7 +2921,10 @@ impl Host {
         // A pool read or written by any level (the all-resources UAV barrier is once, first), and
         // whether an earlier level wrote it through its destination buffer and no barrier since
         // orders that against the levels behind.
-        let pool_used = read_spans.iter().any(|s| read_from[s.first].pool()) || ops.iter().any(|op| matches!(op.to, To::Pool(..)));
+        // (A forward out of a pool ([`pool_forward_on`]) reads one like a fill does.)
+        let pool_used = read_spans.iter().any(|s| read_from[s.first].pool())
+            || ops.iter().any(|op| matches!(op.to, To::Pool(..)))
+            || forwards.iter().any(|f| f.from.pool());
         // A read through a buffer placed in the graphics heap's twin ([`in_place_sources`]): what
         // earlier lists' shaders wrote through other buffers placed over the same heap is waited
         // for the same way, by the UAV barrier on all resources first.
@@ -2804,7 +2945,7 @@ impl Host {
             // comes after.
             for (f, &at) in forwards.iter().zip(&forwarded).filter(|_| level == 0) {
                 let len = (f.end - f.at) as u64;
-                reads.push((&f.from.buffer, f.from.offset(f.at as u64), at, len));
+                reads.push((f.from.buffer(), f.from.offset(f.at as u64), at, len));
                 writes.push((&f.to.buffer, f.to.offset(f.at as u64), at, len));
             }
             for op in ops.iter().filter(|op| op.level == level) {
@@ -2916,6 +3057,10 @@ impl Host {
                 hold(op.from.0.buffer());
             }
         }
+        // (And the pools forwards come out of.)
+        for f in forwards.iter().filter(|f| f.from.pool()) {
+            hold(f.from.buffer());
+        }
         if pool_fills > 0 {
             crate::rebar_pool::fills_taken(pool_fills, pool_bytes);
         }
@@ -2927,8 +3072,12 @@ impl Host {
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         SERVED.fetch_add(shown.len() as u64, Ordering::Relaxed);
         READS.fetch_add(read_spans.len() as u64, Ordering::Relaxed);
-        COPIED[2].fetch_add(forwards.len() as u64, Ordering::Relaxed);
-        COPIED[3].fetch_add(forwards.iter().map(|f| (f.end - f.at) as u64).sum(), Ordering::Relaxed);
+        // (From host copies at 2 and 3, from pools at 4 and 5.)
+        for (pooled, n, bytes) in [(false, 2, 3), (true, 4, 5)] {
+            let of = || forwards.iter().filter(|f| f.from.pool() == pooled);
+            COPIED[n].fetch_add(of().count() as u64, Ordering::Relaxed);
+            COPIED[bytes].fetch_add(of().map(|f| (f.end - f.at) as u64).sum(), Ordering::Relaxed);
+        }
         THREE[0].fetch_add(direct.len() as u64, Ordering::Relaxed);
         THREE[1].fetch_add(bytes3, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -3059,12 +3208,31 @@ pub(super) fn log(frames: f64) {
     let c: Vec<f64> = COPIED.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if stage() >= 2 {
         tracing::info!(
-            "card steps, copies done on the card read before they landed, per frame (DARNER_CARD_FORWARD={}): {:.2}              submissions refused for a refresh of another host copy, {:.2} for a read on the CPU; {:.2} brought into the              other host copy on the card, {:.1} KB",
+            "card steps, copies done on the card read before they landed, per frame (DARNER_CARD_FORWARD={}): {:.2}              submissions refused for a refresh of another host copy, {:.2} for a read on the CPU; {:.2} brought into the              other host copy on the card, {:.1} KB; {:.2} brought from a pool (DARNER_POOL_FORWARD={}), {:.1} KB",
             u8::from(forward_on()),
             c[0],
             c[1],
             c[2],
             c[3] / 1024.0,
+            c[4],
+            u8::from(pool_forward_on()),
+            c[5] / 1024.0,
+        );
+        let r: Vec<f64> = REFUSED_WHY.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "card steps, refreshes of another host copy over a copy done on the card, per frame: {:.2} of a copy in place in the pool \
+             (nothing to do, DARNER_POOL_FORWARD); not brought on the card, by why: {:.2} the copy has a host copy of its own \
+             (DARNER_CARD_FORWARD), {:.2} no copy (a read-back or value), {:.2} not all in a pool, {:.2} the refreshed copy is in the card's memory, \
+             {:.2} it is in place, {:.2} a flight's shaders may write it there, {:.2} switched off, {:.2} the pool's buffer not found",
+            POOL_IN_PLACE.swap(0, Ordering::Relaxed) as f64 / frames,
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+            r[5],
+            r[6],
+            r[7],
         );
     }
     let served = SERVED.swap(0, Ordering::Relaxed) as f64 / frames;
@@ -3135,6 +3303,45 @@ mod tests {
 
     fn place(from: usize, src: usize, len: usize, level: u32, slot: bool) -> Place {
         Place { from, src, len, level, slot, at: 0 }
+    }
+
+    /// A refresh of another host copy over a pool copy's bytes is brought from the pool with the
+    /// pool switch alone, and refused with it off; a writer that is no copy done here is refused
+    /// whatever is on; a target that cannot be written on the card is refused; the existing forward
+    /// is unchanged and does not follow the pool switch.
+    #[test]
+    fn forward_from_pools() {
+        let (off, copies, pools, both) = (
+            Forwarding { copies: false, pools: false },
+            Forwarding { copies: true, pools: false },
+            Forwarding { copies: false, pools: true },
+            Forwarding { copies: true, pools: true },
+        );
+        assert!(!off.any() && copies.any() && pools.any() && both.any());
+        // A pool copy: no host copy, a copy done here, in a pool.
+        for how in [off, copies] {
+            assert_eq!(forward_from(how, true, false, true, || true), None);
+        }
+        for how in [pools, both] {
+            assert_eq!(forward_from(how, true, false, true, || true), Some(Brought::Pool));
+        }
+        // Not in a pool: refused.
+        assert_eq!(forward_from(pools, true, false, true, || false), None);
+        // A read-back or a value (no host copy, no copy done here): refused whatever is on, and
+        // the pool is not even looked at.
+        for how in [off, copies, pools, both] {
+            assert_eq!(forward_from(how, true, false, false, || panic!("looked at a pool")), None);
+        }
+        // The other host copy cannot be written on the card.
+        for how in [copies, pools, both] {
+            assert_eq!(forward_from(how, false, false, true, || true), None);
+            assert_eq!(forward_from(how, false, true, false, || true), None);
+        }
+        // A copy through a host copy: only the old switch.
+        assert_eq!(forward_from(off, true, true, false, || true), None);
+        assert_eq!(forward_from(pools, true, true, false, || true), None);
+        assert_eq!(forward_from(copies, true, true, false, || true), Some(Brought::Copy));
+        assert_eq!(forward_from(both, true, true, true, || true), Some(Brought::Copy));
     }
 
     /// Every place's bytes lie in a span of its host copy and level, as far
