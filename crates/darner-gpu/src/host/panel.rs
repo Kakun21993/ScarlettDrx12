@@ -1,7 +1,7 @@
 //! The run's numbers on the picture, in every build (`DARNER_PANEL=1`; off
 //! by default; F3 or the settings menu shows and hides it while our window
 //! has the focus; the time spent recording is counted in diagnostics builds
-//! only): a slim box of names and numbers in the upper left corner of what
+//! with `DARNER_CALL_STATS=1` only): a slim box of names and numbers in the upper left corner of what
 //! is shown, so that a screenshot carries them, with what it costs itself on
 //! the submitting thread. Made again twice a second from the counters of
 //! the frame-rate line, memory and textures; a frame itself only copies the
@@ -17,6 +17,7 @@ use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use darner_core::i18n::{format as tr_format, text as tr};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
@@ -40,7 +41,7 @@ const COLUMNS: u32 = 40;
 const GRAPHS: usize = 4;
 const HISTORY: usize = 240;
 /// What each graph shows, written in its corner.
-const GRAPH_NAMES: [&str; GRAPHS] = ["FPS/60", "CPU", "RAM/PC", "VRAM"];
+const GRAPH_NAMES: [&str; GRAPHS] = ["panel.graph.fps", "panel.graph.cpu", "panel.graph.ram", "panel.graph.vram"];
 const GRAPH_COLOURS: [Rgb; GRAPHS] = [theme::CYAN, theme::PINK, theme::AMBER, theme::MINT];
 
 /// The VRAM bar's parts under this many bytes are joined into [`OTHER`].
@@ -54,38 +55,38 @@ const DRIVER: &str = "DRV";
 fn look(kind: CardKind) -> (&'static str, &'static str, Rgb) {
     use CardKind as K;
     match kind {
-        K::TextureBlockUsed => ("TEX", "TEXTURES IN BLOCKS", theme::CYAN),
-        K::TextureCommitted => ("TXC", "TEXTURES OF THEIR OWN", (70, 160, 255)),
-        K::TiledTexture => ("TIL", "TILED TEXTURES", (140, 210, 235)),
-        K::TextureBlockSpare | K::TextureBlockSlack => ("TXS", "EMPTY TEXTURE BLOCKS", (90, 140, 165)),
-        K::RenderTarget => ("RT", "RENDER TARGETS", theme::PINK),
-        K::DepthTarget => ("DS", "DEPTH TARGETS", (200, 120, 255)),
-        K::UavTexture => ("UAV", "TEXTURES SHADERS WRITE", (255, 150, 220)),
-        K::TwinTexture => ("TWN", "DEPTH COLOUR TWINS", (205, 110, 190)),
-        K::AliasHeap => ("ALI", "ALIASED TARGET HEAPS", (235, 130, 180)),
-        K::SwapChain => ("SWP", "SWAP CHAIN", (170, 155, 255)),
-        K::Streamline => ("SL", "STREAMLINE (DLSS)", (150, 215, 60)),
-        K::BufferCopy | K::BufferCopyMapped => ("BUF", "TITLE BUFFER COPIES", theme::AMBER),
-        K::BeforeTwin => ("BTW", "BEFORE-WRITE HASHES", (215, 165, 110)),
-        K::Window | K::WindowMapped => ("WIN", "TITLE MEMORY WINDOWS", (255, 140, 70)),
-        K::PagedTiles => ("PGT", "PAGED BUFFER TILES", (245, 215, 120)),
-        K::PagedSpare => ("PGS", "EMPTY PAGED TILES", (165, 145, 105)),
-        K::AheadStore => ("AHD", "BUFFERS MADE AHEAD", (225, 185, 140)),
-        K::AccelStructure => ("BVH", "RT ACCEL STRUCTURES", theme::MINT),
-        K::RtArena => ("RTA", "RT ARENAS", (70, 205, 145)),
-        K::RtScratch => ("RTS", "RT SCRATCH", (160, 240, 205)),
-        K::RtLeaseSpare => ("RTL", "RT SCRATCH KEPT", (100, 155, 130)),
-        K::Scratch => ("SCR", "SHADER SCRATCH", (255, 230, 100)),
-        K::UavPool => ("UVP", "SHADER SCRATCH KEPT", (170, 160, 105)),
-        K::Indirect => ("IND", "INDIRECT ARGUMENTS", (255, 200, 165)),
-        K::DescriptorHeap => ("DSC", "DESCRIPTOR HEAPS", (200, 190, 160)),
-        K::External => ("EXT", "OTHER LIBRARIES", theme::LABEL),
+        K::TextureBlockUsed => ("TEX", "panel.vram.texture_block_used", theme::CYAN),
+        K::TextureCommitted => ("TXC", "panel.vram.texture_committed", (70, 160, 255)),
+        K::TiledTexture => ("TIL", "panel.vram.tiled_texture", (140, 210, 235)),
+        K::TextureBlockSpare | K::TextureBlockSlack => ("TXS", "panel.vram.texture_block_spare", (90, 140, 165)),
+        K::RenderTarget => ("RT", "panel.vram.render_target", theme::PINK),
+        K::DepthTarget => ("DS", "panel.vram.depth_target", (200, 120, 255)),
+        K::UavTexture => ("UAV", "panel.vram.uav_texture", (255, 150, 220)),
+        K::TwinTexture => ("TWN", "panel.vram.twin_texture", (205, 110, 190)),
+        K::AliasHeap => ("ALI", "panel.vram.alias_heap", (235, 130, 180)),
+        K::SwapChain => ("SWP", "panel.vram.swap_chain", (170, 155, 255)),
+        K::Streamline => ("SL", "panel.vram.streamline", (150, 215, 60)),
+        K::BufferCopy | K::BufferCopyMapped => ("BUF", "panel.vram.buffer_copy", theme::AMBER),
+        K::BeforeTwin => ("BTW", "panel.vram.before_twin", (215, 165, 110)),
+        K::Window | K::WindowMapped => ("WIN", "panel.vram.window", (255, 140, 70)),
+        K::PagedTiles => ("PGT", "panel.vram.paged_tiles", (245, 215, 120)),
+        K::PagedSpare => ("PGS", "panel.vram.paged_spare", (165, 145, 105)),
+        K::AheadStore => ("AHD", "panel.vram.ahead_store", (225, 185, 140)),
+        K::AccelStructure => ("BVH", "panel.vram.accel_structure", theme::MINT),
+        K::RtArena => ("RTA", "panel.vram.rt_arena", (70, 205, 145)),
+        K::RtScratch => ("RTS", "panel.vram.rt_scratch", (160, 240, 205)),
+        K::RtLeaseSpare => ("RTL", "panel.vram.rt_lease_spare", (100, 155, 130)),
+        K::Scratch => ("SCR", "panel.vram.scratch", (255, 230, 100)),
+        K::UavPool => ("UVP", "panel.vram.uav_pool", (170, 160, 105)),
+        K::Indirect => ("IND", "panel.vram.indirect", (255, 200, 165)),
+        K::DescriptorHeap => ("DSC", "panel.vram.descriptor_heap", (200, 190, 160)),
+        K::External => ("EXT", "panel.vram.external", theme::LABEL),
         K::OtherMapped | K::OtherLocal | K::Shared => (OTHER, OTHER_NAME, theme::MUTED),
     }
 }
 
-const OTHER_NAME: &str = "SMALL AND UNNAMED";
-const DRIVER_NAME: &str = "DRIVER, DLSS (UNCOUNTED)";
+const OTHER_NAME: &str = "panel.vram.other";
+const DRIVER_NAME: &str = "panel.vram.driver";
 const DRIVER_COLOUR: Rgb = (125, 118, 145);
 
 /// A part of a bar under the graphs: its short and full name, amount (bytes, or
@@ -166,7 +167,7 @@ fn detail(piece: &Piece, unit: Unit) -> StatRow {
         (Unit::Bytes, None) => format!("{:.2} GB", piece.amount as f64 / (1u64 << 30) as f64),
         (Unit::Micros, _) => format!("{:.1} MS", piece.amount as f64 / 1e3),
     };
-    StatRow::Metric { label: piece.full.to_owned(), value, color: piece.color, bold: true, small: true }
+    StatRow::Metric { label: tr(piece.full).to_owned(), value, color: piece.color, bold: true, small: true }
 }
 
 /// The frame time the time bars hold up to, in microseconds: 30 FPS. The bars run on past
@@ -181,20 +182,20 @@ const SMOOTH: f64 = 0.25;
 /// The submitting thread's parts of a frame: short and full name, colour, and which of the
 /// counters of `super::SPLIT` they sum.
 const STAGES: [(&str, &str, Rgb, &[usize]); 10] = [
-    ("STP", "LISTS' STEPS", theme::CYAN, &[2]),
-    ("CPY", "COPIES IN CARD MEMORY", theme::PINK, &[4]),
-    ("WW", "ASKING THE WRITE WATCH", theme::AMBER, &[0]),
-    ("PLN", "PLANNING CARD STEPS", theme::MINT, &[12]),
-    ("TB", "TITLE BYTES UNDER WRITES", (255, 140, 70), &[1]),
-    ("SND", "SENDING THE LISTS", (170, 155, 255), &[5]),
-    ("LCK", "SUBMISSION LOCK WAIT", theme::CORAL, &[11]),
-    ("FLW", "WAITING FOR FLIGHTS", (200, 120, 255), &[13]),
-    ("HEP", "HEAP RECORDS, SWEEP", (255, 230, 100), &[14, 15]),
-    ("SNP", "SNAPSHOTS", (140, 210, 235), &[3]),
+    ("STP", "panel.submit.list_steps", theme::CYAN, &[2]),
+    ("CPY", "panel.submit.card_copies", theme::PINK, &[4]),
+    ("WW", "panel.submit.write_watch", theme::AMBER, &[0]),
+    ("PLN", "panel.submit.card_steps", theme::MINT, &[12]),
+    ("TB", "panel.submit.title_writes", (255, 140, 70), &[1]),
+    ("SND", "panel.submit.send_lists", (170, 155, 255), &[5]),
+    ("LCK", "panel.submit.lock_wait", theme::CORAL, &[11]),
+    ("FLW", "panel.submit.flight_wait", (200, 120, 255), &[13]),
+    ("HEP", "panel.submit.heap_records", (255, 230, 100), &[14, 15]),
+    ("SNP", "panel.submit.snapshots", (140, 210, 235), &[3]),
 ];
-const AFTER: (&str, &str, Rgb) = ("AFT", "AFTER SENDING", (160, 240, 205));
-const OUTSIDE: (&str, &str, Rgb) = ("OUT", "OUTSIDE SUBMISSIONS", DRIVER_COLOUR);
-const TIME_OTHER: &str = "SMALL PARTS";
+const AFTER: (&str, &str, Rgb) = ("AFT", "panel.submit.after_sending", (160, 240, 205));
+const OUTSIDE: (&str, &str, Rgb) = ("OUT", "panel.submit.outside_submissions", DRIVER_COLOUR);
+const TIME_OTHER: &str = "panel.submit.other";
 /// The time bar's samples: [`STAGES`], after sending, outside submissions.
 const TIMES: usize = STAGES.len() + 2;
 
@@ -306,7 +307,7 @@ enum Kind {
 /// The stats panel's width at 100%, and the most rows it shows (every part on): rows of a
 /// name and a number, rows of smaller text, and lines between parts.
 const STATS_WIDTH: u32 = 264;
-const STATS_MOST: (u32, u32, u32) = (21, 7, 7);
+const STATS_MOST: (u32, u32, u32) = (22, 7, 7);
 /// The most bars under the graphs ([`below`]).
 const BARS: u32 = 2;
 
@@ -496,7 +497,7 @@ enum StatRow {
 }
 
 fn metric(label: &str, value: String, color: Rgb) -> StatRow {
-    StatRow::Metric { label: label.to_owned(), value, color, bold: false, small: false }
+    StatRow::Metric { label: tr(label).to_owned(), value, color, bold: false, small: false }
 }
 
 /// The frame generation row: the applied mode and, when the backend reports it, the frames
@@ -504,22 +505,106 @@ fn metric(label: &str, value: String, color: Rgb) -> StatRow {
 fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> StatRow {
     use crate::streamline::FramegenReading;
     let (label, value, color) = match reading {
-        FramegenReading::Off => ("FRAME GEN".to_owned(), "OFF".to_owned(), theme::MUTED),
-        FramegenReading::Dlss(None) => ("FRAME GEN".to_owned(), "WAITING FOR PRESENT".to_owned(), theme::AMBER),
-        FramegenReading::Dlss(Some(per)) => (format!("FRAME GEN {per}X"), format!("SHOWN {:.1} FPS", fps * f64::from(per)), theme::MINT),
-        FramegenReading::Fsr => ("FSR 3 FRAME GEN".to_owned(), "TARGET 2X".to_owned(), theme::MINT),
+        FramegenReading::Off => (tr("panel.metric.frame_generation").to_owned(), tr("panel.frame_generation.off").to_owned(), theme::MUTED),
+        FramegenReading::Dlss(None) => (tr("panel.metric.frame_generation").to_owned(), tr("panel.frame_generation.waiting_for_present").to_owned(), theme::AMBER),
+        FramegenReading::Dlss(Some(per)) => (
+            tr_format("panel.frame_generation.multiplier", &[&per]),
+            tr_format("panel.frame_generation.shown_fps", &[&format_args!("{:.1}", fps * f64::from(per))]),
+            theme::MINT,
+        ),
+        FramegenReading::Fsr(version) => {
+            let label = match version {
+                Some(version) => tr_format("panel.metric.fsr_frame_generation_version", &[&version]),
+                None => tr("panel.metric.fsr_frame_generation").to_owned(),
+            };
+            (label, tr("panel.frame_generation.fsr_target").to_owned(), theme::MINT)
+        }
+        FramegenReading::FsrOffHdr => (tr("panel.metric.fsr_frame_generation").to_owned(), tr("panel.frame_generation.off_hdr").to_owned(), theme::AMBER),
     };
     StatRow::Metric { label, value, color, bold: true, small: false }
+}
+
+/// The NVIDIA Reflex row: off, or on/boost (with the latest PCL sim-to-GPU latency when available).
+fn reflex_row(reading: crate::streamline::ReflexReading) -> StatRow {
+    use crate::streamline::{ReflexMode, ReflexReading};
+    match reading {
+        ReflexReading::Off => StatRow::Metric {
+            label: tr("panel.metric.reflex").to_owned(),
+            value: tr("panel.reflex.off").to_owned(),
+            color: theme::MUTED,
+            bold: false,
+            small: false,
+        },
+        ReflexReading::Active { mode, latency_us } => {
+            let mode_text = match mode {
+                ReflexMode::Boost => tr("panel.reflex.boost"),
+                ReflexMode::On | ReflexMode::Off => tr("panel.reflex.on"),
+            };
+            let value = match latency_us {
+                Some(us) => tr_format("panel.reflex.latency", &[&mode_text, &format_args!("{:.1}", us as f64 / 1e3)]),
+                None => mode_text.to_owned(),
+            };
+            StatRow::Metric {
+                label: tr("panel.metric.reflex").to_owned(),
+                value,
+                color: theme::MINT,
+                bold: true,
+                small: false,
+            }
+        }
+    }
+}
+
+fn dlss_mode(mode: &str) -> &str {
+    let key = match mode {
+        "off" => "panel.dlss.mode.off",
+        "performance" => "panel.dlss.mode.performance",
+        "balanced" => "panel.dlss.mode.balanced",
+        "quality" => "panel.dlss.mode.quality",
+        "ultra performance" => "panel.dlss.mode.ultra_performance",
+        "ultra quality" => "panel.dlss.mode.ultra_quality",
+        "DLAA" => "panel.dlss.mode.dlaa",
+        _ => return mode,
+    };
+    tr(key)
 }
 
 /// The upscaling row: DLSS's mode and preset, or that the title's own
 /// upscaling runs.
 fn upscaler(dlss: Option<(&str, Option<char>)>) -> StatRow {
     match dlss {
-        Some((mode, Some(preset))) => metric("DLSS", format!("{mode}  PRESET {preset}").to_uppercase(), theme::CYAN),
-        Some((mode, None)) => metric("DLSS", mode.to_uppercase(), theme::CYAN),
-        None => metric("DLSS", "OFF  THE TITLE UPSCALES".to_owned(), theme::MUTED),
+        Some((mode, Some(preset))) => {
+            let value = tr_format("panel.dlss.model", &[&dlss_mode(mode), &preset.to_uppercase()]);
+            metric("panel.metric.dlss", value, theme::CYAN)
+        }
+        Some((mode, None)) => {
+            let value = dlss_mode(mode).to_owned();
+            metric("panel.metric.dlss", value, theme::CYAN)
+        }
+        None => metric("panel.metric.dlss", tr("panel.dlss.title_upscales").to_owned(), theme::MUTED),
     }
+}
+
+/// The upscaling row once AMD's PC FidelityFX upscaler was made: the version
+/// of the provider AMD's DLL chose (FSR 4.x, else FSR 3.1.x), and the scale
+/// while it upscales, else idle (such as on a loading screen).
+fn fsr_upscaler(version: &str, mode: Option<crate::streamline::Mode>, upscaling: bool) -> StatRow {
+    use crate::streamline::Mode;
+    if !upscaling {
+        return metric("panel.metric.fsr", format!("{version}  {}", tr("panel.fsr.idle")), theme::MUTED);
+    }
+    let scale = mode.map(|mode| match mode {
+        Mode::Dlaa => tr("panel.fsr.mode.native"),
+        Mode::Quality => tr("panel.dlss.mode.quality"),
+        Mode::Balanced => tr("panel.dlss.mode.balanced"),
+        Mode::Performance => tr("panel.dlss.mode.performance"),
+        Mode::UltraPerformance => tr("panel.dlss.mode.ultra_performance"),
+    });
+    let value = match scale {
+        Some(scale) => format!("{version}  {scale}"),
+        None => version.to_owned(),
+    };
+    metric("panel.metric.fsr", value, theme::MINT)
 }
 
 /// What a text is made from, beside [`Counters`] per frame (`c`): `ms` a frame's time,
@@ -547,6 +632,7 @@ struct Numbers {
     output: [u32; 2],
     upscaler: StatRow,
     framegen: StatRow,
+    reflex: StatRow,
     /// The display's peak in nits while the swap chain shows an HDR colour
     /// space (`HDR` and the nits after the output size).
     hdr: Option<u32>,
@@ -563,70 +649,71 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
     let (ms, c, pc) = (n.ms, &n.c, n.pc);
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
-    let small = |label: &str, value: String| StatRow::Metric { label: label.to_owned(), value, color: theme::MUTED, bold: false, small: true };
+    let small = |label: &str, value: String| StatRow::Metric { label: tr(label).to_owned(), value, color: theme::MUTED, bold: false, small: true };
     let mut groups: Vec<Vec<StatRow>> = Vec::new();
     if parts.fps {
         groups.push(vec![
-            StatRow::Metric { label: "FPS".to_owned(), value: format!("{fps:.1}"), color: theme::CYAN, bold: true, small: false },
-            metric("FRAME", format!("{ms:.1} MS"), theme::TEXT),
-            metric("LONGEST", format!("{:.0} MS", n.worst), theme::MUTED),
+            StatRow::Metric { label: tr("panel.metric.fps").to_owned(), value: format!("{fps:.1}"), color: theme::CYAN, bold: true, small: false },
+            metric("panel.metric.frame_time", format!("{ms:.1} MS"), theme::TEXT),
+            metric("panel.metric.longest_frame", format!("{:.0} MS", n.worst), theme::MUTED),
         ]);
     }
     if parts.game {
-        groups.push(vec![metric("CONSOLE", n.console.to_owned(), theme::TEXT), metric("BUILD", n.build.to_uppercase().chars().take(28).collect(), theme::MUTED)]);
+        groups.push(vec![metric("panel.metric.console", tr(n.console).to_owned(), theme::TEXT), metric("panel.metric.build", n.build.to_uppercase().chars().take(28).collect(), theme::MUTED)]);
     }
     if parts.picture {
         let mut group = Vec::new();
         if let Some(scene) = n.scene {
-            group.push(metric("SCENE", size(scene), theme::TEXT));
+            group.push(metric("panel.metric.scene", size(scene), theme::TEXT));
         }
         let output = match n.hdr {
-            Some(nits) => format!("{}  HDR {nits} NITS", size(n.output)),
+            Some(nits) => tr_format("panel.output.hdr_nits", &[&size(n.output), &nits]),
             None => size(n.output),
         };
-        group.push(metric("OUTPUT", output, theme::TEXT));
+        group.push(metric("panel.metric.output", output, theme::TEXT));
         group.push(n.upscaler.clone());
         group.push(n.framegen.clone());
+        group.push(n.reflex.clone());
         let (rays, on) = n.rays;
-        group.push(StatRow::Metric { label: "RAY TRACING".to_owned(), value: rays.to_owned(), color: if on { theme::PINK } else { theme::MUTED }, bold: on, small: false });
+        group.push(StatRow::Metric { label: tr("panel.metric.ray_tracing").to_owned(), value: tr(rays).to_owned(), color: if on { theme::PINK } else { theme::MUTED }, bold: on, small: false });
         groups.push(group);
     }
     if parts.gpu {
         // Draws skipped show in the warning colour.
         let dropped = if c[8] >= 1.0 { theme::CORAL } else { theme::MINT };
         groups.push(vec![
-            metric("GPU BUSY", format!("{:.1} MS", ms - idle), theme::TEXT),
-            metric("WAITS FOR GPU", format!("{:.1} MS", c[3] / 1e3), theme::TEXT),
-            metric("DRAWS", format!("{:.0}", c[10]), theme::TEXT),
-            metric("DROPPED", format!("{:.0}", c[8]), dropped),
+            metric("panel.metric.gpu_busy", format!("{:.1} MS", ms - idle), theme::TEXT),
+            metric("panel.metric.gpu_wait", format!("{:.1} MS", c[3] / 1e3), theme::TEXT),
+            metric("panel.metric.draws", format!("{:.0}", c[10]), theme::TEXT),
+            metric("panel.metric.dropped", format!("{:.0}", c[8]), dropped),
         ]);
     }
     if parts.memory {
         // Video memory near its budget shows in the warning colour.
         let vram = if n.budget > 0 && n.used as f64 > n.budget as f64 * 0.85 { theme::CORAL } else { theme::TEXT };
-        let label = if n.budget < n.windows_budget { "VRAM LIMIT" } else { "VRAM" };
+        let label = if n.budget < n.windows_budget { "panel.metric.vram_limit" } else { "panel.metric.vram" };
         groups.push(vec![
-            metric("GAME RAM", format!("{:.1} GB", gb(n.private)), theme::TEXT),
+            metric("panel.metric.game_ram", format!("{:.1} GB", gb(n.private)), theme::TEXT),
             metric(label, format!("{:.1}/{:.1} GB", gb(n.used), gb(n.budget)), vram),
-            metric("SHARED", format!("{:.1} GB", gb(n.shared)), theme::MUTED),
+            metric("panel.metric.shared_vram", format!("{:.1} GB", gb(n.shared)), theme::MUTED),
         ]);
     }
     if parts.cpu {
         // Little free memory shows in the note's colour.
         let free = if pc.free < (3u64 << 30) { theme::AMBER } else { theme::TEXT };
         groups.push(vec![
-            metric("CPU GAME", format!("{:.0}%", pc.cpu_game), theme::TEXT),
-            metric("CPU PC", format!("{:.0}%", pc.cpu_pc), theme::TEXT),
-            metric("FREE RAM", format!("{:.1}/{:.0} GB", gb(pc.free), gb(pc.total)), free),
-            small("RAM + PAGE FILE LEFT", format!("{:.1} GB", gb(pc.commit_left))),
+            metric("panel.metric.game_cpu", format!("{:.0}%", pc.cpu_game), theme::TEXT),
+            metric("panel.metric.system_cpu", format!("{:.0}%", pc.cpu_pc), theme::TEXT),
+            metric("panel.metric.free_ram", format!("{:.1}/{:.0} GB", gb(pc.free), gb(pc.total)), free),
+            small("panel.metric.commit_left", format!("{:.1} GB", gb(pc.commit_left))),
             // Shaders the processor is still making: while there are any, stutter and
             // missing objects are the compiling, not the settings.
             {
                 let making = crate::pipeline::making();
                 if making > 0 {
-                    metric("SHADERS", format!("{making} COMPILING"), theme::AMBER)
+                    metric("panel.metric.shaders", tr_format("panel.shaders.compiling", &[&making]), theme::AMBER)
                 } else {
-                    metric("SHADERS", "READY".to_owned(), theme::MUTED)
+                    metric("panel.metric.shaders", tr("panel.shaders.ready").to_owned(), theme::MUTED)
                 }
             },
         ]);
@@ -635,7 +722,7 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
         groups.push(n.specs.iter().map(|line| StatRow::Line(line.chars().take(COLUMNS as usize).collect())).collect());
     }
     if parts.cost {
-        groups.push(vec![small("THIS PANEL", format!("{:.0} US A FRAME", n.cost))]);
+        groups.push(vec![small("panel.metric.panel_cost", tr_format("panel.cost.microseconds_per_frame", &[&format_args!("{:.0}", n.cost)]))]);
     }
     let mut out = Vec::new();
     for group in groups {
@@ -655,12 +742,12 @@ fn below(n: &Numbers, parts: Parts) -> Vec<StatRow> {
         return out;
     }
     if !n.submit.is_empty() {
-        out.push(StatRow::Bar { name: "SUBMIT", unit: Unit::Micros, pieces: n.submit.clone(), whole: TARGET_US * 3 / 2, mark: TARGET_US, over: true, hover: None });
+        out.push(StatRow::Bar { name: tr("panel.bar.submit"), unit: Unit::Micros, pieces: n.submit.clone(), whole: TARGET_US * 3 / 2, mark: TARGET_US, over: true, hover: None });
     }
     if let Some(kinds) = &n.card {
         let pieces = pieces(kinds, n.used);
         let whole = pieces.iter().map(|p| p.amount).sum::<u64>().max(n.budget).max(n.used);
-        out.push(StatRow::Bar { name: "VRAM", unit: Unit::Bytes, pieces, whole, mark: n.budget, over: false, hover: None });
+        out.push(StatRow::Bar { name: tr("panel.bar.vram"), unit: Unit::Bytes, pieces, whole, mark: n.budget, over: false, hover: None });
     }
     out
 }
@@ -671,19 +758,19 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
     let (_, private) = process_memory();
     let ([budget, used, _, shared], windows_budget) = host.video_memory_with_windows_budget().unwrap_or_default();
     let console = match crate::console::current() {
-        crate::console::Console::SeriesS => "SERIES S",
-        crate::console::Console::SeriesX => "SERIES X",
+        crate::console::Console::SeriesS => "panel.console.series_s",
+        crate::console::Console::SeriesX => "panel.console.series_x",
     };
     let dlss = crate::streamline::upscaled_lately();
-    // Which ray tracing runs: the card's own (DXR, `DARNER_HW_RT=1`), ours
-    // in shaders (`DARNER_BVH_BUILDER=1`), or none.
-    let rays = if crate::hwrt::active() {
-        ("HARDWARE (DXR)", true)
-    } else if std::env::var_os("DARNER_BVH_BUILDER").is_some_and(|v| v == "1") {
-        ("SOFTWARE", true)
-    } else {
-        ("OFF", false)
-    };
+    let ray_mode = crate::hwrt::active_mode();
+    let rays = (
+        match ray_mode {
+            crate::hwrt::Mode::Hardware => "panel.ray_tracing.hardware",
+            crate::hwrt::Mode::Software => "panel.ray_tracing.software",
+            crate::hwrt::Mode::Off => "panel.ray_tracing.off",
+        },
+        ray_mode != crate::hwrt::Mode::Off,
+    );
     Numbers {
         ms,
         worst,
@@ -701,8 +788,12 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
         build: env!("DARNER_BUILD").to_owned(),
         scene: dlss.map(|(_, scene, ..)| scene),
         output: dlss.map_or([output.0, output.1], |(_, _, out, _)| out),
-        upscaler: upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
+        upscaler: match (dlss, crate::streamline::host_upscaler()) {
+            (None, Some((version, mode, upscaling))) => fsr_upscaler(&version, mode, upscaling),
+            _ => upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
+        },
         framegen: generated(1e3 / ms.max(0.001), crate::streamline::framegen_reading()),
+        reflex: reflex_row(crate::streamline::reflex_reading()),
         hdr: crate::host::hdr_display_info().filter(|_| super::hdr_active()).map(|[_, max, _]| max.round() as u32),
         rays,
         specs: if parts.specs { super::specs::lines(host, COLUMNS as usize) } else { Vec::new() },
@@ -894,9 +985,10 @@ fn render_stats(rows: &[StatRow], graphs: Option<&[Vec<f32>]>, below: &[StatRow]
             // Its name in its corner, on a patch of the graph's background: the bars under it
             // are bright.
             let face = Face::mono(text_px(9, pct), true);
-            let patch = c.text_width(GRAPH_NAMES[i], face).max(0) as u32 + 2 * line + 2;
+            let label = tr(GRAPH_NAMES[i]);
+            let patch = c.text_width(label, face).max(0) as u32 + 2 * line + 2;
             c.fill_rect(x0, top, (x0 + patch).min(x1), top + (face.px + 2 * line).min(m.graph), theme::GRAPH_BG);
-            c.text(x0 as i32 + 2, top as i32, GRAPH_NAMES[i], face, theme::TEXT, 0);
+            c.text(x0 as i32 + 2, top as i32, label, face, theme::TEXT, 0);
         }
     }
     for (row, &y) in below.iter().zip(&places.below) {
@@ -998,11 +1090,11 @@ fn render_notice(lines: &[String], kind: Kind, pct: u32) -> Option<Canvas> {
 fn advice_look(index: usize, line: &str) -> (Rgb, bool) {
     if index == 0 {
         (theme::CYAN, true)
-    } else if line.starts_with("LIMIT:") || line.starts_with("ALSO:") {
+    } else if line.starts_with(tr("advisor.label.limit")) || line.starts_with(tr("advisor.label.also")) {
         (theme::CORAL, true)
-    } else if line.starts_with("  TRY:") {
+    } else if line.trim_start().starts_with(tr("advisor.label.try")) {
         (theme::MINT, false)
-    } else if line.starts_with("NOTE:") {
+    } else if line.starts_with(tr("advisor.label.note")) {
         (theme::AMBER, false)
     } else {
         (theme::MUTED, false)
@@ -1149,9 +1241,9 @@ impl Buffers {
 
 /// Where a box in a top corner lies (the left one, or the right with `right`): its margin
 /// from the picture's edges, as far as it fits.
-fn corner(pct: u32, (w, h): (u32, u32), (width, height): (u32, u32), right: bool) -> (u32, u32) {
+fn corner(pct: u32, (w, h): (u32, u32), (width, height): (u32, u32), (right, bottom): (bool, bool)) -> (u32, u32) {
     let margin = s(10, layout_scale(pct));
-    (super::menu::hud_x(right, w, width, margin), margin.min(height.saturating_sub(h)))
+    (super::menu::hud_x(right, w, width, margin), super::menu::hud_y(bottom, h, height, margin))
 }
 
 /// The panel of a presenter.
@@ -1323,7 +1415,7 @@ impl Panel {
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
-        let right = super::menu::hud_right().load(Ordering::Relaxed);
+        let right = (super::menu::hud_right().load(Ordering::Relaxed), super::menu::hud_bottom().load(Ordering::Relaxed));
         if self.below.iter().any(|r| matches!(r, StatRow::Bar { .. })) {
             let at = corner(pct, (buffers.width, buffers.drawn), (width, height), right);
             let hover = cursor_shown()
@@ -1477,8 +1569,8 @@ fn f2_pressed() -> bool {
 const FIRST_START_FOR: Duration = Duration::from_secs(60);
 /// What it says then, below the advice.
 const FIRST_START: [&str; 2] = [
-    "SHOWN FOR 1 MINUTE ON THE FIRST START OF A NEW BUILD, TO SAY WHAT",
-    "THE GAME IS DOING. KEEP IT ON: F2, OR F1 > WHAT LIMITS FPS (F2)",
+    "advisor.status.first_start_duration",
+    "advisor.status.keep_open",
 ];
 
 /// Whether this is the first start of this build here: its mark
@@ -1527,6 +1619,9 @@ struct Sample {
     /// The PC's memory shared with the card: in use and Windows' budget for it, in GB.
     shared: f64,
     shared_budget: f64,
+    /// Desktop memory below what its sticks are made for (XMP/EXPO off): (running, made for)
+    /// in MT/s ([`super::specs::ram_below_rating`]).
+    ram_slow: Option<(u32, u32)>,
 }
 
 /// At this share of its budget the memory shared with the card is called nearly full: on a
@@ -1541,75 +1636,100 @@ const COMMIT_LEFT_LOW_GB: f64 = 2.0;
 
 /// The explainer's lines for `s`: a headline, then each cause with what helps.
 fn advice(s: &Sample) -> Vec<String> {
-    let mut out = vec![format!("{:.0} FPS  ({:.1} MS PER FRAME)", s.fps, s.ms)];
+    let mut out = vec![tr_format("advisor.status.frame_time", &[&format_args!("{:.0}", s.fps), &format_args!("{:.1}", s.ms)])];
     let mut add = |what: String, help: &str| {
         if out.len() + 2 <= ADVICE_LINES {
             out.push(what);
-            out.push(format!("  TRY: {help}"));
+            out.push(format!("  {} {}", tr("advisor.label.try"), tr(help)));
         }
     };
     let capped = s.cap > 0.0 && s.fps >= s.cap * 0.95;
-    let gpu = s.gpu_ms >= s.ms * 0.85 || s.wait_ms >= s.ms * 0.25;
+    // Waits for the card count only while it is busy half the frame or more: copying back
+    // waits for the card to finish what it reads, and on a fast card at the lowest resolution
+    // (RTX 3080 Ti, 18 ms busy of 61) that said "your GPU is fully busy" with the CPU the limit.
+    let gpu = s.gpu_ms >= s.ms * 0.85 || (s.wait_ms >= s.ms * 0.25 && s.gpu_ms >= s.ms * 0.5);
     let gpu_help = if s.rays {
-        "TURN OFF RAY TRACING IN F1, OR PICK A LOWER DLSS MODE"
+        "advisor.help.ray_tracing"
     } else if matches!(s.dlss, Some("quality" | "dlaa") | None) {
-        "SET DLSS TO BALANCED OR PERFORMANCE IN F1"
+        "advisor.help.reduce_dlss_quality"
     } else if s.framegen < 2 {
-        "TURN ON FRAME GENERATION IN F1"
+        "advisor.help.enable_frame_generation"
     } else {
-        "PICK A LOWER DLSS MODE OR A SMALLER RESOLUTION"
+        "advisor.help.reduce_resolution_or_dlss"
     };
     if let Some(left) = s.commit_left.filter(|&left| left < COMMIT_LEFT_LOW_GB) {
         add(
-            format!("WARNING: WINDOWS IS OUT OF MEMORY TO GIVE ({left:.1} GB RAM + PAGE FILE)"),
+            tr_format("advisor.warning.windows_commit", &[&format_args!("{left:.1}")]),
             // (#70: a full drive stops the page file growing; freeing ~30 GB ended the crashes.)
-            "FREE ~30 GB OF DISK FOR THE PAGE FILE, OR CLOSE OTHER APPS",
+            "advisor.help.free_page_file_space",
         );
     }
     if s.shared_budget > 0.0 && s.shared >= s.shared_budget * SHARED_FULL {
         add(
-            format!("WARNING: GPU SHARED MEMORY NEARLY FULL ({:.1} OF {:.1} GB)", s.shared, s.shared_budget),
-            "LOWER TEXTURE QUALITY OR TURN OFF FRAME GENERATION IN F1",
+            tr_format(
+                "advisor.warning.gpu_shared_memory",
+                &[&format_args!("{:.1}", s.shared), &format_args!("{:.1}", s.shared_budget)],
+            ),
+            "advisor.help.reduce_texture_quality_or_frame_generation",
         );
     }
-    let gpu_line = |lead: &str| format!("{lead}: YOUR GPU IS FULLY BUSY ({:.0} OF EVERY {:.0} MS)", s.gpu_ms, s.ms);
+    let gpu_line = |lead: &str| tr_format(
+        "advisor.status.gpu_busy",
+        &[&tr(lead), &format_args!("{:.0}", s.gpu_ms), &format_args!("{:.0}", s.ms)],
+    );
     if s.making > 0 {
         // The processor is making them: what it says of the CPU then is the compiling.
         add(
-            format!("LIMIT: {} SHADERS STILL COMPILING (STUTTER, MISSING OBJECTS)", s.making),
-            "WAIT, IT CLEARS BY ITSELF. RUN THE PRELOAD BEFORE PLAYING",
+            tr_format("advisor.limit.compiling_shaders", &[&s.making]),
+            "advisor.help.precompile_shaders",
         );
         if gpu {
-            add(gpu_line("ALSO"), gpu_help);
+            add(gpu_line("advisor.label.also"), gpu_help);
         }
     } else if capped {
-        add(format!("LIMIT: THE FRAME RATE CAP ({:.0} FPS)", s.cap), "RAISE FRAME RATE CAP IN F1");
+        add(
+            tr_format("advisor.limit.frame_rate_cap", &[&format_args!("{:.0}", s.cap)]),
+            "advisor.help.raise_frame_rate_cap",
+        );
     } else if gpu {
-        add(gpu_line("LIMIT"), gpu_help);
+        add(gpu_line("advisor.label.limit"), gpu_help);
     } else {
         let help = if s.framegen < 2 {
-            "TURN ON FRAME GENERATION IN F1. LOWER GRAPHICS WILL NOT HELP"
+            "advisor.help.enable_frame_generation_if_cpu_bound"
         } else {
-            "CLOSE BACKGROUND APPS. LOWER GRAPHICS WILL NOT HELP"
+            "advisor.help.close_background_apps_if_cpu_bound"
         };
         let idle = (s.ms - s.gpu_ms).max(0.0);
-        add(format!("LIMIT: YOUR CPU (THE GPU WAITS {idle:.0} OF EVERY {:.0} MS)", s.ms), help);
+        add(
+            tr_format("advisor.limit.cpu_busy", &[&format_args!("{idle:.0}"), &format_args!("{:.0}", s.ms)]),
+            help,
+        );
+    }
+    if let Some((running, made_for)) = s.ram_slow {
+        // The copies to and from the card run at the memory's speed (#suggestions: 2-3 fps).
+        add(tr_format("advisor.note.ram_below_xmp", &[&running, &made_for]), "advisor.help.enable_xmp");
     }
     if s.windows_budget > 0.0 && s.vram >= s.windows_budget * 0.97 {
         add(
-            format!("ALSO: WINDOWS VRAM BUDGET NEARLY FULL ({:.1} OF {:.1} GB)", s.vram, s.windows_budget),
-            "LOWER TEXTURE QUALITY OR CLOSE APPS THAT USE THE GPU",
+            tr_format(
+                "advisor.status.windows_vram_budget",
+                &[&format_args!("{:.1}", s.vram), &format_args!("{:.1}", s.windows_budget)],
+            ),
+            "advisor.help.reduce_textures_or_close_gpu_apps",
         );
     } else if s.budget > 0.0 && s.budget < s.windows_budget && s.vram >= s.budget * 0.97 {
         add(
-            format!("ALSO: NEAR DARNER'S VRAM LIMIT ({:.1} OF {:.1} GB)", s.vram, s.budget),
-            "ADJUST VIDEO MEMORY LIMIT IN F1, OR LOWER TEXTURE QUALITY",
+            tr_format(
+                "advisor.status.darner_vram_limit",
+                &[&format_args!("{:.1}", s.vram), &format_args!("{:.1}", s.budget)],
+            ),
+            "advisor.help.adjust_vram_limit",
         );
     }
     if s.making == 0 && s.dropped >= 1.0 {
         add(
-            format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
-            "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
+            tr_format("advisor.note.skipped_draws", &[&format_args!("{:.0}", s.dropped)]),
+            "advisor.help.wait_for_shader_support",
         );
     }
     out
@@ -1639,6 +1759,8 @@ impl Advisor {
     }
 
     pub(super) fn new() -> Advisor {
+        // Read (and logged) at the start, for the F2 note and for logs sent in.
+        let _ = super::specs::ram_below_rating();
         Advisor {
             since: Instant::now(),
             frames: 0,
@@ -1708,6 +1830,7 @@ impl Advisor {
             commit_left: Some(gb(pc_memory().2)),
             shared: gb(shared),
             shared_budget: gb(shared_budget),
+            ram_slow: super::specs::ram_below_rating(),
         };
         self.lines = advice(&sample);
         self.changed = true;
@@ -1745,7 +1868,7 @@ impl Advisor {
             let mut lines = self.lines.clone();
             lines.truncate(ADVICE_LINES);
             if self.first && !advisor_shown().load(Ordering::Relaxed) {
-                lines.extend(FIRST_START.map(str::to_owned));
+                lines.extend(FIRST_START.map(|line| tr(line).to_owned()));
             }
             if let Some((canvas, drawn)) = render_advisor(&lines, pct) {
                 buffers.write(&canvas, drawn);
@@ -1810,6 +1933,8 @@ mod tests {
                 c.text(8, 8, &text, face, theme::TEXT, 0);
                 assert!((0..64).any(|x| (0..64).any(|y| c.pixel(x, y) != theme::BG)), "{text} is not drawn at {pct}%");
             }
+            let room = c.text_width("预编译", face);
+            assert_eq!(c.fitted("预编译线程数", face, room), "预编译");
         }
     }
 
@@ -1834,8 +1959,34 @@ mod tests {
         assert_eq!(told(27.5, Dlss(Some(0))), "FRAME GEN 0X: SHOWN 0.0 FPS");
         assert_eq!(told(27.5, Dlss(Some(1))), "FRAME GEN 1X: SHOWN 27.5 FPS");
         assert_eq!(told(27.5, Dlss(Some(2))), "FRAME GEN 2X: SHOWN 55.0 FPS");
-        assert_eq!(told(27.5, Fsr), "FSR 3 FRAME GEN: TARGET 2X");
-        rows_fit(&[generated(999.9, Dlss(Some(6))), generated(27.5, Dlss(None)), generated(27.5, Fsr)]);
+        assert_eq!(told(27.5, Fsr(Some("4.0.2".to_owned()))), "FSR 4.0.2 FRAME GEN: TARGET 2X");
+        assert_eq!(told(27.5, Fsr(None)), "FSR FRAME GEN: TARGET 2X");
+        assert_eq!(told(27.5, FsrOffHdr), "FSR FRAME GEN: OFF (HDR)");
+        rows_fit(&[generated(999.9, Dlss(Some(6))), generated(27.5, Dlss(None)), generated(27.5, Fsr(Some("3.1.6".to_owned()))), generated(27.5, FsrOffHdr)]);
+    }
+
+    /// The NVIDIA Reflex row tells whether Reflex is off, on, or boost (with latency) and fits.
+    #[test]
+    fn reflex_status_is_told() {
+        use crate::streamline::{ReflexMode, ReflexReading};
+        assert_eq!(label_and_value(&reflex_row(ReflexReading::Off)), ("REFLEX", "OFF"));
+        assert_eq!(
+            label_and_value(&reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: None })),
+            ("REFLEX", "ON")
+        );
+        assert_eq!(
+            label_and_value(&reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: Some(12_400) })),
+            ("REFLEX", "ON  12.4 MS")
+        );
+        assert_eq!(
+            label_and_value(&reflex_row(ReflexReading::Active { mode: ReflexMode::Boost, latency_us: Some(18_700) })),
+            ("REFLEX", "ON + BOOST  18.7 MS")
+        );
+        rows_fit(&[
+            reflex_row(ReflexReading::Off),
+            reflex_row(ReflexReading::Active { mode: ReflexMode::On, latency_us: None }),
+            reflex_row(ReflexReading::Active { mode: ReflexMode::Boost, latency_us: Some(999_900) }),
+        ]);
     }
 
     /// The upscaling row names DLSS's mode and preset, and fits the box.
@@ -1845,6 +1996,12 @@ mod tests {
         assert_eq!(label_and_value(&upscaler(Some(("ultra performance", None)))), ("DLSS", "ULTRA PERFORMANCE"));
         assert_eq!(label_and_value(&upscaler(None)), ("DLSS", "OFF  THE TITLE UPSCALES"));
         rows_fit(&[upscaler(Some(("ultra performance", Some('M')))), upscaler(None)]);
+        use crate::streamline::Mode;
+        assert_eq!(label_and_value(&fsr_upscaler("4.1.2", Some(Mode::Quality), true)), ("FSR", "4.1.2  QUALITY"));
+        assert_eq!(label_and_value(&fsr_upscaler("4.1.2", Some(Mode::Dlaa), true)), ("FSR", "4.1.2  NATIVE"));
+        assert_eq!(label_and_value(&fsr_upscaler("3.1.6", None, true)), ("FSR", "3.1.6"));
+        assert_eq!(label_and_value(&fsr_upscaler("4.1.2", Some(Mode::Quality), false)), ("FSR", "4.1.2  IDLE"));
+        rows_fit(&[fsr_upscaler("4.1.2", Some(Mode::UltraPerformance), true)]);
     }
 
     /// Each row's name and number lie beside each other inside the box, with a space
@@ -1901,14 +2058,15 @@ mod tests {
                 (CardKind::Indirect, 50 << 20, 99_999),
             ]),
             submit: time_pieces(&std::array::from_fn(|i| 9_000.0 * (i + 1) as f64)),
-            console: "SERIES X",
+            console: "panel.console.series_x",
             build: "v2026.11.30.01-123-and-more-than-fits".to_owned(),
             scene: Some([3840, 2160]),
             output: [7680, 4320],
             upscaler: upscaler(Some(("ultra performance", Some('M')))),
             framegen: generated(999.9, crate::streamline::FramegenReading::Dlss(Some(6))),
+            reflex: reflex_row(crate::streamline::ReflexReading::Active { mode: crate::streamline::ReflexMode::Boost, latency_us: Some(99_900) }),
             hdr: Some(400),
-            rays: ("HARDWARE (DXR)", true),
+            rays: ("panel.ray_tracing.hardware", true),
             specs: vec!["W".repeat(COLUMNS as usize + 5); 4],
         }
     }
@@ -1935,7 +2093,7 @@ mod tests {
         assert!(labels(NONE).is_empty());
         assert_eq!(labels(Parts { fps: true, ..NONE }), ["FPS", "FRAME", "LONGEST"]);
         assert_eq!(labels(Parts { game: true, ..NONE }), ["CONSOLE", "BUILD"]);
-        assert_eq!(labels(Parts { picture: true, ..NONE }), ["SCENE", "OUTPUT", "DLSS", "FRAME GEN 6X", "RAY TRACING"]);
+        assert_eq!(labels(Parts { picture: true, ..NONE }), ["SCENE", "OUTPUT", "DLSS", "FRAME GEN 6X", "REFLEX", "RAY TRACING"]);
         assert_eq!(labels(Parts { gpu: true, ..NONE }), ["GPU BUSY", "WAITS FOR GPU", "DRAWS", "DROPPED"]);
         assert_eq!(labels(Parts { memory: true, ..NONE }), ["GAME RAM", "VRAM", "SHARED"]);
         // The VRAM bar is under the graphs, with them, and not without the card ledger.
@@ -2000,7 +2158,7 @@ mod tests {
         // A ledger past DXGI's figure gives no DRV.
         assert!(pieces(&kinds, 1 << 30).iter().all(|p| p.name != DRIVER));
         assert_eq!(label_and_value(&detail(&p[1], Unit::Bytes)), ("RENDER TARGETS", "1.00 GB (30)"));
-        assert_eq!(label_and_value(&detail(&p[3], Unit::Bytes)), (DRIVER_NAME, "0.32 GB"));
+        assert_eq!(label_and_value(&detail(&p[3], Unit::Bytes)), (tr(DRIVER_NAME), "0.32 GB"));
     }
 
     /// The submitting thread's parts of a frame: from the split's counters (nanoseconds) to
@@ -2032,7 +2190,7 @@ mod tests {
     #[test]
     fn a_long_frame_runs_past_the_mark() {
         let bar = |pieces| StatRow::Bar { name: "SUBMIT", unit: Unit::Micros, pieces, whole: TARGET_US * 3 / 2, mark: TARGET_US, over: true, hover: None };
-        let part = |us| vec![Piece { name: "STP", full: "LISTS' STEPS", amount: us, count: None, color: theme::CYAN }];
+        let part = |us| vec![Piece { name: "STP", full: "panel.submit.list_steps", amount: us, count: None, color: theme::CYAN }];
         for pct in SCALES {
             let m = stats_measures(pct);
             let (x0, x1) = (m.pad, m.width - m.pad);
@@ -2050,7 +2208,11 @@ mod tests {
             assert_eq!(long.pixel(mark + 3, y), theme::CYAN, "past the mark at {pct}%");
             let (cut, _) = draw(&bar(part(99_000)));
             let top = y + 1 - m.graph;
-            assert!((x1 - m.pad.min(30)..x1).any(|x| (top..top + m.graph / 2).any(|y| cut.pixel(x, y) == theme::CORAL)), "no warning at {pct}%");
+            // Under Wine the name is drawn in a face standing in for Consolas
+            // ([`super::font`]), whose small bold letters may cover no pixel
+            // fully: there a pixel close to the warning colour is enough.
+            let warned = |(r, g, b): Rgb| (r, g, b) == theme::CORAL || (crate::resource::on_wine() && r >= 0xE0 && g < 0x80 && b < 0xA0);
+            assert!((x1 - m.pad.min(30)..x1).any(|x| (top..top + m.graph / 2).any(|y| warned(cut.pixel(x, y)))), "no warning at {pct}%");
         }
     }
 
@@ -2203,7 +2365,7 @@ mod tests {
             assert_eq!(canvas.pixel(right, third + m.graph - 1), theme::GRAPH_BG);
             // A full history reaches the graph's left edge, whatever the scale: right up to
             // the patch its name is written on, in the corner.
-            let name = Canvas::new(8, 8).unwrap().text_width(GRAPH_NAMES[3], Face::mono(text_px(9, pct), true)) as u32;
+            let name = Canvas::new(8, 8).unwrap().text_width(tr(GRAPH_NAMES[3]), Face::mono(text_px(9, pct), true)) as u32;
             let patch = name + 2 * border(pct) + 2;
             assert_eq!(canvas.pixel(left, fourth), theme::GRAPH_BG);
             assert_eq!(canvas.pixel(left + patch, fourth), GRAPH_COLOURS[3]);
@@ -2278,6 +2440,16 @@ mod tests {
         assert!(lines[2].contains("TURN OFF RAY TRACING"), "{lines:?}");
         let cpu = advice(&Sample { gpu_ms: 20.0, ..base });
         assert!(cpu[1].starts_with("LIMIT: YOUR CPU") && cpu[1].contains("WAITS 30"), "{cpu:?}");
+        // Waiting on an idle card (copying back) is not a busy card.
+        let copying = advice(&Sample { ms: 61.0, gpu_ms: 18.0, wait_ms: 16.0, ..base });
+        assert!(copying[1].starts_with("LIMIT: YOUR CPU"), "{copying:?}");
+        let waited = advice(&Sample { gpu_ms: 30.0, wait_ms: 15.0, ..base });
+        assert!(waited[1].starts_with("LIMIT: YOUR GPU"), "{waited:?}");
+        let slow = advice(&Sample { gpu_ms: 20.0, ram_slow: Some((4800, 6000)), ..base });
+        assert!(slow[3].contains("RAM RUNS AT 4800 MT/S, ITS STICKS ARE MADE FOR 6000"), "{slow:?}");
+        assert!(slow[4].contains("XMP OR EXPO"), "{slow:?}");
+        // No longer than the box already shows (the frame generation help line).
+        assert!(slow[3..5].iter().all(|l| l.len() <= slow[2].len()), "{slow:?}");
         let busy = advice(&Sample { making: 40, dropped: 12.0, vram: 10.0, ..base });
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: WINDOWS VRAM BUDGET"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
@@ -2300,7 +2472,7 @@ mod tests {
         let shared = advice(&Sample { shared: 7.4, shared_budget: 7.9, ..base });
         assert!(shared[1].starts_with("WARNING: GPU SHARED MEMORY NEARLY FULL (7.4 OF 7.9 GB)"), "{shared:?}");
         assert!(!advice(&Sample { shared: 4.0, shared_budget: 7.9, ..base }).iter().any(|l| l.contains("SHARED MEMORY")));
-        let first = FIRST_START.map(str::to_owned);
+        let first = FIRST_START.map(|line| tr(line).to_owned());
         // Every line fits the box across at every scale, in the weight it is drawn in.
         let mut measure = Canvas::new(8, 8).expect("a canvas");
         for pct in SCALES {
@@ -2320,7 +2492,7 @@ mod tests {
         assert_eq!(advice_look(1, &lines[1]), (theme::CORAL, true));
         assert_eq!(advice_look(2, &lines[2]), (theme::MINT, false));
         assert_eq!(advice_look(3, &skipped[3]), (theme::AMBER, false));
-        assert_eq!(advice_look(7, FIRST_START[0]), (theme::MUTED, false));
+        assert_eq!(advice_look(7, tr(FIRST_START[0])), (theme::MUTED, false));
     }
 
     /// The advisor's box is as high as its lines, and the fullest (the advice and the
@@ -2385,8 +2557,9 @@ mod tests {
             output: [2560, 1440],
             upscaler: upscaler(Some(("quality", Some('K')))),
             framegen: generated(27.5, crate::streamline::FramegenReading::Dlss(Some(2))),
+            reflex: reflex_row(crate::streamline::ReflexReading::Active { mode: crate::streamline::ReflexMode::On, latency_us: Some(14_200) }),
             hdr: None,
-            rays: ("OFF", false),
+            rays: ("panel.ray_tracing.off", false),
             specs: ["CPU AMD RYZEN 7 7800X3D 8-CORE", "CPU 4.85 GHZ  16 THREADS", "RAM 32 GB  6000 MT/S  2 STICKS", "GPU GEFORCE RTX 5070  12 GB"].map(str::to_owned).to_vec(),
             ..fullest()
         };
@@ -2398,7 +2571,7 @@ mod tests {
         shot("notice", &canvas, canvas.height);
         let sample = Sample { fps: 20.0, ms: 50.0, gpu_ms: 46.0, wait_ms: 1.0, budget: 10.0, windows_budget: 10.0, vram: 9.9, rays: true, dlss: Some("quality"), making: 40, dropped: 12.0, ..Sample::default() };
         let mut lines = advice(&sample);
-        lines.extend(FIRST_START.map(str::to_owned));
+        lines.extend(FIRST_START.map(|line| tr(line).to_owned()));
         let (canvas, drawn) = render_advisor(&lines, pct).expect("a picture");
         shot("advisor", &canvas, drawn);
     }
@@ -2406,13 +2579,17 @@ mod tests {
     /// A box in the corner keeps its margin, and stays in a picture smaller than it.
     #[test]
     fn a_corner_box_stays_in_the_picture() {
-        assert_eq!(corner(100, (264, 400), (1920, 1080), false), (10, 10));
-        assert_eq!(corner(275, (726, 1100), (3840, 2160), false), (28, 28));
-        assert_eq!(corner(100, (264, 400), (268, 300), false), (4, 0));
+        assert_eq!(corner(100, (264, 400), (1920, 1080), (false, false)), (10, 10));
+        assert_eq!(corner(275, (726, 1100), (3840, 2160), (false, false)), (28, 28));
+        assert_eq!(corner(100, (264, 400), (268, 300), (false, false)), (4, 0));
         // The top right corner: the same margin from the right edge.
-        assert_eq!(corner(100, (264, 400), (1920, 1080), true), (1920 - 264 - 10, 10));
-        assert_eq!(corner(275, (726, 1100), (3840, 2160), true), (3840 - 726 - 28, 28));
-        assert_eq!(corner(100, (264, 400), (268, 300), true), (0, 0));
-        assert_eq!(corner(100, (264, 400), (200, 300), true), (0, 0));
+        assert_eq!(corner(100, (264, 400), (1920, 1080), (true, false)), (1920 - 264 - 10, 10));
+        assert_eq!(corner(275, (726, 1100), (3840, 2160), (true, false)), (3840 - 726 - 28, 28));
+        assert_eq!(corner(100, (264, 400), (268, 300), (true, false)), (0, 0));
+        assert_eq!(corner(100, (264, 400), (200, 300), (true, false)), (0, 0));
+        // The bottom corners: as far up from the bottom edge as the top ones are down.
+        assert_eq!(corner(100, (264, 400), (1920, 1080), (false, true)), (10, 1080 - 400 - 10));
+        assert_eq!(corner(100, (264, 400), (1920, 1080), (true, true)), (1920 - 264 - 10, 1080 - 400 - 10));
+        assert_eq!(corner(100, (264, 400), (268, 300), (true, true)), (0, 0));
     }
 }

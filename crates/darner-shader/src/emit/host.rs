@@ -79,6 +79,23 @@ fn err(e: windows::core::Error) -> String {
 /// the game's device and DLSS take the same card, so the driver's saved
 /// pipelines are the card's that plays.
 /// None: no hardware adapter (the default device is made then).
+/// Whether this runs under Wine (its ntdll exports `wine_get_version`), which
+/// has no WARP adapter and does not check a DXIL container's hash.
+#[cfg(test)]
+pub(crate) fn on_wine() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+    }
+    let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: ntdll is always loaded; both names are NUL-terminated.
+    unsafe {
+        let module = GetModuleHandleW(ntdll.as_ptr());
+        !module.is_null() && !GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_null()
+    }
+}
+
 pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
     // SAFETY: plain DXGI queries.
     unsafe {
@@ -96,6 +113,18 @@ pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
         }
         pick_adapter(all, std::env::var("DARNER_ADAPTER").ok().as_deref())
     }
+}
+
+/// The driver version of the card `hardware_adapter` takes, as the system counts it
+/// (as `Host::driver` in darner-gpu gives it, which the warm marks in `pipeline/known.rs` hash;
+/// the runtime itself refuses a stored library from another driver); 0: no adapter or not known.
+/// Used to key the preload's "done" mark by content (`DARNER_WARM_SHARED=1`). Both take
+/// `hardware_adapter()`; they differ only if the host's `D3D12CreateDevice` on it fails and it
+/// falls back to the default adapter.
+pub fn adapter_driver() -> i64 {
+    let Some((adapter, _, _)) = hardware_adapter() else { return 0 };
+    // SAFETY: a plain query on a live adapter.
+    unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0)
 }
 
 /// Own memory from which a card counts as one of its own, not an integrated GPU.
@@ -189,24 +218,57 @@ mod adapter_tests {
     }
 }
 
-impl Host {
-    /// The card `hardware_adapter` takes (else the default adapter), or WARP
-    /// with `warp` (or `DARNER_WARP=1`).
-    pub fn new(warp: bool) -> Result<Self, String> {
-        let warp = warp || std::env::var("DARNER_WARP").is_ok_and(|v| v == "1");
-        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
-        unsafe {
-            // `DARNER_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            // (`0` is off, as where the runtime reads it.)
-            if std::env::var_os("DARNER_D3D12_DEBUG").is_some_and(|v| v != "0") {
-                let mut debug: Option<ID3D12Debug> = None;
+/// The last device made of each kind (card, WARP), kept for the life of the
+/// process.
+///
+/// D3D12 gives one device per adapter while one is alive, and vkd3d-proton
+/// does the same. Without one kept, every test case that makes a host makes
+/// a device again. Under vkd3d-proton on an RTX 4080 that took 256 ms each,
+/// 56 times in one test, most of it in the driver. Sixteen tests at once
+/// then waited on each other there and ran no faster than one at a time.
+struct Kept(Option<ID3D12Device>);
+// SAFETY: a D3D12 device may be used from any thread.
+unsafe impl Send for Kept {}
+static KEPT: [std::sync::Mutex<Kept>; 2] = [const { std::sync::Mutex::new(Kept(None)) }; 2];
+
+/// Enable the debug layer before either adapter path creates a device.
+fn enable_debug_layer() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if std::env::var_os("DARNER_D3D12_DEBUG").is_some_and(|v| v != "0") {
+            let mut debug: Option<ID3D12Debug> = None;
+            // SAFETY: the interface output is valid, and this runs before device creation.
+            unsafe {
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug
                 {
                     debug.EnableDebugLayer();
                 }
             }
+        }
+    });
+}
+
+impl Host {
+    /// The card `hardware_adapter` takes (else the default adapter), or WARP
+    /// with `warp` (or `DARNER_WARP=1`).
+    pub fn new(warp: bool) -> Result<Self, String> {
+        let warp = warp || std::env::var("DARNER_WARP").is_ok_and(|v| v == "1");
+        let mut kept = KEPT[usize::from(warp)].lock().unwrap_or_else(|e| e.into_inner());
+        // (A removed device would be given again: it goes first.)
+        // SAFETY: a call on a live device.
+        if kept.0.as_ref().is_some_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err()) {
+            kept.0 = None;
+        }
+        let host = Self::make(warp)?;
+        kept.0 = Some(host.device.clone());
+        Ok(host)
+    }
+
+    fn make(warp: bool) -> Result<Self, String> {
+        enable_debug_layer();
+        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
+        unsafe {
             let mut device: Option<ID3D12Device> = None;
             if warp {
                 let factory: IDXGIFactory4 =
@@ -288,6 +350,7 @@ impl Host {
     /// Every SM 6.6 hardware adapter and WARP, with its name.
     #[cfg(test)]
     pub fn adapters() -> Vec<(String, Self)> {
+        enable_debug_layer();
         let mut out = Vec::new();
         if std::env::var("DARNER_WARP").is_ok_and(|v| v == "1") {
             if let Ok(h) = Self::new(true) {

@@ -7207,6 +7207,9 @@ impl<'a> Lower<'a> {
                     for i in *start..*end {
                         self.inst(*block, i)?;
                     }
+                    // Marks queued by the callback's fetches are written here, where their
+                    // slot indices are defined (the block's own end comes after the query).
+                    self.flush_block_marks();
                     self.cur
                 }
                 CallbackKind::Blocks { blocks, merge_block } => {
@@ -7264,6 +7267,7 @@ impl<'a> Lower<'a> {
                             if let Some(end) =
                                 self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end)
                             {
+                                self.flush_block_marks();
                                 for j in i + 1..end {
                                     let inst = &p.blocks[b].insts[j];
                                     if super::whole_wave_side_effect(inst) {
@@ -7276,6 +7280,9 @@ impl<'a> Lower<'a> {
                             }
                             i += 1;
                         }
+                        // As `run`: marks queued in this block are written before it ends, so a
+                        // slot index defined in the callback is never read outside it.
+                        self.flush_block_marks();
                         // (as `run`: after the exit, which a meet may move on)
                         self.exit(b)?;
                         self.tail[b] = Some(self.cur);

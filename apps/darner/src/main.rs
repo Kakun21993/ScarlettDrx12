@@ -4,13 +4,24 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod heap_events;
 mod inspect;
 #[cfg(windows)]
+mod nvprofile;
+#[cfg(windows)]
 mod play;
+mod preload_gate;
+#[cfg(windows)]
+mod preload_resume;
+#[cfg(windows)]
+mod preload_scope;
 #[cfg(windows)]
 mod preload_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
+#[cfg(windows)]
+mod rig;
 mod run;
 mod shader;
 mod translate;
@@ -22,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use darner_core::i18n;
 
 /// The Direct3D 12 runtime this program asks Windows for: Microsoft's D3D12
 /// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside darner.exe where it
@@ -333,9 +345,12 @@ fn check_d3d12_beside() {
 #[command(
     name = "darner",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = i18n::text("cli.about")
 )]
 struct Cli {
+    #[arg(long = "language", global = true, value_name = "LANG", help = i18n::text("cli.arg.language"))]
+    _language: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -344,62 +359,46 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
-    /// Summarise one PE image: headers, sections, imports, TLS, build id.
+    #[command(about = i18n::text("cli.command.inspect"))]
     Inspect {
         file: PathBuf,
-        /// List every imported function.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.inspect.imports"), long)]
         imports: bool,
-        /// List every exported function.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.inspect.exports"), long)]
         exports: bool,
     },
-    /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the configured
-    /// game and test-title directories.
+    #[command(about = i18n::text("cli.command.census"))]
     Census {
         paths: Vec<PathBuf>,
-        /// Do not count host pass-through as covered.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.census.strict"), long)]
         strict: bool,
-        /// List every missing `dll!function`, most used first.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.census.missing"), long)]
         missing: bool,
     },
-    /// List the `dll!export` pairs an import library describes.
+    #[command(about = i18n::text("cli.command.lib_exports"))]
     LibExports {
         lib: PathBuf,
-        /// List every export, not just per-DLL counts.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.lib_exports.list"), long)]
         list: bool,
     },
-    /// Find shader containers in files or directories (also inside engine
-    /// archives, if uncompressed) and report their layout.
+    #[command(about = i18n::text("cli.command.shader_info"))]
     ShaderInfo {
         paths: Vec<PathBuf>,
-        /// Print one line per container found.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.shader_info.verbose"), long)]
         verbose: bool,
-        /// Also list the decoded native instructions (implies --verbose).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.shader_info.disasm"), long)]
         disasm: bool,
     },
-    /// Run every shader found (containers, SGD5 files) through the
-    /// translator and report what it cannot handle yet.
+    #[command(about = i18n::text("cli.command.translate"))]
     Translate {
         paths: Vec<PathBuf>,
-        /// Check emitted DXIL with dxil.dll's validator (`DARNER_DXIL`,
-        /// else the newest Windows SDK's).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.translate.validate"), long)]
         validate: bool,
-        /// Also create a host D3D12 pipeline for each emitted shader.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.translate.pipelines"), long)]
         pipelines: bool,
-        /// Print one line per program and outcome.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.translate.list"), long)]
         list: bool,
-        /// Positive worker count (defaults to every logical core).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.translate.jobs"), long)]
         jobs: Option<NonZeroUsize>,
         /// Warm the run's shader cache: a file of shader hashes (the 16
         /// hex digits a run's log names a shader by, anywhere in a line);
@@ -409,100 +408,75 @@ enum Command {
         #[arg(long)]
         warm: Option<PathBuf>,
     },
-    /// Translate every shader found (as `translate` finds them) into the
-    /// shader cache, so that no run has to: a few minutes, once per change
-    /// of the translator.
+    #[command(about = i18n::text("cli.command.shaders"))]
     Shaders {
         paths: Vec<PathBuf>,
-        /// Positive worker count (defaults to every logical core).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.translate.jobs"), long)]
         jobs: Option<NonZeroUsize>,
     },
-    /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `DARNER_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped. One that
-    /// ended a process is left out (`warm-bad.txt`) until the translator, the
-    /// driver or the card changes; `DARNER_WARM_BAD=0` tries those again too.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.warm"))]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.warm.jobs"), long)]
         jobs: Option<usize>,
-        /// At most this many pipelines.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.warm.limit"), long)]
         limit: Option<usize>,
-        /// Those made before too, and those that ended a process.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.warm.again"), long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.warm.used"), long)]
         used: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
     },
-    /// Preload: `shaders` and then `warm` over the title's folder, and the
-    /// pipelines a run makes while it loads stored in the pipeline library
-    /// the runs start with; what they say is shown as they go (the F1 menu's "PRELOAD SHADERS" has the
-    /// launcher do this before the title starts). A while, maybe long on
-    /// slower hardware; an update of the translator or the driver needs it
-    /// again. Stopped, it goes on where it was the next time.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.preload"))]
     Preload {
-        /// The title's folder (default: the configured game folder).
+        #[arg(help = i18n::text("cli.preload.paths"))]
         paths: Vec<PathBuf>,
-        /// Threads and processes for each of its steps, to leave the rest of
-        /// the PC free (default: `DARNER_PRELOAD_JOBS`, else each step's
-        /// own: every core to translate, two thirds of them to make).
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.preload.jobs"), long)]
         jobs: Option<usize>,
-        /// Only the pipelines earlier runs drew with. This is also the
-        /// default when an earlier run has written a used-pipeline list.
-        #[arg(long, conflicts_with = "all")]
+        #[arg(help = i18n::text("cli.preload.used"), long, conflicts_with = "all")]
         used: bool,
-        /// Warm every known pipeline, even when a used-pipeline list exists.
-        #[arg(long)]
+        #[arg(help = i18n::text("cli.preload.all"), long)]
         all: bool,
     },
-    /// Delete the shaders and pipelines made so far from the cache (the F1
-    /// menu's "CLEAR SHADER CACHE" has the launcher do this before the title
-    /// starts again). The translated title, settings, saves and logs stay;
-    /// shaders are made again as the game goes, or with `preload`.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.clear_shaders"))]
     ClearShaders,
-    /// Play: the title with this fork's settings, as a start with no
-    /// command at all does (a double click on the program beside the
-    /// title's `game_scarlett_master.exe`). F1 in the game is the settings
-    /// menu, F3 the stats panel.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.play"))]
     Play(play::Play),
-    /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
-    /// (about 70 MB) to where `play` looks for them.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.get_dlss"))]
     GetDlss,
-    /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
-    /// 30 MB) to where `play` looks for them: frame generation on cards
-    /// without DLSS frame generation.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.get_fsr"))]
     GetFsr,
-    /// Fetch Microsoft's newer Direct3D 12 runtime (D3D12Core.dll, about
-    /// 22 MB from nuget.org) into `D3D12` beside this program: Windows 10,
-    /// whose own Direct3D 12 does not run the translated shaders. `play`
-    /// does it by itself where it is needed.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.get_d3d12"))]
     GetD3d12,
-    /// Fetch MFG Unlocker (someone else's mod, github.com/dashdogy/MFG-Unlocker,
-    /// about 5 MB): DLSS frame generation on RTX 20 and 30 cards, which NVIDIA
-    /// does not support. `play` loads it with F1's MFG UNLOCKER on, and fetches
-    /// it by itself then.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.get_mfg"))]
     GetMfg,
-    /// Show the pads the game would read and, live, what each generic HID
-    /// pad (a no-name USB pad and the like) sends: its button numbers, for
-    /// `DARNER_PAD_BUTTONS` in `darner-settings.txt`, its sticks and hat,
-    /// and the console pad's buttons they make.
     #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.nv_profile"))]
+    NvProfile {
+        /// The shader heap's size, MiB: 1024 or 2048.
+        #[arg(long, default_value_t = 2048)]
+        mb: u32,
+        /// Delete the profile this made instead.
+        #[arg(long, conflicts_with = "status")]
+        remove: bool,
+        /// Only show what the driver applies now (no administrator needed).
+        #[arg(long)]
+        status: bool,
+        /// Another exe name the game runs as (a renamed darner.exe); may be given again.
+        #[arg(long = "exe", value_name = "NAME")]
+        exes: Vec<String>,
+    },
+    #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.pads"))]
     Pads {
         /// How long to watch, in seconds.
         #[arg(long, default_value_t = 60)]
@@ -513,7 +487,7 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
-    /// Print play mode's default switches, `NAME=VALUE` a line: what `scripts\play-nvidia.ps1`
+    /// Print play mode's default switches, `NAME=VALUE` a line: what `scripts\build-darner.ps1`
     /// starts the game with before its options, the F1 menu's choices and `-More` (#205).
     #[cfg(windows)]
     #[command(hide = true)]
@@ -523,7 +497,24 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     HardwareRt,
-    /// Prepare, map and bind a title executable; with --execute, run it.
+    /// Show the PC as the game sees it (card, video memory budget, memory, monitor), the
+    /// F1 preset and rows picked for it and why. Nothing is written without --write.
+    #[cfg(windows)]
+    Rig {
+        /// The Darner folder whose darner-settings.txt to write (default: DARNER_HOME, else
+        /// %LOCALAPPDATA%\darner).
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Write the picks into darner-settings.txt as your base settings, once: only rows you
+        /// have not set, and nothing when auto-detect wrote there before.
+        #[arg(long)]
+        write: bool,
+        /// Run auto-detect again: every pick replaces the file's value, your own included, and
+        /// each change is shown.
+        #[arg(long)]
+        apply: bool,
+    },
+    #[command(about = i18n::text("cli.command.run"))]
     Run {
         exe: PathBuf,
         /// What unimplemented imports do when called.
@@ -547,15 +538,17 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
-    /// Show the resolved configuration and check it.
+    #[command(about = i18n::text("cli.command.config"))]
     Config,
-    /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
-    /// without the title (`DARNER_STREAMLINE_DIR`, `DARNER_DLSS_MODE`,
-    /// `DARNER_DLSS_PRESET`): what loads and what this GPU supports; with
-    /// --device, the host device handed over and DLSS run three times on
-    /// stand-in textures; with --present too, three seconds of presents with
-    /// frame generation in a window of ours.
+    /// Zip the logs a bug report needs (the newest play log, `crashes.log`
+    /// and the newest crash log) into `reports` in `%LOCALAPPDATA%\darner`
+    /// (or `DARNER_HOME`) and show the zip in File Explorer: attach that zip
+    /// to the issue. No saves, settings or game files go in it. F1's ZIP LOGS
+    /// FOR A BUG REPORT does the same in the game.
     #[cfg(windows)]
+    ZipLogs,
+    #[cfg(windows)]
+    #[command(about = i18n::text("cli.command.upscaler_check"))]
     UpscalerCheck {
         /// Validate deterministic SR input/output and measure synchronized host latency.
         #[arg(long, conflicts_with_all = ["present", "validate_framegen"])]
@@ -606,22 +599,33 @@ enum Console {
 /// The arguments with `play` put first where none or only options follow the
 /// program's name (not for a look at the help or the version), on Windows.
 fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    let first = args.get(1).map(|a| a.to_string_lossy().into_owned());
+    // The global language option may precede an explicit subcommand.
+    let mut next = 1.min(args.len());
+    while let Some(arg) = args.get(next).and_then(|a| a.to_str()) {
+        match arg {
+            "--language" if next + 1 < args.len() => next += 2,
+            arg if arg.starts_with("--language=") => next += 1,
+            _ => break,
+        }
+    }
+    let first = args.get(next).map(|a| a.to_string_lossy());
     let to_play = match first.as_deref() {
         None => true,
         Some("-h" | "--help" | "-V" | "--version") => false,
         Some(a) => a.starts_with('-'),
     };
     if to_play && cfg!(windows) {
-        args.insert(1.min(args.len()), "play".into());
+        args.insert(next, "play".into());
     }
     args
 }
 
 fn main() -> Result<()> {
+    let command_line: Vec<_> = std::env::args_os().collect();
     // Settings, saves and caches kept under the project's earlier name are found under this one.
     // Not for a look at the help or the version (codeberg #171): those moved the old folder.
-    let only_looking = std::env::args().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "help"));
+    let only_looking = command_line.iter().skip(1).filter_map(|arg| arg.to_str())
+        .any(|arg| matches!(arg, "-h" | "--help" | "-V" | "--version" | "help"));
     darner_core::renamed::carry_over_with(!only_looking);
     // The folders picked in F1 (TOOLS), and the first start after a pick moves the old ones' files.
     if !only_looking {
@@ -644,6 +648,21 @@ fn main() -> Result<()> {
             low.display()
         );
     }
+    let mut options = command_line.iter().skip(1).take_while(|arg| *arg != "--").filter_map(|arg| arg.to_str());
+    let explicit = loop {
+        let Some(arg) = options.next() else { break None };
+        if arg == "--language" {
+            break options.next();
+        }
+        if let Some(tag) = arg.strip_prefix("--language=") {
+            break Some(tag);
+        }
+    };
+    i18n::initialize(explicit);
+    if let Some(language) = explicit.filter(|tag| !tag.trim().is_empty()) {
+        // SAFETY: only the main thread is running; children inherit this CLI override.
+        unsafe { std::env::set_var(i18n::LANGUAGE, language) };
+    }
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
@@ -665,14 +684,15 @@ fn main() -> Result<()> {
     // options and no command (`darner.exe --set X=1` in a shortcut, #324):
     // play's options. An error in what was given stays on screen in a console
     // of its own (a shortcut's), which otherwise closed before it could be read.
-    let bare = std::env::args_os().len() == 1;
-    let cli = match Cli::try_parse_from(with_play(std::env::args_os().collect())) {
+    let bare = command_line.len() == 1;
+    let parsed = Cli::try_parse_from(with_play(command_line));
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => {
             let _ = e.print();
             #[cfg(windows)]
             if e.use_stderr() && play::console_is_ours() {
-                println!("Press Enter to close.");
+                println!("{}", i18n::text("cli.press_enter_to_close"));
                 let _ = std::io::stdin().read_line(&mut String::new());
             }
             std::process::exit(e.exit_code());
@@ -695,13 +715,14 @@ fn main() -> Result<()> {
             play::clear_stale_shaders(named_cache);
             // Not clearing is said and the start goes on: the game makes what it finds missing.
             if clear && let Err(e) = play::clear_shaders() {
-                println!("The shader cache was not cleared: {e:#}. Starting the game.");
+                println!("{}", i18n::format("play.cache_clear_failed", &[&format!("{e:#}")]));
             }
             // An explicit request also runs when the automatic preload already completed.
             // (After the clearing above: a cache left without made pipelines is preloaded as well, #4176.)
             let mark = play::preload_needed(&ready);
             if preload || mark.is_some() {
-                play::preload(&ready.exe, mark.as_deref());
+                // F1's PRELOAD SHADERS records a completed preload too: the next start does not ask again.
+                play::preload(&ready.exe, mark.as_deref().or(ready.preload_mark.as_deref()));
             }
             darner_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
@@ -711,12 +732,17 @@ fn main() -> Result<()> {
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             // Every question is asked and answered: the console goes out of the way.
             play::minimise_console(own_console);
-            run::run(&ready.exe, Unimplemented::Trap, false, true, console)
+            run::run(&ready.exe, Unimplemented::Trap, false, true, console).inspect_err(|error| {
+                darner_core::logging::flush(std::time::Duration::from_millis(250));
+                if let Err(log_error) = ready.log_run_error(error) {
+                    eprintln!("{}", i18n::format("play.log_run_error_failed", &[&format_args!("{log_error:#}")]));
+                }
+            })
         });
         if let Err(e) = &done
             && bare
         {
-            eprintln!("Error: {e:#}");
+            eprintln!("{}", i18n::format("play.startup_error", &[&format!("{e:#}")]));
             play::restore_console();
             play::hold_window();
         }
@@ -788,6 +814,11 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (DARNER_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
+            // DARNER_PRELOAD_CONTROLS=1: the window's limit and pause arrive on stdin.
+            preload_gate::start();
+            // The whole title, as the window preloads it: none given (the configured folders), or
+            // each one the title's folder. A subfolder or a file is part of it: not recorded below.
+            let whole_title = paths.iter().all(|p| play::is_title_folder(p));
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);
@@ -802,7 +833,16 @@ fn main() -> Result<()> {
                 }
             );
             warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+            warm::into_library(jobs)?;
+            // Every known pipeline made, for the whole title: what the first start's preload
+            // window runs, so recorded the same way (the next start of this darner.exe does not
+            // preload again).
+            // DARNER_WARM_SHARED: here in the environment only (the window's child gets it from the
+            // start's settings, which `prepare` puts there), so given, not read again.
+            if !used && whole_title {
+                play::record_preload(warm::shared_on());
+            }
+            Ok(())
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
@@ -816,6 +856,18 @@ fn main() -> Result<()> {
         Command::GetD3d12 => play::get_d3d12(),
         #[cfg(windows)]
         Command::GetMfg => play::get_mfg(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, status, exes } => {
+            let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let exes = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if status {
+                nvprofile::status(&exes)
+            } else {
+                nvprofile::install(mb, &exes)
+            }
+        }
         #[cfg(windows)]
         Command::Pads { seconds } => {
             play::pad_settings();
@@ -844,11 +896,18 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
+        Command::Rig { home, write, apply } => rig::run(home, write, apply),
+        #[cfg(windows)]
         Command::HardwareRt => {
             match darner_hle::streamline::card_hardware_rt() {
                 Some(true) => println!("dxr 1.1"),
                 Some(false) => println!("no dxr 1.1"),
                 None => println!("no device"),
+            }
+            match darner_hle::streamline::card_upload_heaps() {
+                Some(true) => println!("gpu upload heaps"),
+                Some(false) => println!("no gpu upload heaps"),
+                None => {}
             }
             Ok(())
         }
@@ -861,11 +920,11 @@ fn main() -> Result<()> {
             title_args,
         } => {
             darner_hle::runtime::set_title_args(title_args);
-            // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
+            // MFG Unlocker named by the script launcher (`build-darner.ps1 -ForceMfg` sets
             // DARNER_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
             // MFG Unlocker when the F1 menu (or darner-settings.txt) turned it on: `darner play`
             // names the DLL itself in `DARNER_MFG_UNLOCKER_DLL`, while this path — what
-            // scripts\play-nvidia.ps1 and the Steam program that runs it use — only ever set
+            // scripts\build-darner.ps1 and the Steam program that runs it use — only ever set
             // `DARNER_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
             // game. Only a start that runs the title loads it (`darner run` without `--execute`
             // binds the image and stops).
@@ -886,6 +945,8 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::ZipLogs => zip_logs(),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present, validate, iterations, validate_framegen, lifecycle, frames, focus_wait, combined } => {
             let size = output
@@ -909,6 +970,28 @@ fn main() -> Result<()> {
     }
 }
 
+/// `darner zip-logs`: the logs for a report in one zip (`darner_hle::log_zip`).
+#[cfg(windows)]
+fn zip_logs() -> Result<()> {
+    use anyhow::Context;
+    use darner_hle::log_zip;
+    let home = log_zip::home().context("no %LOCALAPPDATA% (or DARNER_HOME) to find the logs in")?;
+    let data = darner_core::Config::load()?.data_dir;
+    let (zip, names) = log_zip::make(&home, &log_zip::titles_in(&data), None)
+        .with_context(|| format!("zipping the logs in {} and {}", home.join("logs").display(), data.display()))?;
+    for name in &names {
+        println!("in the zip: {name}");
+    }
+    if names.is_empty() {
+        println!("No log file is in the zip.");
+    }
+    let size = std::fs::metadata(&zip).map_or(0, |m| m.len());
+    println!("Logs zipped ({} KB): {}", size.div_ceil(1024), zip.display());
+    println!("Attach this zip to your issue.");
+    log_zip::show(&zip);
+    Ok(())
+}
+
 fn show_config() -> Result<()> {
     let cfg = darner_core::Config::load()?;
     let status = |p: &Option<PathBuf>| match p {
@@ -925,16 +1008,13 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    if let Some(pages) = &cfg.physical_pages_dir {
+        println!("physical_pages_dir : {}", pages.display());
+    }
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }
-    report_policy_violations(
-        cfg.game_dir
-            .iter()
-            .chain(&cfg.test_titles)
-            .chain([&cfg.cache_dir, &cfg.data_dir]),
-        |line| println!("{line}"),
-    )
+    report_policy_violations(cfg.configured_paths(), |line| println!("{line}"))
 }
 
 fn report_policy_violations<P: AsRef<Path>>(
@@ -998,6 +1078,9 @@ mod tests {
         assert_eq!(with(&["darner", "play", "--set", "DARNER_X=1"]), ["darner", "play", "--set", "DARNER_X=1"]);
         assert_eq!(with(&["darner", "--help"]), ["darner", "--help"]);
         assert_eq!(with(&["darner", "preload"]), ["darner", "preload"]);
+        assert_eq!(with(&["darner", "--language", "zh-CN", "preload"]), ["darner", "--language", "zh-CN", "preload"]);
+        assert_eq!(with(&["darner", "--language=zh-CN", "--help"]), ["darner", "--language=zh-CN", "--help"]);
+        assert_eq!(with(&["darner", "--language=zh-CN", "--set", "DARNER_X=1"]), ["darner", "--language=zh-CN", "play", "--set", "DARNER_X=1"]);
         assert!(Cli::try_parse_from(with(&["darner", "--set", "DARNER_TEX_PARK_MAX_MB=3072"])).is_ok());
     }
 
@@ -1085,10 +1168,34 @@ mod tests {
         assert!(lines.is_empty());
     }
 
+    #[test]
+    fn config_policy_checks_physical_pages_dir() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let outside = std::env::temp_dir().join("darner-config-policy-outside");
+        let cfg = darner_core::Config {
+            game_dir: None,
+            physical_pages_dir: Some(root.join("pages")),
+            cache_dir: outside.join("cache"),
+            data_dir: outside.join("data"),
+            test_titles: Vec::new(),
+            source: None,
+        };
+        let mut lines = Vec::new();
+        let error = super::report_policy_violations(cfg.configured_paths(), |line| {
+            lines.push(line.to_owned());
+        })
+        .unwrap_err();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(error.to_string().contains('1'), "{error}");
+    }
+
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    /// Under Wine, ntdll has the export the check looks for.
     #[test]
     fn windows_is_not_wine() {
-        assert!(!super::on_wine());
+        let ntdll = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\ntdll.dll");
+        let wine = std::fs::read(ntdll).is_ok_and(|bytes| bytes.windows(16).any(|name| name == b"wine_get_version"));
+        assert_eq!(super::on_wine(), wine);
     }
 
     /// A D3D12Core.dll's VS_FIXEDFILEINFO: signature, structure version, then
@@ -1147,7 +1254,9 @@ mod tests {
         // no version resource do not.
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let own = std::fs::read(system.join("d3d12.dll")).unwrap();
-        assert_eq!(super::windows_d3d12_version(&own).map(|v| v[0]), Some(10));
+        // Under Wine, System32's d3d12.dll is vkd3d-proton's, not Windows' own.
+        let windows_own = if super::on_wine() { None } else { Some(10) };
+        assert_eq!(super::windows_d3d12_version(&own).map(|v| v[0]), windows_own);
         let fixed = |v: [u32; 4]| -> Vec<u8> {
             let mut b = vec![0u8; 40];
             for w in [0xFEEF_04BD_u32, 0x0001_0000, (v[0] << 16) | v[1], (v[2] << 16) | v[3]] {

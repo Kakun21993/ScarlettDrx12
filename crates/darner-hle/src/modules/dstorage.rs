@@ -2422,6 +2422,25 @@ extern "system" fn query1(this: QueueRef, out: *mut u8) {
     }
 }
 
+/// A compressed block of a game file that does not decompress: said once per file as an
+/// ERROR a player sees. In every log of 2026-12-03 it was the same file and offset in each of
+/// one player's runs and never another player's (heybaby, HakeSingapura, PineapplefishManx,
+/// verinq), and the game crashed or froze after it: a damaged copy of the file, not our
+/// decoder.
+fn damaged_file(path: &str, offset: u64) {
+    static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if told.iter().any(|p| p == path) || told.len() >= 16 {
+        return;
+    }
+    told.push(path.to_owned());
+    tracing::error!(
+        file = path,
+        offset,
+        "a game file looks damaged: a compressed part of it does not unpack (the same place fails every run).          Check or replace your copy of this file; the game can crash or freeze after this"
+    );
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 /// `landed` is called once the source of a decoded read is read.
 fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
@@ -2439,6 +2458,9 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             hr = format_args!("{:#010x}", hr as u32),
             "dstorage: request failed: {why}"
         );
+        if hr == INVALID_DATA {
+            damaged_file(source_path(request), request.offset);
+        }
         hr
     };
     if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {

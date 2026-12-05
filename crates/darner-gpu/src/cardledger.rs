@@ -467,8 +467,10 @@ struct Entry {
     /// Where it was made, and where it last changed hands ([`retag`]).
     made_at: &'static std::panic::Location<'static>,
     tagged_at: Option<&'static std::panic::Location<'static>>,
-    /// The frame it was made in and the last frame it was used in (made,
-    /// changed hands, or asked for: [`touch`]).
+    /// The frame it was made in and the last frame it was used in: the frame
+    /// of a [`retag`] (which is also what gives a pooled buffer its kind) or of
+    /// the use [`touch`] is told of. A kind whose use the ledger is not told of
+    /// ([`tracks_use`]) keeps the frame it was made in.
     made: u64,
     used: u64,
 }
@@ -510,6 +512,16 @@ fn entry_retagged(key: usize, serial: u64, kind: Kind, at: &'static std::panic::
     }
 }
 
+/// The object of `key` was used in `frame`: that frame is what the list of the
+/// largest tells, as how many frames ago. Nothing for an object that was never
+/// counted ([`touch`] is told of objects the ledger does not know).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn entry_used(key: usize, frame: u64) {
+    if let Some(e) = objects().as_mut().and_then(|map| map.get_mut(&key)) {
+        e.used = frame;
+    }
+}
+
 /// Says that the counted object `object` (a resource as its maker had it)
 /// was used in this frame: the list of the largest tells frames since. Only
 /// while the ledger is on; nothing for an object that was never counted.
@@ -518,10 +530,29 @@ pub(crate) fn touch(object: &impl windows::core::Interface) {
     if !on() {
         return;
     }
-    let frame = crate::frame::current();
-    if let Some(e) = objects().as_mut().and_then(|map| map.get_mut(&(object.as_raw() as usize))) {
-        e.used = frame;
-    }
+    entry_used(object.as_raw() as usize, crate::frame::current());
+}
+
+/// Whether the ledger is told when objects of `kind` are used, so that the
+/// report may say how many frames ago that was.
+///
+/// Every kind of [`LISTED`] but [`Kind::SwapChain`] is: [`touch`] says so for a
+/// target a draw binds, for the "before" hashes of a copy a submission
+/// compares, for the buffer of indirect arguments a clamp is recorded with and
+/// for the buffer a twin is copied through; and the [`retag`] that gives a
+/// pooled buffer its kind says so for [`Kind::Scratch`] (the frame the take
+/// that hands it out is in) and [`Kind::AheadStore`] (the frame the buffer is
+/// set aside in: made ahead and not yet taken, which is as long as it has gone
+/// unused).
+///
+/// The swap chain's entry stands for the back buffers of the one swap chain the
+/// presents show. No one place tells the ledger of a present (a present may be
+/// published for the sender, shown from a queue of its own, or shown by the
+/// upscaler), and its entry hangs on no object of ours, so the report says
+/// "unused n/a" for it rather than print the age since it was made as if it had
+/// been idle all along.
+fn tracks_use(kind: Kind) -> bool {
+    kind != Kind::SwapChain
 }
 
 /// The lines of the largest objects of the [`LISTED`] kinds, then for each
@@ -551,18 +582,21 @@ fn top_lines(frame: u64, entries: &[Entry]) -> Vec<String> {
         if let Some(at) = e.tagged_at {
             line.push_str(&format!(", taken at {}", short(at)));
         }
-        line.push_str(&format!(
-            ", made {} frames ago, unused for {} frames",
-            frame.saturating_sub(e.made),
-            frame.saturating_sub(e.used)
-        ));
+        // (A kind no use is told of keeps the frame it was made in: an age told
+        // for it would be the time since it was made, not since it was used.)
+        let unused = if tracks_use(e.kind) {
+            format!("unused for {} frames", frame.saturating_sub(e.used))
+        } else {
+            "unused n/a".to_owned()
+        };
+        line.push_str(&format!(", made {} frames ago, {unused}", frame.saturating_sub(e.made)));
         line.truncate(LINE - 1);
         out.push(line);
     }
     let mut line = String::from("card ledger unused, MB of kind (count) unused 60+ / 600+ frames:");
     for kind in LISTED {
         let of: Vec<&&Entry> = listed.iter().filter(|e| e.kind == kind).collect();
-        if of.is_empty() {
+        if of.is_empty() || !tracks_use(kind) {
             continue;
         }
         let sum = |least: u64| {
@@ -1727,6 +1761,49 @@ mod tests {
             made,
             used,
         }
+    }
+
+    #[test]
+    fn a_listed_kind_with_no_use_site_is_not_told_as_unused_since_it_was_made() {
+        // One entry of every listed kind, each at the frame it was made in: the
+        // state a kind the ledger is never told a use of is in when the report
+        // runs. Nothing here needs a device: the entries are made by hand and
+        // `entry_used` is what `touch` does.
+        let entries: Vec<Entry> = LISTED
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| entry(i as u64 + 1, kind, (i as u64 + 1) * 10 * MIB, 100, 100))
+            .collect();
+        let out = top_lines(700, &entries);
+        assert_eq!(out.len(), LISTED.len() + 1, "{out:?}");
+        let line = |kind: Kind| {
+            let name = NAMES[kind as usize].1;
+            out.iter().find(|line| line.contains(&format!(": {name} "))).unwrap_or_else(|| panic!("no line for {name}: {out:?}"))
+        };
+        // The swap chain has no use site to tell the ledger of a present: it
+        // must not claim it idle since it was made, and must not count its
+        // bytes as unused.
+        assert!(line(Kind::SwapChain).ends_with(", made 600 frames ago, unused n/a"), "{}", line(Kind::SwapChain));
+        assert!(!out[LISTED.len()].contains("swap-chain"), "{}", out[LISTED.len()]);
+        // Every other listed kind has one, so its age is the frames since.
+        for kind in LISTED.iter().filter(|kind| **kind != Kind::SwapChain) {
+            let line = line(*kind);
+            assert!(line.ends_with(", made 600 frames ago, unused for 600 frames"), "{}", line);
+        }
+        // (The last line is cut to fit `LINE`: what is not named there adds up
+        // to those that are, which is why only two are named here.)
+        assert!(out[LISTED.len()].contains(" indirect ") && out[LISTED.len()].contains(" before-twin "), "{}", out[LISTED.len()]);
+
+        // The bookkeeping a use goes through: the frame told is the frame the
+        // entry keeps, and an object the ledger never counted is nothing.
+        let at = std::panic::Location::caller();
+        let key = 0x20;
+        let serial = enter(key, Kind::Indirect, MIB, Shape::default(), at, 100);
+        entry_used(key, 1100);
+        assert_eq!(objects().as_ref().unwrap()[&key].used, 1100);
+        entry_used(key + 1, 1100);
+        assert!(objects().as_ref().unwrap().get(&(key + 1)).is_none());
+        leave(key, serial);
     }
 
     #[test]

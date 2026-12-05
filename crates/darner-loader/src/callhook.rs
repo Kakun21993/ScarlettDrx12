@@ -289,6 +289,7 @@ mod tests {
         // SAFETY: our page.
         unsafe { VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old) };
         let site = probe + 4;
+        // SAFETY: our executable page with that four-argument Win64 routine.
         let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(probe) };
         // Wrong target: refused, nothing changed.
         // SAFETY: our page, not running.
@@ -320,6 +321,7 @@ mod tests {
         assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 7) }, &prologue);
         // SAFETY: our page, not running.
         unsafe { hook_entry(entry, &prologue, take_return) }.unwrap();
+        // SAFETY: our executable page with that two-argument Win64 routine.
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
         ENTRY_SEEN.lock().unwrap().clear();
         RETURNED.lock().unwrap().clear();

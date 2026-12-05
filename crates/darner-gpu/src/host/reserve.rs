@@ -416,7 +416,7 @@ fn line(counts: &[u64; 12]) {
         "new memory for lists made ahead (DARNER_RESIDENT_AHEAD), since the start: {} taken, {} made by lists that found none \
          ready ({:.1} ms, the longest {:.1} ms); made here {} ({:.1} ms, the longest {:.1} ms; waited for {} times resident, \
          {:.1} ms, and {} times mapped, {:.1} ms), {} let go unused; ready now {chunks} scratch chunks ({} MB) and {cards} card \
-         buffers. The card's scratch pool: {} taken from it, {} not found there; placed constants' buffers {} back to it, {} let go as a slot still showed them",
+         buffers. The card's scratch pool: {} taken from it, {} not found there; placed constants' buffers {} back to it, {} let go as a slot still showed them, {} of those back later (DARNER_PLACED_REUSE)",
         counts[at::TAKEN],
         counts[at::OWN],
         ms(at::OWN_US),
@@ -434,6 +434,7 @@ fn line(counts: &[u64; 12]) {
         uav[1],
         placed[0],
         placed[1],
+        placed[2],
     );
 }
 

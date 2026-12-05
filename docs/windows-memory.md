@@ -32,13 +32,18 @@ and GPU memory readings so the effect can be checked.
 On Windows, `DARNER_CARD_CPU_FILE=1` backs the CPU mirrors of two-sided GPU
 buffers with temporary files under the configured cache's `cpu-mirrors`
 directory. It is off by default. The files are unmapped and deleted when
-their owning mirrors go away, including when the process exits.
+their owning mirrors go away, including when the process exits. A run that
+ends with the PC (a reset, a power cut) leaves its files; the next start
+removes them.
 
 The GPU still consumes submission-owned snapshots. No file mapping is
 imported into D3D12, and single-sided buffers keep their existing storage.
 This option needs `DARNER_SEND_OWN=1` and the upload checker disabled; other
 configurations keep the existing allocation path. A failed file allocation
-warns once and falls back to ordinary private memory.
+warns once and falls back to ordinary private memory. So does a file that
+would leave less than 4 GiB free on its drive: the files grow all through a
+session (to about 3.3 GB in one), and on a drive that is almost full they
+would otherwise take the space the pipeline library's saves and the log need.
 
 This can reduce private commit used by CPU mirrors without changing the
 system page-file settings. It does not reduce all of the layer's memory

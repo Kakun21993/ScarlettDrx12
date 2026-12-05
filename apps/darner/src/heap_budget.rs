@@ -36,6 +36,18 @@
 //!    the same `int3` with a 3840x2160 output from a 1280x720 scene, asking
 //!    517.9 MB. Its entries are the same array's, so up to the Series X's
 //!    710 MB needs no other array; nothing larger is done for it.
+//!
+//! 3. The streaming (tile) heap (`DARNER_TILE_HEAP_MB=<MiB>`), the other
+//!    way round: smaller, for a PC with little RAM. On Series X the title
+//!    asks for a 6,236 MiB streaming heap at start (`movabs r11, imm64` at
+//!    +0x24796bc) and fills it as a cache; all title memory is pinned RAM
+//!    here, so on 16 GB of RAM little stays free. The size in that
+//!    instruction is replaced. Below 1,024 MiB the title stops in System
+//!    Init. The offset and bytes are from lobomfz/VIctory-xmem PR #264
+//!    (author Simo). Their numbers (RX 9070 16 GB, Ryzen 7 5700X3D, 16 GB
+//!    RAM, not ours): stock 6,236 MiB was OOM-killed, 127-151 MB free; 3,977
+//!    (the Series S size) ran through, least free RAM 1,808 MB, p99 80 ms
+//!    against 150-238 ms.
 
 use anyhow::{Context, Result, ensure};
 use darner_loader::PreparedImage;
@@ -89,6 +101,50 @@ pub(super) fn prepare_rt_heap(image: &mut PreparedImage, console: &HeapTable, by
     Ok(())
 }
 
+/// The title's Series X streaming heap size, in MiB.
+const STOCK_TILE_HEAP_MB: u64 = 6236;
+/// The least `DARNER_TILE_HEAP_MB` accepted (below it the title stops in System Init).
+const MIN_TILE_HEAP_MB: u64 = 1024;
+/// `movabs r11, 0x185c00000`: the stock size load.
+const TILE_HEAP_SITE: u32 = 0x0247_96bc;
+const STOCK_TILE_HEAP_CODE: [u8; 10] = [0x49, 0xbb, 0x00, 0x00, 0xc0, 0x85, 0x01, 0x00, 0x00, 0x00];
+
+/// `DARNER_TILE_HEAP_MB=<MiB>`, 1,024 to 6,236; `None` if unset or out of
+/// range (said why on standard error).
+pub(super) fn tile_heap_asked() -> Option<u64> {
+    let spec = std::env::var("DARNER_TILE_HEAP_MB").ok()?;
+    let mb = parse_tile_heap_mb(&spec);
+    if mb.is_none() {
+        eprintln!("DARNER_TILE_HEAP_MB={spec}: expected MiB from {MIN_TILE_HEAP_MB} to {STOCK_TILE_HEAP_MB}; ignored");
+    }
+    mb
+}
+
+fn parse_tile_heap_mb(spec: &str) -> Option<u64> {
+    spec.trim().parse::<u64>().ok().filter(|mb| (MIN_TILE_HEAP_MB..=STOCK_TILE_HEAP_MB).contains(mb))
+}
+
+/// The size load with `mb` MiB in place of the title's.
+fn tile_heap_code(mb: u64) -> [u8; 10] {
+    let mut code = STOCK_TILE_HEAP_CODE;
+    code[2..].copy_from_slice(&(mb << 20).to_le_bytes());
+    code
+}
+
+/// Patches `image`: the Series X streaming heap is `mb` MiB. Refused unless
+/// the build is the retail one and the instruction is the stock one.
+pub(super) fn prepare_tile_heap(image: &mut PreparedImage, mb: u64) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the streaming heap is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!((MIN_TILE_HEAP_MB..=STOCK_TILE_HEAP_MB).contains(&mb), "the streaming heap asked for is out of range");
+    let at = field::<10>(image, TILE_HEAP_SITE)?;
+    ensure!(*at == STOCK_TILE_HEAP_CODE, "unexpected bytes at the streaming heap size (+{TILE_HEAP_SITE:#x}); another build?");
+    *at = tile_heap_code(mb);
+    Ok(())
+}
+
 /// The two loads of the pool's unit count (`mov eax, <Series S>; mov esi,
 /// <Series X>`, 10 bytes): the Series X count is its last four bytes.
 const SCENE_POOL_UNITS: u32 = 0x01d4_88ac;
@@ -127,6 +183,26 @@ pub(super) fn prepare_scene_pool_s(image: &mut PreparedImage, units: u32) -> Res
     ensure!(same(&counts[..], STOCK_SCENE_POOL), "unexpected scene pool unit counts");
     counts[1..5].copy_from_slice(&units.to_le_bytes());
     Ok(())
+}
+
+/// The render-target heap and scene pool (MB) a Series X scene of `scene`'s
+/// size needs at the aspect ratios the F1 menu offers, when it has more
+/// pixels than the console's 2560x1440; `None` when the stock ones do.
+/// Measured on the retail build with DLSS off (RTX 4090, the world loaded):
+/// 3440x1440 stopped with the stock budgets, ran with 2,600 / 1,000 and with
+/// 3,000 / 1,000, and stopped with 3,000 / 850 (the scene pool's `int3`);
+/// 5120x1440 stopped with 4,500 / 1,400 and 6,000 / 1,600 and ran with
+/// 8,000 / 1,600, the sizes 3840x2160 at DLAA is given (`play.rs`). Some
+/// room above the least that ran.
+pub(super) fn wide_scene(scene: (u32, u32)) -> Option<(u32, u32)> {
+    let pixels = u64::from(scene.0) * u64::from(scene.1);
+    if pixels <= 2560 * 1440 {
+        None
+    } else if pixels <= 3440 * 1440 {
+        Some((3200, 1100))
+    } else {
+        Some((8000, 1600))
+    }
 }
 
 /// `DARNER_SCENE_POOL_MB=<MB>`: the pool's size, as its count of 64 KiB
@@ -234,6 +310,51 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wider_scene_gets_the_budgets_it_needs() {
+        // The console's 1440p and the narrower shapes: the stock budgets.
+        for scene in [(2560, 1440), (2304, 1440), (1920, 1440), (2580, 1080), (1920, 1080)] {
+            assert_eq!(wide_scene(scene), None, "{scene:?}");
+        }
+        assert_eq!(wide_scene((3440, 1440)), Some((3200, 1100)));
+        assert_eq!(wide_scene((5120, 1440)), Some((8000, 1600)));
+        // Both inside what the switches accept.
+        for (heap, pool) in [wide_scene((3440, 1440)).unwrap(), wide_scene((5120, 1440)).unwrap()] {
+            assert!(u64::from(heap) << 20 > SERIES_X.stock_heap && heap <= 24 * 1024);
+            assert!(pool * 16 > STOCK_UNITS && pool * 16 <= 0xffff);
+        }
+    }
+
+    #[test]
+    fn tile_heap_sizes_parse() {
+        assert_eq!(parse_tile_heap_mb("3977"), Some(3977));
+        assert_eq!(parse_tile_heap_mb(" 6236 "), Some(6236));
+        assert_eq!(parse_tile_heap_mb("1024"), Some(1024));
+        assert_eq!(parse_tile_heap_mb("1023"), None);
+        assert_eq!(parse_tile_heap_mb("6237"), None);
+        assert_eq!(parse_tile_heap_mb("big"), None);
+        assert_eq!(parse_tile_heap_mb(""), None);
+    }
+
+    #[test]
+    fn tile_heap_code_keeps_the_instruction() {
+        assert_eq!(tile_heap_code(STOCK_TILE_HEAP_MB), STOCK_TILE_HEAP_CODE);
+        assert_eq!(tile_heap_code(3977), [0x49, 0xbb, 0x00, 0x00, 0x90, 0xf8, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    /// With the retail executable (as below): patched, then refused because
+    /// the bytes are no longer the stock ones; without it, nothing is checked.
+    #[test]
+    fn shrinks_the_tile_heap() {
+        let Some(bytes) = retail() else { return };
+        let mut image = darner_loader::prepare(&bytes).unwrap();
+        assert_eq!(*field::<10>(&mut image, TILE_HEAP_SITE).unwrap(), STOCK_TILE_HEAP_CODE);
+        assert!(prepare_tile_heap(&mut image, 512).is_err());
+        prepare_tile_heap(&mut image, 3977).unwrap();
+        assert_eq!(*field::<10>(&mut image, TILE_HEAP_SITE).unwrap(), tile_heap_code(3977));
+        assert!(prepare_tile_heap(&mut image, 3000).is_err());
+    }
 
     fn retail() -> Option<Vec<u8>> {
         Some(std::fs::read(std::env::var_os("DARNER_DISPLAY_PROFILE_TEST_IMAGE")?).unwrap())

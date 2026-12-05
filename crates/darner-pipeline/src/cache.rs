@@ -16,11 +16,18 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    /// Hashes the input parts in order as if they were concatenated.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -157,8 +164,10 @@ impl Cache {
     /// Removes the entries not used for `max_age`, and returns how many
     /// were kept and removed. Hits mark an entry used ([`touch`]) only since
     /// [`TOUCHED_SINCE`] was made, so nothing goes before that is `max_age`
-    /// old. An entry whose age is not known, a staging file, and one that
-    /// cannot be removed are kept.
+    /// old. An entry whose age is not known, and one that cannot be removed,
+    /// are kept. A staging file (`.tmp-*`) goes by its age too: the shortest
+    /// `max_age` in use is a day, and a write takes far less, so one that old
+    /// was left by a run that stopped before its rename.
     pub fn prune(&self, max_age: Duration) -> (u64, u64) {
         let (mut kept, mut pruned) = (0, 0);
         let since = self.root.join(TOUCHED_SINCE);
@@ -185,8 +194,7 @@ impl Cache {
                 .flatten()
                 .flatten()
             {
-                let staging = entry.file_name().to_string_lossy().starts_with(".tmp-");
-                let old = !staging && ready && age(&entry.path()).is_some_and(|a| a > max_age);
+                let old = ready && age(&entry.path()).is_some_and(|a| a > max_age);
                 if old && std::fs::remove_file(entry.path()).is_ok() {
                     pruned += 1;
                 } else {
@@ -195,9 +203,42 @@ impl Cache {
             }
         }
         tracing::info!(cache = "<path>", kept, pruned, "cache pruned");
+        if pruned > 0 {
+            self.mark_pruned();
+        }
         (kept, pruned)
     }
+
+    /// The time of the last prune that removed something, as nanoseconds since the epoch in
+    /// text; "0" when none did. A list that vouches for entries (the preload's list of finished
+    /// files) is void when it was made under another value.
+    pub fn pruned_at(&self) -> String {
+        std::fs::read_to_string(self.root.join(PRUNED_AT))
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "0".to_owned())
+    }
+
+    /// Writes the time now to [`PRUNED_AT`], through a staging file and a rename as an entry is.
+    /// A failure leaves the old value; it is not an error of the prune.
+    fn mark_pruned(&self) {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos().max(1));
+        let Ok((tmp, mut file)) = tempfile_in(&self.root) else {
+            return;
+        };
+        let written = file.write_all(nanos.to_string().as_bytes());
+        drop(file);
+        if written.is_err() || std::fs::rename(&tmp, self.root.join(PRUNED_AT)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
+
+/// In a cache's folder: when a prune last removed an entry ([`Cache::pruned_at`]).
+const PRUNED_AT: &str = "pruned-at";
 
 /// Made in a cache's folder when a build that marks hits ([`touch`]) first
 /// opens it.
@@ -572,6 +613,8 @@ mod tests {
         let entry = cache.get_or_convert(&conv, b"old").unwrap();
         let staging = entry.with_file_name(".tmp-1-0");
         std::fs::write(&staging, b"").unwrap();
+        let writing = entry.with_file_name(".tmp-2-0");
+        std::fs::write(&writing, b"").unwrap();
         let hour = Duration::from_secs(3600);
         let past = SystemTime::now() - 2 * hour;
         for path in [&entry, &staging] {
@@ -582,7 +625,7 @@ mod tests {
                 .set_modified(past)
                 .unwrap();
         }
-        assert_eq!(cache.prune(hour), (2, 0), "hits not marked for an hour yet");
+        assert_eq!(cache.prune(hour), (3, 0), "hits not marked for an hour yet");
         let since = tmp.path().join(TOUCHED_SINCE);
         File::options()
             .write(true)
@@ -590,8 +633,39 @@ mod tests {
             .unwrap()
             .set_modified(past)
             .unwrap();
-        assert_eq!(cache.prune(hour), (1, 1));
-        assert!(!entry.exists() && staging.exists());
+        assert_eq!(cache.prune(hour), (1, 2));
+        assert!(!entry.exists() && !staging.exists(), "a staging file left behind goes too");
+        assert!(writing.exists(), "a fresh staging file, maybe still being written, stays");
+    }
+
+    #[test]
+    fn prune_that_removes_writes_pruned_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        assert_eq!(cache.pruned_at(), "0");
+        let entry = cache.get_or_convert(&conv, b"old").unwrap();
+        let hour = Duration::from_secs(3600);
+        let past = SystemTime::now() - 2 * hour;
+        for path in [&entry, &tmp.path().join(TOUCHED_SINCE)] {
+            File::options().write(true).open(path).unwrap().set_modified(past).unwrap();
+        }
+        // A prune that finds nothing old leaves no marker.
+        assert_eq!(cache.prune(3 * hour), (1, 0));
+        assert_eq!(cache.pruned_at(), "0");
+        assert_eq!(cache.prune(hour), (0, 1));
+        let first = cache.pruned_at();
+        assert_ne!(first, "0");
+        // Another handle on the folder reads the same value.
+        assert_eq!(Cache::open(tmp.path()).unwrap().pruned_at(), first);
+        // The next removing prune moves it on.
+        let entry = cache.get_or_convert(&conv, b"older").unwrap();
+        File::options().write(true).open(&entry).unwrap().set_modified(past).unwrap();
+        assert_eq!(cache.prune(hour), (0, 1));
+        assert_ne!(cache.pruned_at(), first);
     }
 
     #[test]

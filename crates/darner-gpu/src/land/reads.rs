@@ -20,8 +20,17 @@
 //! the kernel's (a call given an address there fails instead of faulting).
 //! It costs a protection change per run of pages and a fault per page
 //! touched, so a run's frame times say nothing about landing.
+//!
+//! Every first touch is also noted by the code's place (module and offset,
+//! as `crate::readwatch` names them): other code's places are logged the first
+//! time each is seen, and the most frequent places, ours and other code's,
+//! since the start: where in the title the CPU reads what shaders wrote, and
+//! which of our own paths read it before the title does. A touch inside the
+//! C runtime's `memcpy`/`memset` (a leaf: its caller's return address is at
+//! the stack pointer) is put on the caller, so ours and the title's copies
+//! are told apart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
@@ -68,6 +77,12 @@ static COUNTS: [AtomicU64; n::COUNT] = [const { AtomicU64::new(0) }; n::COUNT];
 static REGIONS: Mutex<BTreeMap<usize, [u64; 5]>> = Mutex::new(BTreeMap::new());
 
 const REGION: usize = 1 << 20;
+
+/// Since the start, by the address of the code that touched a landed page
+/// first (for a touch inside the C runtime, its caller's), whether it wrote,
+/// and the C runtime's address it went through (0 if none): touches, and the
+/// MiB of title memory of the first one.
+static SITES: Mutex<BTreeMap<(usize, bool, usize), (u64, usize)>> = Mutex::new(BTreeMap::new());
 
 fn region(page: usize, which: usize, by: u64) {
     let mut r = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,6 +178,20 @@ pub(super) fn again(at: usize, len: usize) {
     }
 }
 
+/// A loaded image's range: from, to.
+fn image(base: usize) -> (usize, usize) {
+    if base == 0 {
+        return (0, 0);
+    }
+    // SAFETY: a loaded image's headers: e_lfanew at 0x3c, and in the optional
+    // header (24 bytes after the signature) SizeOfImage at 56.
+    let size = unsafe {
+        let nt = base + std::ptr::read_unaligned((base + 0x3c) as *const u32) as usize;
+        std::ptr::read_unaligned((nt + 24 + 56) as *const u32) as usize
+    };
+    (base, base + size)
+}
+
 /// Where our own code lies: from, to.
 fn ours() -> (usize, usize) {
     static OURS: OnceLock<(usize, usize)> = OnceLock::new();
@@ -176,14 +205,18 @@ fn ours() -> (usize, usize) {
         if unsafe { GetModuleHandleExW(FLAGS, ours as *const u16, &mut module) } == 0 {
             return (0, 0);
         }
-        let base = module as usize;
-        // SAFETY: a loaded image's headers: e_lfanew at 0x3c, and in the
-        // optional header (24 bytes after the signature) SizeOfImage at 56.
-        let size = unsafe {
-            let nt = base + std::ptr::read_unaligned((base + 0x3c) as *const u32) as usize;
-            std::ptr::read_unaligned((nt + 24 + 56) as *const u32) as usize
-        };
-        (base, base + size)
+        image(module as usize)
+    })
+}
+
+/// Where the C runtime's `memcpy`/`memset` lie (`vcruntime140.dll`): from, to.
+fn runtime() -> (usize, usize) {
+    static RUNTIME: OnceLock<(usize, usize)> = OnceLock::new();
+    *RUNTIME.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        let name: Vec<u16> = "vcruntime140.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: a name ending in a zero.
+        image(unsafe { GetModuleHandleW(name.as_ptr()) } as usize)
     })
 }
 
@@ -191,6 +224,7 @@ fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         ours();
+        runtime();
         // SAFETY: the handler only looks at the pages kept here.
         unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
     });
@@ -217,8 +251,17 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         count(n::LOST, 1);
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // A touch inside the C runtime's copy or fill: its caller's, whose return
+    // address the leaf left at the stack pointer.
+    let code = r.ExceptionAddress as usize;
+    let (via, code) = if (runtime().0..runtime().1).contains(&code) {
+        // SAFETY: the context the system passes; the thread's own stack.
+        (code, unsafe { std::ptr::read((*(*info).ContextRecord).Rsp as *const usize) })
+    } else {
+        (0, code)
+    };
     let (from, to) = ours();
-    let by_us = (from..to).contains(&(r.ExceptionAddress as usize));
+    let by_us = (from..to).contains(&code);
     count(
         match (by_us, write) {
             (false, false) => n::READ,
@@ -230,6 +273,8 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     );
     count(n::FRAMES, crate::frame::current().saturating_sub(frame));
     region(at / PAGE, if by_us { 4 } else if write { 3 } else { 2 }, 1);
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    sites.entry((code, write, via)).or_insert((0, at / REGION)).0 += 1;
     EXCEPTION_CONTINUE_EXECUTION
 }
 
@@ -289,6 +334,57 @@ pub(super) fn log(frames: f64) {
         list.join(", "),
         read.join(", "),
     );
+    log_sites();
+}
+
+/// Each place in other code than ours that first touched landed pages, the
+/// first time it is seen, and the places with the most touches since the
+/// start, ours and other code's apart. "Other code" is any module but
+/// Darner's: the title's image (`darner-image-*.dll`), its DLLs, the C
+/// runtime when no caller was found; each place is named by its module.
+fn log_sites() {
+    static SEEN: Mutex<BTreeSet<(usize, bool, usize)>> = Mutex::new(BTreeSet::new());
+    let mut sites: Vec<((usize, bool, usize), (u64, usize))> =
+        SITES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&k, &v)| (k, v)).collect();
+    if sites.is_empty() {
+        return;
+    }
+    let (from, to) = ours();
+    let is_ours = |code: usize| (from..to).contains(&code);
+    let place = |code: usize| {
+        crate::readwatch::module_of(code).map_or(format!("{code:#x}"), |(base, _, file)| format!("{file}+{:#x}", code - base))
+    };
+    let access = |write: bool, via: usize| {
+        let a = if write { "write" } else { "read" };
+        if via == 0 { a.to_string() } else { format!("{a} through {}", place(via)) }
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    for &((code, write, via), (_, mib)) in &sites {
+        if !is_ours(code) && seen.insert((code, write, via)) {
+            tracing::info!(
+                code = %place(code),
+                access = %access(write, via),
+                region = format_args!("{:#x}", mib * REGION),
+                "code other than ours touched a page a landing put in, first time from here (DARNER_LAND_READS=1)"
+            );
+        }
+    }
+    drop(seen);
+    sites.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
+    for mine in [false, true] {
+        let these: Vec<&((usize, bool, usize), (u64, usize))> = sites.iter().filter(|((code, ..), _)| is_ours(*code) == mine).collect();
+        let most: Vec<String> = these
+            .iter()
+            .take(if mine { 24 } else { 12 })
+            .map(|&&((code, write, via), (n, _))| format!("{} {} {n}", place(code), access(write, via)))
+            .collect();
+        tracing::info!(
+            "places in {} that touched landed pages first, since the start (DARNER_LAND_READS=1): {}; most: {}",
+            if mine { "our code" } else { "other code than ours" },
+            these.len(),
+            most.join(", "),
+        );
+    }
 }
 
 #[cfg(test)]

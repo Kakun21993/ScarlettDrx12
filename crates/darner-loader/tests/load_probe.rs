@@ -96,8 +96,25 @@ fn host(dll: &str, name: &str) -> Option<usize> {
     }
 }
 
+/// Whether this runs under Wine (its ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    // SAFETY: plain lookups in ntdll, which is always loaded.
+    unsafe {
+        let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            c"ntdll.dll".as_ptr().cast(),
+        );
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
 #[test]
 fn loads_binds_and_calls_probe() {
+    // Under Wine the cargo this test starts is the Linux one, which neither
+    // reads Windows paths nor builds a Windows DLL by default.
+    if on_wine() {
+        eprintln!("skipping: the probe DLL cannot be built from inside Wine");
+        return;
+    }
     let dll = build_probe();
     let original = std::fs::read(&dll).unwrap();
     let prepared = prepare(&original).unwrap();

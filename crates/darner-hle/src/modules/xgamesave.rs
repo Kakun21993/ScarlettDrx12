@@ -6,9 +6,9 @@
 //! An update is all or nothing, as documented: each one writes a complete
 //! new version of the container (`v<N>.new/`, unchanged blobs hard-linked
 //! from the previous version), flushed to disk, and one directory rename
-//! commits it (`v<N>`); the highest committed version is the container.
-//! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed on sight. Deleting a container renames it away first.
+//! commits it as `v<N>`. A crash leaves either the old save or the new one.
+//! Recovery keeps the highest complete version and removes older versions.
+//! Deleting a container renames it away first.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -186,8 +186,8 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
-/// The names in version folder `dir`: container, display, blobs; `None` if
-/// its manifest is missing or does not parse.
+/// Reads the names from a version's manifest. A version is complete only
+/// when each named blob has a file, even if that file is empty.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     let bytes = match std::fs::read(dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
@@ -198,14 +198,21 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
         return Ok(None);
     };
     let blobs = names.split_off(2);
+    for i in 0..blobs.len() {
+        match std::fs::metadata(dir.join(i.to_string())) {
+            Ok(info) if info.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
     let [name, display] = <[String; 2]>::try_from(names).expect("two names, checked by the parser");
     Ok(Some((name, display, blobs)))
 }
 
-/// The container's newest readable committed version, if any. Removes what
-/// a crash left: unfinished versions, and versions older than that one.
-/// An unreadable newer folder (a stray, or a broken manifest) is neither
-/// taken nor removed, and never costs the version below it.
+/// Returns the newest complete committed version. Recovery removes unfinished
+/// writes and versions older than the selected save. A newer committed folder
+/// with a broken manifest or a missing blob stays in place.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
@@ -257,7 +264,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     // Versions exist but none reads: keep them all, and refuse.
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        "no save version has a readable manifest",
+        "no complete save version found",
     ))
 }
 
@@ -1349,6 +1356,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_kept_blob_past_the_link_limit_is_copied() {
+        // Under Wine the temp folder is on a Linux file system, whose link
+        // limit is not NTFS's 1024, so the limit cannot be reached here.
+        if crate::modules::xmem::on_wine() {
+            eprintln!("skipping: the temp folder is not on NTFS under Wine");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let links = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1905,6 +1918,26 @@ mod tests {
             // Read again: the new version stays the container.
             assert_eq!(state(root), after, "{what}: second read");
         }
+    }
+
+    #[test]
+    fn a_newer_version_missing_a_blob_keeps_the_last_complete_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let slot = container_dir(root, "Slot");
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let newer = [("a", Source::Data(b"new a")), ("b", Source::Data(b"new b"))];
+        commit(&slot, 2, "Slot", "two", &newer).unwrap();
+        std::fs::remove_file(slot.join("v2").join("1")).unwrap();
+
+        assert_eq!(containers(root), [("Slot".into(), slot.clone())]);
+        assert!(slot.join("v1").is_dir(), "listing saves removed the last complete version");
+        assert_eq!(state(root), old_state());
+
+        assert_eq!(update(root, "three", &[("a", Some("third a"))]), S_OK);
+        assert!(slot.join("v3").is_dir());
+        let blobs = vec![("a".into(), "third a".into()), ("b".into(), "old b".into())];
+        assert_eq!(state(root), Some(("three".into(), blobs)));
     }
 
     /// With no readable version at all, reads and updates fail and nothing

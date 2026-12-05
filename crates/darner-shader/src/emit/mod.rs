@@ -149,7 +149,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_LISTS, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, TABLE_LIST_BASE, table_lists, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -191,6 +191,14 @@ pub fn particle_knee() -> Option<f32> {
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_HELPER_OWN").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel program's guarded quad read (`quad_read_guarded`) takes a helper lane of
+/// the quad as present, as the console's whole-quad mode has it in EXEC
+/// (`DARNER_QUAD_HELPERS=0`: only the lanes `waveActiveBallot` names, which leaves helpers out).
+pub fn quad_helpers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_QUAD_HELPERS").is_none_or(|v| v != "0"))
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
@@ -456,7 +464,7 @@ pub(crate) fn bvh_no_hit_for(
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `DARNER_SHADER_OPT`:
-/// - unset: every pass except `WIDE` (`447`).
+/// - unset: every pass (`511`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -504,7 +512,8 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
 /// `DARNER_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
-/// of them when it is unset, `0` none. Nothing on other hosts.
+/// of them when it is unset on RDNA, `0` none. On other hosts only
+/// explicitly selected [`rdna::NEUTRAL`] bits count.
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
 /// and without): the title's dispatches and draws 18.4 -> 17.6 ms, 0.4 of it
@@ -514,11 +523,12 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 ///
 /// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn rdna_float() -> u32 {
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        let value = std::env::var("DARNER_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
-    })
+    configured_rdna_float().unwrap_or(rdna::ALL) & rdna::ALL
+}
+
+fn configured_rdna_float() -> Option<u32> {
+    static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| std::env::var("DARNER_RDNA_FLOAT").ok().as_deref().and_then(parse_mask))
 }
 
 /// The bits of [`rdna_float`].
@@ -536,18 +546,88 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// Bits that other hosts can opt into. [`LEGACY`] can change the sign of
+    /// zero, so it stays disabled by default on those hosts. On an
+    /// RTX 2080 Ti (house save, Series S 2560x1440 DLSS Performance, hardware
+    /// ray tracing) it took 2.9 ms off the card's frame (51.6 -> 48.9 ms).
+    pub const NEUTRAL: u32 = LEGACY;
+}
+
+/// Loop limits of single programs (`DARNER_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any
+/// build): the 16 hex digits a run's log names a shader by (the start of the BLAKE3 hash of its
+/// container), and the limit of that program's loops in place of its stage's. For programs whose
+/// loops go round long past what they compute: the title's BVH rehydration programs
+/// (`caa78b8ca62bc3d6`, `28918b7150a7aad5`) go round a node's children as many times as the top
+/// byte of its header says, and the lanes past a structure's last node read that byte from
+/// whatever lies after it, up to 255 times; a real node has at most 4 children, and their other
+/// loops go round at most 24 times. Part of the translation: the shader cache keys the programs
+/// named on it. Unset, [`PROGRAM_LOOP_LIMITS_BY_DEFAULT`]; set empty, none.
+pub fn program_loop_limits() -> &'static [(String, u32)] {
+    static LIMITS: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(|| {
+        let value = std::env::var("DARNER_SHADER_LOOP_LIMIT_OF").ok();
+        parse_program_loop_limits(Some(value.as_deref().unwrap_or(PROGRAM_LOOP_LIMITS_BY_DEFAULT)))
+    })
+}
+
+/// `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index range
+/// whose loop ran toward the compute cap (4,096 rounds) on a frame of the boat scene; at 1,024
+/// (4 times what the scene needed: 256 drew the same) an RTX 2080 Ti's replayed frame took
+/// 0.88 ms less, picture unchanged (2026-12-02).
+const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "7b2c3c1db2298f44:1024";
+
+/// The loop limit of its own `DARNER_SHADER_LOOP_LIMIT_OF` names for the program in `container`.
+pub fn program_loop_limit(container: &[u8]) -> Option<u32> {
+    program_loop_limit_in(program_loop_limits(), container)
+}
+
+/// `DARNER_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16 hex digits and a
+/// limit of at least 1 are left out. Pure, for testing.
+fn parse_program_loop_limits(value: Option<&str>) -> Vec<(String, u32)> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|entry| {
+            let (hash, limit) = entry.split_once(':')?;
+            let hash = hash.trim().to_ascii_lowercase();
+            let limit = parse_set(Some(limit), 0, u32::MAX);
+            (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && limit > 0).then_some((hash, limit))
+        })
+        .collect()
+}
+
+/// The limit `limits` names for `container` (hashed only when there are any). Pure, for testing.
+fn program_loop_limit_in(limits: &[(String, u32)], container: &[u8]) -> Option<u32> {
+    if limits.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    limits.iter().find(|(h, _)| h.as_str() == &hash[..16]).map(|&(_, limit)| limit)
+}
+
+thread_local! {
+    /// The loop limit of its own [`translate`] found for the program it translates on this
+    /// thread ([`program_loop_limit`]).
+    static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The loop limit of its own of the program being translated on this thread, if it has one.
+fn translating_loop_limit() -> Option<u32> {
+    PROGRAM_LOOP_LIMIT.with(std::cell::Cell::get)
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(unset, |n| n & all)
+    value.and_then(parse_mask).map_or(unset, |n| n & all)
+}
+
+fn parse_mask(value: &str) -> Option<u32> {
+    let value = value.trim();
+    match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
+    }
 }
 
 /// Every `DARNER_*` switch the translator's sources name (`build.rs`,
@@ -683,16 +763,28 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
     lower::intersect::note_program(container);
-    match translate_plain(container) {
+    with_program_loop_limit(container, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
-    }
+    })
+}
+
+/// Runs `f`, which translates the program in `container` (stage by stage, as `victory
+/// translate` does, or with [`translate`]), with the loop limit of its own
+/// `DARNER_SHADER_LOOP_LIMIT_OF` names for it.
+pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
+    let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
+    let r = f();
+    PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
+    r
 }
 
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -716,6 +808,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
     }
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -1590,7 +1683,12 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// VGPRs a host lane (past the 255 an NVIDIA thread has, so they spill) and walk the
 /// 64-lane union with both halves' work in every step: 13 to 124 ms a frame of card time
 /// indoors on an RTX 5070, where many lights meet many particles.
-const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
+///
+/// The tiled shadow programs (`CS_ShadowRenderTiled*`) and the hair shadow masks
+/// (`CS_GenerateShadowMasks_HairOnly`) cost less unfolded on a 32-lane host: the
+/// `CS_ShadowRenderTiled` family -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
+/// boat scene, picture unchanged (2026-12-02).
+const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas", "CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"];
 
 /// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
 /// and the submerged ones, the title, 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
@@ -2482,15 +2580,16 @@ mod tests {
 
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
+        use super::bitcode::opt::{ACROSS, WIDE};
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(all, 511, "every pass including WIDE");
-        assert_eq!(usual, 447, "every pass except WIDE");
+        assert_eq!(all, 511 | ACROSS, "every pass including WIDE and ACROSS");
+        assert_eq!(usual, all & !ACROSS, "every pass, WIDE too, but ACROSS");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("447")), usual);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("447")), usual & !WIDE);
+        assert_eq!(parse_shader_opt(Some("511")), usual);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -2504,6 +2603,26 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn programs_named_with_a_loop_limit_are_found_by_the_hash_of_their_container() {
+        use super::{parse_program_loop_limits, program_loop_limit_in};
+        let a = blake3::hash(b"one container").to_hex()[..16].to_owned();
+        let b = blake3::hash(b"another").to_hex()[..16].to_owned();
+        let limits = parse_program_loop_limits(Some(&format!(" {}:32, {b}:0x20,", a.to_uppercase())));
+        assert_eq!(limits, [(a.clone(), 32), (b, 32)]);
+        assert_eq!(program_loop_limit_in(&limits, b"one container"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"another"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"not named"), None);
+        assert_eq!(program_loop_limit_in(&[], b"one container"), None, "unset, nothing is named");
+        // a hash that is not 16 hex digits, a limit of 0 or none, and no colon are left out
+        for bad in [format!("{}:32", &a[..15]), format!("{a}z:32"), format!("{a}:0"), format!("{a}:"), a.clone()] {
+            assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
+        }
+        assert_eq!(parse_program_loop_limits(None), []);
+        // The default names CS_ShadowTileBalanceRTCost at 1,024.
+        assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), [("7b2c3c1db2298f44".to_owned(), 1024)]);
     }
     use super::container::SigElement;
     use super::shader::Shader;
@@ -3216,6 +3335,10 @@ mod tests {
         // The runtime checks the container hash: no hash or a wrong one is
         // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
         // value; ours works with older ones too.)
+        // vkd3d-proton does not check it, so under Wine there is nothing to see.
+        if super::host::on_wine() {
+            return;
+        }
         let mut wrong = ps.dxil[4..20].to_vec();
         wrong[0] ^= 1;
         for digest in [&[0u8; 16][..], &wrong] {
@@ -5602,5 +5725,97 @@ mod barycentric_tests {
                 "{err}"
             );
         }
+    }
+
+    /// A wave64 mesh program of two console waves (128 threads) with one generic output and
+    /// `words` as its code, emitted with [`lower::mesh_counts_exact`] on and off: each
+    /// translation, validated, with how many times the requested counts were declared.
+    fn wave64_mesh_counts(words: &[u32]) -> [(HostShader, u32); 2] {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 10,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![crate::native::VsOutput { usage: Usage::Generic, row: 0, param: 0, fp16: false, pack2: false }],
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut texcoord = element("TEXCOORD", 0, 0);
+        texcoord.usage = 1;
+        let mut position = element("SV_Position", 3, 1);
+        position.usage = 0xF;
+        let osg1 = container::signature(&[texcoord, position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        [true, false].map(|on| {
+            let before = lower::TEST_MESH_COUNTS_EXACT.replace(Some(on));
+            lower::TEST_MESH_COUNTS_SET.set(0);
+            let ms = emit(&c, &native, &p, &st, &io, &res).expect("the mesh program translates");
+            lower::TEST_MESH_COUNTS_EXACT.set(before);
+            validate(&ms);
+            (ms, lower::TEST_MESH_COUNTS_SET.get())
+        })
+    }
+
+    /// The end of [`wave64_mesh_counts`]'s programs: a primitive (0, 1, 2) of every lane, `v8`
+    /// as its vertex's generic output, a position.
+    const MESH_EXPORTS: [u32; 13] = [
+        0x7E08_02F2, // v_mov_b32 v4, 1.0
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, prim
+        1 << 10 | 2 << 20, // triangle (0, 1, 2)
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_0201, // exp param0 v8, off, off, off
+        0x0000_0008,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        0xBF81_0000, // s_endpgm
+    ];
+
+    /// The console compiler's request for a mesh group's outputs: thread 0 sends the counts
+    /// (here 3 vertices, 1 primitive) and, on that path, exports one culled primitive; then a
+    /// barrier every thread passes, and the exports. `DARNER_MESH_COUNTS=exact` declares the
+    /// requested counts after that barrier (`MS_VS_LinearDepthPreSkin`'s device losses on the
+    /// Arc A770, 2026-12-04); off, the declared maxima at the start. Both validate.
+    #[test]
+    fn a_mesh_request_gives_the_counts_with_the_switch() {
+        let mut words = vec![
+            0xBE80_047E, // s_mov_b64 s[0:1], exec
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0xBF88_0007, // s_cbranch_execz past the request's path
+            0xBEFC_03FF, // s_mov_b32 m0, 3 | 1 << 12
+            3 | 1 << 12,
+            0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+            0xBF8C_0000, // s_waitcnt 0
+            0x7E12_7081, // v_bfrev_b32 v9, 1 (a culled primitive)
+            0xF800_0941, // exp prim v9, off, off, off done
+            0x0000_0009,
+            0xBF8C_FF0F, // s_waitcnt expcnt(0)
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+            0xBF8A_0000, // s_barrier
+        ];
+        words.extend(MESH_EXPORTS);
+        let [(exact, set), (maxima, unset)] = wave64_mesh_counts(&words);
+        assert_eq!(set, 1, "with the switch, the counts follow the barrier");
+        assert_eq!(unset, 0, "without it, the declared maxima at the start");
+        assert_ne!(exact.dxil, maxima.dxil);
+        // A program without a request keeps the maxima, switch or not.
+        let [(_, plain), _] = wave64_mesh_counts(&MESH_EXPORTS);
+        assert_eq!(plain, 0);
     }
 }

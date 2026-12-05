@@ -1606,10 +1606,10 @@ pub unsafe fn apply_pools(
         // SAFETY: our own code memory, which nothing runs yet.
         unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), *at as *mut u8, body.len()) };
     }
-    // SAFETY (all below): the title's code and its table, which nothing runs
-    // yet, each made writable for this and put back.
     let write = |at: usize, bytes: &[u8], protect: u32| -> Result<(), String> {
         let mut old = 0;
+        // SAFETY: the title's code and its table, which nothing runs yet, each
+        // made writable for this and put back.
         unsafe {
             if VirtualProtect(at as *const _, bytes.len(), protect, &mut old) == 0 {
                 return Err(format!(

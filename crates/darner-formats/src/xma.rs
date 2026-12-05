@@ -2235,4 +2235,106 @@ mod tests {
             assert!(errors == 0 && snr > 40.0);
         }
     }
+
+    /// `n` bits from bit `pos`, MSB first, one at a time; bits past the data read as 0.
+    fn bits_one_by_one(data: &[u8], pos: usize, n: u32) -> u32 {
+        (pos..pos + n as usize).fold(0, |v, at| {
+            let bit = data.get(at / 8).map_or(0, |byte| (byte >> (7 - at % 8)) & 1);
+            (v << 1) | u32::from(bit)
+        })
+    }
+
+    /// Bytes holding the bits of `pattern` ('0' and '1', MSB first), padded with zeros.
+    fn from_bit_string(pattern: &str, bytes: usize) -> Vec<u8> {
+        let mut out = vec![0u8; bytes];
+        for (i, c) in pattern.chars().enumerate() {
+            if c == '1' {
+                out[i / 8] |= 0x80 >> (i % 8);
+            }
+        }
+        out
+    }
+
+    /// Every width from 0 to 32 bits, from every bit position up to a byte past the
+    /// data: the 8-byte path, the tail path and past the end (zeros) all read what a
+    /// bit-by-bit reader does, and `overread` is set exactly when the read passes `end`.
+    #[test]
+    fn bit_reads_match_a_bit_by_bit_reader_up_to_and_past_the_end() {
+        let data: Vec<u8> = (0..23u32).map(|i| (i * 73 + 29) as u8).collect();
+        let end = data.len() * 8;
+        for pos in 0..=end + 8 {
+            for n in 0..=32 {
+                let mut b = Bits { data: &data, pos, end };
+                assert_eq!(b.read(n), bits_one_by_one(&data, pos, n), "bit {pos}, {n} bits");
+                assert_eq!(b.consumed(), pos + n as usize);
+                assert_eq!(b.overread(), pos + n as usize > end, "bit {pos}, {n} bits");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_reads_take_the_top_bit_as_the_sign() {
+        // 101011 011111 100000 1, read as the 6-bit step size is.
+        let data = from_bit_string("1010110111111000001", 3);
+        let mut b = Bits { data: &data, pos: 0, end: 24 };
+        assert_eq!(b.signed(6), -21);
+        assert_eq!(b.signed(6), 31);
+        assert_eq!(b.signed(6), -32);
+        assert_eq!(b.signed(1), -1);
+        assert_eq!(b.consumed(), 19);
+    }
+
+    /// `ff_wma_get_large_val`: a prefix of 0, 10, 110 or 111 picks 8, 16, 24 or 31 value bits.
+    #[test]
+    fn large_values_read_8_16_24_or_31_bits_after_their_prefix() {
+        let ones = |n: usize| "1".repeat(n);
+        let cases = [
+            (format!("0{}", "10110011"), 0b1011_0011, 9),
+            (format!("10{}", "1000000000000001"), 0x8001, 18),
+            (format!("110{}", ones(24)), 0x00ff_ffff, 27),
+            (format!("111{}", ones(31)), 0x7fff_ffff, 34),
+            (format!("1111{}", "0".repeat(30)), 0x4000_0000, 34),
+        ];
+        for (pattern, value, consumed) in cases {
+            let data = from_bit_string(&pattern, 16);
+            let mut b = Bits { data: &data, pos: 0, end: 128 };
+            assert_eq!(large_value(&mut b), value, "{pattern}");
+            assert_eq!(b.consumed(), consumed, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn log2_is_the_floor_and_zero_counts_as_one() {
+        let cases = [(0, 0), (1, 0), (2, 1), (3, 1), (127, 6), (128, 7), (511, 8), (512, 9)];
+        for (v, expected) in cases {
+            assert_eq!(log2(v), expected, "log2({v})");
+        }
+        // The width of the start and end trim fields `frame` skips.
+        assert_eq!(log2(FRAME_SAMPLES * 2), 10);
+    }
+
+    /// Samples scale by 32768, round half away from zero and clamp to i16; NaN is silence.
+    #[test]
+    fn samples_round_and_clamp_to_sixteen_bits() {
+        let step = 1.0 / 32768.0;
+        let cases = [
+            (0.0, 0),
+            (0.5, 16384),
+            (-0.5, -16384),
+            (0.5 * step, 1),
+            (-0.5 * step, -1),
+            (0.49 * step, 0),
+            (32767.0 * step, 32767),
+            (1.0, 32767),
+            (-1.0, -32768),
+            (4.0, 32767),
+            (-4.0, -32768),
+            (f32::INFINITY, 32767),
+            (f32::NEG_INFINITY, -32768),
+            (f32::NAN, 0),
+        ];
+        for (v, expected) in cases {
+            assert_eq!(to_i16(v), expected, "to_i16({v})");
+        }
+    }
 }

@@ -382,7 +382,12 @@ pub fn user_locale() -> String {
 }
 
 extern "system" fn get_user_locale(_: This, size: usize, buffer: *mut u8) -> HRESULT {
-    put_string(&user_locale(), size, buffer, std::ptr::null_mut())
+    let locale = user_locale();
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(locale = %locale, "the player's locale given to the title (it picks its language, speech included, from it)");
+    });
+    put_string(&locale, size, buffer, std::ptr::null_mut())
 }
 
 // shortcut: the package's chunk layout is not known here, so none of its

@@ -57,11 +57,27 @@ pub(crate) fn on() -> bool {
 
 /// How long a submission waits at most for the texture passes it may depend
 /// on (`DARNER_THIN_UPLOAD_WAIT_US`, 50000 when unset: runs 1421 (2000: 374 timeouts, flashes) vs 1422-1425 (50000: 0, clean)).
+/// Unset, it grows with slow frames ([`wait_limit_for`]).
 pub(crate) fn wait_limit() -> Duration {
-    static US: OnceLock<u64> = OnceLock::new();
-    Duration::from_micros(*US.get_or_init(|| {
-        std::env::var("DARNER_THIN_UPLOAD_WAIT_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50_000)
-    }))
+    static US: OnceLock<Option<u64>> = OnceLock::new();
+    let set = *US.get_or_init(|| std::env::var("DARNER_THIN_UPLOAD_WAIT_US").ok().and_then(|v| v.trim().parse().ok()));
+    match set {
+        Some(us) => Duration::from_micros(us),
+        None => wait_limit_for(crate::host::METER_FPS_TENTHS.load(Relaxed)),
+    }
+}
+
+/// The wait's limit when the player set none, at a frame rate of `fps_tenths` (tenths of a
+/// frame a second, 0: not counted yet): 50 ms, or two frames where those are longer, at most
+/// 200 ms. With frames of 100 to 170 ms (an RTX 4060 with frame generation at 3x, software
+/// ray tracing) a pass often took over 50 ms: 8 timeouts a minute, each a frame of faces
+/// without their skin, eyes and teeth showing (.03, AlphardPinscher, tomdepain). A pass that
+/// waits on the submitting thread itself still ends the wait at the cap.
+pub(crate) fn wait_limit_for(fps_tenths: u32) -> Duration {
+    const FLOOR_US: u64 = 50_000;
+    const CAP_US: u64 = 200_000;
+    let two_frames = if fps_tenths == 0 { 0 } else { 2 * 10_000_000 / u64::from(fps_tenths) };
+    Duration::from_micros(two_frames.clamp(FLOOR_US, CAP_US))
 }
 
 thread_local! {
@@ -174,36 +190,6 @@ impl<T> Hoist<T> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).push(item);
     }
 
-    /// What is queued now, with no wait and no epoch closed.
-    pub(crate) fn take_ready(&self) -> Vec<T> {
-        std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    /// Waits at most `limit` for the passes numbered up to `before` (as
-    /// [`Hoist::opened`] gave it) to end, and takes what is queued. Passes
-    /// opened later are not waited for; what they queue goes to a later
-    /// take. (The epochs are left alone: use this or [`Hoist::take`].)
-    pub(crate) fn take_before(&self, before: u64, limit: Duration) -> Taken<T> {
-        let started = Instant::now();
-        let mut timed_out = false;
-        let mut waited = Duration::ZERO;
-        if HELD.get() == 0 {
-            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            while live.first().is_some_and(|&n| n <= before) {
-                waited = started.elapsed().max(Duration::from_micros(1));
-                let left = limit.saturating_sub(started.elapsed());
-                if left.is_zero() {
-                    timed_out = true;
-                    break;
-                }
-                live = self.ended.wait_timeout(live, left).unwrap_or_else(|e| e.into_inner()).0;
-                waited = started.elapsed().max(Duration::from_micros(1));
-            }
-        }
-        let items = std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()));
-        Taken { items, waited, timed_out }
-    }
-
     /// Closes the current epoch, waits at most `limit` for its passes to
     /// end, and takes what is queued.
     pub(crate) fn take(&self, limit: Duration) -> Taken<T> {
@@ -229,6 +215,40 @@ impl<T> Hoist<T> {
         let waited = started.elapsed();
         let items = std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()));
         Taken { items, waited, timed_out }
+    }
+}
+
+impl<T> Hoist<T> {
+    /// Waits at most `limit` for the passes numbered up to `before` (as
+    /// [`Hoist::opened`] gave it) to end, and takes what is queued. Passes
+    /// opened later are not waited for; what they queue goes to a later
+    /// take. (The epochs are left alone: use this or [`Hoist::take`].)
+    pub(crate) fn take_before(&self, before: u64, limit: Duration) -> Taken<T> {
+        let started = Instant::now();
+        let mut timed_out = false;
+        let mut waited = Duration::ZERO;
+        if HELD.get() == 0 {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            while live.first().is_some_and(|&n| n <= before) {
+                waited = started.elapsed().max(Duration::from_micros(1));
+                let left = limit.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    timed_out = true;
+                    break;
+                }
+                live = self.ended.wait_timeout(live, left).unwrap_or_else(|e| e.into_inner()).0;
+                waited = started.elapsed().max(Duration::from_micros(1));
+            }
+        }
+        let items = std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()));
+        Taken { items, waited, timed_out }
+    }
+
+    /// What is queued, without closing the epoch or waiting: passes still
+    /// open stay for a later [`Hoist::take`].
+    pub(crate) fn take_queued(&self) -> Taken<T> {
+        let items = std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()));
+        Taken { items, waited: Duration::ZERO, timed_out: false }
     }
 }
 
@@ -260,10 +280,10 @@ pub(crate) fn open() -> Open<'static, PreludeUpload> {
     HOISTED.open()
 }
 
-/// Whether a submission waits only for the texture passes opened before its
-/// lists closed (`DARNER_UPLOAD_WAIT_NEEDED=1`; off by default).
-pub(crate) fn wait_needed() -> bool {
-    crate::asked_for!("DARNER_UPLOAD_WAIT_NEEDED")
+/// An upload a texture pass recorded on its list.
+pub(crate) fn push(upload: PreludeUpload) {
+    STATS[0].fetch_add(1, Relaxed);
+    HOISTED.push(upload);
 }
 
 /// How many texture passes were opened so far (a list's mark at its close).
@@ -271,21 +291,13 @@ pub(crate) fn opened() -> u64 {
     HOISTED.opened()
 }
 
-/// An upload a texture pass recorded on its list.
-pub(crate) fn push(upload: PreludeUpload) {
-    STATS[0].fetch_add(1, Relaxed);
-    HOISTED.push(upload);
-}
-
 /// At a submission, before its first list's uploads: the uploads recorded
-/// by the passes that may have taken out a slot its lists read: those opened
-/// before the last of them closed (`before`, [`opened`] then), or every pass
-/// still open (`None`). (The mark is upstream's 3c8469c5.)
-pub(crate) fn take(before: Option<u64>) -> Vec<PreludeUpload> {
-    let taken = match before {
-        Some(before) => HOISTED.take_before(before, wait_limit()),
-        None => HOISTED.take(wait_limit()),
-    };
+/// by the passes that may have taken out a slot its lists read, those
+/// opened before the last of them closed (`before`, [`opened`] then).
+/// Waiting for every pass still open, also those opened after all of its
+/// lists were translated, cost pmfwiw 29 ms a second (.03, RTX 4070 Ti).
+pub(crate) fn take(before: u64) -> Vec<PreludeUpload> {
+    let taken = HOISTED.take_before(before, wait_limit());
     let us = taken.waited.as_micros() as u64;
     if us > 0 {
         STATS[5].fetch_add(1, Relaxed);
@@ -327,6 +339,16 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    /// The wait's limit: 50 ms at usual frame rates, two frames on slow ones, at most 200 ms.
+    #[test]
+    fn the_wait_limit_grows_with_slow_frames() {
+        assert_eq!(wait_limit_for(0), Duration::from_millis(50));
+        assert_eq!(wait_limit_for(600), Duration::from_millis(50));
+        assert_eq!(wait_limit_for(100), Duration::from_millis(200));
+        assert_eq!(wait_limit_for(80), Duration::from_millis(200));
+        assert_eq!(wait_limit_for(250), Duration::from_millis(80));
+    }
 
     /// With no pass open a take does not wait, and drains the queue.
     #[test]
@@ -370,6 +392,7 @@ mod tests {
         let taken = hoist.take_before(mark, Duration::from_secs(10));
         assert!(!taken.timed_out);
         assert_eq!(taken.items, vec![1]);
+        assert!(taken.waited >= Duration::from_millis(30));
         opened_rx.recv().unwrap();
         // The later pass is open; a take before the old mark does not wait.
         let quick = hoist.take_before(mark, Duration::from_secs(10));
@@ -379,6 +402,36 @@ mod tests {
         let rest = hoist.take_before(u64::MAX, Duration::from_secs(10));
         assert_eq!(rest.items, vec![2]);
         early.join().unwrap();
+    }
+
+    /// A take of what is queued does not wait for an open pass, and leaves
+    /// it open for the next take, which waits for it.
+    #[test]
+    fn take_queued_leaves_open_passes_for_the_next_take() {
+        let hoist = Arc::new(Hoist::<u32>::new());
+        hoist.push(1);
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let pass = {
+            let hoist = hoist.clone();
+            std::thread::spawn(move || {
+                let open = hoist.open();
+                opened_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                hoist.push(7);
+                drop(open);
+            })
+        };
+        opened_rx.recv().unwrap();
+        let quick = hoist.take_queued();
+        assert_eq!(quick.items, vec![1]);
+        assert_eq!(quick.waited, Duration::ZERO);
+        go_tx.send(()).unwrap();
+        let taken = hoist.take(Duration::from_secs(10));
+        assert!(!taken.timed_out);
+        assert_eq!(taken.items, vec![7]);
+        pass.join().unwrap();
     }
 
     /// A take waits for a pass of the epoch it closes, and gets what that

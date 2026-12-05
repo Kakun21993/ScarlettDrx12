@@ -137,6 +137,7 @@ The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/u
 - Eduardo Bertozzi
 - Eduardo Oliveira
 - egehan9129
+- eipastel
 - Electricrocks
 - ElectroBroskie
 - Elijah Rosen
@@ -183,6 +184,7 @@ The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/u
 - Hermes Agent
 - heromike405-arch
 - hingeowl
+- holoslicer
 - hophaver
 - HQasper
 - hussainmussa
@@ -382,6 +384,7 @@ The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/u
 - Theconesfm
 - TheDarkDnKTv
 - theOleksiyHoncharov
+- TheOriginalF
 - ThePerfomance
 - thesubtleties
 - Thomas Askharoun
@@ -426,6 +429,7 @@ The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/u
 - wzl271
 - Xiaobonor
 - xiepeixuan
+- xrobau
 - xss3009
 - xteral67
 - Yaekai

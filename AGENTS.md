@@ -25,6 +25,7 @@ These rules are for contributors' agents. The maintainer's own workflow is their
    `gh pr list -R TrustNo1-Coder/Darner --state open --limit 1000 --json number,title,files --jq '.[] | select(any(.files[]; .path == "<path>")) | "\(.number) \(.title)"'`
 4. **Stop and tell your user if an open pull request covers the same problem, or someone has claimed the issue.** Suggest testing or reviewing that work. Only suggest a competing pull request if you can say exactly what the existing one gets wrong. Sharing a file isn't enough reason to stop, but list that pull request as related.
 5. List your user's open pull requests (`gh pr list -R TrustNo1-Coder/Darner --author "@me" --limit 100 --json number,title,mergeable`). Update any that conflict with `main`, and close any that are no longer needed, before opening another.
+6. **Before writing code, tell others.** Comment on the issue that your user is working on it, or open a draft pull request (`WIP:` title) with the first commit. Don't open an issue just for this.
 
 **Making the change**
 
@@ -129,7 +130,7 @@ cargo xtask install-hooks     # git config core.hooksPath .githooks
 
 Narrower checks while iterating: `cargo test -p darner-shader --lib`, `cargo test -p darner-gpu`, `cargo clippy -p darner-gpu --all-targets -- -D warnings`. There is **no `cargo fmt` gate** anywhere (CI, hook, docs), and the tree is far from rustfmt-clean: `cargo fmt --all -- --check` reports 3777 diff hunks, starting in `apps/darner/src/main.rs:73`. Never run `cargo fmt` here, and do not reformat lines you did not otherwise change.
 
-Running a title: `darner run <exe> --console series-s|series-x --execute`, or the launchers `scripts\play-nvidia.ps1 -Exe <exe>` and `PLAY_FRAMEGEN.cmd`.
+Running a title: `darner run <exe> --console series-s|series-x --execute`, or the launchers `scripts\build-darner.ps1 -Exe <exe>` and `PLAY_FRAMEGEN.cmd`.
 
 ## Code Conventions & Common Patterns
 

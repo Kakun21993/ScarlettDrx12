@@ -218,6 +218,7 @@ pub(crate) fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "CPU mirror folder must be absolute"));
     }
     std::fs::create_dir_all(&folder)?;
+    crate::fileback::remove_leftovers(&folder);
     CPU_MIRROR_FILES.set(folder).map_err(|_| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "CPU mirror folder already configured"))
 }
 
@@ -5577,6 +5578,16 @@ fn land_echo() -> bool {
     crate::toggled!("DARNER_LAND_ECHO")
 }
 
+/// Whether every page a copy in the card's memory held before and that is
+/// written since is looked at 4 KiB at a time as [`land_echo`] looks at the
+/// pages a landing wrote, and only the 4 KiB that changed go up (on by
+/// default; `DARNER_TAKE_BLOCKS=0`: the page goes up whole).
+///
+/// Ported from ProjectLeonida/mandy (`6d0ba44f0`, `d920d850d`, GPL-3.0).
+fn take_blocks() -> bool {
+    crate::toggled!("DARNER_TAKE_BLOCKS")
+}
+
 /// Whether a copy remembers more of the ranges it took whole than the last
 /// one and the longest (`ranged`): a slot each in a small table of its own,
 /// picked by the hash of the range's ends ([`memo_slot`]), so that a range
@@ -7303,7 +7314,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -7311,14 +7322,96 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// With every page looked at ([`super::take_blocks`]), only the 4 KiB the
+    /// title changed go up, landing or not.
+    #[test]
+    fn only_the_blocks_the_title_changed_go_up() {
+        const PAGES: usize = 6;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // SAFETY (both): in `room`.
+        unsafe {
+            ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9);
+            ((title + 4 * KERNEL_PAGE + 4095) as *mut u8).write_volatile(9);
+        }
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        assert_eq!(super::joined(dirty), [part(1, 2), part(4, 5)]);
+        assert_eq!(side[KERNEL_PAGE + 100], 9);
+        assert_eq!(side[4 * KERNEL_PAGE + 4095], 9);
+        // Unchanged on a second pass: nothing goes up.
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// `DARNER_NO_MIRROR`: a copy that keeps no mirror is not looked at 4 KiB
+    /// at a time ([`super::take_blocks`]). Its mirror, let go, still holds
+    /// what it held then; title memory holds that again in all but one page.
+    /// What the card's side holds is not known here, so every page written
+    /// since goes up, and the mirror is left as it is.
+    #[test]
+    fn a_copy_without_its_mirror_is_not_compared_block_by_block() {
+        use std::sync::atomic::Ordering;
+        const PAGES: usize = 4;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.card.as_ref().unwrap().nomirror.off.store(true, Ordering::Release);
+        assert!(copy.mirrorless());
+        // SAFETY: in `room`.
+        unsafe { ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9) };
+        copy.take(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(super::joined(dirty), [(0, PAGES * KERNEL_PAGE)], "every page written goes up");
+        assert_eq!(side[KERNEL_PAGE + 100], 7, "the mirror let go is not written");
+        copy.take_landed(title, title + KERNEL_PAGE, true);
+        assert_eq!(copy.take_dirty(), [(0, KERNEL_PAGE)]);
+        copy.card.as_ref().unwrap().nomirror.off.store(false, Ordering::Release);
+        drop(room);
+    }
+
+    /// The same with only the title's changes going up (`changes_only`, as
+    /// [`Shadow::keep_stores`] sets it before it makes the mirror again, or
+    /// `DARNER_SEND_CHANGED`): still not compared with the mirror let go.
+    #[test]
+    fn a_copy_without_its_mirror_is_not_compared_when_only_changes_go_up() {
+        use std::sync::atomic::Ordering;
+        const PAGES: usize = 4;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.card.as_ref().unwrap().nomirror.off.store(true, Ordering::Release);
+        copy.changes_only.store(true, Ordering::Relaxed);
+        // SAFETY: in `room`.
+        unsafe { ((title + KERNEL_PAGE + 100) as *mut u8).write_volatile(9) };
+        copy.take(title, title + PAGES * KERNEL_PAGE, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(super::joined(dirty), [(0, PAGES * KERNEL_PAGE)], "every page written goes up");
+        assert_eq!(side[KERNEL_PAGE + 100], 7, "the mirror let go is not written");
+        copy.take_quiet(title, title + KERNEL_PAGE);
+        assert_eq!(copy.take_dirty(), [(0, KERNEL_PAGE)]);
+        copy.changes_only.store(false, Ordering::Relaxed);
+        copy.card.as_ref().unwrap().nomirror.off.store(false, Ordering::Release);
         drop(room);
     }
 
@@ -10200,10 +10293,17 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// page of it is looked at so ([`take_blocks`]).
+    ///
+    /// A copy that keeps no mirror ([`Shadow::mirrorless`]) has nothing to
+    /// compare with: [`Shadow::copy`] notes the range to go up.
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if self.mirrorless() {
+            return self.copy(from, to);
         }
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
@@ -10215,11 +10315,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -10288,12 +10389,22 @@ impl Shadow {
         crate::backing::refreshed(from, to.saturating_sub(from));
         // `DARNER_PAGE_BUFFERS=3`: a window written straight into its tiles has no mirror to
         // compare with: [`Shadow::copy`] writes the tiles.
-        if self.direct_paged().is_some() {
+        // A copy that keeps no mirror (`DARNER_NO_MIRROR`) has nothing to compare with either,
+        // whatever path it would take below: its sends read title memory, and the mirror let go
+        // holds what it held then (a file's view), or nothing known (private pages discarded),
+        // not what the card's side holds. (Checked before `changes_only`: [`Shadow::keep_stores`]
+        // sets that before it makes the mirror again.)
+        if self.direct_paged().is_some() || self.mirrorless() {
             return self.copy(from, to);
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                // Copies with `left` may hold GPU-only shader writes absent from both title
+                // memory and the CPU side, so a title rewrite to the prior value must go up whole.
+                let blocks = take_blocks() && !self.left.load(Ordering::Relaxed);
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };
@@ -10320,7 +10431,7 @@ impl Shadow {
     /// the CPU's side go up, so what shaders left beside them on the card
     /// stays.
     fn take_quiet(&self, from: usize, to: usize) -> usize {
-        if self.card.is_none() || self.direct_paged().is_some() {
+        if self.card.is_none() || self.direct_paged().is_some() || self.mirrorless() {
             return self.copy(from, to);
         }
         let [looked, _, sent, _] = self.take_into(from, to, false);
@@ -11056,6 +11167,17 @@ impl Shadow {
     #[inline]
     pub(crate) fn card_before_gpu(&self) -> Option<u64> {
         self.card.as_ref()?.before.get().map(|b| b.gpu)
+    }
+
+    /// A submission's compare reads (and hashes anew) this copy's "before"
+    /// hashes: the card ledger counts the frame as a use of them. Without it
+    /// the list of the largest objects keeps telling them as unused since they
+    /// were made, which is the one thing that would have them moved off the
+    /// card while every submission of the run reads them.
+    pub(crate) fn card_before_used(&self) {
+        if let Some(before) = self.card.as_ref().and_then(|c| c.before.get()) {
+            crate::cardledger::touch(before.resource());
+        }
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -13203,15 +13325,32 @@ fn chained<T>(before: &[std::sync::Weak<T>], old: &Arc<T>) -> Vec<std::sync::Wea
 /// Where an ask ending at `end` in `cell` reads to. An ask without a length
 /// reads from its address to its cell's end and `reach` bytes past it, as
 /// its window does without [`grow`] ([`unsized_window`]).
-fn grow_reach(cell: u64, end: u64, unsized_ask: bool, reach: u64) -> u64 {
-    if unsized_ask { end.max(cell + WINDOW + reach) } else { end }
+/// Held to the end of `buffer` (start, bytes: the title
+/// buffer the ask lies in) when that ends sooner: a view without a length
+/// reads no further than its buffer. `DARNER_WINDOW_BUFFER_END=1` (off, a
+/// test: about 3.7 GB of an 8 GB card's shared memory were such windows,
+/// each its cell and the reach past it).
+fn grow_reach_in(cell: u64, end: u64, unsized_ask: bool, reach: u64, buffer: Option<(u64, u64)>) -> u64 {
+    if !unsized_ask {
+        return end;
+    }
+    let full = cell + WINDOW + reach;
+    let to = buffer.map_or(full, |(start, bytes)| start.saturating_add(bytes).min(full));
+    end.max(to)
+}
+
+/// `DARNER_WINDOW_BUFFER_END=1`, with [`grow`]: [`grow_reach_in`].
+fn buffer_end() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_WINDOW_BUFFER_END").is_some_and(|v| v == "1"))
 }
 
 /// [`loose`] with [`grow`]: the window of the ask's cell, grown first if it
 /// does not hold the ask.
 fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let reach = grow_reach(cell, end, unsized_ask, reach());
+    let buffer = (unsized_ask && buffer_end()).then(|| in_buffer(address, 1)).flatten();
+    let reach = grow_reach_in(cell, end, unsized_ask, reach(), buffer);
     // The window that begins in the cell, if it holds the ask. Not one of
     // the cell below that reaches this far: `find` would give that one until
     // the cell has a window of its own and this one from then on, and a slot
@@ -13966,7 +14105,7 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder, holding_in,
+        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach_in, grown_extent, holder, holding_in,
         longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, trim, unsized_window,
         window_of,
     };
@@ -14049,15 +14188,22 @@ mod window_tests {
         let cell = 0xd_1200_0000u64;
         let reach = 2 << 20;
         let ask = cell + 0x3e_0000;
-        let to = grow_reach(cell, ask + 1, true, reach);
+        let to = grow_reach_in(cell, ask + 1, true, reach, None);
         assert_eq!(to, cell + WINDOW + reach);
         let (from, end) = grown_extent(ask, to, None);
         let (start, bytes) = unsized_window(ask, reach);
         assert!(from >= start && end == start + bytes, "{from:#x}..{end:#x}");
         // Reach 0: to the cell's end, as before the reach.
-        assert_eq!(grow_reach(cell, ask + 1, true, 0), cell + WINDOW);
+        assert_eq!(grow_reach_in(cell, ask + 1, true, 0, None), cell + WINDOW);
         // An ask with a length reads what it asked for.
-        assert_eq!(grow_reach(cell, ask + 0x100, false, reach), ask + 0x100);
+        assert_eq!(grow_reach_in(cell, ask + 0x100, false, reach, None), ask + 0x100);
+        // DARNER_WINDOW_BUFFER_END: an ask without a length in a buffer that ends
+        // inside the cell reads to the buffer's end, never past the cell's reach,
+        // and never short of what the ask itself named.
+        assert_eq!(grow_reach_in(cell, ask + 1, true, reach, Some((ask - 0x100, 0x1_0000))), ask - 0x100 + 0x1_0000);
+        assert_eq!(grow_reach_in(cell, ask + 1, true, reach, Some((cell, 64 << 20))), cell + WINDOW + reach);
+        assert_eq!(grow_reach_in(cell, ask + 0x2_0000, true, reach, Some((ask, 0x1000))), ask + 0x2_0000);
+        assert_eq!(grow_reach_in(cell, ask + 1, true, reach, None), cell + WINDOW + reach);
     }
 
     #[test]

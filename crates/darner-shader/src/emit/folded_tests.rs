@@ -584,6 +584,8 @@ fn two_dimensional_groups_of_several_host_waves_give_every_console_thread_once()
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &n).expect("io::raise");
+    // lowering reads DARNER_THREAD_TICKET, which a wave64 test sets; `run` takes the lock itself
+    let one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let lowered = lower::lower(&lower::Parts {
         native: &n,
@@ -597,6 +599,7 @@ fn two_dimensional_groups_of_several_host_waves_give_every_console_thread_once()
         mesh_stride: 0,
     });
     lower::TEST_HOST_WAVE.set(was);
+    drop(one);
     let lowered = lowered.expect("lower");
     let shader = HostShader {
         ray_queries: Default::default(),

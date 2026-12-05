@@ -189,6 +189,51 @@ pub fn shader_translator_id() -> Option<String> {
     }
 }
 
+/// The key the stored translations are made under, as hex (see
+/// `darner_gpu::shader_cache::build_key`); `None` without a host.
+pub fn shader_build_key() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(darner_gpu::shader_cache::build_key())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Waits for the shader cache's prune, if one runs (see `darner_gpu::shader_cache`).
+pub fn shader_wait_for_prune() {
+    #[cfg(windows)]
+    darner_gpu::shader_cache::wait_for_prune();
+}
+
+/// The shader cache's generation, which a prune that removed entries changes; `None`
+/// without a cache (see `darner_gpu::shader_cache::cache_generation`).
+pub fn shader_cache_generation() -> Option<String> {
+    #[cfg(windows)]
+    {
+        darner_gpu::shader_cache::cache_generation()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Translations since the start that were not kept in the cache (see
+/// `darner_gpu::shader_cache::unstored`).
+pub fn shader_cache_unstored() -> u64 {
+    #[cfg(windows)]
+    {
+        darner_gpu::shader_cache::unstored()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// Keeps the host's translations of the title's shaders in `dir` (see above).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]

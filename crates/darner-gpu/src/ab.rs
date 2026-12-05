@@ -35,12 +35,12 @@ pub(crate) fn pick(switch: &str) -> Option<bool> {
 }
 
 /// The number of `switch` among those that change.
-pub(crate) fn bit(switch: &str) -> Option<u32> {
+pub fn bit(switch: &str) -> Option<u32> {
     Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
 }
 
 /// Whether the switch of that number is on now.
-pub(crate) fn on(bit: u32) -> bool {
+pub fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
 }
 

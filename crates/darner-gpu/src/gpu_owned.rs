@@ -943,6 +943,14 @@ mod tests {
     static TEST: Mutex<Vec<(usize, Option<Vec<u8>>)>> = Mutex::new(Vec::new());
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
     static TEST_READBACKS: AtomicUsize = AtomicUsize::new(0);
+    /// One test with trapped blocks at a time: `TEST_READBACKS` counts the readbacks of
+    /// every trapped block, and the tests run side by side, so the test that counts saw
+    /// the other's two readbacks as well as its own one.
+    static ONE_TRAP_TEST: Mutex<()> = Mutex::new(());
+    /// The faults on the block `TEST_WAITED`, counted as they come to the handler and
+    /// before they wait for their turn in it.
+    static TEST_FAULTS: AtomicUsize = AtomicUsize::new(0);
+    static TEST_WAITED: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn test_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception record being dispatched.
@@ -952,6 +960,9 @@ mod tests {
         }
         let at = record.ExceptionInformation[1];
         let block = at / BLOCK * BLOCK;
+        if block == TEST_WAITED.load(Ordering::Relaxed) {
+            TEST_FAULTS.fetch_add(1, Ordering::Relaxed);
+        }
         // The same serialization the module uses: one readback for the block.
         let _held = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = {
@@ -1002,6 +1013,7 @@ mod tests {
 
     #[test]
     fn veh_read_fault_and_partial_write_zero_clobber() {
+        let _one = ONE_TRAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         // A read faults, the handler puts the card's pattern in, and the read
         // goes on: the byte is the pattern's.
         let read = trap_block(0x7E);
@@ -1028,10 +1040,18 @@ mod tests {
     fn concurrent_faults_on_same_block_serialize_single_readback() {
         // Eight threads fault on one block at once: the handler's block lock
         // makes exactly one readback of it, and all eight read the same bytes.
+        let _one = ONE_TRAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         TEST_READBACKS.store(0, Ordering::Relaxed);
         let at = trap_block(0x5C);
+        TEST_FAULTS.store(0, Ordering::Relaxed);
+        TEST_WAITED.store(at, Ordering::Relaxed);
         let good = AtomicUsize::new(0);
         std::thread::scope(|scope| {
+            // No fault is served until all eight threads are in the handler. The handler
+            // gives the block its protection back before the bytes go in, as `read_back`
+            // does: a thread that came to the block between the two read it with no
+            // fault, and not the card's bytes ("left: 7", 7 of 200 runs of this module).
+            let turn = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             for _ in 0..8 {
                 scope.spawn(|| {
                     // SAFETY: a block of our own allocation.
@@ -1041,7 +1061,14 @@ mod tests {
                     }
                 });
             }
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while TEST_FAULTS.load(Ordering::Relaxed) < 8 && std::time::Instant::now() < until {
+                std::thread::yield_now();
+            }
+            drop(turn);
         });
+        TEST_WAITED.store(0, Ordering::Relaxed);
+        assert_eq!(TEST_FAULTS.load(Ordering::Relaxed), 8, "all eight threads faulted on the block");
         assert_eq!(good.load(Ordering::Relaxed), 8, "all eight threads read the card's bytes");
         assert_eq!(TEST_READBACKS.load(Ordering::Relaxed), 1, "one readback for the block, not eight");
         untrap(at);

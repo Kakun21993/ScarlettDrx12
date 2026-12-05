@@ -57,7 +57,17 @@ pub use darner_gpu::dxr;
 /// DLSS and frame generation (`DARNER_DLSS`, `DARNER_FRAMEGEN`).
 #[cfg(windows)]
 pub use darner_gpu::streamline;
+#[cfg(windows)]
+pub use darner_gpu::pipeline::running_calls_at_crash;
+/// The PC's card, memory and monitor, and the F1 settings picked from them (`darner rig`).
+#[cfg(windows)]
+pub use darner_gpu::rig;
+/// The F1 menu's rows, presets and settings file, for a launcher.
+#[cfg(windows)]
+pub use darner_gpu::settings;
 pub use darner_gpu::save_share;
+/// The logs for a report in one zip (`darner zip-logs`).
+pub use darner_gpu::log_zip;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use darner_gpu::start_notice;
@@ -67,6 +77,10 @@ pub use darner_gpu::reserve_upload_space;
 /// default; `xmem` and `darner-gpu`'s `heap_twin`).
 #[cfg(windows)]
 pub use darner_gpu::heap_twin_layout;
+/// The title's announcements of graphics heap writes (`DARNER_HEAP_ANNOUNCE`; `apps/darner`'s
+/// `heap_events` detours tell it).
+#[cfg(windows)]
+pub use darner_gpu::heap_announce;
 /// `DARNER_CBV_ALIGN`'s level (0 without `DARNER_HEAP_TWIN=1`).
 #[cfg(windows)]
 pub use darner_gpu::cbv_align_level;

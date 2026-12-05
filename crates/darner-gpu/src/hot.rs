@@ -161,6 +161,9 @@ fn run() -> &'static Mutex<Option<Run>> {
 
 /// A frame was presented, `interval_ms` after the one before.
 pub(crate) fn presented(interval_ms: f32) {
+    // `DARNER_LONG_FRAMES=1`: a line for a frame of 50 ms or more, with its time split.
+    #[cfg(windows)]
+    crate::host::gaps::long_frame::frame(interval_ms);
     // Once the first call has found nothing asked for, this is the whole cost.
     static OFF: AtomicBool = AtomicBool::new(false);
     if OFF.load(Relaxed) {

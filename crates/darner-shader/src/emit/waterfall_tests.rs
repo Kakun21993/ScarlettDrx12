@@ -205,6 +205,54 @@ fn a_picked_texture_marks_its_slot_with_sampled_marks() {
     assert_ne!(on.dxil, off.dxil);
 }
 
+/// With `DARNER_TABLE_LISTS=1` a table whose dword is past [`super::TABLE_LIST_BASE`] reads
+/// its views at the slots its list holds (`t<SLOT_TABLE_LISTS>`): a list that swaps the two
+/// entries swaps the textures the lanes sample. A table below the base reads in place.
+#[test]
+fn a_listed_table_reads_its_views_at_the_slots_of_its_list() {
+    use crate::resource::tests::WATERFALL_JOINED_WAVE32;
+    super::shader::TABLE_LISTS_HERE.set(Some(true));
+    let shader = build(WATERFALL_JOINED_WAVE32, false);
+    super::shader::TABLE_LISTS_HERE.set(None);
+    // (And the table strides for the raw output's start, if asked: zeros, no bias.)
+    assert_eq!(shader.root_srvs[0], super::SLOT_TABLE_LISTS);
+    assert!(shader.root_srvs[1..].iter().all(|&s| s == super::SLOT_TABLE_STRIDES));
+    let (first, second) = ([[1.0f32, 0.0, 0.0, 1.0]], [[2.0f32, 0.0, 0.0, 1.0]]);
+    let views = [View::Texture(1, 1, &first), View::Texture(1, 1, &second), View::RawUav(32)];
+    let in_place: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
+    let swapped: Vec<f32> = in_place.iter().map(|&r| 3.0 - r).collect();
+    for (table, want) in [(0, &in_place), (super::TABLE_LIST_BASE * 32, &swapped)] {
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = table;
+            }
+            let samplers = [D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MaxAnisotropy: 1,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            }];
+            // The list: entry 0 is slot 1, entry 1 slot 0, entry 2 (the output) slot 2.
+            let mut roots = vec![(0, Root::Constants(ud)), (1, Root::View { srv: true, data: vec![1, 0, 2] })];
+            if shader.root_srvs.len() > 1 {
+                roots.push((2, Root::View { srv: true, data: vec![0; 4] }));
+            }
+            let words = host
+                .dispatch(&root, &pso, &Dispatch { roots, views: &views, samplers: &samplers, groups: [1, 1, 1] })
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            let red: Vec<f32> = words.into_iter().next().unwrap().into_iter().map(f32::from_bits).collect();
+            assert_eq!(&red, want, "{label}, table dword {table:#x}");
+        }
+    }
+}
+
 #[test]
 fn lanes_sample_the_texture_their_arm_loaded_or_picked() {
     use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
@@ -939,6 +987,7 @@ fn sampled_marks_restore_early_depth_only_when_safe_in_pixel_shaders() {
         0x06 << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (256 + vsrc0 as u32)
     };
     let exp_mrt0_done = [0xF800_180Fu32, 0x0404_0404]; // exp mrt0, v4, v4, v4, v4 done vm
+    let exp_mrtz = [0xF800_0081u32, 0x0000_0004]; // exp mrtz, v4, off, off, off
     let buf_store: [u32; 2] = [0x38 << 26 | 0x1C << 18, 0x80 << 24 | (20u32 >> 2) << 16 | 4 << 8];
     let buf_load: [u32; 2] = [0x38 << 26 | 0x0C << 18, 0x80 << 24 | (20u32 >> 2) << 16 | 5 << 8];
     let samp: [u32; 4] = [0x0000_0092, 0x00C0_0000, 0x1850_0000, 0];
@@ -1161,7 +1210,17 @@ fn sampled_marks_restore_early_depth_only_when_safe_in_pixel_shaders() {
     assert!(!lower_ps(&opaque, EARLY_Z, vec![target.clone()], true, true, false).1);
 
     // 5. PS exporting SV_Depth: must NOT force Early-Z.
-    assert!(!lower_ps(&opaque, EARLY_Z, vec![target.clone(), depth_out], true, false, false).1);
+    let mut with_depth = ps_preamble();
+    with_depth.extend_from_slice(&sample_lz(4, 8));
+    with_depth.extend_from_slice(&sample_lz(5, 24));
+    with_depth.push(v_add_f32(4, 4, 5));
+    with_depth.extend_from_slice(&exp_mrtz);
+    with_depth.extend_from_slice(&exp_mrt0_done);
+    with_depth.push(0xBF81_0000);
+    let (depth_ps, early_depth, _, _, _) =
+        lower_ps(&with_depth, EARLY_Z, vec![target.clone(), depth_out], true, false, false);
+    assert!(!early_depth);
+    assert!(depth_ps.root_uavs.contains(&SLOT_SAMPLED));
 
     // 6. PS with a real discard branch (LaneExit::End without done export): must NOT force Early-Z.
     let mut discarding = ps_preamble();

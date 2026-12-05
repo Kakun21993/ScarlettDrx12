@@ -42,6 +42,24 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// Without diagnostics the timing wrappers of [`copystat`] just run the call.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+mod copystat {
+    #[inline(always)]
+    pub(crate) fn create<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn copied<R>(_descs: u64, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn listed<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    pub(crate) fn submit_delay() {}
+}
 
 /// mimalloc instead of the Windows heap: our threads make and free many
 /// small blocks a frame (lists, steps, tables). Diagnostics builds count
@@ -199,8 +217,9 @@ mod port;
 
 /// Whether renderer port 1 (`DARNER_PORT_CONSTANTS`) is on, as the GPU side
 /// decides it (unset: on, except on Ampere cards). The runtime's memory side
-/// asks this, so both halves agree (xmem arranges the 32-bit heap's pages
-/// only when the port will open it).
+/// does not ask this: xmem reads the variable itself and takes unset as off
+/// (`port_on` there records why), so unset the 32-bit heap's pages are not
+/// arranged and the port places nothing.
 #[cfg(windows)]
 pub fn port_constants_on() -> bool {
     port::on()
@@ -209,6 +228,13 @@ pub fn port_constants_on() -> bool {
 mod port_cbv;
 #[cfg(windows)]
 mod heap_twin;
+/// The title's announcements of graphics heap writes (`DARNER_HEAP_ANNOUNCE`), for the
+/// heap's twin; told by `apps/darner`'s detours.
+#[cfg(windows)]
+pub mod heap_announce;
+/// Views made once per record in host slots of their own for table lists (`DARNER_TABLE_STAGING`).
+#[cfg(windows)]
+mod table_staging;
 /// The title's large write-combined pool as card memory the CPU maps (`DARNER_REBAR_POOLS=1`);
 /// `xmem` asks it for the pool.
 #[cfg(windows)]
@@ -279,13 +305,17 @@ mod residency;
 #[cfg(windows)]
 mod ramtrim;
 mod fetchmem;
+pub mod log_zip;
 mod memguard;
 mod compilemem;
 pub mod resource;
 pub mod save_share;
+mod zip;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
+#[cfg(windows)]
+mod mip_bias;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
@@ -320,6 +350,12 @@ pub mod signature;
 pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
+/// The PC's card, memory and monitor, and the F1 settings picked from them.
+#[cfg(windows)]
+pub mod rig;
+/// The F1 menu's rows, presets and settings file, for a launcher.
+#[cfg(windows)]
+pub mod settings;
 pub mod title_window;
 #[cfg(windows)]
 pub mod upscale_fallback;
@@ -328,9 +364,11 @@ mod sharpen;
 mod stall;
 mod switch;
 mod hot;
-// Also in builds with the `ab` feature alone (A/B in a release build).
+// Also in builds with the `ab` feature alone (A/B in a release build). Public (hidden) so that
+// `toggled!` and `asked_for!`, which reach `$crate::ab`, work in the crates that use darner-gpu.
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
-mod ab;
+#[doc(hidden)]
+pub mod ab;
 
 /// Whether `switch` is on now, if `DARNER_AB` names it (switches another
 /// crate reads, as `darner-hle` the title's processors).
@@ -469,7 +507,7 @@ pub use shadow::{
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_card_owned, title_memory_freed, title_memory_made_real,
-    title_memory_by_range, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
+    title_memory_by_range, title_memory_freed_gathered, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
     title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views,
     stream_written as stream_memory_written, writing as kernel_will_write, Remapping,

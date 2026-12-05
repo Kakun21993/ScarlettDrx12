@@ -248,6 +248,42 @@ fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::P
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+
+/// `DARNER_MESH_COUNTS=exact` (off by default): a mesh program whose thread 0 requests the
+/// group's outputs (`s_sendmsg` GS_ALLOC_REQ) ahead of a barrier every thread passes once
+/// declares the counts it requested there ([`Lower::mesh_counts_now`]), not the declared
+/// maxima at its start, and culls primitives up front only where the request's own path
+/// exported one (the console compiler's fallback for an empty or oversized meshlet: one culled
+/// primitive). Each primitive is then written once. Other mesh programs keep the maxima.
+///
+/// Why: the Arc A770 lost the device (a page fault in the driver's memory) in
+/// `MS_VS_LinearDepthPreSkin`'s indirect mesh draws (`824dc1956e7e38b6`), which declare 128
+/// vertices and 128 primitives whatever their meshlet holds and write every primitive twice:
+/// at the first step outside a building in two runs of two. Skipping those draws, and exact
+/// counts, each got past it; with exact counts, six times through that door and a walk among
+/// people (2026-12-04).
+fn mesh_counts_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_COUNTS_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DARNER_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("exact"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`mesh_counts_exact`], for its thread only.
+    pub(super) static TEST_MESH_COUNTS_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Counts [`Lower::mesh_counts_now`] declared after a request, on this thread.
+    pub(super) static TEST_MESH_COUNTS_SET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A mesh group's shared memory, its outputs' included (D3D12: 28 KiB).
+const MESH_GROUP_DWORDS: u32 = 28 * 1024 / 4;
+
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
@@ -526,6 +562,13 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh with `DARNER_MESH_COUNTS=exact` ([`mesh_counts_exact`]): the IR block whose first
+    /// `s_barrier` is followed by the output counts, and the shared-memory dword the request
+    /// is kept in (the next one: whether the request's own path exported a primitive).
+    mesh_counts: Option<(usize, u32)>,
+    /// With [`Lower::mesh_counts`]: the IR blocks the allocation request dominates, which the
+    /// requesting thread alone runs; their exports are left out.
+    alloc_region: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -776,6 +819,20 @@ pub(super) use analysis::{
 };
 #[cfg(test)]
 pub(super) use analysis::wave64_why_reasons;
+
+/// `DARNER_LEGACY_FINITE`: the values a legacy multiply takes as numbers and no infinities
+/// ([`super::bitcode::opt`]'s `assumed_finite`): 1 constant buffer reads, 2 texture reads, 4 buffer
+/// reads, 8 sums, products, selects, minima and maxima of such values, 16 a loop's phi of them.
+/// Default 0: each one is proved. 31 (all of them) took 1.5 ms of the 3.9 ms the zero guards cost
+/// a frame on an RTX 2080 Ti (boat scene, 2026-12-02), but a test of PR #76 on an RTX 5090 showed
+/// dark speckled blotches on roads at sunset with 31 that were gone with 0, so 31 stays opt-in
+/// until the value that is not finite is found. It only acts where the legacy products are
+/// guarded ([`host_rdna`]). Other hosts need to explicitly select the legacy
+/// product bit with `DARNER_RDNA_FLOAT`.
+fn legacy_finite() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| std::env::var("DARNER_LEGACY_FINITE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0) & 31)
+}
 use analysis::{
     UavOrder, all_lane_blocks_of, every_thread_blocks, lane_constant_masks, lane_uniform,
     lds_analyze, lds_bounds, lds_init_hoist_on, log_wave64_why, meeting_mode, need, uav_order,
@@ -1079,13 +1136,19 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The bits of [`super::rdna`] that count on this host.
+/// The bits of [`super::rdna`] that count on this host: all of
+/// [`super::rdna_float`]'s on RDNA, the explicitly selected host-neutral bits
+/// ([`super::rdna::NEUTRAL`]) on other hosts.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        super::configured_rdna_float().unwrap_or(0) & super::rdna::NEUTRAL
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -1126,6 +1189,8 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's [`lds_isolated_add`], for its thread only (the switch is read once a process).
+    pub(super) static TEST_LDS_ISOLATED_ADD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1406,6 +1471,10 @@ pub(super) fn code_table_after() -> bool {
 /// Whether an isolated, non-returning LDS add in one console wave may run on host waves of 32
 /// (`DARNER_LDS_ISOLATED_ADD=1`; off by default until a run checks the picture, #187).
 pub(super) fn lds_isolated_add() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_ISOLATED_ADD.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_LDS_ISOLATED_ADD").is_some_and(|v| v == "1"))
 }
@@ -1745,6 +1814,7 @@ impl<'a> Lower<'a> {
             _ => UavOrder::default(),
         };
         let mut no_barrier = HashSet::new();
+        let (mut mesh_counts, mut alloc_region) = (None, HashSet::new());
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             // The group in whole console waves: a wave64 program sets all
@@ -1793,6 +1863,55 @@ impl<'a> Lower<'a> {
                 if ms.lds_bytes == 0 || dominated {
                     no_barrier.insert(b);
                 }
+                if dominated {
+                    alloc_region.insert(b);
+                }
+            }
+            // `DARNER_MESH_COUNTS=exact`: the first block after the request that every thread
+            // passes once, with a barrier ahead of every export the request does not dominate.
+            if mesh_counts_exact()
+                && let [a] = alloc[..]
+                && s.lds_dwords + 2 <= MESH_GROUP_DWORDS
+                && let Some((all, once)) = every_thread_blocks(x.st).zip(once_per_thread(x.st))
+            {
+                let dominates = |c: usize, mut b: usize| loop {
+                    if b == c {
+                        break true;
+                    }
+                    if idom[b] == b || idom[b] == usize::MAX {
+                        break false;
+                    }
+                    b = idom[b];
+                };
+                let first = |b: usize, name: &str| p.blocks[b].insts.iter().position(|i| i.name() == name);
+                let request = first(a, "s_sendmsg").unwrap_or(usize::MAX);
+                let site = order
+                    .iter()
+                    .copied()
+                    .filter(|&b| index[b] > index[a] && !alloc_region.contains(&b))
+                    .filter(|&b| all.get(b).copied().unwrap_or(false) && once.get(b).copied().unwrap_or(false))
+                    .find_map(|c| first(c, "s_barrier").map(|at| (c, at)));
+                let fits = site.is_some_and(|(c, at)| {
+                    (0..p.blocks.len()).all(|b| {
+                        p.blocks[b].insts.iter().enumerate().all(|(k, i)| {
+                            !matches!(i.fields, Fields::Exp { .. })
+                                || if alloc_region.contains(&b) {
+                                    b != a || k > request
+                                } else {
+                                    dominates(c, b) && (b != c || k > at)
+                                }
+                        })
+                    })
+                });
+                if let (true, Some((c, _))) = (fits, site) {
+                    mesh_counts = Some((c, s.lds_dwords));
+                    s.lds_dwords += 2;
+                } else {
+                    alloc_region.clear();
+                }
+            }
+            if mesh_counts.is_none() {
+                alloc_region.clear();
             }
         }
         Lower {
@@ -1911,6 +2030,8 @@ impl<'a> Lower<'a> {
             pair_safe: true,
             flat: None,
             no_barrier,
+            mesh_counts,
+            alloc_region,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -4480,9 +4601,15 @@ impl<'a> Lower<'a> {
         let h = self
             .s
             .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        // The NVIDIA Vulkan driver folds a half conversion straight back into
+        // `f` (measured under vkd3d-proton on an RTX 4080), so the comparison
+        // below never sees the rounding. Masking the half, which changes
+        // nothing, keeps it from seeing through the round trip.
+        let low = self.s.m.i32(0xFFFF);
+        let opaque = self.s.m.bin(c, Bin::And, h, low);
         let back = self
             .s
-            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
+            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[opaque]);
         let (fa, ba) = (self.unary(6, f), self.unary(6, back));
         // Ordered: never for NaN.
         let away = self.s.m.cmp(c, pred::OGT, ba, fa);
@@ -4663,15 +4790,23 @@ impl<'a> Lower<'a> {
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let k = legacy_finite();
+            let (fa, fb) = (self.s.m.assumed_finite(a, k, 8), self.s.m.assumed_finite(b, k, 8));
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
-            let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
+            // `DARNER_LEGACY_MIN` (off): test `min(|a|, |b|) == 0` for every pair, also
+            // where one factor is known finite (testing that one alone would do):
+            // Mesa's NIR folds only `min(|a|, |b|) == 0 ? 0 : a * b` into one
+            // `v_mul_dx9_zero_f32`; the test of the finite factor stayed a compare and
+            // a select after the multiply. The zero is +0 either way
+            // (`emit::cost::tests::legacy_min_form_is_the_legacy_product`). Off: the
+            // test of the finite factor alone, or the min form where neither is known.
+            let asked = match super::cost::legacy_zero_test(fa, fb, super::cost::on(super::cost::Rewrite::LegacyMin)) {
+                super::cost::ZeroTest::A => a,
+                super::cost::ZeroTest::B => b,
+                super::cost::ZeroTest::Min => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
                 }
@@ -5817,10 +5952,14 @@ impl<'a> Lower<'a> {
             // not fit linked either, the template itself is what the host
             // gets (drivers take it; the validator does not).
             // Experiment (`DARNER_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("DARNER_MESH_OUTPUT_STRICT").is_some() {
+            if !fits(mesh) && std::env::var_os("DARNER_MESH_OUTPUT_STRICT").is_some_and(|v| v == "1") {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
+        }
+        if self.mesh_counts.is_some() {
+            // (both after the barrier that follows the request: `mesh_counts_now`)
+            return Ok(());
         }
         let e = self.s.entry;
         let void = self.s.t.void;
@@ -5859,6 +5998,74 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// `DARNER_MESH_COUNTS=exact`: the requesting thread keeps its request (m0: vertices in
+    /// bits 0-11, primitives from bit 12) and, as yet, no export of its own path.
+    fn mesh_request(&mut self, inst: &Inst) -> Result<(), Why> {
+        let Some((_, base)) = self.mesh_counts else {
+            return Ok(());
+        };
+        let m0 = self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
+        let lds = self.s.lds();
+        let c = self.cur;
+        let (at, flag, z) = (self.s.m.i32(base), self.s.m.i32(base + 1), self.s.m.i32(0));
+        let at = self.s.m.element(c, lds, at);
+        self.s.m.store(c, at, m0);
+        let flag = self.s.m.element(c, lds, flag);
+        self.s.m.store(c, flag, z);
+        Ok(())
+    }
+
+    /// `DARNER_MESH_COUNTS=exact`, after the group barrier past the request: the requested
+    /// counts (within the declared maxima), and where the request's own path exported, every
+    /// primitive of them culled first (that path's culled primitive, left out there).
+    fn mesh_counts_now(&mut self) {
+        let (Some((_, base)), Some(mesh)) = (self.mesh_counts, self.s.mesh) else {
+            return;
+        };
+        let threads = self.s.threads.expect("mesh")[0];
+        let lds = self.s.lds();
+        let c = self.cur;
+        let at = self.s.m.i32(base);
+        let at = self.s.m.element(c, lds, at);
+        let word = self.s.m.load(c, at);
+        let (mask, twelve) = (self.s.m.i32(0xFFF), self.s.m.i32(12));
+        let v = self.s.m.bin(c, Bin::And, word, mask);
+        let p = self.s.m.bin(c, Bin::LShr, word, twelve);
+        let p = self.s.m.bin(c, Bin::And, p, mask);
+        let mut within = |x: V, max: u32| {
+            let max = self.s.m.i32(max);
+            let below = self.s.m.cmp(c, pred::IULT, x, max);
+            self.s.m.select(c, below, x, max)
+        };
+        let (v, p) = (within(v, mesh.max_vertices), within(p, mesh.max_primitives));
+        let void = self.s.t.void;
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        #[cfg(test)]
+        TEST_MESH_COUNTS_SET.set(TEST_MESH_COUNTS_SET.get() + 1);
+        let flag = self.s.m.i32(base + 1);
+        let flag = self.s.m.element(c, lds, flag);
+        let flag = self.s.m.load(c, flag);
+        let z = self.s.m.i32(0);
+        let exported = self.s.m.cmp(c, pred::NE, flag, z);
+        let flat = self.mesh_thread();
+        for pass in 0..mesh.max_primitives.div_ceil(threads.max(1)) {
+            let c = self.cur;
+            let index = if pass == 0 {
+                flat
+            } else {
+                let past = self.s.m.i32(pass * threads);
+                self.s.m.bin(c, Bin::Add, flat, past)
+            };
+            let inside = self.s.m.cmp(c, pred::IULT, index, p);
+            let guard = self.s.m.bin(c, Bin::And, exported, inside);
+            let at = self.begin_guarded(Some(guard));
+            self.s
+                .op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, z, z, z]);
+            self.end_guarded(at, &[]);
+        }
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -6021,6 +6228,23 @@ impl<'a> Lower<'a> {
         let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
         let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
         let ok = self.lane_bit_of(c, src, lo, hi);
+        if !super::quad_helpers() {
+            return self.s.m.select(c, ok, r, x);
+        }
+        // The ballot leaves helper lanes out, the console's whole-quad mode has them in EXEC:
+        // a helper neighbour read as missing gave this lane its own value, so a cross product of
+        // the quad's differences came out zero and rsqrt(0) times 0 made NaN along every water
+        // tile's diagonal (`5178`, PSO 378 of capture 44). A helper source counts as present,
+        // told by a quad read of its own `isHelperLane` (`DARNER_QUAD_HELPERS=0`: the ballot only).
+        let helper = self.helper_lane();
+        let c = self.cur;
+        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        let helper_i32 = self.s.m.select(c, helper, one, zero);
+        let src_helper = self.quad_pick(helper_i32, pick);
+        let c = self.cur;
+        let src_helper = self.s.m.cmp(c, pred::NE, src_helper, zero);
+        let yes = self.s.m.bool(true);
+        let ok = self.s.m.select(c, ok, yes, src_helper);
         self.s.m.select(c, ok, r, x)
     }
 
@@ -6994,8 +7218,13 @@ impl<'a> Lower<'a> {
         if ordered && !uav_barrier_emitted {
             self.memory_fence();
         }
+        // (`DARNER_MESH_COUNTS=exact`: the output counts follow the block's first barrier)
+        let counts_here = name == "s_barrier"
+            && matches!(self.mesh_counts, Some((at, _)) if at == b)
+            && self.x.p.blocks[b].insts.iter().position(|i| i.name() == "s_barrier") == Some(i);
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
+            Fields::Sopp { imm } if name == "s_sendmsg" && *imm & 0xF == GS_ALLOC_REQ => self.mesh_request(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 self.flush_block_marks();
@@ -7068,6 +7297,13 @@ impl<'a> Lower<'a> {
         };
         if ordered && r.is_ok() {
             self.memory_fence();
+        }
+        if counts_here && r.is_ok() {
+            // a group barrier of its own, whatever became of the title's (left out, fences
+            // only, or waves ordered by other means): the request in shared memory is seen
+            let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            self.mesh_counts_now();
         }
         match r {
             Ok(()) => Ok(()),
@@ -9419,7 +9655,36 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.table_listed(a.param, index, sampler))
+    }
+
+    /// The host slot of the view at heap index `index` through root parameter `param`: with
+    /// [`super::shader::table_lists`], a view through a table at an index past
+    /// [`super::shader::TABLE_LIST_BASE`] is the slot its list holds
+    /// ([`super::shader::SLOT_TABLE_LISTS`]); anything else is `index`.
+    fn table_listed(&mut self, param: usize, index: V, sampler: bool) -> V {
+        use super::shader::{SLOT_TABLE_LISTS, TABLE_LIST_BASE, table_lists};
+        if sampler || !table_lists() || self.x.native.layout.get(param).map(|p| p.root) != Some(RootType::Table) {
+            return index;
+        }
+        let c = self.cur;
+        let base = self.s.m.i32(TABLE_LIST_BASE);
+        let listed = self.s.m.cmp(c, pred::IUGE, index, base);
+        let at = self.s.m.bin(c, Bin::Sub, index, base);
+        // (Below the base the list's first dword is read, and not used.)
+        let zero = self.s.m.i32(0);
+        let at = self.s.m.select(c, listed, at, zero);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, at, two);
+        let h = self.s.root_srv_handle(SLOT_TABLE_LISTS);
+        let (u, mask, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, u, mask, align]);
+        // (The host writes the lists before the draw; shaders do not.)
+        self.s.m.tag(r, Tag::ViewMetadata);
+        let f = self.s.m.extract(c, r, 0);
+        let slot = self.as_int(f);
+        self.s.m.select(c, listed, slot, index)
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -9459,7 +9724,8 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.table_listed(a.param, index, sampler))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -14292,6 +14558,19 @@ impl<'a> Lower<'a> {
         if e.compressed {
             return Err("a compressed export");
         }
+        if self.alloc_region.contains(&b) {
+            // `DARNER_MESH_COUNTS=exact`: the request's own path, ahead of the counts; its
+            // primitive is culled with the rest after them (`mesh_counts_now`)
+            if e.target == Target::Primitive
+                && let Some((_, base)) = self.mesh_counts
+            {
+                let lds = self.s.lds();
+                let (c, one, flag) = (self.cur, self.s.m.i32(1), self.s.m.i32(base + 1));
+                let flag = self.s.m.element(c, lds, flag);
+                self.s.m.store(c, flag, one);
+            }
+            return Ok(());
+        }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
         let c = self.cur;
@@ -14897,11 +15176,17 @@ impl<'a> Lower<'a> {
         // count (at most `trips::TRIP_CEILING`): PS_IntegrateEnvBRDF's 256
         // and 512 samples a texel were cut to 128.
         let own = self.trips.get(&h).copied().unwrap_or(0);
-        match super::loop_limit() {
+        let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
             LOOP_LIMIT => own.max(1 << 12),
             named => named,
+        };
+        // A program named with a limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has it in
+        // place of its stage's.
+        match super::loop_limit() {
+            LOOP_LIMIT => super::translating_loop_limit().unwrap_or(limit),
+            _ => limit,
         }
     }
 
@@ -14998,13 +15283,14 @@ impl<'a> Lower<'a> {
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
         // computation had no value, was zero in every lane that way).
-        // shortcut: only with `DARNER_STRICT_JOINS` set (the offline pack
+        // shortcut: only with `DARNER_STRICT_JOINS=1` (the offline pack
         // listing sets it to count them): 40 programs that translate today
         // stop by name with it (vehicle paint pixel shaders at "the first
         // half of an interpolation", foliage mesh shaders); until those are
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("DARNER_STRICT_JOINS").is_some());
+        let strict =
+            *STRICT.get_or_init(|| std::env::var_os("DARNER_STRICT_JOINS").is_some_and(|v| v == "1"));
         // A folded program (`crate::fold`) reads its EXEC pair as a number wherever the console
         // reads a first lane (`s_cmp_lg_u32 E.lo, 0`: which half holds the first lane). Where
         // that pair comes through a join that only a loop header's join reads, the zero above

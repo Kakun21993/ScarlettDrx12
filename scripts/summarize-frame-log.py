@@ -13,9 +13,10 @@ FRAME = re.compile(
     r" dropped \d+ (?:without a host pipeline|draws or dispatches) \((\d+) being made\)"
 )
 ROOM = re.compile(
-    r"the texture queue's room:.*?\+ (\d+) MB kept for render targets"
+    r"the texture queue's room:(?: (\d+) MB in use)?.*?\+ (\d+) MB kept for render targets"
     r" = \d+ MB against a line of \d+ MB.*?: (.+)"
 )
+BUDGET = re.compile(r"budget of (\d+) MB")
 UPLOADS = re.compile(r"texture uploads: (\d+) recorded, (\d+) left out")
 TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
 MAX_OFFSET_SECONDS = 0.5
@@ -41,7 +42,10 @@ def read_samples(lines):
             frames.append((time, float(fps), float(milliseconds), float(preparing),
                            int(draws), int(building)))
         if budget:
-            budgets.append((time, (int(budget[1]), budget[2].startswith("no room"))))
+            total = BUDGET.search(line)
+            budgets.append((time, (int(budget[2]), budget[3].startswith("no room"),
+                                   int(budget[1]) if budget[1] is not None else None,
+                                   int(total[1]) if total else None)))
         if upload:
             uploads.append((time, tuple(map(int, upload.groups()))))
     return frames, budgets, uploads
@@ -49,7 +53,9 @@ def read_samples(lines):
 
 def correlate(frames, records):
     """Return at most one diagnostic record per frame window."""
-    records = sorted(records)
+    # The legacy order compares the timestamp, then the reserve and blocked flag.
+    # Sorting on those only keeps it, and never compares an absent used/budget.
+    records = sorted(records, key=lambda record: (record[0], record[1][0], record[1][1]))
     stamps = [record[0] for record in records]
     matched = []
     for frame in frames:
@@ -76,6 +82,9 @@ def summarize(lines, min_draws=1000, slow_ms=200, start=0, end=None):
     room = correlate(world, budgets)
     slow_room = correlate(slow, budgets)
     slow_uploads = correlate(slow, uploads)
+    used_mb = [sample[2] for sample in room if sample[2] is not None]
+    usage = [100 * sample[2] / sample[3] for sample in room
+             if sample[2] is not None and sample[3]]
 
     return {
         "samples": len(world),
@@ -86,9 +95,11 @@ def summarize(lines, min_draws=1000, slow_ms=200, start=0, end=None):
         "slow_samples": len(slow),
         "slow_samples_with_zero_pipelines_building": sum(frame[5] == 0 for frame in slow),
         "budget_samples": len(room),
-        "median_target_reserve_mb": median(reserved for reserved, _ in room) if room else None,
+        "median_target_reserve_mb": median(sample[0] for sample in room) if room else None,
+        "peak_video_memory_used_mb": max(used_mb) if used_mb else None,
+        "peak_video_memory_budget_usage_pct": round(max(usage), 2) if usage else None,
         "slow_samples_with_budget": len(slow_room),
-        "slow_samples_with_texture_queue_blocked": sum(blocked for _, blocked in slow_room),
+        "slow_samples_with_texture_queue_blocked": sum(sample[1] for sample in slow_room),
         "slow_samples_with_upload_counts": len(slow_uploads),
         "median_slow_uploads_left_out": median(skipped for _, skipped in slow_uploads)
         if slow_uploads else None,

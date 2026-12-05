@@ -1713,9 +1713,13 @@ mod tests {
         let host = w(&host.to_string_lossy());
         // WerRegFileTypeOther, no flags.
         let virtual_path = w(&format!(r"{letter}:\title.log"));
-        assert_eq!(WerRegisterFile(virtual_path.as_ptr(), 2, 0), 0);
-        assert_eq!(unregister(host.as_ptr()), 0, "registered by the host path");
-        assert_ne!(unregister(host.as_ptr()), 0, "and only once");
+        // Wine's WerRegisterFile and WerUnregisterFile are stubs that answer
+        // E_NOTIMPL, so there they cannot tell which path was registered.
+        if !crate::modules::xmem::on_wine() {
+            assert_eq!(WerRegisterFile(virtual_path.as_ptr(), 2, 0), 0);
+            assert_eq!(unregister(host.as_ptr()), 0, "registered by the host path");
+            assert_ne!(unregister(host.as_ptr()), 0, "and only once");
+        }
         let dll = "api-ms-win-core-windowserrorreporting-l1-1-0.dll";
         let ours = WerRegisterFile as *const () as usize;
         assert_eq!(crate::registry::lookup(dll, "WerRegisterFile"), Some(ours));

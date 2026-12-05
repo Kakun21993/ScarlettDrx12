@@ -1,5 +1,7 @@
 //! Partition the fence observer's empty time using the last observed lane state.
 #[cfg(windows)]
+pub(crate) mod long_frame;
+#[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

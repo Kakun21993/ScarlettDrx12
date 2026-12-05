@@ -191,7 +191,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file, opt.image_base())?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -395,6 +395,7 @@ fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -421,7 +422,18 @@ fn parse_tls(
             if va == 0 {
                 break;
             }
-            callback_rvas.push(va_to_rva(va, image_base)?);
+            let rva = va_to_rva(va, image_base)?;
+            // `va_to_rva` proves only that the VA is at or above the preferred
+            // base. The loader turns every one of these RVAs into a function
+            // address and calls it before the entry point (`windows::spawn_main`),
+            // so one past `SizeOfImage` is refused here as an IAT slot is
+            // (`entries`): the header field is untrusted.
+            if rva.checked_add(1).is_none_or(|end| end > size_of_image) {
+                return Err(PeError::Malformed(format!(
+                    "TLS callback at {rva:#x} runs outside the image"
+                )));
+            }
+            callback_rvas.push(rva);
         }
     }
     Ok(Some(TlsInfo {
@@ -539,6 +551,50 @@ mod tests {
         d.extend_from_slice(body);
         d.resize(0x400, 0);
         d
+    }
+
+    /// A minimal PE32+ image whose TLS directory (RVA 0x1100) names one
+    /// callback at `callback_va`, followed by the array's null terminator.
+    fn synthetic_image_with_tls(callback_va: u64) -> Vec<u8> {
+        const BASE: u64 = 0x1_8000_0000;
+        let mut body = vec![0u8; 0x200];
+        // IMAGE_TLS_DIRECTORY64 at RVA 0x1100: only AddressOfCallBacks is set.
+        let cb = 0x100 + layout::TLS64_ADDRESS_OF_CALLBACKS;
+        body[cb..cb + 8].copy_from_slice(&(BASE + 0x1140).to_le_bytes());
+        // The callback array at RVA 0x1140: one callback, then the terminator.
+        body[0x140..0x148].copy_from_slice(&callback_va.to_le_bytes());
+        body[0x148..0x150].copy_from_slice(&0u64.to_le_bytes());
+
+        let mut data = synthetic_image(&body);
+        let opt = 0x58;
+        // No exports: this image is about the TLS directory alone.
+        let export = opt + layout::OPT_DATA_DIRECTORY;
+        data[export..export + layout::DATA_DIRECTORY_SIZE].fill(0);
+        // Data directory 9 is the TLS directory.
+        let dd = opt + layout::OPT_DATA_DIRECTORY + 9 * layout::DATA_DIRECTORY_SIZE;
+        data[dd..dd + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+        data[dd + 4..dd + 8].copy_from_slice(&0x28u32.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn keeps_a_tls_callback_inside_the_image() {
+        let data = synthetic_image_with_tls(0x1_8000_1200);
+        let info = ImageInfo::parse(&data).unwrap();
+        let tls = info.tls.expect("the image carries a TLS directory");
+        assert_eq!(tls.callback_rvas, [0x1200]);
+    }
+
+    #[test]
+    fn rejects_a_tls_callback_outside_the_image() {
+        // 1 GiB above the preferred base: the delta fits in a `u32`, so only a
+        // check against `SizeOfImage` (0x2000 in this image) refuses it. The
+        // loader would otherwise `transmute` and call it before the entry point.
+        let data = synthetic_image_with_tls(0x1_8000_0000 + 0x4000_0000);
+        assert!(
+            matches!(ImageInfo::parse(&data), Err(PeError::Malformed(_))),
+            "a TLS callback past SizeOfImage must be refused"
+        );
     }
 
     #[test]

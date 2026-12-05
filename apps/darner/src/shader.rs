@@ -58,7 +58,21 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use super::sources;
+    use super::{only_hashes, sources};
+
+    #[test]
+    fn an_empty_only_list_names_no_hashes() {
+        // Unset and set-but-empty ("") must both mean "no filter": the scan must
+        // not end up skipping every container, as it did when the empty list was
+        // kept as `Some(vec![])`.
+        assert_eq!(only_hashes(None), None);
+        assert_eq!(only_hashes(Some("")), None);
+        assert_eq!(only_hashes(Some(" , ")), None);
+        assert_eq!(
+            only_hashes(Some(" ABC, def ")),
+            Some(vec!["abc".to_owned(), "def".to_owned()])
+        );
+    }
 
     #[test]
     fn embedded_containers_keep_runtime_hashes() {
@@ -95,16 +109,37 @@ struct Totals {
     files_with_shaders: usize,
 }
 
+/// The hashes `DARNER_SHADER_ONLY` names, or `None` when it names none — which
+/// means "no filter". A set-but-empty value is unset here as it is for the paths
+/// in `darner-core`'s config (`config.rs:100`, `empty_env_values_are_ignored`),
+/// since a launcher that passes a variable through with nothing set puts `""` in
+/// the environment block. Keeping that as `Some(vec![])` matched nothing, so
+/// `shader-info` reported zero containers, plus the "shaders may sit in
+/// compressed or encrypted archives" hint, for a directory full of shaders.
+/// `DARNER_TRANSLATE_ONLY` already applies only a non-empty list
+/// (translate.rs:661).
+fn only_hashes(value: Option<&str>) -> Option<Vec<String>> {
+    let hashes: Vec<String> = value
+        .unwrap_or_default()
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    (!hashes.is_empty()).then_some(hashes)
+}
+
 pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
+    let save = std::env::var_os("DARNER_SHADER_SAVE").map(PathBuf::from);
+    // Saved shaders are game-derived (rule #1).
+    if let Some(dir) = &save {
+        darner_core::ensure_outside_repo(dir)?;
+    }
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
     // `DARNER_SHADER_ONLY=<hash>,<hash>`: only the containers with these hashes (the 16
     // digits a run's log names a shader by); `DARNER_SHADER_SAVE=<folder>`: each one's
     // bytes written there as `<hash>.bin`.
-    let only: Option<Vec<String>> = std::env::var("DARNER_SHADER_ONLY")
-        .ok()
-        .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
-    let save = std::env::var_os("DARNER_SHADER_SAVE").map(PathBuf::from);
+    let only = only_hashes(std::env::var("DARNER_SHADER_ONLY").ok().as_deref());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()

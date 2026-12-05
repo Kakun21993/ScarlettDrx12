@@ -2,7 +2,8 @@
 
 Thank you for helping. One person reviews every pull request, so the most useful
 thing you can do is make yours quick to check. Often, that means testing someone
-else's pull request instead of opening another.
+else's pull request instead of opening another: [docs/testing-prs.md](docs/testing-prs.md)
+shows how, step by step, without building Darner before.
 
 **Using a coding agent?** It must follow [AGENTS.md](AGENTS.md). You're
 responsible for what it posts: read the change and the description before they
@@ -13,8 +14,8 @@ go up.
 - **Anything from the game:** no files, code, shader dumps or disassembly
   ([docs/asset-policy.md](docs/asset-policy.md)). Screenshots must not be
   committed.
-- **Gameplay or cutscene videos:** don't attach them to issues, pull requests
-  or discussions.
+- **Gameplay or cutscene videos:** don't attach them to issues or pull
+  requests.
 - **Screenshots:** describe the problem in words and attach the log first. Add
   a screenshot only when the fault is visual and hard to describe (corruption,
   wrong colours, missing surfaces), cropped to the fault, with the time it
@@ -30,25 +31,34 @@ go up.
 3. Otherwise, open one issue per problem, with both logs (see the top of the
    [README](README.md)), your GPU, Windows version and release.
 
-Ask questions in [Issues](https://codefloe.com/TrustNo1/Darner/issues).
+Ask questions in [Issues](https://git.gtahub.st/TrustNo1/Darner/issues).
 
 ## Sending a pull request
 
 1. Search the open pull requests for the same problem and the same files. If one
    already covers it, **test that one and post your results there**.
-2. Comment `/claim` on the issue, if there is one, or open a draft pull request
-   early. A claim only tells others you're working on it; it doesn't reserve the issue.
+2. Before you write code, tell others. Say on the issue that you're working on it. If
+   there is no issue, open a draft pull request as soon as you have a first commit:
+   start the title with `WIP:` and take it off when it's ready for review. That only
+   tells others; it doesn't reserve the issue. If someone has already said they're on
+   it, or has a draft open, test or review theirs instead. If a claim has had no
+   activity for a while, ask on the issue before starting.
 3. Make one change per pull request, on a branch from the latest `main`.
 4. Fill in the template. If it fixes an issue, write `Fixes #123`. Start the title
-   with tags such as `[pr-fix][memory]`, which a bot turns into
-   [labels](https://codefloe.com/TrustNo1/Darner/labels).
-5. Say what you tested and what you didn't. For speed claims, give before and
-   after numbers from the same scene, settings and hardware.
+   with tags such as `[pr-fix][memory]`. This host has no labels yet, so the tags stay
+   in the title.
+5. Say what you ran and what you didn't. If it hasn't been run in the game, say so
+   plainly at the top. A change of a default (any switch or value that changes
+   behaviour for users who set nothing) needs an A/B result on the cards it affects
+   (change off and on, same scene, settings and hardware). A switch that is off by
+   default says how it was checked. A docs-only or tests-only change says so and
+   needs no A/B result.
 6. Before opening another, update or close any of yours that conflict with `main`,
-   and close any that are no longer needed.
+   and close any that are no longer needed. To change a pull request, push to its
+   branch; don't open a new one.
 7. Want the Contributor role on our Fluxer server? Put your Fluxer ID in the pull
    request (the template has a line for it; type `!myid` in the server to get it).
    The role is given automatically once the pull request is merged.
 
-**A green tick may come only from the label bot.** The build and tests passed only
-if the `check` job of the `CI` workflow did.
+**There is no CI.** Say which of the three gates in [AGENTS.md](AGENTS.md) you ran, and
+on which commit.

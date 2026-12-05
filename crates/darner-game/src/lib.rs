@@ -278,6 +278,40 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
 mod tests {
     use super::*;
 
+    /// The heap-event detours (`DARNER_HEAP_ANNOUNCE`) overwrite each hooked
+    /// function's entry bytes: no other change to title code may touch them,
+    /// or the detour finds other bytes and refuses (and none after it is
+    /// placed), or one undoes the other.
+    #[test]
+    fn heap_event_hooks_touch_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(e) = build.hooks().and_then(|h| h.heap_events) else { continue };
+            let hooked = [
+                &e.writeback, &e.flip, &e.enqueue_lists, &e.enqueue_batch, &e.discard_batch, &e.kick, &e.kick_async,
+                &e.end_phase_submit, &e.material_create, &e.material_set_param, &e.material_copy_param,
+                &e.material_set_texture, &e.material_rebuild_textures, &e.material_bind, &e.hit_record, &e.record_rebuild,
+                &e.drawpacket_build, &e.view_finish,
+            ];
+            let mut changed: Vec<(&str, usize, usize)> =
+                build.patches.iter().map(|p| (p.name, p.rva as usize, p.expect.len())).collect();
+            if let Some(cbv) = build.cbv_align {
+                changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name, p.rva as usize, p.expect.len())));
+                changed.extend(cbv.heap_rounds.iter().map(|d| (d.name, d.rva as usize, d.expect.len())));
+            }
+            // (A write site's instruction: at most 15 bytes.)
+            changed.extend(build.write_sites.iter().map(|&rva| ("write site", rva as usize, 15)));
+            for f in hooked {
+                for &(name, rva, len) in &changed {
+                    let apart = rva + len <= f.rva || f.rva + f.entry.len() <= rva;
+                    assert!(apart, "{}: the hook at {:#x} overlaps {name} at {rva:#x}", build.label, f.rva);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has heap-event hooks");
+    }
+
     #[test]
     fn known_builds_are_well_formed() {
         for build in KNOWN_BUILDS {

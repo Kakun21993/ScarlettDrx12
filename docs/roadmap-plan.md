@@ -99,6 +99,9 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
      - `host::retire_resources` retires a batch with one look at the counts and one shard lock. It's always on and changes no behaviour.
      - `DARNER_RELEASE_ASIDE=1` (off) hands a landed flight's dynamic slots to a `darner-release` thread. A recording that finds no free slot gives back what's waiting first, so no table is lost to slots that are only queued.
      - Next: ReBAR runs with it on and off, counting the runs that enter the long phase (it was about half of them).
+   - **Runs `aside-1-*`** (RTX 5080, 3 on and 3 off, with `CARD_STEPS_IN_PLACE`, `POOL_FORWARD`, `REBAR_COPY_WAIT`, `REBAR_BACK_SKIP`): none entered the long phase (at most 7 frames over 100 ms a run), so the bursts are not decided.
+     - Relay landing median on 5.5 / 16.9 / 7.7 ms against off 11.2 / 17.8 / 12.8.
+     - Mean frame on 25.6 / 29.8 / 25.2 against off 26.9 / 29.2 / 33.5 ms: inside the run-to-run spread.
 2. **About 350 pool fills a frame still go through `read_via_card`** (about 3 ms of round trips).
    - Card steps refuse them because a dragged title copy's *source* is an in-place shadow (`holder()` rejects `shadow.in_place()`).
    - Fix: let card steps use the placed buffer as the source for in-place shadows backed by card memory (heap twin, ReBAR pool). Check that the heap twin's sync runs before card steps' list.
@@ -135,10 +138,51 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
    - Larp's sources: `tablefill.rs`, `descriptor/stage.rs`, `draw.rs` (`Built`, `stage_lists`, `stand`, `Memo`, `Sent`), the shader ABI in `larp-shader/src/emit/mod.rs`.
    - It removes tables of their own, record hashing and heap sync. It also answers why mirroring tables in place broke (`DARNER_TABLES_RAW_CBV`: slots rewritten between draws).
    - Bump the shader cache. Keep clear of host slots 230–241 and 250–255.
+   - **First slice done, not run in the game yet (`DARNER_TABLE_LISTS=1`, off by default, on `rebar-upstream`):**
+     - **Shader ABI:** a view loaded through a `Table` root at heap index `i ≥ TABLE_LIST_BASE` (2^24) is the slot in dword `i − 2^24` of the root SRV `t249` (`SLOT_TABLE_LISTS`). Below the base it's `i` itself.
+       - Mirrored tables keep their dword and cost one compare plus one load that isn't used.
+       - It lives in one place, `Lower::table_listed`, called from `heap_index` and `fetched_index`.
+       - The shader cache keys it only while the switch is on.
+       - GPU test: `a_listed_table_reads_its_views_at_the_slots_of_its_list`, a list that swaps two entries swaps the textures sampled, on hardware and WARP.
+     - **Host:** a table of its own only because it holds constant views becomes a list. Each constant view gets a dynamic slot of its own; every other entry is the title's slot, kept current by `table_entry` as for a mirrored table.
+       - The stage's lists go in the list's scratch. A stage with no lists binds 256 bytes of zeros.
+       - Counted on the "made as lists" frame line.
+     - Next:
+       - a run on and off, comparing dynamic slots per frame, `TABLES` made, and the "no free dynamic descriptor slots" warning;
+       - a picture check;
+       - then staging (below).
+   - **Staging, code done, never run (`DARNER_TABLE_STAGING=1` with `DARNER_TABLE_LISTS=1`; off by default, on `rebar-upstream`):**
+     - **What becomes a list:** a table that runs past the host's copy of the heap (`needs_snapshot`) and has no unordered views and no root-indexed entries.
+       - Entries inside the copy are the title's slots, kept current by `table_entry`.
+       - Constant views get slots of their own.
+       - Every other entry is the slot staged for its record. A slot with no view is staged as a null view.
+     - **The cache:** `darner-gpu` `table_staging` maps each record (tag, view, generation) to an immutable host slot, one cache per host heap.
+       - Each list holds the staged slots it names until its dynamic slots are given back.
+     - **Going stale:** when `VIEW_EPOCH` or `shadow::changes` moves, or the cache reaches 8,192 slots, every slot goes stale.
+       - A stale slot is never handed out again. It's given back once the last list holding it has run.
+       - A slot made while the counts moved, or a texture view not made yet (which takes `table_slot_unmade`'s path), stays the list's own.
+       - Not keyed per resource: the three `VIEW_EPOCH` sites name a resource, not a record range. Refine only if the "all stale" count on the frame line comes every frame.
+     - **Test:** the cache's life cycle (`table_staging`).
+     - **Next:** a run with the "staged views" line (asked for, found staged, staged anew, all stale) and the "made as lists" line, then a picture check.
 3. **Announced heap writes** (parallel to 2): Larp's `heap_events.rs` and `heapfeed.rs` semantics feed Darner's `heap_twin` in place of its write-watch `sync`.
    - Copies ordered per submission, not written straight into the mapped twin.
    - Port Larp's heap model check with it.
    - Watch that `write_sites` and `DARNER_CBV_ALIGN=2` don't change what the announced ranges mean.
+   - **Code done, never run (`DARNER_HEAP_ANNOUNCE=check|replace`, with `DARNER_HEAP_TWIN=1`; off by default, on `rebar-upstream`):**
+     - **Detours:** `apps/darner/src/heap_events.rs` is CNF-Larp's `heap_events.rs`, ported with only its sink changed. All 17 detours are placed before the title runs, and only when the switch is set. The hook table and the detour code match CNF-Larp's byte for byte.
+     - **Where the ranges go:** `darner-gpu` `heap_announce` keeps one atomic bit per 4 KiB part of the twin. No lock and no allocation on title threads.
+     - **Darner's own writes** count as announced: `copy_mapped` into title memory, the relay's `Written` values and `heap_twin::ours`.
+     - **`check`:** the twin still syncs by write-watch. At each flip, the parts write-watch found are compared with the announced ones, in kept-up chunks only, with the transient pool and the card's own ranges left out (as Larp's check does). The frame line counts misses by region and announcements nothing wrote.
+       - The compare lags one window, because write-watch only reports a write at the next sync, and that sync can come after the flip. A miss is a part written now that was announced neither now nor in the window before. An announcement counts as unwritten only if neither its window nor the next one wrote it.
+       - Windows with a write of ours of unknown range (`Step::Run`) are counted apart, with their misses.
+       - A test (`darner-game`) checks that no other change to title code (build patches, `DARNER_CBV_ALIGN`, write sites) overlaps a hooked entry.
+     - **`replace`:** a sync copies the announced parts. A chunk's first sync, and any sync after a write of ours with no known range (`Step::Run`), still ask the kernel; the frame line counts those.
+     - **Risk:** a wrong offset in a detour reads a wrong address on a title thread and can crash the game at start.
+     - **Next:**
+       - one run with `check`;
+       - `replace` only once the misses are near zero;
+       - then the ordering fix: copies from staging on the submission's queue, through the `own`-list machinery, rather than CPU writes into the mapped twin (heap_twin risk 1).
+       - The heap model check is the `check` level.
 4. **Constants read in place** (Larp `table_constants`, `CONSTANTS_IN_HEAP`), once 2 and 3 exist. Then retire `CBV_ALIGN`, `port_cbv` and most fills.
 5. **1c, the card-facing window** (`0x780270000`): card copies per physical page, tile-mapped into 4 GiB windows that overlap by 2 GiB.
    - Remaps become batched tile mappings, one call a frame.

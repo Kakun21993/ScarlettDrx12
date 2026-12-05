@@ -612,7 +612,9 @@ impl Xma {
             },
         });
         drop(slot);
-        wake_decoder();
+        if !wake_decoder() {
+            self.pump_voice(index);
+        }
     }
 
     fn disable(&self, index: u32) {
@@ -661,7 +663,18 @@ impl Xma {
             t.partial_takes += u32::from(blocks < size);
         }
         drop(slot);
-        wake_decoder();
+        if !wake_decoder() {
+            self.pump_voice(index);
+        }
+    }
+
+    /// Fills one enabled context's output as far as it has room.
+    fn pump_voice(&self, index: u32) -> bool {
+        let Some(context) = self.context(index) else { return false };
+        let mut slot = lock(&self.voices[index as usize]);
+        let Some(voice) = slot.as_mut() else { return false };
+        pump(context, voice);
+        true
     }
 
     /// Fills every enabled context's output as far as it has room.
@@ -669,12 +682,7 @@ impl Xma {
         let start = Instant::now();
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
-                pump(context, voice);
-                active += 1;
-            }
+            active += usize::from(self.pump_voice(index));
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
@@ -914,35 +922,43 @@ fn voice_log(xma: &Xma) {
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0.
-fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let priority = std::env::var("DARNER_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (DARNER_XMA_PRIORITY)");
-            std::thread::Builder::new()
-                .name("darner XMA decoder".into())
-                .spawn(move || {
-                    #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                    }
-                    loop {
-                        #[cfg(feature = "diagnostics")]
-                        voice_log(&xma());
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+fn wake_decoder() -> bool {
+    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+    let decoder = DECODER.get_or_init(|| {
+        let priority = std::env::var("DARNER_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(1, |p| p.clamp(-2, 2));
+        tracing::info!(priority, "XMA decoder: thread (DARNER_XMA_PRIORITY)");
+        std::thread::Builder::new()
+            .name("darner XMA decoder".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                if priority != 0 {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                    // SAFETY: this thread's own priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                }
+                loop {
+                    #[cfg(feature = "diagnostics")]
+                    voice_log(&xma());
+                    xma().pump();
+                    // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                    std::thread::park_timeout(std::time::Duration::from_millis(2));
+                }
+            })
+            .map_err(|error| {
+                tracing::warn!(%error, "XMA decoder thread did not start; decoding on demand");
+            })
+            .ok()
+            .map(|handle| handle.thread().clone())
+    });
+    if let Some(decoder) = decoder {
+        decoder.unpark();
+        true
+    } else {
+        false
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.

@@ -123,7 +123,13 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    copy_truncated(path.as_bytes(), title_buffer(out, size))
+    // An A-suffix API hands the path out in the ANSI code page, as
+    // `GetCommandLineA` does and as `files::narrow` decodes a path the title
+    // hands back. The UTF-8 bytes of `path` were neither: a title that took
+    // its directory from here and opened a file under it sent us bytes its
+    // own code page never produced, and the file was not found.
+    let narrow = host::ansi(&path.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+    copy_truncated(narrow.as_bytes(), title_buffer(out, size))
 }
 
 /// The title's buffer of `size` elements; none for a null pointer (a slice
@@ -645,11 +651,21 @@ unsafe impl Send for TitleArgv {}
 // SAFETY: as above.
 unsafe impl Sync for TitleArgv {}
 
+/// A title argument in the ANSI code page, as Windows' narrow `argv` gives
+/// it, and as [`GetCommandLineA`] writes the same text. `None` for one with a
+/// NUL in it: a C string cannot hold the rest.
+fn narrow_arg(a: &str) -> Option<std::ffi::CString> {
+    if a.contains('\0') {
+        return None;
+    }
+    Some(host::ansi(&a.encode_utf16().chain(Some(0)).collect::<Vec<_>>()))
+}
+
 /// Kept for the whole run: the title holds on to the pointers.
 fn title_argv(program: &str, args: &[String]) -> TitleArgv {
     let list: Vec<*mut c_char> = std::iter::once(program)
         .chain(args.iter().map(String::as_str))
-        .filter_map(|a| std::ffi::CString::new(a).ok())
+        .filter_map(narrow_arg)
         .map(std::ffi::CString::into_raw)
         .collect();
     let count = list.len() as i32;
@@ -803,10 +819,9 @@ fn priority_rules(
 /// held at `n` at most for the whole run, but for "time critical" (the title's
 /// audio thread), which is kept. Ten of the title's job threads ask for
 /// "highest" and spin while they wait; above the submitting thread and its
-/// helpers ("above normal") they take their processors from them (wait
-/// profile of 2026-11-29 on a 6-core Ryzen 5 7500X3D: 10 % of the submitting
-/// thread's time ready but not running; with `n = 0` the frame went from 52.6
-/// to 48.1 ms on a fixed bench in the Victoire-NVIDIA fork, before this port).
+/// helpers ("above normal") they take their processors from them (the
+/// submitting thread was ready but not running 10 % of its time; with `n = 0`
+/// the frame went from 52.6 to 48.1 ms on a fixed bench, #199).
 fn priority_max() -> Option<i32> {
     static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
@@ -1929,6 +1944,65 @@ mod tests {
         let ascii = r#"C:\darner.exe -skipToIIS "a b""#;
         assert_eq!(host::ansi(&w(ascii)).as_bytes(), ascii.as_bytes());
         assert_eq!(host::ansi(&w("a\0b")).as_bytes(), b"a");
+    }
+
+    /// `GetModuleFileNameA` hands the path out in the ANSI code page, as
+    /// `GetCommandLineA` does, not as the UTF-8 bytes of a Rust `String`: a
+    /// title that took its directory from here and opened a file under it
+    /// sent us bytes its own code page never produced.
+    #[cfg(windows)]
+    #[test]
+    fn the_narrow_module_name_is_in_the_ansi_code_page() {
+        use windows_sys::Win32::Globalization::GetACP;
+        let base = 0x7400_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\Spiele\Zoë\game.exe"));
+        let recorded = runtime::image_path(base).unwrap();
+        let text = recorded.to_string_lossy();
+        let module = base as *mut c_void;
+        let (mut wide, mut narrow) = ([0u16; 512], [0u8; 512]);
+        let n = GetModuleFileNameW(module, wide.as_mut_ptr(), 512);
+        assert_eq!(n, text.chars().count() as u32);
+        let m = GetModuleFileNameA(module, narrow.as_mut_ptr(), 512);
+        assert_eq!(
+            &narrow[..m as usize],
+            host::ansi(&w(&text)).as_bytes(),
+            "the ANSI code page"
+        );
+        // SAFETY: reads the process's code page.
+        if unsafe { GetACP() } != 65001 {
+            assert_ne!(&narrow[..m as usize], text.as_bytes(), "not UTF-8");
+        }
+        // ASCII is unchanged either way.
+        let base = 0x7410_0000_0000;
+        runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
+        let module = base as *mut c_void;
+        let m = GetModuleFileNameA(module, narrow.as_mut_ptr(), 512);
+        assert_eq!(&narrow[..m as usize], br"C:\title\game.exe");
+    }
+
+    /// The title's narrow arguments are in the ANSI code page too, and match
+    /// what [`GetCommandLineA`] writes for the same text.
+    #[cfg(windows)]
+    #[test]
+    fn the_titles_arguments_are_in_the_ansi_code_page() {
+        use windows_sys::Win32::Globalization::GetACP;
+        let read = |made: &TitleArgv| -> Vec<Vec<u8>> {
+            // SAFETY: made here, kept for the whole run.
+            unsafe {
+                let (count, list) = (*made.count.get() as usize, *made.list.get());
+                (0..count)
+                    .map(|i| CStr::from_ptr(*list.add(i)).to_bytes().to_vec())
+                    .collect()
+            }
+        };
+        let got = read(&title_argv("darner.exe", &["-name=Zoë".into(), "-x=1".into()]));
+        assert_eq!(got[0], b"darner.exe");
+        assert_eq!(got[1], host::ansi(&w("-name=Zoë")).as_bytes());
+        assert_eq!(got[2], b"-x=1");
+        // SAFETY: reads the process's code page.
+        if unsafe { GetACP() } != 65001 {
+            assert_ne!(got[1], "-name=Zoë".as_bytes(), "not UTF-8");
+        }
     }
 
     #[cfg(windows)]

@@ -21,7 +21,11 @@
 //! title renders slower than the screen refreshes), presents that had no
 //! refresh of their own (*dropped*: replaced before they were shown; only
 //! counted without tearing, where a present shown at once tears instead), and
-//! the longest time between two new images on the screen. Through the FSR 3
+//! the longest estimated gap between sampled consecutive present IDs. A
+//! jump over IDs can cover several images or discarded presents, so it
+//! does not supply an individual gap. `display_gap_samples` counts the
+//! pairs used for the maximum, and `updates` also counts the other pairs
+//! that advance the present ID. Through the FSR 3
 //! swap chain and Streamline's proxy the statistics are the native swap
 //! chain's, so they count generated frames too; where DXGI does not answer
 //! (composed windows on some drivers, the first present after a change) the
@@ -118,7 +122,8 @@ struct Window {
     updates: u32,
     held: u32,
     dropped: u32,
-    display_longest: f64,
+    display_gap_samples: u32,
+    longest_display_gap_refreshes: u32,
     /// Counter ticks and refreshes between samples, for the refresh period.
     ticks: i64,
     refreshes: u32,
@@ -187,7 +192,10 @@ impl Smoothness {
                     if !tearing {
                         w.dropped += presents.saturating_sub(advanced);
                     }
-                    w.display_longest = w.display_longest.max(f64::from(advanced));
+                    if presents == 1 && advanced > 0 {
+                        w.display_gap_samples += 1;
+                        w.longest_display_gap_refreshes = w.longest_display_gap_refreshes.max(advanced);
+                    }
                 }
             }
             self.last_shown = Some(s);
@@ -223,15 +231,20 @@ impl Smoothness {
             .map_or_else(|| "-".to_owned(), |(from, to)| (i64::from(to.wrapping_sub(from)) - i64::from(w.presents.saturating_sub(1))).max(0).to_string());
         let display = if w.display && w.refreshes > 0 {
             let period = w.ticks as f64 / self.qpc_hz * 1000.0 / f64::from(w.refreshes);
+            let display_longest = if w.display_gap_samples > 0 {
+                format!("{:.1}", f64::from(w.longest_display_gap_refreshes) * period)
+            } else {
+                "-".to_owned()
+            };
             format!(
-                "display=dxgi updates={} display_longest_ms={:.1} held={} dropped={} refresh_ms={period:.2}",
+                "display=dxgi updates={} display_gap_samples={} display_longest_ms={display_longest} held={} dropped={} refresh_ms={period:.2}",
                 w.updates,
-                w.display_longest * period,
+                w.display_gap_samples,
                 w.held,
                 w.dropped
             )
         } else {
-            "display=none updates=- display_longest_ms=- held=- dropped=- refresh_ms=-".to_owned()
+            "display=none updates=- display_gap_samples=- display_longest_ms=- held=- dropped=- refresh_ms=-".to_owned()
         };
         format!(
             "smoothness: t={t:.3} presents={} title_frames={} repeated={} generated={generated} median_ms={median:.1} \
@@ -370,5 +383,34 @@ mod tests {
         assert!(field(&line, "held").parse::<u32>().unwrap() >= 2);
         // The swap chain counted two presents for each of ours at first.
         assert!(field(&line, "generated").parse::<u32>().unwrap() >= 19);
+    }
+
+    #[test]
+    fn a_grouped_display_sample_is_not_an_individual_gap() {
+        let hz = 1_000_000;
+        let mut s = Smoothness::new(hz);
+        let start = Instant::now();
+        // DXGI first reports three refreshes together, then reports a mix
+        // of grouped and consecutive presents in the next window.
+        let mut lines = Vec::new();
+        for (frame, (ms, present)) in [(0, 100), (1000, 103), (1500, 106), (2000, 107)].into_iter().enumerate() {
+            let shown = Shown {
+                present,
+                present_refresh: present,
+                sync_refresh: present,
+                sync_qpc: i64::from(present) * hz / 60,
+            };
+            lines.extend(s.present(start + Duration::from_millis(ms), frame as u64, None, Some(shown), false));
+        }
+        assert_eq!(lines.len(), 2);
+        assert_eq!(field(&lines[0], "display"), "dxgi");
+        assert_eq!(field(&lines[0], "updates"), "1");
+        assert_eq!(field(&lines[0], "display_gap_samples"), "0");
+        assert_eq!(field(&lines[0], "display_longest_ms"), "-");
+        assert_eq!(field(&lines[1], "updates"), "2");
+        assert_eq!(field(&lines[1], "display_gap_samples"), "1");
+        assert_eq!(field(&lines[1], "display_longest_ms"), "16.7");
+        assert_eq!(field(&lines[1], "held"), "0");
+        assert_eq!(field(&lines[1], "dropped"), "0");
     }
 }

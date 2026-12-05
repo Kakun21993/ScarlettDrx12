@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Methods in a copied table: more than any D3D12 interface has (an
 /// interface's private methods may follow its public ones).
@@ -19,6 +19,11 @@ const PRE: usize = 4;
 struct Shim {
     state: *const c_void,
     orig: *const usize,
+    /// The shim [`again`] made for the same object when its table pointer
+    /// was set to another table (0: none yet), so an object that switches
+    /// between two tables (Windows 10's D3D12Core on a list's `Close` and
+    /// `Reset`) reuses two shims instead of getting a new one each time.
+    other: AtomicUsize,
     pre: [usize; PRE],
     table: [usize; SLOTS],
 }
@@ -110,6 +115,7 @@ pub(super) unsafe fn install(
     let mut new = Box::new(Shim {
         state,
         orig: at as *const usize,
+        other: AtomicUsize::new(0),
         pre: [0; PRE],
         table: [0; SLOTS],
     });
@@ -152,7 +158,8 @@ pub(super) unsafe fn ours(this: *mut c_void) -> bool {
 
 /// After a method that may have set the object's table pointer anew: it
 /// points at its shim (`before`, where it pointed) again. A table it did
-/// not have before gets a shim of its own.
+/// not have before gets a shim of its own, made once: the two shims know each
+/// other, so switching back and forth makes no new ones.
 ///
 /// # Safety
 /// As [`install`]; `before` is a shim's table.
@@ -172,8 +179,25 @@ pub(super) unsafe fn again(
             .cast::<Shim>();
         if (*shim).orig as usize == now {
             this.cast::<usize>().write(before);
-        } else {
-            install(this, (*shim).state, patch);
+            return;
+        }
+        let other = (*shim).other.load(Ordering::Acquire);
+        if other != 0 {
+            let theirs = (other as *const u8)
+                .sub(std::mem::offset_of!(Shim, table))
+                .cast::<Shim>();
+            if (*theirs).orig as usize == now {
+                this.cast::<usize>().write(other);
+                return;
+            }
+        }
+        if install(this, (*shim).state, patch) {
+            let made = table(this);
+            let theirs = (made as *const u8)
+                .sub(std::mem::offset_of!(Shim, table))
+                .cast::<Shim>();
+            (*theirs).other.store(before, Ordering::Release);
+            (*shim).other.store(made, Ordering::Release);
         }
     }
 }
@@ -344,6 +368,48 @@ mod tests {
             remove(this);
             assert!(std::ptr::eq(a.vtbl, &other));
             assert_eq!(call(&mut a, 0), 115);
+        }
+    }
+
+    #[test]
+    fn switching_between_two_tables_reuses_two_shims() {
+        static STATE: u64 = 7;
+        let open = Vtbl {
+            methods: [add as *const () as usize; 8],
+        };
+        let closed = Vtbl {
+            methods: [add as *const () as usize; 8],
+        };
+        let mut a = Object {
+            vtbl: &open,
+            value: 100,
+        };
+        // SAFETY: the test's object; entries of `Add`'s type.
+        unsafe {
+            let this: *mut c_void = (&raw mut a).cast();
+            let patch = |t: &mut [usize; SLOTS]| t[0] = double as *const () as usize;
+            assert!(install(this, (&raw const STATE).cast(), patch));
+            let first = table(this);
+            // `Close` sets the closed table: a second shim.
+            a.vtbl = &closed;
+            again(this, first, patch);
+            let second = table(this);
+            assert!(ours(this) && second != first);
+            assert!(std::ptr::eq(orig::<Vtbl>(this), &closed));
+            // `Reset`, `Close`, ... : the same two shims, none made anew.
+            for _ in 0..3 {
+                a.vtbl = &open;
+                again(this, second, patch);
+                assert_eq!(table(this), first);
+                assert!(std::ptr::eq(orig::<Vtbl>(this), &open));
+                assert_eq!(call(&mut a, 0), 230 + 7);
+                a.vtbl = &closed;
+                again(this, first, patch);
+                assert_eq!(table(this), second);
+                assert_eq!(call(&mut a, 0), 230 + 7);
+            }
+            remove(this);
+            assert!(std::ptr::eq(a.vtbl, &closed));
         }
     }
 }

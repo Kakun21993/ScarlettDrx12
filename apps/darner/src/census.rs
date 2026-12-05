@@ -33,6 +33,8 @@ struct DllStats {
     images: BTreeSet<PathBuf>,
 }
 
+type MissingImports = BTreeMap<(String, String), BTreeSet<PathBuf>>;
+
 pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let resolver = HleResolver::new(if strict {
@@ -45,7 +47,7 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     let mut seen = BTreeSet::new();
     let mut failed = Vec::new();
     let mut dlls: BTreeMap<String, DllStats> = BTreeMap::new();
-    let mut missing: BTreeMap<(String, String), BTreeSet<PathBuf>> = BTreeMap::new();
+    let mut missing = list_missing.then(MissingImports::new);
 
     for root in &paths {
         for entry in walkdir::WalkDir::new(root) {
@@ -87,7 +89,7 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
                 }
             };
             images += 1;
-            tally_image(path, &info, &resolver, &mut dlls, &mut missing);
+            tally_image(path, &info, &resolver, &mut dlls, missing.as_mut());
         }
     }
 
@@ -116,7 +118,7 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     }
     println!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8}", "TOTAL");
 
-    if list_missing {
+    if let Some(missing) = missing {
         let mut rows: Vec<_> = missing.into_iter().collect();
         rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
         println!("\nmissing (by number of images using it)");
@@ -143,7 +145,7 @@ fn tally_image(
     info: &ImageInfo,
     resolver: &HleResolver,
     dlls: &mut BTreeMap<String, DllStats>,
-    missing: &mut BTreeMap<(String, String), BTreeSet<PathBuf>>,
+    mut missing: Option<&mut MissingImports>,
 ) {
     for module in info.imports.iter().chain(&info.delay_imports) {
         let key = module.dll.to_ascii_lowercase();
@@ -151,7 +153,7 @@ fn tally_image(
         stats.images.insert(path.to_path_buf());
         for e in &module.entries {
             let class = resolver.classify(&module.dll, &e.symbol);
-            if class.is_none() {
+            if class.is_none() && let Some(missing) = missing.as_deref_mut() {
                 missing
                     .entry((key.clone(), e.symbol.to_string()))
                     .or_default()
@@ -267,14 +269,14 @@ mod tests {
             &image_a,
             &resolver,
             &mut dlls,
-            &mut missing,
+            Some(&mut missing),
         );
         tally_image(
             Path::new("image_b.dll"),
             &image_b,
             &resolver,
             &mut dlls,
-            &mut missing,
+            Some(&mut missing),
         );
 
         assert_eq!(dlls.len(), 1);
@@ -326,7 +328,7 @@ mod tests {
             &image,
             &resolver,
             &mut dlls,
-            &mut missing,
+            Some(&mut missing),
         );
 
         assert_eq!(dlls.len(), 2);
@@ -346,5 +348,29 @@ mod tests {
             dlls.values().map(|s| s.missing).sum::<usize>(),
             missing.len()
         );
+    }
+
+    #[test]
+    fn counts_missing_imports_without_collecting_details() {
+        let resolver = HleResolver::new(HostPolicy::none());
+        let mut dlls = BTreeMap::new();
+        let image = synthetic_image(
+            vec![ImportModule {
+                dll: "XGameRuntime.dll".into(),
+                entries: vec![
+                    named(0, "XGameRuntimeInitialize"),
+                    named(0, "SyntheticMissingApi"),
+                    named(1, "SyntheticMissingApi"),
+                ],
+            }],
+            Vec::new(),
+        );
+
+        tally_image(Path::new("image.exe"), &image, &resolver, &mut dlls, None);
+
+        let stats = &dlls["xgameruntime.dll"];
+        assert_eq!(stats.functions.len(), 2);
+        assert_eq!(stats.hle, 1);
+        assert_eq!(stats.missing, 1);
     }
 }

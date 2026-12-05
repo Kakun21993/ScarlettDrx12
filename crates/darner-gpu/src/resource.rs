@@ -563,6 +563,10 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// `through` holds a stencil plane (its subresources follow the depth
+    /// plane's in the depth texture); else, with `DARNER_TWIN_VIA_BUFFER=1`,
+    /// the one plane of a depth format without stencil.
+    pub(crate) stencil: bool,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -640,12 +644,18 @@ fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
     }
     let created = twin_texture(&r.desc, &host.texture);
     if r.desc.flags & 6 == 6 {
-        tracing::info!(
-            resource = ?this,
-            desc = ?r.desc,
-            twin = created.is_some(),
-            "depth texture with unordered access (lazy twin)"
-        );
+        // (Which of the two: a log with DARNER_DEPTH_TWINS=0 read "(lazy twin)" for
+        // depth textures that got none, as if the switch had not been taken.)
+        if created.is_some() {
+            tracing::info!(resource = ?this, desc = ?r.desc, twin = true, "depth texture with unordered access: lazy twin made");
+        } else {
+            tracing::info!(
+                resource = ?this,
+                desc = ?r.desc,
+                twin = false,
+                "depth texture with unordered access: no twin (DARNER_DEPTH_TWINS, or the format has none)"
+            );
+        }
     }
     *twin = created.clone();
     created
@@ -767,7 +777,13 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
-    let through = if stencil {
+    // `DARNER_TWIN_VIA_BUFFER=1` (off; a test for AMD hangs right after
+    // new depth twins, 2026-12-03): one-plane depth textures and their twins
+    // are copied through a buffer as well, not by a whole-texture copy
+    // between a depth and a colour texture.
+    static VIA_BUFFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let via_buffer = *VIA_BUFFER.get_or_init(|| crate::switch::on("DARNER_TWIN_VIA_BUFFER"));
+    let through = if stencil || via_buffer {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
@@ -785,12 +801,20 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(bytes) else {
-            TWINS[1].fetch_add(1, Relaxed);
-            return None;
-        };
-        crate::cardledger::retag(&buffer, crate::cardledger::Kind::TwinTexture);
-        Some(buffer)
+        // A one-plane texture whose layout the host does not give (`u64::MAX`, run twinbuf
+        // 2026-12-03) keeps the whole-texture copy rather than going without a twin.
+        if !stencil && bytes == u64::MAX {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| tracing::info!(desc = ?of, "depth twin kept on a whole copy: no copy layout for it (DARNER_TWIN_VIA_BUFFER)"));
+            None
+        } else {
+            let Some(buffer) = host.uav_buffer(bytes) else {
+                TWINS[1].fetch_add(1, Relaxed);
+                return None;
+            };
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::TwinTexture);
+            Some(buffer)
+        }
     } else {
         None
     };
@@ -838,6 +862,7 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
+        stencil,
         plane,
         plane_views: Default::default(),
     }))
@@ -987,6 +1012,14 @@ pub(crate) fn casting_support() -> (bool, bool) {
 /// made; builds 26200 and 26320 run it. So below [`SHARE_FROM_BUILD`] it stays
 /// off on Microsoft's Direct3D 12 (Wine's is vkd3d-proton: not held back);
 /// `DARNER_ALIAS_SHARE=force` turns it on there too.
+///
+/// It also stays off where the card's memory is not mapped (no GPU upload
+/// heaps: Resizable BAR off, or a driver without them): in players' logs of
+/// 2026-12-02/03, every one of 17 device losses at an invalid call in the first
+/// seconds of a run was on such a PC, 13 of them with shared textures made; of
+/// such PCs' starts with shared textures, 13 of 30 ended that way, against none
+/// of 58 starts with shared textures on PCs with GPU upload heaps. (Windows older
+/// than 24H2 has no GPU upload heaps either: #226 may be the same cause.)
 #[cfg(windows)]
 pub(crate) fn alias_share() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1003,7 +1036,13 @@ pub(crate) fn alias_share() -> bool {
                         "DARNER_ALIAS_SHARE stays off on this Windows build (#226: its Direct3D 12 removes the device at the first shared texture); DARNER_ALIAS_SHARE=force turns it on"
                     );
                 }
-                !held
+                let unmapped = !on_wine() && !held && crate::host::host().is_some_and(|h| !h.mapped_card_memory());
+                if unmapped {
+                    tracing::info!(
+                        "DARNER_ALIAS_SHARE stays off: the CPU cannot map the card's memory (no GPU upload heaps), where it removed the device at start in players' runs; DARNER_ALIAS_SHARE=force turns it on"
+                    );
+                }
+                !held && !unmapped
             }
             _ => false,
         };
@@ -1013,12 +1052,12 @@ pub(crate) fn alias_share() -> bool {
 
 /// The first Windows build [`alias_share`] runs on (24H2).
 #[cfg(windows)]
-const SHARE_FROM_BUILD: u32 = 26100;
+pub(crate) const SHARE_FROM_BUILD: u32 = 26100;
 
 /// Windows' build number from `RtlGetVersion` (no compatibility shim changes it);
 /// `DARNER_WINDOWS_BUILD` stands in for it, as in the program's own check.
 #[cfg(windows)]
-fn windows_build() -> Option<u32> {
+pub(crate) fn windows_build() -> Option<u32> {
     if let Some(build) = std::env::var("DARNER_WINDOWS_BUILD").ok().and_then(|v| v.trim().parse().ok()) {
         return Some(build);
     }
@@ -1042,7 +1081,7 @@ fn windows_build() -> Option<u32> {
 
 /// Whether this runs under Wine (Proton included): its ntdll exports `wine_get_version`.
 #[cfg(windows)]
-fn on_wine() -> bool {
+pub(crate) fn on_wine() -> bool {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     // SAFETY: ntdll is always loaded; the names are NUL-terminated literals.
     unsafe {
@@ -2019,6 +2058,13 @@ struct Hosted {
     creation: std::sync::atomic::AtomicU8,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// A texture of another shape was placed at its address since it was
+    /// last asked for ([`supersede_at`], `DARNER_TEXTURE_SUPERSEDED`): the
+    /// title keeps another texture there now.
+    superseded: std::sync::atomic::AtomicBool,
+    /// When [`let_go_superseded`] last let its host copy go
+    /// (`crate::host::moment`; 0: not since it was made again).
+    superseded_gone: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -3152,6 +3198,16 @@ fn hosted_with(
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
+        // Let go as superseded and made again: in use after all, so its own
+        // again ([`let_go_superseded`]); back soon, let go too soon.
+        r.host.superseded.store(false, Relaxed);
+        let superseded_gone = r.host.superseded_gone.swap(0, Relaxed);
+        if superseded_gone != 0 {
+            PLACED_SUPERSEDED[4].fetch_add(1, Relaxed);
+            if !crate::host::long_ago(superseded_gone, SUPERSEDED_BACK_MS, 0) {
+                PLACED_SUPERSEDED[3].fetch_add(1, Relaxed);
+            }
+        }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
         if crate::pagemap::on() {
@@ -3883,7 +3939,16 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     static FRAMEGEN_RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let framegen_reserve = *FRAMEGEN_RESERVE
         .get_or_init(|| std::env::var_os("DARNER_FRAMEGEN_ROOM_RESERVE").is_some());
-    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+    let live = framegen_reserve && framegen_live_room() && crate::streamline::framegen_live();
+    room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available(), live)
+}
+
+/// Whether the frame generation reserve goes once frame generation runs
+/// (`DARNER_FRAMEGEN_LIVE_ROOM`, on unless 0); see [`room_line_for`].
+#[cfg(windows)]
+fn framegen_live_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_FRAMEGEN_LIVE_ROOM").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The line [`room`] weighs against for a budget of `budget` (the capped
@@ -3907,11 +3972,28 @@ fn line_less_headroom(budget: u64) -> u64 {
 }
 
 #[cfg(any(windows, test))]
-fn room_line_for(budget: u64, percent: Option<u64>, framegen_reserve: bool, framegen_available: bool) -> u64 {
+fn room_line_for(
+    budget: u64,
+    percent: Option<u64>,
+    framegen_reserve: bool,
+    framegen_available: bool,
+    framegen_live: bool,
+) -> u64 {
     if framegen_reserve && !framegen_available {
         return budget / 100 * percent.unwrap_or(80).min(80);
     }
-    percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97))
+    let line = percent.map_or_else(|| line_for(budget), |p| budget / 100 * p.clamp(50, 97));
+    // The launcher's 80 % with frame generation keeps its room free before it
+    // runs; once it runs, its memory is in the card's use the line is weighed
+    // against, so the room was kept twice. An RTX 4080 with frame generation
+    // 4x had a line of 11,764 MB of a 14,705 MB budget, 12,964 MB in use,
+    // 4,591 textures refused and plants that came and went. From a 13 GB
+    // budget up, once it runs, the line is the normal one less 512 MB for
+    // what frame generation still makes; 12 GB cards are unchanged.
+    if framegen_reserve && framegen_live && budget >= 13 << 30 {
+        return line.max(line_for(budget).saturating_sub(512 << 20));
+    }
+    line
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -4677,6 +4759,14 @@ pub(crate) fn let_go_idle() {
         }
         FROM.store(if looked == PART { next } else { 0 }, Relaxed);
     }
+    // Then, whatever the card's use and the PC's: copies of placed textures
+    // a texture of another shape took the address of, once nothing holds
+    // them (`DARNER_TEXTURE_SUPERSEDED`).
+    if superseded_on() {
+        let (gone, gone_bytes) = let_go_superseded(&all);
+        went += gone;
+        bytes += gone_bytes;
+    }
     let began = std::time::Instant::now();
     const PART: usize = 8192;
     const MAX_SWEEP_US: u128 = 4_000;
@@ -5280,22 +5370,26 @@ fn compact_plan(memory: Option<[u64; 4]>) -> Option<std::collections::HashSet<(u
 }
 
 /// Parked blocks of `held` bytes with `free` of them free hold more holes than
-/// is worth keeping: [`PARK_WASTE`] or more free, and more free than taken.
+/// is worth keeping: [`PARK_WASTE`] or more free, and at least a third of them free.
 ///
 /// #201 (RTX 3090, 64 GB of RAM, 83 minutes on v2026.12.02.01): 137 parked blocks held 8,768 MB
 /// for 1.5 to 2.3 GB of textures, 99 of them under a quarter full; the PC's memory shared with
 /// the card grew from 3.1 to 15.8 GB. With 20 GB of RAM free and the shared memory under its
 /// line, neither the commit nor the park's room made compaction run, and a block with one
 /// texture left in it is never given back.
+///
+/// #297 (RTX 4070 SUPER 12 GB, 84 minutes on .02.02): the blocks grew to 3,776 MB and were
+/// never given back, with 1.1 to 1.9 GB of them free for the last half hour; the old line
+/// (2 GB free and more free than taken) never met it.
 #[cfg(windows)]
 fn park_wasteful(held: u64, free: u64) -> bool {
-    free >= PARK_WASTE && free.saturating_mul(2) > held
+    free >= PARK_WASTE && free.saturating_mul(3) >= held
 }
 
 /// Free bytes in parked blocks from which they are compacted whatever the PC's room
 /// (`DARNER_PARK_COMPACT_WASTE=1`, off by default until tested in long runs).
 #[cfg(windows)]
-const PARK_WASTE: u64 = 2 << 30;
+const PARK_WASTE: u64 = 1 << 30;
 
 /// Lets the idle textures of `sparse` blocks go ([`compact_plan`]), as the
 /// sweep lets an idle texture go: held by its title texture alone, no list
@@ -6090,6 +6184,203 @@ fn streamed_out_candidate(placed: bool, fills: bool, used: u64, idle: bool, host
     placed && fills && used != 0 && idle && !host_wrote
 }
 
+/// `DARNER_TEXTURE_SUPERSEDED=1` (off unless set, until a run checks it):
+/// placed textures are kept by address and description
+/// ([`PLACED_TEXTURES`]), and when the title reused an address for a texture
+/// of another description the older one's host copy stayed. Its memory is
+/// mapped (the new texture lives there), so the sweep under the PC's memory
+/// pressure and the pass over streamed-out textures passed it by, and only
+/// the card's rule let it go, after up to ten minutes (a 32 GB PC driving:
+/// 10.7 GB of copies). With the switch such a copy is superseded
+/// ([`supersede_at`]) and goes once nothing holds it ([`let_go_superseded`]).
+#[cfg(windows)]
+fn superseded_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_TEXTURE_SUPERSEDED"))
+}
+
+/// A superseded copy goes once nothing asked for it this long (and for
+/// [`let_go_idle`]'s frames).
+const SUPERSEDED_IDLE_GONE_MS: u64 = 2_000;
+
+/// A superseded copy let go and made again this soon was let go too soon.
+const SUPERSEDED_BACK_MS: u64 = 10_000;
+
+/// Placed textures marked superseded ([`supersede_at`]) that
+/// [`let_go_superseded`] is to look at: a copy held or used lately waits
+/// here for the next look.
+#[cfg(windows)]
+static SUPERSEDED_DUE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the start: placed textures marked superseded, host copies let go as
+/// superseded, their bytes, of those made again within [`SUPERSEDED_BACK_MS`],
+/// and made again at all.
+pub(crate) static PLACED_SUPERSEDED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Superseded copies left waiting by the last look (held, or used lately).
+static SUPERSEDED_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether two placed textures' descriptions (as words) are of another
+/// shape: width (words 4 and 5), height (6) or layers (the low half of 7).
+/// Two of one shape at one address are taken as views of one texture (the
+/// same blocks in another format, fewer levels: [`placed_twins`]), not as one
+/// in the other's place.
+fn other_shape(a: &[u32; 14], b: &[u32; 14]) -> bool {
+    (a[4], a[5], a[6], a[7] & 0xFFFF) != (b[4], b[5], b[6], b[7] & 0xFFFF)
+}
+
+/// What [`let_go_superseded`] does with a texture it was told of, before its
+/// lock: look at its copy now, leave it for a later look, or let it out of
+/// the list (its own again, no copy, or contents the host wrote).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SupersededLook {
+    Now,
+    Later,
+    Out,
+}
+
+/// [`SupersededLook`] by the texture's state: whether it is still
+/// superseded, when it was last asked for (`used`, 0: no copy), whether the
+/// title fills it and the host never wrote it, and whether `used` lies
+/// [`SUPERSEDED_IDLE_GONE_MS`] back.
+fn superseded_look(superseded: bool, used: u64, fills: bool, host_wrote: bool, idle: bool) -> SupersededLook {
+    if !superseded || used == 0 || !fills || host_wrote {
+        SupersededLook::Out
+    } else if idle {
+        SupersededLook::Now
+    } else {
+        SupersededLook::Later
+    }
+}
+
+/// Marks the placed textures at `address` of another shape than `desc`
+/// ([`other_shape`]) superseded, all but `current`: the title keeps another
+/// texture there now. Under [`PLACED_TEXTURES`]' lock (`map`).
+#[cfg(windows)]
+fn supersede_at(
+    map: &std::collections::BTreeMap<(u64, [u32; 14]), usize>,
+    address: u64,
+    desc: &[u32; 14],
+    current: usize,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let marked: Vec<usize> = map
+        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&((_, k), &r)| r != current && other_shape(k, desc))
+        .map(|(_, &r)| r)
+        .filter(|&r| !resource(r as This).host.superseded.swap(true, Relaxed))
+        .collect();
+    if !marked.is_empty() {
+        PLACED_SUPERSEDED[0].fetch_add(marked.len() as u64, Relaxed);
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(marked);
+    }
+}
+
+/// Lets go of the host copies of superseded placed textures ([`supersede_at`])
+/// whatever the card's use and the PC's, when nothing holds them (no list,
+/// no slot: as [`let_go_idle`] asks), nothing asked for them for
+/// [`SUPERSEDED_IDLE_GONE_MS`], the title fills them, and the host never wrote
+/// them (their contents would be the host's alone). How many went and their
+/// bytes. `all`: the table of textures, its lock held.
+///
+/// The resource and its entry in [`PLACED_TEXTURES`] stay: slots and lists
+/// name the resource by its address (a slot the title wrote earlier is made
+/// again from it, `crate::descriptor::texture_made`), so it cannot be freed,
+/// and without its entry a view of that address and description would make a
+/// second one. Its copy is made again on its next use, which makes it its
+/// own again.
+#[cfg(windows)]
+fn let_go_superseded(all: &std::collections::BTreeSet<usize>) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let mut due = std::mem::take(&mut *SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()));
+    due.sort_unstable();
+    due.dedup();
+    let (mut went, mut bytes) = (0u64, 0u64);
+    let mut later = Vec::new();
+    for at in due {
+        // Only a texture alive (placed ones are kept for the run).
+        if !all.contains(&at) {
+            continue;
+        }
+        // SAFETY: in the table, whose lock the caller holds (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        match superseded_look(
+            r.host.superseded.load(Relaxed),
+            used,
+            fills(&r.desc),
+            crate::texture::host_wrote(at),
+            crate::host::long_ago(used, SUPERSEDED_IDLE_GONE_MS, IDLE_FRAMES),
+        ) {
+            SupersededLook::Out => continue,
+            SupersededLook::Later => {
+                later.push(at);
+                continue;
+            }
+            SupersededLook::Now => {}
+        }
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let free = made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(r.host.used.load(Relaxed), SUPERSEDED_IDLE_GONE_MS, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+            });
+            if free {
+                // As in `let_go_idle`: the staging state goes with it, and
+                // the looks pass it by until a use makes it again.
+                crate::texture::unstage(at as This);
+                r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.used.store(0, Relaxed);
+                made.take()
+            } else {
+                None
+            }
+        };
+        let Some((host, _)) = gone else {
+            later.push(at);
+            continue;
+        };
+        if crate::pagemap::on() {
+            pagemap_host(r, false);
+        }
+        r.host.gone.store(true, Relaxed);
+        r.host.superseded_gone.store(crate::host::moment().max(1), Relaxed);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        PLACED_SUPERSEDED[1].fetch_add(1, Relaxed);
+        PLACED_SUPERSEDED[2].fetch_add(host.bytes, Relaxed);
+        went += 1;
+        bytes += host.bytes;
+        crate::host::retire(host);
+    }
+    SUPERSEDED_WAITING.store(later.len() as u64, Relaxed);
+    if !later.is_empty() {
+        SUPERSEDED_DUE.lock().unwrap_or_else(|e| e.into_inner()).extend(later);
+    }
+    (went, bytes)
+}
+
+/// The superseded copies' line for the log: `None` with the switch off.
+#[cfg(windows)]
+pub(crate) fn superseded_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !superseded_on() {
+        return None;
+    }
+    let [marked, gone, bytes, back_soon, back] = PLACED_SUPERSEDED.each_ref().map(|n| n.load(Relaxed));
+    Some(format!(
+        "placed textures superseded at their address by a texture of another shape (DARNER_TEXTURE_SUPERSEDED), since the \
+         start: {marked} marked, {gone} host copies let go ({} MB), {back_soon} of them made again within {} s ({back} in all); \
+         {} superseded copies waiting now (a list or a slot holds them, or they were used within {} s)",
+        bytes >> 20,
+        SUPERSEDED_BACK_MS / 1000,
+        SUPERSEDED_WAITING.load(Relaxed),
+        SUPERSEDED_IDLE_GONE_MS / 1000,
+    ))
+}
+
 /// Since the start, of the sweeps that had a limit (the card over its
 /// line, [`crate::host::vram_keep_below`]): how many, the bytes they were to
 /// let go, the bytes they let go, and the copies old enough they looked at.
@@ -6312,9 +6603,12 @@ mod park_waste_tests {
     fn parked_blocks_mostly_holes_are_compacted() {
         // #201 at the end: 137 blocks, 8,768 MB, 6,672 MB free.
         assert!(park_wasteful(8768 * MB, 6672 * MB));
-        // Under 2 GB free, or no more free than taken: kept as before.
-        assert!(!park_wasteful(3000 * MB, 1900 * MB));
-        assert!(!park_wasteful(9000 * MB, 4000 * MB));
+        // #297: 59 blocks, 3,776 MB, 1,327 MB free; 23 blocks, 1,472 MB, 1,086 MB free.
+        assert!(park_wasteful(3776 * MB, 1327 * MB));
+        assert!(park_wasteful(1472 * MB, 1086 * MB));
+        // Under 1 GB free, or under a third free: kept as before.
+        assert!(!park_wasteful(1472 * MB, 938 * MB));
+        assert!(!park_wasteful(9000 * MB, 2900 * MB));
     }
 }
 
@@ -7279,6 +7573,8 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             creation: std::sync::atomic::AtomicU8::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
+            superseded: std::sync::atomic::AtomicBool::new(false),
+            superseded_gone: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -7962,6 +8258,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        // Asked for again after a texture of another shape took its address:
+        // its own again, and the others there superseded.
+        if superseded_on() && resource(r as This).host.superseded.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            supersede_at(&map, address, desc, r);
+        }
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -7983,6 +8284,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    // Those placed there before of another shape: the title keeps this one
+    // there now (`DARNER_TEXTURE_SUPERSEDED`).
+    if superseded_on() {
+        supersede_at(&map, address, desc, out as usize);
+    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         width = d.width,
@@ -8521,7 +8827,7 @@ mod tests {
         // A 50% texture room setting is supported. The 256 MiB face
         // headroom puts the queue below the minimum percentage for eviction.
         let budget = mb(6910);
-        let line = room_line_for(budget, Some(50), false, false) - mb(256);
+        let line = room_line_for(budget, Some(50), false, false, false) - mb(256);
         let settings = (85, 75, mb(256));
         assert_eq!(
             slot_plan_for_queue(false, budget, line, settings, line, false),
@@ -10285,6 +10591,52 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!streamed_out_candidate(true, true, 7, false, false));
     }
 
+    /// A placed texture is superseded by one of another width, height or
+    /// layers at its address; another format of the same blocks or fewer
+    /// levels is a view of the same texture (`placed_twins`), not one in its
+    /// place, and words outside the shape (alignment, format, flags, the
+    /// filler) do not count.
+    #[test]
+    fn a_texture_of_another_shape_supersedes_one_at_its_address() {
+        // Dimension, filler, alignment, width (two words), height, layers
+        // and levels, format, samples, layout, flags, filler.
+        let bc7 = [3, 0, 0x10000, 0, 256, 0, 256, 9 << 16 | 1, 98, 1, 0, 0, 0, 0];
+        let mut bc3 = bc7;
+        bc3[8] = 77;
+        bc3[7] = 11 << 16 | 1;
+        bc3[2] = 0;
+        bc3[13] = 0xdead;
+        assert!(!other_shape(&bc7, &bc3));
+        let mut wider = bc7;
+        wider[4] = 512;
+        assert!(other_shape(&bc7, &wider));
+        let mut huge = bc7;
+        huge[5] = 1;
+        assert!(other_shape(&bc7, &huge));
+        let mut taller = bc7;
+        taller[6] = 128;
+        assert!(other_shape(&bc7, &taller));
+        let mut layers = bc7;
+        layers[7] = 9 << 16 | 6;
+        assert!(other_shape(&bc7, &layers));
+    }
+
+    /// A superseded copy is looked at once idle; one asked for lately waits;
+    /// one its own again, without a copy, written by the host or not filled
+    /// by the title leaves the list.
+    #[test]
+    fn a_superseded_copy_goes_once_idle_and_its_own_again_leaves_the_list() {
+        use SupersededLook::{Later, Now, Out};
+        assert_eq!(superseded_look(true, 7, true, false, true), Now);
+        assert_eq!(superseded_look(true, 7, true, false, false), Later);
+        assert_eq!(superseded_look(false, 7, true, false, true), Out);
+        assert_eq!(superseded_look(true, 0, true, false, true), Out);
+        assert_eq!(superseded_look(true, 7, false, false, true), Out);
+        assert_eq!(superseded_look(true, 7, true, true, true), Out);
+        assert_eq!(SUPERSEDED_IDLE_GONE_MS, 2_000);
+        assert_eq!(SUPERSEDED_BACK_MS, 10_000);
+    }
+
     #[test]
     fn texture_floor_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;
@@ -10453,9 +10805,27 @@ float4 lit() : SV_Target { return 1.0; }
     fn unsupported_frame_generation_uses_the_conservative_texture_limit() {
         const MIB: u64 = 1 << 20;
         let budget = 5_221 * MIB;
-        assert_eq!(room_line_for(budget, Some(86), true, false), budget / 100 * 80);
-        assert_eq!(room_line_for(budget, Some(86), true, true), budget / 100 * 86);
-        assert_eq!(room_line_for(budget, Some(86), false, false), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), true, false, false), budget / 100 * 80);
+        assert_eq!(room_line_for(budget, Some(86), true, true, false), budget / 100 * 86);
+        assert_eq!(room_line_for(budget, Some(86), false, false, false), budget / 100 * 86);
+    }
+
+    /// Once frame generation runs its memory is in the card's use, so a big
+    /// card's line no longer keeps its room a second time.
+    #[test]
+    fn running_frame_generation_is_not_kept_room_for_twice() {
+        const MIB: u64 = 1 << 20;
+        let big = 14_705 * MIB;
+        // Before it runs, and on a 12 GB card, the launcher's 80 % stays.
+        assert_eq!(room_line_for(big, Some(80), true, true, false), big / 100 * 80);
+        let small = 11_000 * MIB;
+        assert_eq!(room_line_for(small, Some(80), true, true, true), small / 100 * 80);
+        // A percent the player set (no reserve) is kept as it is.
+        assert_eq!(room_line_for(big, Some(80), false, true, true), big / 100 * 80);
+        // Running on a 16 GB card: the normal line less 512 MB.
+        let line = room_line_for(big, Some(80), true, true, true);
+        assert_eq!(line, line_for(big) - 512 * MIB);
+        assert!(line > 12_964 * MIB);
     }
 
     /// The room kept for render targets goes once the world's targets are

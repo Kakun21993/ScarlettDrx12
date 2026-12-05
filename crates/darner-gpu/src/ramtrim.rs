@@ -202,6 +202,26 @@ pub(crate) fn soft_wanted(lines: Lines, free: u64, working_set: u64, armed: bool
     }
 }
 
+/// `soft`: whether a new list of ranges is made now. `gone_through`: the
+/// last list has no range left; `took`: something was taken out of it;
+/// `age_ms`: since it was made, `None` before the first list (made at once).
+/// A list is made again when it is `list_ms` old; sooner, `least_ms` after it
+/// was made, only when it is gone through and gave something. A list with
+/// nothing to take (no range, or only ranges of classes that are shut or left
+/// alone) is gone through in the frame after it was made, and the walk of the
+/// address space that makes the next one asks about every region (`VirtualQuery`, 240,000 of them in play),
+/// each question under the address space's lock: half a second a walk.
+///
+/// Before, a list gone through was made again at once, so the walks followed
+/// one another: run of 2026-12-03 (v2026.12.03.01, RTX 4050 Laptop 6 GB,
+/// 32 GB PC, frame generation on, `DARNER_RAM_TRIM=soft`), 20,589 ms spent
+/// in 600 frames (43 s) with 0 MB taken out in every class. With a walk
+/// every `least_ms` (5 s) whatever the list gave, the same run spent 4,791 ms
+/// in 600 frames, still for 0 MB.
+pub(crate) fn list_due(gone_through: bool, took: bool, age_ms: Option<u64>, list_ms: u64, least_ms: u64) -> bool {
+    age_ms.is_none_or(|age| age >= list_ms || (gone_through && took && age >= least_ms))
+}
+
 /// The classes of `soft`, in the order they are taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -561,8 +581,10 @@ mod soft {
         })
     }
     const SLICE_TIME: std::time::Duration = std::time::Duration::from_millis(2);
-    /// A list is made again after this long, or when it is gone through.
+    /// A list is made again after this long, or when it is gone through,
+    /// gave something and is at least `LIST_LEAST_MS` old ([`list_due`]).
     const LIST_MS: u64 = 60_000;
+    const LIST_LEAST_MS: u64 = 5_000;
     /// Title pages idle this many frames are cold; at most this many 64 KiB
     /// pages of them in one list (4 GiB).
     const TITLE_IDLE: u32 = 3_600;
@@ -592,9 +614,12 @@ mod soft {
     struct State {
         list: Vec<Range>,
         at: usize,
-        made_at: u64,
+        /// When the list was made (`crate::host::coarse_ms`); `None` before the first.
+        made_at: Option<u64>,
         past: std::collections::HashMap<(usize, u8), Past>,
         title_from: usize,
+        /// Bytes taken out of this list's ranges so far.
+        took: u64,
         info: Vec<crate::memcalls::ps::PSAPI_WORKING_SET_EX_INFORMATION>,
     }
 
@@ -602,9 +627,10 @@ mod soft {
         let mut state = State {
             list: Vec::new(),
             at: 0,
-            made_at: 0,
+            made_at: None,
             past: std::collections::HashMap::new(),
             title_from: 0,
+            took: 0,
             info: Vec::with_capacity(1024),
         };
         let mut seen = 0u64;
@@ -640,11 +666,17 @@ mod soft {
     fn slice(state: &mut State, why: Why, quiet_ms: u64, busy: bool) {
         let began = std::time::Instant::now();
         let now = crate::host::coarse_ms();
-        if state.at >= state.list.len() || now.saturating_sub(state.made_at) >= LIST_MS {
+        let gone_through = state.at >= state.list.len();
+        let age = state.made_at.map(|made| now.saturating_sub(made));
+        if list_due(gone_through, state.took > 0, age, LIST_MS, LIST_LEAST_MS) {
             close_round(state);
             make_list(state);
-            state.made_at = now;
+            state.made_at = Some(now);
             // The list's walk is this frame's work.
+            return;
+        }
+        if gone_through {
+            // Nothing left of this list: the next one waits ([`list_due`]).
             return;
         }
         let made = MADE_SEEN.load(Relaxed);
@@ -678,6 +710,7 @@ mod soft {
                 let got = take_range(range.at + range.done, piece, &mut state.info);
                 range.done += piece;
                 range.found += got;
+                state.took += got;
                 taken += got;
                 TAKEN[range.class as usize].fetch_add(got, Relaxed);
             }
@@ -782,6 +815,7 @@ mod soft {
         list.sort_by_key(|r| (r.class as u8, r.at));
         state.list = list;
         state.at = 0;
+        state.took = 0;
     }
 }
 
@@ -878,6 +912,28 @@ mod tests {
     }
 
     #[test]
+    fn a_list_gone_through_is_not_made_again_at_once() {
+        // A list gone through that gave something: the next walk waits for
+        // the least time, not for the next frame.
+        assert!(!list_due(true, true, Some(0), 60_000, 5_000));
+        assert!(!list_due(true, true, Some(4_999), 60_000, 5_000));
+        assert!(list_due(true, true, Some(5_000), 60_000, 5_000));
+        // One that gave nothing is gone through in the frame after it was
+        // made: the next walk waits until it is old.
+        assert!(!list_due(true, false, Some(5_000), 60_000, 5_000));
+        assert!(!list_due(true, false, Some(59_999), 60_000, 5_000));
+        assert!(list_due(true, false, Some(60_000), 60_000, 5_000));
+        // A list with ranges left is gone on with until it is old.
+        assert!(!list_due(false, true, Some(5_000), 60_000, 5_000));
+        assert!(!list_due(false, true, Some(59_999), 60_000, 5_000));
+        assert!(list_due(false, true, Some(60_000), 60_000, 5_000));
+        // The first list is made at once, at any time of the clock (none
+        // was made yet, so there is nothing to wait for).
+        assert!(list_due(true, false, None, 60_000, 5_000));
+        assert!(list_due(false, false, None, 60_000, 5_000));
+    }
+
+    #[test]
     fn driver_caches_and_read_only_views_are_told_apart() {
         use crate::memcalls::sys::{PAGE_EXECUTE_READ, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY};
         assert!(is_driver_cache(r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\0002a9ddd953f4b6.nvph"));
@@ -918,10 +974,12 @@ mod tests {
             for i in 0..len {
                 *at.add(i) = (i * 7) as u8;
             }
-            // Page 3 locked: left in.
+            // Page 3 locked: left in. Wine's VirtualLock keeps no lock the
+            // working set reports, so there every page may be taken.
             assert!(VirtualLock(at.add(3 * PAGE).cast(), PAGE) != 0);
             let taken = take_range(at as usize, len, &mut info);
-            assert!(taken > 0 && taken <= (len - PAGE) as u64, "{taken}");
+            let most = if crate::resource::on_wine() { len } else { len - PAGE };
+            assert!(taken > 0 && taken <= most as u64, "{taken}");
             assert!(VirtualUnlock(at.add(3 * PAGE).cast(), PAGE) != 0, "the locked page stayed locked");
             // Every page written still reported by write watching.
             let mut found = vec![std::ptr::null_mut(); 64];

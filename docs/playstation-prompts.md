@@ -24,19 +24,25 @@ NOW applies a change):
 |---|---|
 | CONTROLS KEYBOARD, or MOUSE AND KEYBOARD on | keyboard key caps |
 | CONTROLS DUALSENSE (NATIVE) | PlayStation buttons |
-| anything else (AUTO, GAMEPAD) | the title's Xbox pictures |
+| anything else (AUTO, GAMEPAD) | PlayStation buttons when a PlayStation pad is connected at the start, the title's Xbox pictures otherwise |
 
 The keyboard settings are asked first, so MOUSE AND KEYBOARD on gives key
-caps whatever CONTROLS says. `DARNER_PROMPTS=playstation` gives the
-PlayStation buttons with any other CONTROLS setting too, for a PlayStation
-pad read through a remapper: `darner play --set DARNER_PROMPTS=playstation`,
-or `setx DARNER_PROMPTS playstation` in a command prompt, then a new window
+caps whatever CONTROLS says. A DualSense, DualSense Edge or DualShock 4
+connected at the start is found in Windows' list of HID devices by its
+vendor and product id (nothing is opened; Sony headphones are not taken for
+a pad), with or without an Xbox pad beside it. The title reads its icon
+movie once, so a pad connected later changes the prompts at the next start.
+`DARNER_DUALSENSE=0` reads no PlayStation pad, so finds none either.
+
+`DARNER_PROMPTS=playstation` gives the PlayStation buttons with any other
+CONTROLS setting and no pad found, for a PlayStation pad read through a
+remapper that hides it: `darner play --set DARNER_PROMPTS=playstation`, or
+`setx DARNER_PROMPTS playstation` in a command prompt, then a new window
 (`darner play` keeps `DARNER_PROMPTS` when it clears the other switches).
-`DARNER_PROMPTS=auto` gives them only when a DualSense, DualSense Edge or
-DualShock 4 is connected at the start, found in Windows' list of HID
-devices by its vendor and product id (nothing is opened; Sony headphones
-are not taken for a pad). The title reads its icon movie once, so a pad
-connected later changes the prompts at the next start.
+`DARNER_PROMPTS=xbox` keeps the title's Xbox pictures whatever is connected,
+and with CONTROLS KEYBOARD or MOUSE AND KEYBOARD on too, where the keys still
+work (CONTROLS DUALSENSE still gives PlayStation buttons). `DARNER_PROMPTS=auto`
+is the default: it used to be needed to look for a pad at all.
 
 ## How it works
 

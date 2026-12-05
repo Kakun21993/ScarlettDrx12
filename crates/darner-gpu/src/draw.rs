@@ -152,6 +152,24 @@ impl TableGroup {
 /// otherwise, tables made of more than 64, entries of tables checked again.
 pub(crate) static TABLES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
+/// `DARNER_TABLE_LISTS=1` ([`listed_table`](State::listed_table)), since the last
+/// [`table_line`]: tables made as lists, their entries, of those the slots of their own
+/// (constant views); with `DARNER_TABLE_STAGING=1`, tables past the host's copy so made and
+/// their staged entries.
+static LISTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether tables that are tables of their own only for their constant views are made as
+/// lists of host slots ([`darner_shader::emit::SLOT_TABLE_LISTS`]): the constant views in
+/// slots of their own, every other entry the title's slot, mirrored as a table at its place
+/// is. An n-entry table with one constant view takes one dynamic slot, not n.
+///
+/// The model is CNF-Larp's (<https://git.gtahub.st/recklessfish/CNF-Larp>, GPL-3.0-or-later:
+/// `tablefill.rs`, `draw.rs` `stage_lists`). Its views made once per record (staging) are not
+/// here yet: a table of its own for another reason is made as before.
+fn table_lists() -> bool {
+    darner_shader::emit::table_lists()
+}
+
 /// For the frame-rate line: [`TABLES`] per frame.
 pub(crate) fn table_line(frames: f64) {
     let t: Vec<f64> = TABLES.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
@@ -159,6 +177,13 @@ pub(crate) fn table_line(frames: f64) {
         "descriptor tables per frame: {:.0} groups, {:.0} needing their own table; {:.0} entries mirrored at their place; tables of their own: {:.0} found ready, {:.0} known and checked again ({:.0} entries), {:.0} made ({:.0} of more than 64) with {:.0} entries, of which {:.0} from the list's views, {:.0} made",
         t[0], t[1], t[2], t[3], t[4], t[10], t[5], t[9], t[6], t[7], t[8]
     );
+    if table_lists() {
+        let l: Vec<f64> = LISTED.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+        tracing::info!(
+            "descriptor tables made as lists (DARNER_TABLE_LISTS) per frame: {:.0} tables, {:.0} entries, {:.0} slots of their own; past the host's copy (DARNER_TABLE_STAGING) {:.0} tables, {:.0} staged entries",
+            l[0], l[1], l[2], l[3], l[4]
+        );
+    }
     if keep_tables() {
         let used = KEPT[0].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
         let stale = KEPT[1].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
@@ -323,6 +348,20 @@ pub(crate) struct VertexView {
     stride: u32,
 }
 
+/// The native output's size from `DARNER_NATIVE_OUTPUT` (`<width>x<height>`,
+/// set by the runner with `DARNER_NATIVE_1440P`), 2560x1440 when it is not
+/// set or not a size.
+#[cfg(any(windows, test))]
+fn native_output_size(value: Option<&str>) -> (f32, f32) {
+    value
+        .and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+            (w > 0 && h > 0).then_some((w as f32, h as f32))
+        })
+        .unwrap_or((2560.0, 1440.0))
+}
+
 #[cfg(any(windows, test))]
 fn rectangle_vertex_bounds(v: VertexView, count: u32, first: u32) -> Option<(u64, u64, u32)> {
     let stride = u64::from(v.stride);
@@ -415,6 +454,45 @@ impl SameEntryCache {
         }
         let idx = Self::slot_index(&key);
         self.slots[idx] = (epoch, key, depth);
+    }
+}
+
+/// Whether the reflections' miss program for opaque surfaces is left out, `keep` being what
+/// `DARNER_RAYMISS_KEEP` asked (`None`: unset) and `estimated` whether the reflection stand-in
+/// follows the program with `DARNER_RAYMISS_ESTIMATED=1` (`DARNER_AMBIENT_SPECULAR` set,
+/// `crate::ambient::specular_on`, and `crate::ambient::on(Role::Miss)`; asked only when `keep` is
+/// unset and the title's rays find nothing).
+///
+/// Left out with ray tracing off, what its rays did not resolve holds earlier frames' bytes, and
+/// the reflections feed them back frame after frame (the half-size reflection image is resolved
+/// from the frame before): colour noise over a convex mirror and glowing blue patches on a cell
+/// floor (a fork's frame capture, 2026-11-29, RTX 4070 Ti SUPER, Series S). It is left out for the
+/// sky's light it gives each ray, a white grain on floors at a grazing angle (2026-11-27, the
+/// house's parquet); with the stand-in that light is replaced by the estimate along the reflected
+/// direction, and the fork's run with it kept had clean floors, mirror and glass. Port of
+/// BaRian29's fork commit 5c212d21b (fork PR #3580), where it was on whenever the stand-in was.
+fn miss_left_out(keep: Option<bool>, estimated: impl FnOnce() -> bool) -> bool {
+    match keep {
+        Some(keep) => !keep,
+        None => !crate::pipeline::rays_found() && !estimated(),
+    }
+}
+
+#[cfg(test)]
+mod miss_tests {
+    use super::miss_left_out;
+
+    #[test]
+    fn an_explicit_keep_decides_and_the_estimate_is_not_asked() {
+        assert!(!miss_left_out(Some(true), || panic!("not asked")));
+        assert!(miss_left_out(Some(false), || panic!("not asked")));
+    }
+
+    #[test]
+    fn unset_the_estimate_runs_the_program_with_ray_tracing_off() {
+        // The tests run with no ray tracing: the title's rays find nothing.
+        assert!(miss_left_out(None, || false));
+        assert!(!miss_left_out(None, || true));
     }
 }
 
@@ -755,7 +833,9 @@ fn windows() -> bool {
 /// dispatch writes is not there for a later command without a wait, and
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
-/// to wait that do not pass through its lists' methods is not known.
+/// to wait that do not pass through its lists' methods is not known. An
+/// execution whose record lies in a range shaders were declared to write
+/// since the pass ([`HostList::batch_written`]) opens a new batch here too.
 ///
 /// `DARNER_INDIRECT_BATCH=3`: as 2, but neither the title's waits nor its
 /// draws end the batch: an execution whose record lies in a range shaders
@@ -899,6 +979,16 @@ pub(crate) struct State {
     /// (title heap, host heap id, next slot, remaining slots).
     /// The slab's full range is already recorded in `dynamic`.
     dyn_slab: (usize, u64, u32, u32),
+    /// `DARNER_TABLE_LISTS`: the host address of the lists of the stage being bound
+    /// ([`State::tables`]), for `t<SLOT_TABLE_LISTS>`; 0 for none (a buffer of zeros is
+    /// bound: every view through a table reads the list's first dword, used or not).
+    table_lists_gpu: u64,
+    /// What the dynamic slots of `dynamic` show without holding it
+    /// (`DARNER_SLOT_REFS_ONCE=1`): held by the list until those slots go
+    /// back, and let go with them (or when the state is dropped); kept over
+    /// a giving back that keeps what slots held ([`State::tables_done`]
+    /// with `retire_resources` false), until the reset.
+    slot_refs: crate::descriptor::host::SlotRefs,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -918,6 +1008,9 @@ pub(crate) struct State {
     /// ([`SharedTables`]): title heap, host heap id, first dynamic slot; let
     /// go when the dynamic slots are given back.
     shared: Vec<(usize, u64, u32)>,
+    /// Staged slots the list's table lists name (`crate::table_staging`): title heap, host
+    /// heap id, slot; let go when the dynamic slots are given back.
+    staged: Vec<(usize, u64, u32)>,
     /// Root views the list bound at a 256-aligned address (root SRVs, CBVs
     /// not copied to scratch): (address, SRV) → list epoch, count of buffer
     /// changes, GPU address, bytes. The same view again before either
@@ -955,6 +1048,10 @@ impl Drop for State {
         for &(heap, id, first) in &self.shared {
             SharedTables::let_go(heap, id, first, true);
         }
+        for &(heap, id, slot) in &self.staged {
+            crate::table_staging::let_go(heap, id, slot);
+        }
+        self.slot_refs.let_go();
     }
 }
 
@@ -968,11 +1065,15 @@ impl State {
     }
 
     fn release_dynamic_slots(&mut self) {
+        self.let_go_staged();
         // On the relay, a landed flight's: with `DARNER_RELEASE_ASIDE`, given back by a thread
         // of their own (`crate::descriptor::release_aside`).
         if crate::descriptor::release_aside() {
             crate::descriptor::release_dynamic_aside(std::mem::take(&mut self.dynamic));
             self.dyn_slab = (0, 0, 0, 0);
+            // (`DARNER_SLOT_REFS_ONCE`: what the list holds for those slots,
+            // `slot_refs`, stays until its reset or drop: the slots go back
+            // later, on that thread, still showing it until then.)
             return;
         }
         // One `SHADER_HEAPS` read and one heap lock per (heap, id), not per range: most
@@ -980,6 +1081,7 @@ impl State {
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
         self.dynamic.clear();
         self.dyn_slab = (0, 0, 0, 0);
+        self.slot_refs.let_go();
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -990,7 +1092,12 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self, retire_resources: bool) {
-        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
+        // What the list holds for its slots goes with what they hold: kept
+        // while the list may run again.
+        if retire_resources {
+            self.slot_refs.let_go();
+        }
+        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() && self.staged.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -1003,6 +1110,7 @@ impl State {
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
+        self.let_go_staged();
         self.fresh_tables.trim();
         self.recording = 0;
         self.root_srv_slots.trim();
@@ -2875,6 +2983,8 @@ impl State {
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, true);
         }
+        self.let_go_staged();
+        self.slot_refs.let_go();
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.graphics.clear();
@@ -3552,14 +3662,7 @@ impl State {
         // this, a pipeline whose root signature the previous recording bound
         // skipped `Set*RootSignature` on the new recording, whose draws the
         // driver refused at `Close` (0x80070057).
-        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
-        if self.host_list != list_now {
-            self.host_list = list_now;
-            self.host_pipeline = 0;
-            self.host_roots = [0; 2];
-            self.host_heaps = [0; 2];
-            self.host_heaps_set = false;
-        }
+        self.follow_host_list(list);
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -3681,6 +3784,23 @@ impl State {
         true
     }
 
+    /// Clears the tracking of what the host list has bound (`host_roots`,
+    /// `host_pipeline`, `host_heaps`) when `list` is another host list, or the
+    /// same one in a new recording (its epoch changed): that recording has
+    /// none of it bound. Draws and mesh dispatches come through
+    /// [`State::prepare_for`], dispatches straight to [`State::bind`]; both
+    /// call this.
+    fn follow_host_list(&mut self, list: &HostList) {
+        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
+        if self.host_list != list_now {
+            self.host_list = list_now;
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+        }
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -3688,6 +3808,10 @@ impl State {
     /// descriptors its tables hold.
     /// False if a required heap or root SRV is unavailable.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // Dispatches come here without `prepare_for`: the same check, so a
+        // dispatch first in a new recording sets its root signature, heaps
+        // and pipeline instead of trusting the last recording's.
+        self.follow_host_list(list);
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]
@@ -3933,6 +4057,21 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == darner_shader::emit::SLOT_TABLE_LISTS {
+                        // Ours (`DARNER_TABLE_LISTS`): the stage's table lists, or zeros.
+                        let gpu = match self.table_lists_gpu {
+                            0 => no_table_lists(),
+                            gpu => Some(gpu),
+                        };
+                        match gpu {
+                            Some(gpu) => self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu),
+                            None => {
+                                once!("no buffer for a shader's table lists: the draw is dropped");
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
                     if srv && matches!(slot, darner_shader::emit::SLOT_TABLE_STRIDES | darner_shader::emit::SLOT_VIEW_ADDRESSES) {
                         // Reading descriptor metadata does not need the underlying buffers uploaded.
                         let offset = if slot == darner_shader::emit::SLOT_VIEW_ADDRESSES {
@@ -4174,6 +4313,8 @@ impl State {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::RootTables, 1);
             if let Some((a, s)) = &shadow {
                 // SAFETY: a live buffer.
                 let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -4244,6 +4385,8 @@ impl State {
                 return false;
             };
             self.dynamic.push((key.0, host.id(), index, 1));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::RootTables, 1);
             match &shadow {
                 Some((a, s)) => {
                     // SAFETY: a live buffer.
@@ -4388,6 +4531,10 @@ impl State {
         let counted = crate::host::heap_order::reserve();
         if host.buffer_frame.swap(frame, Ordering::AcqRel) == frame {
             crate::host::heap_order::stamp(list, None);
+            // (Its submission waits for the pass, `heap_order::take_into`.)
+            if ordered.is_some() {
+                list.skipped_heap_pass();
+            }
             return Some(gpu);
         }
         crate::host::heap_order::stamp(list, counted.number());
@@ -6170,6 +6317,7 @@ impl State {
             return;
         }
         if self.sky_miss_left_out(p) {
+            self.clear_miss_image(list, p);
             return;
         }
         if !self.bind(list, p, true) {
@@ -6258,19 +6406,93 @@ impl State {
     /// With ray tracing on (software or hardware), a ray that reaches it missed for real: it
     /// runs, so windows and glass that face the sky show the sky, not black (RTX 2080 Ti,
     /// 2026-12-02). `DARNER_RAYMISS_KEEP=1` runs it always, `0` never.
+    ///
+    /// `DARNER_RAYMISS_ESTIMATED=1` (off by default) runs it with ray tracing off too, while the
+    /// reflection stand-in follows it ([`miss_left_out`]). So does `DARNER_AMBIENT_SPECULAR_FILL=1`
+    /// (off by default): the tiles it alone writes are then written in every frame
+    /// (`crate::ambient::fill_asked`).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
-            && !ASKED
-                .get_or_init(|| std::env::var_os("DARNER_RAYMISS_KEEP").map(|v| v != "0"))
-                .unwrap_or_else(crate::pipeline::rays_found)
+            && miss_left_out(*ASKED.get_or_init(|| std::env::var_os("DARNER_RAYMISS_KEEP").map(|v| v != "0")), || {
+                (crate::asked_for!("DARNER_RAYMISS_ESTIMATED") && crate::ambient::specular_on()
+                    || crate::ambient::fill_asked())
+                    && crate::ambient::on(crate::ambient::Role::Miss)
+            })
+    }
+
+    /// `DARNER_RAYMISS_CLEAR=1` (off by default): in place of a left-out dispatch of the
+    /// reflections' miss program ([`Self::sky_miss_left_out`]), its image (`crate::ambient::MISS_LIGHT`,
+    /// else the first 2D R11G11B10 image among its tables' views) is cleared to zero.
+    ///
+    /// Why: without the ray-tracing structures the miss program is what writes the texels of the
+    /// rays the screen-space passes resolve nothing for (the resolve after it writes only where it
+    /// finds something). Left out, those texels keep what the memory held: earlier frames' bytes,
+    /// or another target's where render targets share memory (`DARNER_ALIAS_TARGETS`), and the
+    /// half-size image is resolved from the frame before, so they are fed back frame after frame.
+    /// Seen as coloured blocks, glitter and white frost on glass while that layer's program was
+    /// left out too (fork reports, 2026-11-29). Cleared, they hold no reflected light instead.
+    /// Port of a fork commit by Leonard Wernke (accfd9fe0); diego's fork commit ab37f19a7 is the
+    /// same fix with a pass of its own, on by default there.
+    fn clear_miss_image(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::asked_for!("DARNER_RAYMISS_CLEAR") {
+            return;
+        }
+        let (slot, offset) = crate::ambient::MISS_LIGHT;
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        // The unordered view at a table place, as the title placed it.
+        let unordered_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Unordered(resource, _, desc) => Some((resource, desc)),
+                _ => None,
+            }
+        };
+        let usual = t
+            .used
+            .iter()
+            .any(|u| u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset))
+            .then(|| unordered_at((slot, offset)))
+            .flatten();
+        // Variants of the program bind the rays' image elsewhere in their
+        // tables (as `ambient` finds): the first 2D R11G11B10 image there.
+        let found = usual.or_else(|| {
+            const R11G11B10_FLOAT: i32 = 26;
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                .filter_map(|u| unordered_at((u.slot, u.table_offset_dwords)))
+                .find(|&(resource, _)| {
+                    crate::resource::host_resource(resource as This).is_some_and(|host| {
+                        // SAFETY: a live resource.
+                        let d = unsafe { host.GetDesc() };
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == R11G11B10_FLOAT
+                    })
+                })
+        });
+        let Some((resource, desc)) = found else {
+            once!("reflections' miss program without a rays' image in its tables: not cleared (DARNER_RAYMISS_CLEAR)");
+            return;
+        };
+        if crate::list::clear_uav_on_host(list, resource as This, desc, crate::list::ClearValues::Float([0.0; 4]), &[]) {
+            once!("reflections' miss program left out: its image cleared to zero instead (DARNER_RAYMISS_CLEAR=1)");
+        } else {
+            once!("reflections' miss program left out: its image could not be cleared (not a texture in the unordered state); earlier frames' bytes stay there");
+        }
+        // The clear set its own descriptor heaps on the list: the next bind sets the title's again.
+        self.host_heaps_set = false;
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -6337,6 +6559,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
             Role::Miss => MISS_LIGHT,
         };
         // Variants of the miss program bind the rays' image and the depth at
@@ -6512,7 +6735,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Alpha => image,
         };
         // The rays' image alone, for a miss program whose tables hold no depth
         // of the picture (`crate::ambient::without_depth`).
@@ -6528,6 +6751,15 @@ impl State {
                     depth_size: [of.Width as u32, of.Height],
                 })
         };
+        // The light around in every texel of the rays' image, whatever depth the tables hold
+        // (`DARNER_AMBIENT_SPECULAR_FILL=1`, `crate::ambient::fill_asked`).
+        if role == Role::Miss
+            && crate::ambient::fill_asked()
+            && image.as_ref().is_some_and(|(of, image)| without_depth(of, *image))
+        {
+            crate::ambient::note_miss(MissNote::Bound);
+            return true;
+        }
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             // With the image and no depth: the light around, without a
@@ -6591,7 +6823,7 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             // The image is the rays', the depth found is not the picture's.
             if without_depth(&of, image) {
@@ -7211,9 +7443,35 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
+        {
+            // (Its counts, and those of what it calls, held on the thread
+            // and added when it returns: `copystat::Batch`.)
+            let _counts = crate::copystat::Batch::open();
+            // (Timed with `DARNER_CALL_STATS=1` only, `copystat::timer`; counted always.)
+            let started = crate::copystat::timer();
+            let made = self.tables_inner(list, plan, compute);
+            crate::copystat::add(crate::copystat::C::TablesCalls, 1);
+            crate::copystat::add_since(crate::copystat::C::TablesNs, started);
+            made
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        self.tables_inner(list, plan, compute)
+    }
+
+    fn tables_inner(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        compute: bool,
+    ) -> Few<(u8, u32), 16> {
+        #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let mut fresh = [0u64; 4];
         let mut cbv_own = [0u64; 4];
+        // `DARNER_TABLE_LISTS`: tables of their own only for their constant views.
+        let mut listable = [0u64; 4];
+        let mut staged = [0u64; 4];
+        self.table_lists_gpu = 0;
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         TABLES[0].fetch_add(plan.groups.len() as u64, Ordering::Relaxed);
         TABLES[2].fetch_add(plan.direct.len() as u64, Ordering::Relaxed);
@@ -7226,14 +7484,22 @@ impl State {
                     && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_direct(group, table)))
                 && !(tables_raw_cbv()
                     && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_raw(group, table)));
-            let needs_snapshot = cbvs_fresh
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
-                };
+            let snapshot = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
+                    heap.host()
+                        .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                }),
+                _ => false,
+            };
+            let needs_snapshot = cbvs_fresh || snapshot;
+            if cbvs_fresh && !snapshot && group.indexed.is_empty() && table_lists() {
+                listable[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            }
+            // `DARNER_TABLE_STAGING`: one past the mirrored slots, its other entries staged.
+            if snapshot && group.indexed.is_empty() && !group.has_uav && crate::table_staging::on() {
+                listable[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                staged[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            }
             if needs_snapshot {
                 TABLES[1].fetch_add(1, Ordering::Relaxed);
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
@@ -7251,14 +7517,22 @@ impl State {
             let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
-                if !selected_slot(&fresh, group.slot) {
-                    self.table_entry(list, &group.entries[e], compute, &mut flusher);
+                let entry = &group.entries[e];
+                if !selected_slot(&fresh, group.slot)
+                    || (selected_slot(&listable, group.slot)
+                        && entry.kind != ResourceType::Cbv
+                        && (!selected_slot(&staged, group.slot) || self.mirrored(entry, compute)))
+                {
+                    self.table_entry(list, entry, compute, &mut flusher);
                 }
             }
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.direct", &mut mark);
         let mut made = Few::default();
+        // `DARNER_TABLE_LISTS`: the stage's lists, one after another, and where each begins.
+        let mut lists: Vec<u32> = Vec::new();
+        let mut listed: Few<(u8, u32), 16> = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -7300,7 +7574,16 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            if selected_slot(&listable, slot)
+                && let Some(entries) = self.listed_table(list, heap, host, table, n, selected_slot(&staged, slot).then_some(group))
+            {
+                listed.push((slot, lists.len() as u32));
+                lists.extend_from_slice(&entries);
+                continue;
+            }
             // The table and what its entries hold (record words).
+            #[cfg(feature = "diagnostics")]
+            let hash_started = crate::copystat::timer();
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -7310,6 +7593,11 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add_since(crate::copystat::C::HashNs, hash_started);
+                crate::copystat::add(crate::copystat::C::HashRecords, u64::from(n));
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = ReadyReader {
                 plan: std::ptr::from_ref(plan) as usize,
@@ -7332,6 +7620,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("tables.key", &mut mark);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TableHits, 1);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -7369,7 +7659,8 @@ impl State {
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                // (`known` as found above: nothing here changes the map.)
+                if once {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     known.note_ready(list.epoch(), reader, depth);
@@ -7379,6 +7670,8 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TableMisses, 1);
             let fast_lv = crate::descriptor::host::fast_list_views();
             let use_slab = fast_lv && !shared_tables();
             let mut from_slab = false;
@@ -7450,8 +7743,9 @@ impl State {
                     }
                     if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
                         for k in 0..n {
-                            let read = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
-                            if n <= 64 || group.entry(k).is_some() {
+                            let named = group.entry(k).is_some();
+                            let read = named || selected.binary_search(&k).is_ok();
+                            if n <= 64 || named {
                                 host.slot_tabled(title + k);
                             }
                             let at = table + u64::from(k) * 32;
@@ -7492,6 +7786,10 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
+            // (`DARNER_SLOT_REFS_ONCE=1`: what the slots below show of the
+            // list's views and of title memory in place is held by the list,
+            // `slot_refs`, not by each slot.)
+            let refs_once = crate::descriptor::host::slot_refs_once();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -7503,14 +7801,21 @@ impl State {
                 crate::host::settle();
             }
             let list_epoch = list.epoch();
+            // (Its calls counted; timed with `DARNER_CALL_STATS=1` only.)
+            #[cfg(feature = "diagnostics")]
+            let fill_started = {
+                crate::copystat::fill_begin();
+                crate::copystat::timer()
+            };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let used = group.entry(k);
                 // A small placed buffer the shader reads, from its copy on
                 // the card. The copy is this list's: the table is not shared.
                 if card_table
-                    && group.entry(k).is_some_and(|u| u.kind == ResourceType::Srv)
+                    && used.is_some_and(|u| u.kind == ResourceType::Srv)
                     && let Some(view @ View::Placed(false, ..)) = crate::descriptor::view(table + u64::from(k) * 32)
                     && let Some((start, len, element)) = crate::descriptor::host::placed_buffer_bytes(&view)
                     && let Some(shadow) = crate::shadow::find(start, len)
@@ -7525,18 +7830,22 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some((mut listed, buf_copy)) = host.make_listed_batched(
-                        recording,
-                        list_epoch,
-                        TESTED_DEPTH.get().0,
-                        words,
-                        index,
-                        &mut copy_batch,
-                    )
+                    && let Some((mut listed, buf_copy)) = crate::copystat::listed(|| {
+                        host.make_listed_batched(
+                            recording,
+                            list_epoch,
+                            TESTED_DEPTH.get().0,
+                            words,
+                            index,
+                            &mut copy_batch,
+                            refs_once.then_some(&mut self.slot_refs),
+                        )
+                    })
                 {
                     TABLES[7].fetch_add(1, Ordering::Relaxed);
-                    let kind = group
-                        .entry(k)
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::ListedHits, 1);
+                    let kind = used
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
@@ -7589,37 +7898,23 @@ impl State {
                     }
                     continue;
                 }
-                let used = group.entry(k);
                 TABLES[8].fetch_add(1, Ordering::Relaxed);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
-                        // Renderer port 5: title memory in place is the
-                        // card's to read where it is; nothing is copied.
-                        if crate::port_cbv::in_place_on() {
-                            match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
-                                Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
-                                        crate::port_cbv::in_place(size);
-                                        continue;
-                                    }
-                                    crate::port_cbv::copied(false);
-                                }
-                                None => crate::port_cbv::copied(true),
-                            }
-                        }
-                        if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
-                            host.constant_at(index, &buffer, gpu, size);
-                            continue;
-                        }
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        let Some((buffer, gpu)) = list.constants_held(address as *const u8, u64::from(size), slot) else {
-                            host.make_null(index);
-                            continue;
-                        };
-                        host.constant_at(index, &buffer, gpu, size);
+                        constant_at(
+                            list,
+                            std::ptr::from_ref(heap) as usize,
+                            host,
+                            index,
+                            address,
+                            size,
+                            refs_once.then_some(&mut self.slot_refs),
+                        );
                     }
                     Some(view) => {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::CreateViews, 1);
                         let made = host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
@@ -7656,6 +7951,13 @@ impl State {
                 }
             }
             copy_batch.flush();
+            #[cfg(feature = "diagnostics")]
+            {
+                let fill_ns = crate::copystat::since(fill_started);
+                crate::copystat::add(crate::copystat::C::FillNs, fill_ns);
+                crate::copystat::fill_end(fill_ns);
+                crate::copystat::add(crate::copystat::C::FillSlots, u64::from(n));
+            }
             if shared_tables() && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
@@ -7666,7 +7968,142 @@ impl State {
             crate::copystat::stage("tables.new", &mut mark);
             made.push((slot, first * 32));
         }
+        if !lists.is_empty() {
+            let bytes = lists.len() * 4;
+            match list.scratch(bytes as u64) {
+                Some((gpu, data)) => {
+                    // SAFETY: `bytes` bytes of the list's scratch, ours until it is reset.
+                    unsafe { std::ptr::copy_nonoverlapping(lists.as_ptr().cast::<u8>(), data, bytes) };
+                    self.table_lists_gpu = gpu;
+                    for &(slot, at) in listed.iter() {
+                        made.push((slot, (darner_shader::emit::TABLE_LIST_BASE + at) * 32));
+                    }
+                }
+                None => {
+                    // (`bind` drops the draw.)
+                    once!("no scratch memory for a draw's table lists");
+                    for &(slot, _) in listed.iter() {
+                        made.push((slot, u32::MAX));
+                    }
+                }
+            }
+        }
         made
+    }
+
+    /// The staged slots this list named are let go (its submission has run, or it is gone).
+    fn let_go_staged(&mut self) {
+        for (heap, id, slot) in self.staged.drain(..) {
+            crate::table_staging::let_go(heap, id, slot);
+        }
+    }
+
+    /// Whether the table entry `u` lies in the host's copy of its heap.
+    fn mirrored(&self, u: &UsedResource, compute: bool) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            return false;
+        };
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        self.heap_of(handle).is_some_and(|heap| {
+            heap.host().zip(heap.index(handle)).is_some_and(|(host, index)| index < host.count())
+        })
+    }
+
+    /// `DARNER_TABLE_LISTS` ([`table_lists`]): the list of host slots of the `n` entries of the
+    /// title's table at `table`, a table of its own only for its constant views. The constant
+    /// views are made in dynamic slots of their own, as a table of its own makes them; every
+    /// other entry is the title's slot, which [`State::table_entry`] keeps up to date as for a
+    /// table at its place. `None`: the table is made as before (it does not lie inside the
+    /// host's copy of the heap, or no dynamic slot was free).
+    ///
+    /// With `staged` (`DARNER_TABLE_STAGING`, a table that runs past the host's copy and has
+    /// no unordered views), an entry past the host's copy is the slot staged for its record
+    /// ([`crate::table_staging`]), brought up to date for the draw here; its other entries
+    /// are as above.
+    fn listed_table(
+        &mut self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        table: u64,
+        n: u32,
+        staged: Option<&TableGroup>,
+    ) -> Option<Vec<u32>> {
+        let title = heap.index(table).filter(|first| staged.is_some() || first + n <= host.count())?;
+        // (Past the host's copy: staged by record; a slot with no view, as a null one.)
+        let past = host.count().saturating_sub(title).min(n);
+        let records: Vec<crate::table_staging::Record> = (past..n)
+            .map(|k| match crate::descriptor::view(table + u64::from(k) * 32) {
+                Some(View::Constant(..)) => [0; 3],
+                _ => crate::descriptor::record_at(table + u64::from(k) * 32).unwrap_or(crate::table_staging::NULL),
+            })
+            .collect();
+        let constants: Vec<(u32, u64, u32)> = (0..n)
+            .filter_map(|k| match crate::descriptor::view(table + u64::from(k) * 32) {
+                Some(View::Constant(address, size)) => Some((k, address, size)),
+                _ => None,
+            })
+            .collect();
+        let own = constants.len() as u32;
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let mut entries: Vec<u32> = (title..title + n).collect();
+        if let Some(group) = staged.filter(|_| past < n) {
+            let views: Vec<(u32, crate::table_staging::Record)> =
+                (past..n).zip(records).filter(|(_, r)| *r != [0; 3]).collect();
+            let wanted: Vec<crate::table_staging::Record> = views.iter().map(|v| v.1).collect();
+            let slots = crate::table_staging::slots(heap_key, host, &wanted, |slot, i| {
+                let k = views[i].0;
+                match crate::descriptor::view(table + u64::from(k) * 32) {
+                    Some(view) => {
+                        // Not made (a texture without its host copy yet): as a table of its
+                        // own does, and the slot stays this list's.
+                        let made = host.make_at(slot, &view);
+                        if !made && crate::descriptor::host::is_texture_view(&view) {
+                            host.table_slot_unmade(slot, &view, group.entry(k).is_some());
+                        }
+                        made
+                    }
+                    None => {
+                        host.make_null(slot);
+                        true
+                    }
+                }
+            })?;
+            for (&(k, _), &(slot, held)) in views.iter().zip(&slots) {
+                entries[k as usize] = slot;
+                if held {
+                    self.staged.push((heap_key, host.id(), slot));
+                } else {
+                    self.dynamic.push((heap_key, host.id(), slot, 1));
+                }
+                if let Some(u) = group.entry(k)
+                    && let Some(view) = crate::descriptor::view(table + u64::from(k) * 32)
+                {
+                    readable(list, u.kind, &view);
+                }
+            }
+            LISTED[3].fetch_add(1, Ordering::Relaxed);
+            LISTED[4].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        }
+        if own > 0 {
+            let first = host.dynamic(own).or_else(|| unparked_room(heap_key, host, own)).or_else(|| {
+                crate::host::settle_for_fence();
+                host.dynamic(own)
+            })?;
+            self.dynamic.push((heap_key, host.id(), first, own));
+            // (`DARNER_SLOT_REFS_ONCE=1`: the constant views of title memory
+            // in place are held by the list, `slot_refs`, until these slots
+            // go back with the rest of `dynamic`.)
+            let refs_once = crate::descriptor::host::slot_refs_once();
+            for (index, &(k, address, size)) in (first..).zip(&constants) {
+                constant_at(list, heap_key, host, index, address, size, refs_once.then_some(&mut self.slot_refs));
+                entries[k as usize] = index;
+            }
+        }
+        LISTED[0].fetch_add(1, Ordering::Relaxed);
+        LISTED[1].fetch_add(u64::from(n), Ordering::Relaxed);
+        LISTED[2].fetch_add(u64::from(own), Ordering::Relaxed);
+        Some(entries)
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -7848,9 +8285,10 @@ impl State {
     /// it patches the image for it): the frontend's last triangle is drawn
     /// in output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
-    /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// the projection lands on the output-sized target (2560x1440, or the
+    /// output the runner names in `DARNER_NATIVE_OUTPUT`, 3440x1440 on a
+    /// 21:9 monitor). The scissor and target stay the output's. From
+    /// DexNom's fork (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("DARNER_NATIVE_1440P").as_deref() == Ok("1"))
@@ -7861,7 +8299,10 @@ impl State {
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        static OUTPUT: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+        let &(width, height) =
+            OUTPUT.get_or_init(|| native_output_size(std::env::var("DARNER_NATIVE_OUTPUT").ok().as_deref()));
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, width, height) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -8075,7 +8516,10 @@ impl State {
             }
             for (views, write) in [(&stage.root_cbvs, false), (&stage.root_srvs, false), (&stage.root_uavs, true)] {
                 for &RootViewBinding { slot, .. } in views {
-                    if slot == darner_shader::emit::SLOT_FAULTS || slot == darner_shader::emit::SLOT_TABLE_STRIDES {
+                    if slot == darner_shader::emit::SLOT_FAULTS
+                        || slot == darner_shader::emit::SLOT_TABLE_STRIDES
+                        || slot == darner_shader::emit::SLOT_TABLE_LISTS
+                    {
                         continue;
                     }
                     let Some(&Root::View(address)) = roots.get(usize::from(slot)) else {
@@ -8181,7 +8625,12 @@ impl State {
         if kind != DISPATCH {
             self.synced();
         }
-        if batches() == 3 && self.batch.is_some() && list.batch_written(arguments, len) {
+        // (Also with 2: a record a shader since the pass is declared to write is clamped after
+        // that shader. The title's meshlet culling runs three indirect dispatches with no wait
+        // between them, the last reading arguments the first two write; clamped in their batch,
+        // it read stale ones, and an Arc A770 lost its device there, about 110 s in, in both
+        // fast runs, but not with each dispatch clamped on its own (VIctory-NVIDIA's docs/arc-a770.md).)
+        if batches() >= 2 && self.batch.is_some() && list.batch_written(arguments, len) {
             self.batch = None;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
@@ -8201,7 +8650,7 @@ impl State {
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
-        if batches() == 3 {
+        if batches() >= 2 {
             list.batch_opened();
         }
         Some((scratch, at, SLOT, true))
@@ -8265,6 +8714,7 @@ impl State {
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque surfaces: ray tracing off or DARNER_RAYMISS_KEEP=0 (=1 runs it)");
+            self.clear_miss_image(list, p);
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -8883,7 +9333,7 @@ fn ready_once() -> bool {
 /// Whether a table made afresh with no constant views in it is used as it
 /// is by the frame's other lists that ask for the same one
 /// (`DARNER_SHARED_TABLES=1`; off, each list makes its own, as before).
-fn shared_tables() -> bool {
+pub(crate) fn shared_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DARNER_SHARED_TABLES"))
 }
@@ -8913,6 +9363,63 @@ fn same_tables() -> bool {
 
 /// `n` dynamic slots of `host` once the tables parked in the title heap at
 /// `heap` went back, if any were.
+/// Makes the title's constant view of `size` bytes at `address` in host slot `index` of `host`
+/// (of the title's heap `heap`), for `list`: in title memory in place when renderer port 5 has
+/// it there, else in the list's upload memory, copied when it is submitted. With `refs`
+/// (`DARNER_SLOT_REFS_ONCE=1`) the list holds a buffer in place the slot shows, not the slot
+/// (`HostHeap::constant_raw_at`).
+fn constant_at(
+    list: &HostList,
+    heap: usize,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    address: u64,
+    size: u32,
+    refs: Option<&mut crate::descriptor::host::SlotRefs>,
+) {
+    // Renderer port 5: title memory in place is the card's to read where it is; nothing is
+    // copied.
+    if crate::port_cbv::in_place_on() {
+        match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
+            Some(shadow) => {
+                if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size, refs) {
+                    crate::port_cbv::in_place(size);
+                    return;
+                }
+                crate::port_cbv::copied(false);
+            }
+            None => crate::port_cbv::copied(true),
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::CreateViews, 1);
+    if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+        host.constant_at(index, &buffer, gpu, size);
+        return;
+    }
+    match list.constants_held(address as *const u8, u64::from(size), (heap, index)) {
+        Some((buffer, gpu)) => host.constant_at(index, &buffer, gpu, size),
+        None => host.make_null(index),
+    }
+}
+
+/// `DARNER_TABLE_LISTS`: the host address of 256 bytes of zeros, bound as
+/// `t<SLOT_TABLE_LISTS>` for a stage that made no list (made once, kept).
+fn no_table_lists() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            let (buffer, data) = crate::host::host()?.upload_buffer(256)?;
+            // SAFETY: the buffer's 256 mapped bytes; its GPU address while it lives (always).
+            unsafe {
+                std::ptr::write_bytes(data, 0, 256);
+                Some((buffer.clone(), buffer.GetGPUVirtualAddress()))
+            }
+        })
+        .as_ref()
+        .map(|&(_, gpu)| gpu)
+}
+
 fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
     SharedTables::unpark(heap, host).then(|| host.dynamic(n)).flatten()
 }
@@ -10125,6 +10632,19 @@ mod tests {
             ..view
         };
         assert_eq!(rectangle_vertex_bounds(wide, 3, 0), None);
+    }
+
+    /// The frontend's legacy-canvas viewport is looked for at the native
+    /// output's size: 2560x1440 unless the runner names another.
+    #[test]
+    fn the_frontend_viewport_follows_the_native_output() {
+        use super::native_output_size;
+        assert_eq!(native_output_size(None), (2560.0, 1440.0));
+        assert_eq!(native_output_size(Some("3440x1440")), (3440.0, 1440.0));
+        assert_eq!(native_output_size(Some(" 5120X1440 ")), (5120.0, 1440.0));
+        for bad in ["", "3440", "x1440", "0x1440", "3440x-1", "wide"] {
+            assert_eq!(native_output_size(Some(bad)), (2560.0, 1440.0), "{bad:?}");
+        }
     }
 
     #[cfg(windows)]

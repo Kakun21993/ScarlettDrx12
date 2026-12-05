@@ -2,10 +2,12 @@
 //! (GPL-3.0-or-later). Enabled explicitly and independent of DLSS.
 
 use super::*;
-use std::ffi::CStr;
+use std::ffi::{CStr, c_char};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, OnceLock};
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::core::Interface;
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -13,6 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 const UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 const GET_VERSIONS: u64 = 4;
+const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const QUERY_MEMORY_USAGE: u64 = 0x1_0009;
 const NO_PROVIDER: u32 = 4;
@@ -24,13 +27,19 @@ struct Versions {
     device: *mut c_void,
     count: *mut u64,
     ids: *mut u64,
-    names: *mut *const std::ffi::c_char,
+    names: *mut *const c_char,
 }
 
 #[repr(C)]
 struct Backend {
     header: Header,
     device: *mut c_void,
+}
+
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
 }
 
 struct Module(usize);
@@ -48,14 +57,32 @@ struct Api {
     configure: Call,
     query: Call,
     dispatch: Call,
-    device: usize,
+    device: ID3D12Device,
+    provider_id: Option<u64>,
 }
 
+// SAFETY: D3D12 devices are free-threaded; the loaded DLL exports and selected
+// provider ID are immutable for the lifetime of `API`.
+unsafe impl Send for Api {}
+// SAFETY: as above.
+unsafe impl Sync for Api {}
+
 static API: OnceLock<Api> = OnceLock::new();
+
+struct CreateChain {
+    _backend: Box<Backend>,
+    _override: Option<Box<OverrideVersion>>,
+}
+
+// SAFETY: retained immutably until `ffxDestroyContext`; `device` belongs to `API`.
+unsafe impl Send for CreateChain {}
+// SAFETY: as above.
+unsafe impl Sync for CreateChain {}
 
 struct Context {
     handle: Mutex<usize>,
     created: Created,
+    _chain: CreateChain,
 }
 
 impl Drop for Context {
@@ -74,6 +101,11 @@ static CONTEXTS: Mutex<Option<HashMap<usize, Arc<Context>>>> = Mutex::new(None);
 pub(super) fn init(dir: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     let path = std::path::absolute(dir.join(UPSCALER_DLL)).map_err(|e| e.to_string())?;
+    // Missing, the signature check reads it as "not validly signed" (0x80092003), which sent
+    // players after a damaged download; builds before 2026-12-03 never fetched this file.
+    if !path.is_file() {
+        return Err(format!("{} is missing: run `darner get-fsr` to fetch AMD's files", path.display()));
+    }
     streamline::verify_signature(&path)?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: a signed DLL, named by absolute path and resolved from its directory and System32.
@@ -95,9 +127,9 @@ pub(super) fn init(dir: &Path) -> Result<(), String> {
             .ok_or_else(|| format!("missing {}", name.to_string_lossy()))
     };
     let device = streamline::host_upscale_device().ok_or("no host D3D12 device")?;
-    let device_ptr = windows::core::Interface::as_raw(&device);
+    let device_ptr = device.as_raw();
     // SAFETY: these are the signed SDK's published entry points.
-    let api = unsafe {
+    let mut api = unsafe {
         Api {
             _library: library,
             create: std::mem::transmute::<*const (), Create>(export(c"ffxCreateContext")?),
@@ -105,7 +137,8 @@ pub(super) fn init(dir: &Path) -> Result<(), String> {
             configure: std::mem::transmute::<*const (), Call>(export(c"ffxConfigure")?),
             query: std::mem::transmute::<*const (), Call>(export(c"ffxQuery")?),
             dispatch: std::mem::transmute::<*const (), Call>(export(c"ffxDispatch")?),
-            device: device_ptr as usize,
+            device,
+            provider_id: None,
         }
     };
     let mut count = 0;
@@ -124,8 +157,37 @@ pub(super) fn init(dir: &Path) -> Result<(), String> {
     if unsafe { (api.query)(null_mut(), &mut versions.header) } != OK || count == 0 {
         return Err("the selected device exposes no PC FidelityFX upscaler".to_owned());
     }
+    let mut ids = vec![0u64; count as usize];
+    let mut names = vec![null::<c_char>(); count as usize];
+    versions.ids = ids.as_mut_ptr();
+    versions.names = names.as_mut_ptr();
+    let mut offered = Vec::new();
+    // SAFETY: buffers match `count` returned by the first query.
+    if unsafe { (api.query)(null_mut(), &mut versions.header) } == OK {
+        let n = (count as usize).min(ids.len());
+        offered = (0..n)
+            .map(|i| {
+                let name = if names[i].is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: the SDK returns static NUL-terminated version strings.
+                    unsafe { CStr::from_ptr(names[i]) }.to_string_lossy().into_owned()
+                };
+                (ids[i], name)
+            })
+            .collect();
+    }
+    let picked = pick_provider(&offered);
+    api.provider_id = picked.map(|(id, _)| id);
     let _ = API.set(api);
-    tracing::info!(count, dll = %path.display(), "PC FidelityFX upscaling available");
+    let list: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
+    tracing::info!(
+        count,
+        offered = ?list,
+        selected = picked.map(|(_, name)| name).unwrap_or("default"),
+        dll = %path.display(),
+        "PC FidelityFX upscaling available"
+    );
     Ok(())
 }
 
@@ -144,21 +206,31 @@ pub(super) fn create(
     if context.is_null() {
         return PARAMETER;
     }
-    let mut backend = Backend {
-        header: Header {
-            kind: 2,
-            next: asked.header.next,
-        },
-        device: api.device as *mut c_void,
-    };
+    let mut tail = asked.header.next;
     // SAFETY: the immediate extension, when present, is the title's borrowed descriptor.
-    if let Some(extension) = unsafe { asked.header.next.as_ref() }
+    if let Some(extension) = unsafe { tail.as_ref() }
         && extension.kind == 0x100_0002
     {
-        backend.header.next = extension.next;
+        tail = extension.next;
     }
+    let mut override_ver = api.provider_id.map(|id| {
+        Box::new(OverrideVersion {
+            header: Header {
+                kind: OVERRIDE_VERSION,
+                next: tail,
+            },
+            id,
+        })
+    });
+    let mut backend = Box::new(Backend {
+        header: Header {
+            kind: 2,
+            next: override_ver.as_deref_mut().map_or(tail, |v| &raw mut v.header),
+        },
+        device: api.device.as_raw(),
+    });
     asked.header.next = &raw mut backend.header;
-    // SAFETY: the SDK sees a DX12 backend and the context output for this call.
+    // SAFETY: the SDK sees a DX12 backend (and optional version override) and the context output.
     let code = unsafe { (api.create)(context, &mut asked.header, memory) };
     if code != OK || context.is_null() {
         tracing::warn!(code, render = ?asked.max_render, output = ?asked.max_output, "PC FidelityFX context creation failed");
@@ -184,10 +256,14 @@ pub(super) fn create(
             Arc::new(Context {
                 handle: Mutex::new(handle),
                 created,
+                _chain: CreateChain {
+                    _backend: backend,
+                    _override: override_ver,
+                },
             }),
         );
     // Which upscaler AMD's DLL chose for this card (FSR 4 on RDNA 4, FSR 3.1
-    // elsewhere): the log is the only place that says (port of RB-404/VIctory-NVIDIA-AMD 0061fa29).
+    // elsewhere): logged, and shown in the F3 panel (port of RB-404/VIctory-NVIDIA-AMD 0061fa29).
     let provider = provider_version(api, context);
     tracing::info!(
         render = ?asked.max_render,
@@ -195,6 +271,7 @@ pub(super) fn create(
         provider = provider.as_deref().unwrap_or("?"),
         "PC FidelityFX upscaler created"
     );
+    streamline::host_upscaler_made(provider);
     OK
 }
 
@@ -311,4 +388,40 @@ pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32>
         dispatch.record(api, &context, list, textures)
     });
     Some(if queued { OK } else { PARAMETER })
+}
+
+/// Picks the newest FSR 4.x provider (such as 4.1.2 INT8 on RDNA 3.5 / Radeon
+/// 8060S, RDNA 3, and RDNA 2, or FP8 on RDNA 4), falling back to the newest
+/// 3.1.x provider when FSR 4 is not offered.
+fn pick_provider(offered: &[(u64, String)]) -> Option<(u64, &str)> {
+    let parse = |s: &str| -> Option<(u32, u32, u32)> {
+        let mut p = s.trim().split('.').map(|n| n.parse::<u32>().ok());
+        Some((p.next()??, p.next()??, p.next().flatten().unwrap_or(0)))
+    };
+    let best = |want: fn((u32, u32, u32)) -> bool| {
+        offered
+            .iter()
+            .filter_map(|(id, name)| parse(name).filter(|&v| want(v)).map(|v| (v, *id, name.as_str())))
+            .max_by_key(|(v, _, _)| *v)
+            .map(|(_, id, name)| (id, name))
+    };
+    best(|(maj, _, _)| maj >= 4)
+        .or_else(|| best(|(maj, min, _)| maj == 3 && min >= 1))
+        .or_else(|| offered.first().map(|(id, name)| (*id, name.as_str())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_provider;
+
+    #[test]
+    fn picks_newest_fsr4_provider_then_fsr31() {
+        let offered = vec![
+            (1, "4.1.2".to_owned()),
+            (2, "3.1.6".to_owned()),
+            (3, "2.3.4".to_owned()),
+        ];
+        assert_eq!(pick_provider(&offered), Some((1, "4.1.2")));
+        assert_eq!(pick_provider(&offered[1..]), Some((2, "3.1.6")));
+    }
 }
