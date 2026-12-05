@@ -36,6 +36,23 @@ pub struct KnownBuild {
     /// The title's streaming pager, which `DARNER_STREAM_ARENA=1` replaces
     /// whole with an arena of ours (`darner_hle::pager`).
     pub stream_pager: Option<StreamPager>,
+    /// The title's write-combined heap's allocator, whose hand-outs
+    /// `DARNER_WC_ON_DEMAND=1` commits as they are made (`darner_hle::wcdemand`).
+    pub wc_heap: Option<WcHeap>,
+}
+
+/// The allocator of the title's write-combined heap (memtype 2, the heap
+/// `xmem_init_memtype_heaps` commits whole at start). Taken from the CNF
+/// layer's table for this build (GPL-3.0, as ours).
+#[derive(Debug, Clone, Copy)]
+pub struct WcHeap {
+    /// `g_mem_wc_heap_allocator`, the heap's allocator object.
+    pub allocator: u32,
+    /// `xmem_extheap_alloc_vfn(allocator, size, align) -> address` and
+    /// `xmem_extheap_free_vfn(allocator, address)`: the two entries of the
+    /// allocator's class every hand-out and free of the heap ends in.
+    pub alloc: TitleFn,
+    pub free: TitleFn,
 }
 
 /// A title function replaced whole: its offset and first whole
@@ -318,6 +335,13 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         window_a: 0x9e1_dac0,
         window_size: 0x9e1_dac8,
         window_b: 0x9e1_dad0,
+    }),
+    wc_heap: Some(WcHeap {
+        allocator: 0x71c_2808,
+        // Four pushes (r14, rsi, rdi, rbx) and the frame's allocation.
+        alloc: TitleFn { rva: 0x221_a620, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28] },
+        // Three pushes (rsi, rdi, rbx) and the frame's allocation.
+        free: TitleFn { rva: 0x53e_a000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20] },
     }),
 }];
 
