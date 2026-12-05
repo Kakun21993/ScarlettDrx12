@@ -1284,6 +1284,8 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     darner_gpu::pipeline::save_pipeline_cache();
+    // The CSV has its own writer and is not included in the text-log flush.
+    darner_gpu::flush_frame_csv_on_exit();
     // The lines still queued for the log file would go with the process.
     darner_core::logging::flush(std::time::Duration::from_secs(2));
     // SAFETY: ends this process, as the console ends a suspended title.
