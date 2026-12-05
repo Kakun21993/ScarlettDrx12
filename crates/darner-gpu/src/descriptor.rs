@@ -1221,8 +1221,9 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)], retire_re
 ///
 /// Safe later: a slot is given back no earlier than before, and a slot range names its heap and
 /// the heap's identity, so a heap dropped meanwhile is left alone ([`release_dynamic_batch`]). A
-/// recording that finds no free slot releases what waits here first, on its own thread, and asks
-/// again (`HostHeap::dynamic`), so no table is left out for slots that are only waiting.
+/// recording that finds no free slot releases what waits here for its heap first, on its own
+/// thread, and asks again (`HostHeap::dynamic`, [`release_aside_take`]), so no table is left out
+/// for slots that are only waiting.
 pub(crate) fn release_aside() -> bool {
     crate::asked_for!("DARNER_RELEASE_ASIDE")
 }
@@ -1262,8 +1263,29 @@ pub(crate) fn release_aside_pending() -> bool {
     ASIDE_PENDING.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Takes the ranges of the heap of identity `id` out of those waiting for the thread aside
+/// ([`release_aside`]): first slot and count, for `HostHeap::release_batch`.
+pub(crate) fn release_aside_take(id: u64) -> Vec<(u32, u32)> {
+    let mut queue = ASIDE.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = Vec::new();
+    for batch in queue.iter_mut() {
+        batch.retain(|&(_, of, first, n)| {
+            let mine = of == id;
+            if mine {
+                taken.push((first, n));
+            }
+            !mine
+        });
+    }
+    queue.retain(|batch| !batch.is_empty());
+    if queue.is_empty() {
+        ASIDE_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+    taken
+}
+
 /// Gives back every range waiting for the thread aside, on this thread ([`release_aside`]).
-pub(crate) fn release_aside_drain() {
+fn release_aside_drain() {
     let batches = {
         let mut queue = ASIDE.0.lock().unwrap_or_else(|e| e.into_inner());
         ASIDE_PENDING.store(false, std::sync::atomic::Ordering::Release);
