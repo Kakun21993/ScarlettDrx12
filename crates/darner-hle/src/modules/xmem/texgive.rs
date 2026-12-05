@@ -79,7 +79,7 @@ fn book() -> MutexGuard<'static, Book> {
 /// start, given up and found with no request to make them (left as they
 /// are), refused by the host (`MEM_RESET` failed), and the last
 /// multiple of 256 MiB given up that was logged.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Takes bytes `[lo, hi)` from every span of a page.
 fn trim<R: Clone>(spans: &mut Vec<Span<R>>, lo: usize, hi: usize) {
@@ -258,7 +258,7 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
     }
     let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
     let mut book = book();
-    let (mut given, mut refused) = (0u64, 0u64);
+    let (mut given, mut refused, mut trimmed) = (0u64, 0u64, 0u64);
     for (_, slice, lo, hi) in &pieces {
         let k = key(slice);
         let Some(spans) = book.spans.get(&k) else {
@@ -284,7 +284,17 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
                 done |= (((1u32 << n) - 1) << first) as u16;
                 views.extend(title.iter().map(|&v| (v + off, bytes)));
             } else {
+                // A view of a shared section refuses MEM_RESET: its bytes
+                // stay (nothing to make again), the pages are only taken out
+                // of the working set; the texture is still kept on the card
+                // and our staging copy of it let go.
+                for v in title.iter().copied().chain(window) {
+                    // SAFETY: committed pages of a held view; unlocking
+                    // only trims them from the working set.
+                    unsafe { darner_gpu::memcalls::sys::VirtualUnlock((v + off) as *const _, bytes) };
+                }
                 refused += bytes as u64;
+                trimmed += bytes as u64;
             }
         }
         let had = book.given.entry(k).or_default();
@@ -295,6 +305,7 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
     drop(book);
     drop(shown);
     drop(held);
+    COUNTS[6].fetch_add(trimmed, Relaxed);
     let now = COUNTS[0].fetch_add(given, Relaxed) + given;
     let total = COUNTS[1].fetch_add(given, Relaxed) + given;
     COUNTS[4].fetch_add(refused, Relaxed);
@@ -310,7 +321,9 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
             "streamed texture pages given back to Windows (DARNER_TEX_DISCARD)"
         );
     }
-    given
+    // Trimmed pages count as given to the GPU side: the texture is kept and
+    // its staging copy let go (their bytes stay, a read makes nothing).
+    given + trimmed
 }
 
 /// Makes the given-up 4 KiB pages that meet title memory `[at, at + len)`
@@ -487,6 +500,7 @@ fn why(i: usize) {
             written_page_recorded = w[7],
             given_kb = COUNTS[1].load(Relaxed) >> 10,
             refused_kb = COUNTS[4].load(Relaxed) >> 10,
+            trimmed_kb = COUNTS[6].load(Relaxed) >> 10,
             "texture discard, title side (DARNER_TEX_DISCARD)"
         );
     }
