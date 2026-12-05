@@ -702,6 +702,13 @@ pub fn run(
         None => images,
     };
     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // DARNER_DSTORAGE_CACHE=1: decoded BCPack results kept in cache\dstorage.
+    if darner_hle::modules::dstorage::cache_on() {
+        match cfg.cache_subdir("dstorage") {
+            Ok(dir) => darner_hle::modules::dstorage::use_cache(std::path::absolute(&dir).unwrap_or(dir)),
+            Err(error) => println!("dstorage cache  off: no folder for it: {error:#}"),
+        }
+    }
     let image = darner_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
