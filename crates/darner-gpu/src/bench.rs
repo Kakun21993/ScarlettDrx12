@@ -32,8 +32,8 @@
 //! waker path, an unpark syscall on the present thread every frame. A full
 //! channel (the writer behind by [`ROWS_QUEUED`] rows) drops the row and
 //! counts it (`rows_lost`; `host_row` shows the gap). The file is flushed
-//! every [`FLUSH_EVERY`] and when the presenter is dropped; the title exits
-//! without our destructors, so the last quarter of a second may be lost.
+//! every [`FLUSH_EVERY`] and when the presenter is dropped. An orderly title
+//! shutdown waits briefly for the last rows; crashes can still lose them.
 //!
 //! The bench is set up once, from the frame meter's constructor on the
 //! present thread ([`init`]); every other caller only asks [`get`]. A hook
@@ -554,7 +554,8 @@ impl Bench {
         self.writer.unpark();
         let began = Instant::now();
         loop {
-            if self.shared.done.load(Ordering::Acquire) == asked {
+            // A later flush may have fulfilled this request as well.
+            if (self.shared.done.load(Ordering::Acquire).wrapping_sub(asked) as i64) >= 0 {
                 return true;
             }
             if self.shared.gone.load(Ordering::Acquire) || began.elapsed() >= wait {
@@ -659,6 +660,14 @@ pub(crate) fn init(now: Instant) -> Option<&'static Bench> {
 /// meter is made, or when the file could not be made.
 pub(crate) fn get() -> Option<&'static Bench> {
     ON.get().and_then(Option::as_ref)
+}
+
+/// Flushes queued frame rows at orderly title shutdown, before Windows
+/// terminates the writer thread. The writer only uses the CSV channel and file.
+pub fn flush_frame_csv_on_exit() {
+    if let Some(bench) = get() && !bench.flush(Duration::from_millis(500)) {
+        tracing::warn!("frame CSV did not finish flushing before shutdown");
+    }
 }
 
 /// Whether the record is being written, for producers whose stores only
