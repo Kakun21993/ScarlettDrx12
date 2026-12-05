@@ -323,6 +323,10 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
+mod texdiscard;
+#[cfg(windows)]
+pub use texdiscard::{GiveUp as TextureGiveUp, Restore as TextureRestore, texture_discard_on, use_texture_discard};
+#[cfg(windows)]
 mod pagebuf;
 #[cfg(windows)]
 mod hotpages;

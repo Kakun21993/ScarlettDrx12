@@ -5264,6 +5264,7 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     if len == 0 {
         return;
     }
+    crate::texdiscard::written(at, len);
     if epochs_on() {
         record_write_epoch(at, len);
     }
@@ -5409,6 +5410,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::texdiscard::written(at, len);
     if epochs_on() {
         record_write_epoch(at, len);
     }
