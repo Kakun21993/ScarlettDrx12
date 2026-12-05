@@ -458,7 +458,9 @@ impl Worker {
                 }
             }
             crate::host::before_send(&self.queue);
+            let _cq = crate::host::compute_queue::to_queue(&self.queue);
             self.queue.ExecuteCommandLists(&lists);
+            drop(_cq);
             if let Some(last) = last.as_deref_mut() {
                 *last = Some(crate::host::now_us());
             }

@@ -565,6 +565,7 @@ impl Tiled {
             // `runs.len()` ranges whose counts add up to `tiles`, in three
             // arrays of that length that live through the call.
             unsafe {
+                let _cq = crate::host::compute_queue::to_queue(&queue);
                 queue.UpdateTileMappings(
                     texture,
                     1,
@@ -577,6 +578,7 @@ impl Tiled {
                     Some(counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
+                drop(_cq);
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -930,7 +932,9 @@ void look() {
             unsafe {
                 self.list.Close().unwrap();
                 let run: ID3D12CommandList = self.list.cast().unwrap();
+                let _cq = crate::host::compute_queue::to_queue(&self.queue);
                 self.queue.ExecuteCommandLists(&[Some(run)]);
+                drop(_cq);
                 self.queue.Signal(&self.fence, self.submitted).unwrap();
                 self.fence.SetEventOnCompletion(self.submitted, self.event).unwrap();
                 // Never without end: a step is a few copies of a few
