@@ -106,6 +106,14 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
      - Next: one run with the switch on and off. Compare `read_via_card` round trips and the pool fills taken. Then a picture check.
 3. **A texture read-back retiled by the card can't be skipped** if its ticket is invalidated before the flight runs. Watch for a reused pool texture showing an old result.
 4. **Ordering gap.** A later submission's pool fill not taken by card steps reads through `read_via_card`, which doesn't wait for an earlier card copy into the pool still in flight. Track pool destinations in flight, or take all pool fills on the card (point 2).
+   - **Code done, not run yet** (no switch: it only acts on copies into pools, which exist only with `DARNER_REBAR_POOLS=1`).
+     - The destinations in flight were already tracked (`Taken::pool_copied`, writers with no host copy in `card_steps::copies`). Nothing looked at them for fills, buffer copies or textures.
+     - `card_steps::pool_copy_read` finds a step left to the CPU that reads or writes those bytes. That covers a fill (`read_via_card`, on its own queue), a buffer copy reading or writing there, and a texture's upload.
+     - The submission then waits for those flights to land, like any other read of what flights write:
+       - with no card steps, through `late_blocked`;
+       - with card steps, for the steps they did not take;
+       - `beside` stands aside.
+     - Counted as "submissions that waited for one not landed" on the pool copies line. A run should show it near 0. If it isn't, take those fills on the card instead.
 
 ## Roadmap (in order)
 1. **Finish 1e:** open problems 1 and 2, then several runs on and off for the tail, then a picture check by a person. Then make it a default candidate.

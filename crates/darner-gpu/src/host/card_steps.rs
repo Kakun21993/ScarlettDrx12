@@ -724,6 +724,40 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     copied_reads(copies, runs, None).is_some()
 }
 
+/// Whether a step of `runs` that `own` does not take (all of them without `own`) reads or writes
+/// title memory in a pool of card memory the CPU maps (`DARNER_REBAR_POOLS=1`) that a copy of an
+/// earlier submission done on the card into the pool ([`To::Pool`]; in `copies` as a writer
+/// with no host copy) writes and that has not landed. The submission then waits for those
+/// flights before its steps are done, as for any other read of what flights write.
+///
+/// Why: such a copy declares no write (the pool is the title's memory itself), so nothing else
+/// holds the submission up. Left to the CPU, a fill out of the pool goes through
+/// `crate::rebar_pool::read_via_card`, on a queue of its own that the submission's queue does
+/// not order: it may read the pool before the copy has run there. A buffer copy or a texture's
+/// upload reads it on the CPU, and a buffer copy that writes there would be overwritten when the
+/// earlier copy runs (the roadmap's open problem 4, `docs/roadmap-plan.md`). Steps `own` takes
+/// are done on the card behind the flights, in queue order: no wait for those.
+pub(super) fn pool_copy_read(copies: &[Writer], runs: &[&HostList], own: Option<&Taken>) -> bool {
+    let pooled: Vec<(usize, usize)> = copies.iter().filter(|w| w.copy && w.shadow.is_none()).map(|w| (w.from, w.to)).collect();
+    if pooled.is_empty() {
+        return false;
+    }
+    runs.iter().any(|list| {
+        list.deferred().copies.iter().enumerate().any(|(i, step)| {
+            let touched = match step {
+                &Step::Copy(dst, src, len) => [(src, src + len), (dst, dst + len)],
+                &Step::Fill(_, src, len, _) => [(src, src + len), (0, 0)],
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    [(at, at + len), (0, 0)]
+                }
+                _ => return false,
+            };
+            touched.iter().any(|&r| r.0 < r.1 && pooled.iter().any(|&p| meet(p, r))) && own.is_none_or(|own| !own.takes(list, i))
+        })
+    })
+}
+
 /// Whether a copy done on the card that has not landed is refreshed through
 /// another host copy (`DARNER_CARD_FORWARD=1`; off by default): the bytes
 /// are copied on the card from the host copy the copy wrote into the other
@@ -3736,6 +3770,36 @@ mod tests {
         assert_eq!(holder(&active, start + 300, start + 364, true).err(), Some("a read-back or a value behind a flight is written there"));
         // Non-overlapping bytes in the same Shadow remain accessible.
         assert!(holder(&active, start + 1024, start + 1088, true).is_ok());
+    }
+
+    /// A step left to the CPU that reads, or writes, what a copy into a pool not landed writes
+    /// holds the submission up; a copy with a host copy, a read-back, or bytes beside it do not.
+    #[test]
+    fn steps_on_the_cpu_wait_for_copies_into_pools() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let pool = [Writer { shadow: None, from: 0x1000, to: 0x1100, copy: true }];
+        let list = host.new_list().unwrap();
+        list.deferred().copies.push(Step::Fill(0x9000, 0x2000, 0x10, None));
+        assert!(!pool_copy_read(&pool, &[&list], None), "beside it");
+        assert!(!pool_copy_read(&[], &[&list], None), "no copy in the air");
+        // A read-back (no copy) and a texture read-back's range are not pool copies.
+        let other = [Writer { shadow: None, from: 0x2000, to: 0x2010, copy: false }];
+        assert!(!pool_copy_read(&other, &[&list], None));
+        for step in [
+            Step::Fill(0x9000, 0x10f0, 0x20, None),
+            Step::Copy(0x5000, 0x1080, 0x10),
+            Step::Copy(0x10ff, 0x5000, 0x10),
+        ] {
+            let list = host.new_list().unwrap();
+            list.deferred().copies.push(step);
+            assert!(pool_copy_read(&pool, &[&list], None));
+        }
+        // Empty ranges meet nothing.
+        let list = host.new_list().unwrap();
+        list.deferred().copies.push(Step::Copy(0x1000, 0x5000, 0));
+        assert!(!pool_copy_read(&pool, &[&list], None));
     }
 
     /// Reads are all before writes, between two buffers and within one, and

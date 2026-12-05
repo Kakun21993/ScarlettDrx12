@@ -614,8 +614,10 @@ pub(crate) fn is_dest_buffer(buffer: &ID3D12Resource) -> bool {
 }
 
 /// Since the last line: title buffer copies into a pool that card steps looked at, those it took
-/// (done on the card: no CPU write, no host copy), their bytes.
-static COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// (done on the card: no CPU write, no host copy), their bytes; submissions that waited for such a
+/// copy not landed yet, for a step left to the CPU that reads or writes its bytes
+/// ([`copy_waited`]).
+static COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Since the last line: pool copies card steps left to the CPU, by why.
 static COPIES_LOST: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
@@ -629,6 +631,13 @@ pub(crate) fn copies_seen(n: u64) {
 pub(crate) fn copies_taken(n: u64, bytes: u64) {
     COPIES[1].fetch_add(n, Ordering::Relaxed);
     COPIES[2].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// A submission waits for flights because a step of it left to the CPU reads or writes what a
+/// copy into a pool done on the card, not landed yet, writes (`host/card_steps.rs`
+/// `pool_copy_read`, the roadmap's open problem 4).
+pub(crate) fn copy_waited() {
+    COPIES[3].fetch_add(1, Ordering::Relaxed);
 }
 
 /// `n` title buffer copies into a pool that card steps looked at were left to the CPU, for `why`
@@ -1157,11 +1166,12 @@ pub(crate) fn log(frames: f64) {
         .collect();
     tracing::info!(
         "ReBAR pools (DARNER_REBAR_POOLS=1): title buffer copies into a pool, per frame: {:.2} looked at by card steps, {:.2} done on the card ({:.1} KB; \
-         no CPU write, no host copy), left to the CPU by why: {}",
+         no CPU write, no host copy), left to the CPU by why: {}; submissions that waited for one not landed: {:.2}",
         copies[0],
         copies[1],
         copies[2] / 1024.0,
         if copies_left.is_empty() { "none".to_owned() } else { copies_left.join("; ") },
+        copies[3],
     );
     let via: Vec<f64> = VIA.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(

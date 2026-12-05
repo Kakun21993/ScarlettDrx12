@@ -7056,12 +7056,23 @@ fn flying() -> bool {
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
-        if line.blocking().is_empty() {
+        // (Copies into a pool, `DARNER_REBAR_POOLS=1`, declare no write: looked at even then.)
+        if line.blocking().is_empty() && !crate::rebar_pool::any() {
             return None;
         }
         (line.blocking().clone(), card_steps::copies(&line))
     };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+    let pool_read = || {
+        let read = card_steps::pool_copy_read(&copies, runs, None);
+        if read {
+            crate::rebar_pool::copy_waited();
+        }
+        read.then_some(WHY_READ)
+    };
+    if written.is_empty() {
+        return pool_read();
+    }
+    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ)).or_else(pool_read)
 }
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
@@ -8107,7 +8118,13 @@ mod beside {
             return None;
         }
         let line = line();
-        if card_steps::copied_read(&card_steps::copies(&line), runs) || blocked_with(&line.written, runs, false, false).is_some() {
+        let copies = card_steps::copies(&line);
+        // (A step that reads what a copy into a pool writes, [`card_steps::pool_copy_read`], is
+        // not one of these fills: the plain wait.)
+        if card_steps::copied_read(&copies, runs)
+            || card_steps::pool_copy_read(&copies, runs, None)
+            || blocked_with(&line.written, runs, false, false).is_some()
+        {
             return None;
         }
         let mut steps = Vec::new();
@@ -11764,7 +11781,10 @@ impl Host {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
-                    blocked_by(line.blocking(), runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    let copies = card_steps::copies(line);
+                    blocked_by(line.blocking(), runs, false).is_none()
+                        && !card_steps::copied_read(&copies, runs)
+                        && !card_steps::pool_copy_read(&copies, runs, None)
                 });
                 if watch_pipe::epoch_on() {
                     watch_pipe::bump_settle_gen();
@@ -11777,6 +11797,18 @@ impl Host {
             card_steps::waited(true);
         } else if own.is_none() {
             card_steps::waited(false);
+        } else if crate::rebar_pool::any()
+            && card_steps::pool_copy_read(&card_steps::copies(&line()), runs, own.as_ref())
+        {
+            // Steps the card does not take read or write what an earlier copy into a pool, not
+            // landed, writes ([`card_steps::pool_copy_read`]): until it has.
+            waited_for_flights = true;
+            crate::rebar_pool::copy_waited();
+            if relay_exact() {
+                relay_wait(WHY_READ, |line| !card_steps::pool_copy_read(&card_steps::copies(line), runs, own.as_ref()));
+            } else {
+                self.settle(&mut submitted, WHY_READ);
+            }
         }
         if waited_for_flights && early_watch.is_active() {
             early_watch.cancel();
