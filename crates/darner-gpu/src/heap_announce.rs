@@ -27,6 +27,7 @@
 //! allocates nothing (the bits are atomics, made with the twin).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 /// The unit announced and compared: the kernel's unit of written pages.
@@ -205,6 +206,11 @@ static EXTRA: AtomicU64 = AtomicU64::new(0);
 /// Check: flips whose window had a write of ours somewhere, and the parts
 /// written and not announced in those (not in [`MISSED`]).
 static OURS_WINDOWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Check: the parts written and not announced, by offset in the twin's range: region and
+/// count, since the last line.
+static MISS_AT: Mutex<Option<HashMap<usize, (&'static str, u64)>>> = Mutex::new(None);
+/// The parts [`MISS_AT`] keeps at most.
+const MISS_PLACES: usize = 4096;
 static REPLACED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Bytes of Darner's own writes into the range.
 static LAYER: AtomicU64 = AtomicU64::new(0);
@@ -308,7 +314,8 @@ pub fn flipped() {
     }
     let Some(parts) = PARTS.get() else { return };
     let layout = LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
-    let (missed, extra) = compare(parts, &layout, crate::heap_twin::kept_up);
+    let mut at: Vec<(usize, &'static str)> = Vec::new();
+    let (missed, extra) = compare(parts, &layout, crate::heap_twin::kept_up, &mut |p, name| at.push((p, name)));
     drop(layout);
     parts.roll();
     FLIPS.fetch_add(1, Relaxed);
@@ -317,6 +324,15 @@ pub fn flipped() {
         OURS_WINDOWS[0].fetch_add(1, Relaxed);
         OURS_WINDOWS[1].fetch_add(missed.iter().map(|m| m.1).sum(), Relaxed);
         return;
+    }
+    // Where they are: each part's count, for the line (at most `MISS_PLACES` parts kept).
+    let start = parts.written.start;
+    let mut places = MISS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let places = places.get_or_insert_with(HashMap::new);
+    for (p, name) in at {
+        if places.len() < MISS_PLACES || places.contains_key(&(p - start)) {
+            places.entry(p - start).or_insert((name, 0)).1 += 1;
+        }
     }
     let mut all = MISSED.lock().unwrap_or_else(|e| e.into_inner());
     for (name, n) in missed {
@@ -332,7 +348,12 @@ pub fn flipped() {
 /// announced in the window before and written in neither it nor this one. The
 /// transient pool and the card's own ranges are left out, and parts `kept(at)`
 /// says are not kept up to date.
-fn compare(parts: &Parts, layout: &Layout, kept: impl Fn(usize) -> bool) -> (Vec<(&'static str, u64)>, u64) {
+fn compare(
+    parts: &Parts,
+    layout: &Layout,
+    kept: impl Fn(usize) -> bool,
+    missed_at: &mut dyn FnMut(usize, &'static str),
+) -> (Vec<(&'static str, u64)>, u64) {
     let w = &parts.written;
     let left_out = |at: usize| {
         let (tf, tt) = layout.transient;
@@ -358,6 +379,7 @@ fn compare(parts: &Parts, layout: &Layout, kept: impl Fn(usize) -> bool) -> (Vec
             continue;
         }
         let name = layout.regions.iter().find(|r| (r.from..r.to).contains(&at)).map_or("elsewhere", |r| r.name);
+        missed_at(at, name);
         match missed.iter_mut().find(|(m, _)| *m == name) {
             Some((_, n)) => *n += 1,
             None => missed.push((name, 1)),
@@ -421,6 +443,19 @@ pub(crate) fn log(frames: f64) {
                 ours[0],
                 ours[1]
             );
+            let places = MISS_AT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+            if !places.is_empty() {
+                let mut top: Vec<(usize, (&str, u64))> = places.iter().map(|(&o, &v)| (o, v)).collect();
+                top.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(&b.0)));
+                let start = PARTS.get().map_or(0, |p| p.written.start);
+                let list: Vec<String> =
+                    top.iter().take(12).map(|(o, (name, n))| format!("+{o:#x} ({:#x}, {name}) {n}", start + o)).collect();
+                tracing::info!(
+                    "heap announcements (DARNER_HEAP_ANNOUNCE=check): parts written and not announced at {} places, most often: {}",
+                    places.len(),
+                    list.join("; ")
+                );
+            }
         }
         Level::Replace => {
             let r: Vec<u64> = REPLACED.iter().map(|a| a.swap(0, Relaxed)).collect();
@@ -467,7 +502,7 @@ mod tests {
         // 40 announced and never written.
         parts.announced.set(at(50), 1);
         parts.announced.set(at(40), PART);
-        assert_eq!(compare(&parts, &layout, |_| true), (vec![], 0));
+        assert_eq!(compare(&parts, &layout, |_| true, &mut |_, _| {}), (vec![], 0));
         parts.roll();
         // Window 2: announced and written, parts 0 and 1 (a range not on part
         // bounds); written and not announced, part 5 (region "pool"), part 9
@@ -478,11 +513,13 @@ mod tests {
         for p in [5, 9, 20, 30, 50] {
             parts.written.set(at(p), 1);
         }
-        let (missed, extra) = compare(&parts, &layout, |_| true);
+        let mut places = Vec::new();
+        let (missed, extra) = compare(&parts, &layout, |_| true, &mut |p, name| places.push((p, name)));
+        assert_eq!(places, vec![(at(5), "pool"), (at(9), "elsewhere")]);
         assert_eq!(missed, vec![("pool", 1), ("elsewhere", 1)]);
         assert_eq!(extra, 1, "part 40");
         // Parts not kept up to date are not compared.
-        assert_eq!(compare(&parts, &layout, |a| a < at(8)), (vec![("pool", 1)], 0));
+        assert_eq!(compare(&parts, &layout, |a| a < at(8), &mut |_, _| {}), (vec![("pool", 1)], 0));
         assert_eq!(parts.announced.take_runs(start, 64 * PART), vec![(at(0), at(2))]);
         assert_eq!(parts.announced.take_runs(start, 64 * PART), vec![]);
     }
