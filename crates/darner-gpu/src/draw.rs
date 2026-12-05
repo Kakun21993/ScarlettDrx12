@@ -983,6 +983,12 @@ pub(crate) struct State {
     /// ([`State::tables`]), for `t<SLOT_TABLE_LISTS>`; 0 for none (a buffer of zeros is
     /// bound: every view through a table reads the list's first dword, used or not).
     table_lists_gpu: u64,
+    /// What the dynamic slots of `dynamic` show without holding it
+    /// (`DARNER_SLOT_REFS_ONCE=1`): held by the list until those slots go
+    /// back, and let go with them (or when the state is dropped); kept over
+    /// a giving back that keeps what slots held ([`State::tables_done`]
+    /// with `retire_resources` false), until the reset.
+    slot_refs: crate::descriptor::host::SlotRefs,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -1045,6 +1051,7 @@ impl Drop for State {
         for &(heap, id, slot) in &self.staged {
             crate::table_staging::let_go(heap, id, slot);
         }
+        self.slot_refs.let_go();
     }
 }
 
@@ -1064,6 +1071,9 @@ impl State {
         if crate::descriptor::release_aside() {
             crate::descriptor::release_dynamic_aside(std::mem::take(&mut self.dynamic));
             self.dyn_slab = (0, 0, 0, 0);
+            // (`DARNER_SLOT_REFS_ONCE`: what the list holds for those slots,
+            // `slot_refs`, stays until its reset or drop: the slots go back
+            // later, on that thread, still showing it until then.)
             return;
         }
         // One `SHADER_HEAPS` read and one heap lock per (heap, id), not per range: most
@@ -1071,6 +1081,7 @@ impl State {
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
         self.dynamic.clear();
         self.dyn_slab = (0, 0, 0, 0);
+        self.slot_refs.let_go();
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -1081,6 +1092,11 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self, retire_resources: bool) {
+        // What the list holds for its slots goes with what they hold: kept
+        // while the list may run again.
+        if retire_resources {
+            self.slot_refs.let_go();
+        }
         if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() && self.staged.is_empty() {
             return;
         }
@@ -2968,6 +2984,7 @@ impl State {
             SharedTables::let_go(heap, id, first, true);
         }
         self.let_go_staged();
+        self.slot_refs.let_go();
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.graphics.clear();
@@ -7764,6 +7781,10 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
+            // (`DARNER_SLOT_REFS_ONCE=1`: what the slots below show of the
+            // list's views and of title memory in place is held by the list,
+            // `slot_refs`, not by each slot.)
+            let refs_once = crate::descriptor::host::slot_refs_once();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -7811,6 +7832,7 @@ impl State {
                             words,
                             index,
                             &mut copy_batch,
+                            refs_once.then_some(&mut self.slot_refs),
                         )
                     })
                 {
@@ -7876,7 +7898,15 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
-                        constant_at(list, std::ptr::from_ref(heap) as usize, host, index, address, size);
+                        constant_at(
+                            list,
+                            std::ptr::from_ref(heap) as usize,
+                            host,
+                            index,
+                            address,
+                            size,
+                            refs_once.then_some(&mut self.slot_refs),
+                        );
                     }
                     Some(view) => {
                         #[cfg(feature = "diagnostics")]
@@ -8057,8 +8087,12 @@ impl State {
                 host.dynamic(own)
             })?;
             self.dynamic.push((heap_key, host.id(), first, own));
+            // (`DARNER_SLOT_REFS_ONCE=1`: the constant views of title memory
+            // in place are held by the list, `slot_refs`, until these slots
+            // go back with the rest of `dynamic`.)
+            let refs_once = crate::descriptor::host::slot_refs_once();
             for (index, &(k, address, size)) in (first..).zip(&constants) {
-                constant_at(list, heap_key, host, index, address, size);
+                constant_at(list, heap_key, host, index, address, size, refs_once.then_some(&mut self.slot_refs));
                 entries[k as usize] = index;
             }
         }
@@ -9295,7 +9329,7 @@ fn ready_once() -> bool {
 /// Whether a table made afresh with no constant views in it is used as it
 /// is by the frame's other lists that ask for the same one
 /// (`DARNER_SHARED_TABLES=1`; off, each list makes its own, as before).
-fn shared_tables() -> bool {
+pub(crate) fn shared_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DARNER_SHARED_TABLES"))
 }
@@ -9327,14 +9361,24 @@ fn same_tables() -> bool {
 /// `heap` went back, if any were.
 /// Makes the title's constant view of `size` bytes at `address` in host slot `index` of `host`
 /// (of the title's heap `heap`), for `list`: in title memory in place when renderer port 5 has
-/// it there, else in the list's upload memory, copied when it is submitted.
-fn constant_at(list: &HostList, heap: usize, host: &crate::descriptor::host::HostHeap, index: u32, address: u64, size: u32) {
+/// it there, else in the list's upload memory, copied when it is submitted. With `refs`
+/// (`DARNER_SLOT_REFS_ONCE=1`) the list holds a buffer in place the slot shows, not the slot
+/// (`HostHeap::constant_raw_at`).
+fn constant_at(
+    list: &HostList,
+    heap: usize,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    address: u64,
+    size: u32,
+    refs: Option<&mut crate::descriptor::host::SlotRefs>,
+) {
     // Renderer port 5: title memory in place is the card's to read where it is; nothing is
     // copied.
     if crate::port_cbv::in_place_on() {
         match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
             Some(shadow) => {
-                if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size, refs) {
                     crate::port_cbv::in_place(size);
                     return;
                 }
