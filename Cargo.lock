@@ -226,6 +226,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "cc",
  "darner-core",
  "darner-formats",
  "darner-pipeline",

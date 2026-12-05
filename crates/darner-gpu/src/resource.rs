@@ -7260,6 +7260,9 @@ fn try_host_texture(
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
+    // Placed in a heap of `crate::texheap`: the heap is resident, the
+    // texture is no allocation of its own to make resident or count.
+    let mut in_texheap = false;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
@@ -7305,6 +7308,21 @@ fn try_host_texture(
         match castable {
             Some(Ok(())) => Ok(()),
             Some(Err(e)) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => Err(e),
+            None if crate::texheap::on()
+                && desc.flags & UNORDERED == 0
+                && let Some(t) = crate::texheap::texture(
+                    host,
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                ) =>
+            {
+                // `DARNER_TEXHEAP=1`: a piece of a heap that stays
+                // (`crate::texheap`), not a committed texture of its own.
+                texture = Some(t);
+                in_texheap = true;
+                Ok(())
+            }
             refused => {
                 if let Some(Err(e)) = refused {
                     tracing::warn!(error = %e, desc = ?d, "no castable host texture: made as before (DARNER_ALIAS_SHARE)");
@@ -7332,7 +7350,7 @@ fn try_host_texture(
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
         return Err(TextureAllocError::D3d(e));
     }
-    if !reserved
+    if !reserved && !in_texheap
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident_soon(&host.device, t, true)
     {
@@ -7340,7 +7358,7 @@ fn try_host_texture(
         return Err(TextureAllocError::D3d(e));
     }
     if let Some(t) = &texture {
-        if !reserved && crate::cardledger::counting() {
+        if !reserved && !in_texheap && crate::cardledger::counting() {
             // (A reserved texture has no memory of its own: its tiles are
             // counted with the heaps they come from.)
             let kind = if d.flags & DEPTH != 0 {
@@ -7357,7 +7375,7 @@ fn try_host_texture(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
-        if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+        if !reserved && !in_texheap && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
             crate::host::hot(&host.device, t);
         }
     }

@@ -286,6 +286,19 @@ fn main() {
         hash.update(bytes.as_bytes());
     }
     println!("cargo:rerun-if-changed=build.rs");
+    // D3D12 Memory Allocator and Darner's C functions over it (`d3d12ma/`),
+    // for `src/texheap.rs` (`DARNER_TEXHEAP`). Only a Windows target has D3D12.
+    println!("cargo:rerun-if-changed=d3d12ma");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .include(here.join("d3d12ma"))
+            .file(here.join("d3d12ma/D3D12MemAlloc.cpp"))
+            .file(here.join("d3d12ma/shim.cpp"))
+            .warnings(false)
+            .compile("darner_d3d12ma");
+    }
     // The build the F3 panel names: `DARNER_BUILD_NAME` when set, else the
     // release tag it was built at (v2026.11.28.03), with the commits since
     // when it was built later (v2026.11.28.03-290), else the commit.
