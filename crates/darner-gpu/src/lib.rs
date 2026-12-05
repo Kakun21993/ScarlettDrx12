@@ -207,6 +207,9 @@ mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
 pub(crate) mod gpu_owned;
+/// The title's alias pool mapped uncommitted (`DARNER_ALIAS_ON_CARD=1`).
+#[cfg(windows)]
+pub mod alias_pool;
 pub(crate) mod pagemap;
 pub(crate) mod cardledger;
 #[cfg(windows)]
