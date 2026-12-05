@@ -11806,6 +11806,11 @@ impl Host {
             crate::rebar_pool::copy_waited();
             if relay_exact() {
                 relay_wait(WHY_READ, |line| !card_steps::pool_copy_read(&card_steps::copies(line), runs, own.as_ref()));
+                // (The landings wrote title memory: an earlier write-watch answer is not reused,
+                // as after the wait above.)
+                if watch_pipe::epoch_on() {
+                    watch_pipe::bump_settle_gen();
+                }
             } else {
                 self.settle(&mut submitted, WHY_READ);
             }

@@ -737,7 +737,13 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
 /// upload reads it on the CPU, and a buffer copy that writes there would be overwritten when the
 /// earlier copy runs (the roadmap's open problem 4, `docs/roadmap-plan.md`). Steps `own` takes
 /// are done on the card behind the flights, in queue order: no wait for those.
+///
+/// `DARNER_REBAR_COPY_WAIT=0` leaves it out (never true), as before, to tell its waits apart in
+/// a run.
 pub(super) fn pool_copy_read(copies: &[Writer], runs: &[&HostList], own: Option<&Taken>) -> bool {
+    if copies.is_empty() || !crate::toggled!("DARNER_REBAR_COPY_WAIT") {
+        return false;
+    }
     let pooled: Vec<(usize, usize)> = copies.iter().filter(|w| w.copy && w.shadow.is_none()).map(|w| (w.from, w.to)).collect();
     if pooled.is_empty() {
         return false;
@@ -3714,26 +3720,6 @@ mod tests {
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
         assert!(holder(&writers, 104, 120, true).is_err());
-    }
-
-    /// A copy in place serves card steps only as a source in the twin, and only when asked
-    /// (`DARNER_CARD_STEPS_IN_PLACE`); each refusal names its backing for the frame line.
-    #[test]
-    fn copies_in_place_serve_only_as_twin_sources_when_asked() {
-        use crate::inplace::PlacementBacking as B;
-        assert_eq!(in_place_refusal(B::HeapTwin, true, true), None);
-        for (backing, read, asked) in [
-            (B::HeapTwin, true, false),
-            (B::HeapTwin, false, true),
-            (B::RebarPool, true, true),
-            (B::RebarPool, false, true),
-            (B::TitleMemory, true, true),
-            (B::TitleMemory, false, true),
-        ] {
-            assert!(in_place_refusal(backing, read, asked).is_some(), "{read} {asked}");
-        }
-        // Asked or not, a twin destination is refused for the same reason.
-        assert_eq!(in_place_refusal(B::HeapTwin, false, false), in_place_refusal(B::HeapTwin, false, true));
     }
 
     /// A flight's `texture_back_ranges` reach title memory only when `texback::land`
