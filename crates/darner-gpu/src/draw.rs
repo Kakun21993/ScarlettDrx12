@@ -7735,8 +7735,18 @@ impl State {
             why("mesh draws are switched off (DARNER_MESH_TEST=skip)");
             return false;
         }
+        // `DARNER_INDIRECT_DIRECT` (`crate::indirect::direct`): the record
+        // is executed where it is, in its host copy, with no clamp pass.
+        let direct_mode = crate::indirect::direct::mode();
+        let direct = crate::indirect::direct::runs_direct(
+            direct_mode,
+            kind,
+            p.stages.first().map(|stage| stage.shader.hash.as_str()),
+            args.offset(arguments),
+            counter.as_ref().map(|(s, at)| s.offset(*at)),
+        );
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if !direct && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, (arguments, len), kind)
         } else {
@@ -7752,6 +7762,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            && !direct
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -7770,7 +7781,21 @@ impl State {
             .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
         // The scratch buffer, the record's offset there, the step to the
         // next record there, and whether a clamp pass was recorded for it.
-        let (bounded, at, step, clamped) = match batch.or(hit) {
+        let direct_record = direct.then(|| {
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
+            // Mode 2: the clamp's wait, without the clamp. What is held
+            // back runs before it, and it ends the run.
+            let waited = crate::indirect::direct::waits(direct_mode) && self.wait_needed(list);
+            if waited {
+                unsettle_indirect(list);
+                crate::indirect::direct::wait(list, &args.buffer, counter.as_ref().map(|(s, _)| &s.buffer));
+            }
+            (args.buffer.clone(), offset, stride, waited)
+        });
+        let (bounded, at, step, clamped) = match direct_record.or(batch).or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one

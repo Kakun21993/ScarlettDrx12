@@ -45,6 +45,7 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
+pub(crate) mod direct;
 pub(crate) mod merge;
 
 const SOURCE: &str = r#"
