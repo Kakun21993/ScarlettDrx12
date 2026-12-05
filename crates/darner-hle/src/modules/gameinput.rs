@@ -1055,6 +1055,9 @@ impl Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
         std::thread::spawn(move || {
+            // (The title's input callbacks run here: `DARNER_CORES` binds it.)
+            #[cfg(windows)]
+            super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();

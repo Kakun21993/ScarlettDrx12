@@ -1093,6 +1093,9 @@ pub fn run(
     };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    // `DARNER_CORES=fast`: the title's main thread beside its others.
+    #[cfg(windows)]
+    darner_hle::modules::placement::bind_main(&main);
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
