@@ -1682,7 +1682,7 @@ For logs and tests:
 | `DARNER_CARD_ACCOUNTING` | 1 = on | off (not set) | When the card first runs out of room for textures, and every 5 seconds after, logs which waiting texture slots have what on the card. |
 | `DARNER_CARD_BREAKDOWN` | any value = on | off (not set) | Adds a breakdown of the card's memory by kind to the once-a-second memory log line. |
 | `DARNER_CARD_METER` | 0 = off | on (not set) | Times each list of work on the card (two timestamps a list) and adds the card's time by kind of work to the frame-rate log line. On in every build. |
-| `DARNER_CARD_METER_PIPELINES` | 1 = on | off (not set) | Also times the card's work shader by shader inside the game's lists. |
+| `DARNER_CARD_METER_PIPELINES` | 1 = all, 16-digit hash = one shader | off (not set) | Times work by pipeline inside the game's lists. Use a shader hash from the log to limit queries to pipelines carrying that shader. |
 | `DARNER_CARD_SPANS` | 1 = on | off (not set) | Measures, with the card's own timestamps, how long the card works on each submission, for the log. |
 | `DARNER_CENSUS_INLINE` | 1 = on | off (not set) | The texture census for the log is taken in one go while holding the textures' lock, as before, instead of in small pieces on its own thread. Only in diagnostics builds, not in the release darner.exe. |
 | `DARNER_CENSUS_S` | a number of seconds; 0 = never | 60 seconds | How often the texture census for the log is taken. Only in diagnostics builds, not in the release darner.exe. |

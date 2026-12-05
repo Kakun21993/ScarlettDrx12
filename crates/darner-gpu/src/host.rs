@@ -14626,10 +14626,9 @@ impl HostList {
         }
     }
 
-    /// With `crate::cardmeter::pipelines`: one of the title's draws or
-    /// dispatches is recorded with the pipeline bound last.
+    /// Counts a draw or dispatch while a pipeline timestamp pair is open.
     pub(crate) fn metered_command(&self) {
-        if crate::cardmeter::pipelines() {
+        if self.pipeline_meter.load(Ordering::Relaxed) != u32::MAX {
             self.pipeline_cmds.fetch_add(1, Ordering::Relaxed);
         }
     }
