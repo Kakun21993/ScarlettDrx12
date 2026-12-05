@@ -149,6 +149,18 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
    - Copies ordered per submission, not written straight into the mapped twin.
    - Port Larp's heap model check with it.
    - Watch that `write_sites` and `DARNER_CBV_ALIGN=2` don't change what the announced ranges mean.
+   - **Code done, never run (`DARNER_HEAP_ANNOUNCE=check|replace`, with `DARNER_HEAP_TWIN=1`; off by default, on `rebar-upstream`):**
+     - **Detours:** `apps/darner/src/heap_events.rs` is CNF-Larp's `heap_events.rs`, ported with only its sink changed. All 17 detours are placed before the title runs, and only when the switch is set. The hook table and the detour code match CNF-Larp's byte for byte.
+     - **Where the ranges go:** `darner-gpu` `heap_announce` keeps one atomic bit per 4 KiB part of the twin. No lock and no allocation on title threads.
+     - **Darner's own writes** count as announced: `copy_mapped` into title memory, the relay's `Written` values and `heap_twin::ours`.
+     - **`check`:** the twin still syncs by write-watch. At each flip, the parts write-watch found are compared with the announced ones, in kept-up chunks only, with the transient pool and the card's own ranges left out (as Larp's check does). The frame line counts misses by region and announcements nothing wrote.
+     - **`replace`:** a sync copies the announced parts. A chunk's first sync, and any sync after a write of ours with no known range (`Step::Run`), still ask the kernel; the frame line counts those.
+     - **Risk:** a wrong offset in a detour reads a wrong address on a title thread and can crash the game at start.
+     - **Next:**
+       - one run with `check`;
+       - `replace` only once the misses are near zero;
+       - then the ordering fix: copies from staging on the submission's queue, through the `own`-list machinery, rather than CPU writes into the mapped twin (heap_twin risk 1).
+       - The heap model check is the `check` level.
 4. **Constants read in place** (Larp `table_constants`, `CONSTANTS_IN_HEAP`), once 2 and 3 exist. Then retire `CBV_ALIGN`, `port_cbv` and most fills.
 5. **1c, the card-facing window** (`0x780270000`): card copies per physical page, tile-mapped into 4 GiB windows that overlap by 2 GiB.
    - Remaps become batched tile mappings, one call a frame.

@@ -862,6 +862,20 @@ pub fn run(
             }
         }
     }
+    // `DARNER_HEAP_ANNOUNCE=check|replace` with `DARNER_HEAP_TWIN=1` (both off by
+    // default): the detours that hear the title's statements of graphics heap
+    // writes (`heap_events`, from CNF-Larp), placed before the title runs.
+    // Without the switches nothing is placed.
+    #[cfg(windows)]
+    if execute
+        && darner_hle::heap_announce::level() != darner_hle::heap_announce::Level::Off
+        && std::env::var("DARNER_HEAP_TWIN").as_deref() == Ok("1")
+    {
+        match build.and_then(|b| b.hooks()) {
+            Some(hooks) => crate::heap_events::heap_events(hooks, image.base()),
+            None => darner_hle::heap_announce::say(true, format_args!("DARNER_HEAP_ANNOUNCE: no hook table for this build; nothing is placed")),
+        }
+    }
     // The known build's graphics heap, for `DARNER_HEAP_TWIN=1` (experimental,
     // off by default): with the switch off, or for another build, nothing
     // changes (`darner-gpu`'s `heap_twin`).
