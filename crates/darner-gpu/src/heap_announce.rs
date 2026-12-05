@@ -54,6 +54,12 @@ pub fn level() -> Level {
     *LEVEL.get_or_init(|| parse_level(std::env::var("DARNER_HEAP_ANNOUNCE").ok().as_deref()))
 }
 
+/// Whether the detours are to be placed: a level asked for, and the twin
+/// (`DARNER_HEAP_TWIN=1`, by the twin's own reading of it).
+pub fn asked() -> bool {
+    level() != Level::Off && crate::heap_twin::asked()
+}
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -134,17 +140,37 @@ impl Bits {
         }
         runs
     }
-
-    fn clear(&self) {
-        self.words.iter().for_each(|w| w.store(0, Relaxed));
-    }
 }
 
 /// The bits of one twin: announced since the last sync (replace) or flip
-/// (check), and found written by the kernel since the last flip (check).
+/// (check), and found written by the kernel since the last flip (check); and
+/// (check) the window before, both: the kernel tells a write at the next sync,
+/// which may come after the flip that ended the window it was announced in.
 struct Parts {
     announced: Bits,
     written: Bits,
+    announced_before: Bits,
+    written_before: Bits,
+}
+
+impl Parts {
+    fn new(start: usize, end: usize) -> Self {
+        Self {
+            announced: Bits::new(start, end),
+            written: Bits::new(start, end),
+            announced_before: Bits::new(start, end),
+            written_before: Bits::new(start, end),
+        }
+    }
+
+    /// The window ends: its bits become the window before's.
+    fn roll(&self) {
+        for (now, before) in [(&self.announced, &self.announced_before), (&self.written, &self.written_before)] {
+            for (n, b) in now.words.iter().zip(&before.words) {
+                b.store(n.swap(0, Relaxed), Relaxed);
+            }
+        }
+    }
 }
 
 static PARTS: OnceLock<Parts> = OnceLock::new();
@@ -153,6 +179,9 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// A write of ours into title memory whose range is not known, since the last
 /// sync (replace: that sync asks the kernel).
 static UNKNOWN: AtomicBool = AtomicBool::new(false);
+/// The same since the last flip (check: that window's misses are counted
+/// apart, as a write of ours may be any of them).
+static SOMEWHERE: AtomicBool = AtomicBool::new(false);
 
 /// What the flips told: the card's own ranges, the transient pool and the
 /// heap's named regions (written on the title's update thread at its flip).
@@ -173,6 +202,9 @@ static ANNOUNCED: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
 static FLIPS: AtomicU64 = AtomicU64::new(0);
 static MISSED: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 static EXTRA: AtomicU64 = AtomicU64::new(0);
+/// Check: flips whose window had a write of ours somewhere, and the parts
+/// written and not announced in those (not in [`MISSED`]).
+static OURS_WINDOWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static REPLACED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Bytes of Darner's own writes into the range.
 static LAYER: AtomicU64 = AtomicU64::new(0);
@@ -180,7 +212,7 @@ static LAYER: AtomicU64 = AtomicU64::new(0);
 /// The twin is made over `[start, end)` (`crate::heap_twin`).
 pub(crate) fn twin_made(start: usize, end: usize) {
     if level() != Level::Off {
-        let _ = PARTS.set(Parts { announced: Bits::new(start, end), written: Bits::new(start, end) });
+        let _ = PARTS.set(Parts::new(start, end));
     }
 }
 
@@ -226,6 +258,7 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
     let Some(parts) = PARTS.get() else { return };
     if len == usize::MAX {
         UNKNOWN.store(true, SeqCst);
+        SOMEWHERE.store(true, SeqCst);
         return;
     }
     if parts.announced.parts(at, len).is_some() {
@@ -265,9 +298,10 @@ pub(crate) fn kernel_found(at: usize, len: usize) {
 }
 
 /// The frame heaps flipped (after the flip's announcements): `check` compares
-/// what the kernel found written since the last flip with what was announced,
-/// in the parts `used` says the twin keeps up to date (the kernel is asked of
-/// those alone).
+/// what the kernel found written in the window that ends with what was
+/// announced in it or the window before, in the parts `used` says the twin
+/// keeps up to date (the kernel is asked of those alone); and what was
+/// announced in the window before with what was written in it or this one.
 pub fn flipped() {
     if in_force() != Level::Check {
         return;
@@ -276,10 +310,14 @@ pub fn flipped() {
     let layout = LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
     let (missed, extra) = compare(parts, &layout, crate::heap_twin::kept_up);
     drop(layout);
-    parts.announced.clear();
-    parts.written.clear();
+    parts.roll();
     FLIPS.fetch_add(1, Relaxed);
     EXTRA.fetch_add(extra, Relaxed);
+    if SOMEWHERE.swap(false, SeqCst) {
+        OURS_WINDOWS[0].fetch_add(1, Relaxed);
+        OURS_WINDOWS[1].fetch_add(missed.iter().map(|m| m.1).sum(), Relaxed);
+        return;
+    }
     let mut all = MISSED.lock().unwrap_or_else(|e| e.into_inner());
     for (name, n) in missed {
         match all.iter_mut().find(|(m, _)| *m == name) {
@@ -289,11 +327,13 @@ pub fn flipped() {
     }
 }
 
-/// Parts written and not announced, by region name ("elsewhere": in none), and
-/// the count of parts announced and not written; the transient pool and the
-/// card's own ranges left out, and parts `kept(at)` says are not kept up to date.
+/// Parts written in this window and announced in neither it nor the one
+/// before, by region name ("elsewhere": in none); and the count of parts
+/// announced in the window before and written in neither it nor this one. The
+/// transient pool and the card's own ranges are left out, and parts `kept(at)`
+/// says are not kept up to date.
 fn compare(parts: &Parts, layout: &Layout, kept: impl Fn(usize) -> bool) -> (Vec<(&'static str, u64)>, u64) {
-    let (w, a) = (&parts.written, &parts.announced);
+    let w = &parts.written;
     let left_out = |at: usize| {
         let (tf, tt) = layout.transient;
         (tf..tt).contains(&at) || layout.cards.iter().any(|&(f, t)| (f..t).contains(&at))
@@ -305,12 +345,16 @@ fn compare(parts: &Parts, layout: &Layout, kept: impl Fn(usize) -> bool) -> (Vec
         if at >= w.end {
             break;
         }
-        let (written, announced) = (w.get(p), a.get(p));
-        if written == announced || left_out(at) || !kept(at) {
+        let written = w.get(p);
+        let announced = parts.announced.get(p) || parts.announced_before.get(p);
+        let unwritten_before = parts.announced_before.get(p) && !parts.written_before.get(p) && !written;
+        if !(written && !announced) && !unwritten_before || left_out(at) || !kept(at) {
             continue;
         }
-        if announced {
+        if unwritten_before {
             extra += 1;
+        }
+        if !(written && !announced) {
             continue;
         }
         let name = layout.regions.iter().find(|r| (r.from..r.to).contains(&at)).map_or("elsewhere", |r| r.name);
@@ -364,14 +408,18 @@ pub(crate) fn log(frames: f64) {
         Level::Check => {
             let flips = FLIPS.swap(0, Relaxed);
             let extra = EXTRA.swap(0, Relaxed);
+            let ours = OURS_WINDOWS.each_ref().map(|a| a.swap(0, Relaxed));
             let missed = std::mem::take(&mut *MISSED.lock().unwrap_or_else(|e| e.into_inner()));
             let total: u64 = missed.iter().map(|m| m.1).sum();
             let by: Vec<String> = missed.iter().map(|(n, k)| format!("{n} {k}")).collect();
             tracing::info!(
                 "heap announcements (DARNER_HEAP_ANNOUNCE=check), MB per frame by event [write-back, flip, transient release, \
                  kick, retired, material, record pool, instance lists] {mb:?}, Darner's own {layer:.2}; over {flips} flips: \
-                 4 KiB parts written and not announced {total} ({}), announced and not written {extra}",
-                by.join(", ")
+                 4 KiB parts written and not announced {total} ({}), announced and not written {extra}; \
+                 {} flips after a write of ours somewhere, their parts written and not announced {} (counted apart)",
+                by.join(", "),
+                ours[0],
+                ours[1]
             );
         }
         Level::Replace => {
@@ -401,35 +449,41 @@ mod tests {
     }
 
     /// The check counts a part written and not announced by its region, leaves
-    /// out the transient pool and the card's own ranges, and counts a part
-    /// announced and not written; announced ranges come back as joined runs.
+    /// out the transient pool and the card's own ranges, takes an announcement
+    /// of the window before as covering a write the kernel told only now, and
+    /// counts a part announced and not written one window late; announced
+    /// ranges come back as joined runs.
     #[test]
     fn the_check_finds_writes_no_announcement_carried() {
         let start = 0x1000_0000;
-        let parts = Parts { announced: Bits::new(start, start + 64 * PART), written: Bits::new(start, start + 64 * PART) };
+        let parts = Parts::new(start, start + 64 * PART);
         let at = |p: usize| start + p * PART;
-        // Announced and written: parts 0 and 1 (a range not on part bounds).
-        parts.announced.set(at(0) + 100, PART + 10);
-        parts.written.set(at(0), 2 * PART);
-        // Written, not announced: part 5 (region "pool"), part 9 (none), part 20
-        // (the transient pool), part 30 (the card's own).
-        for p in [5, 9, 20, 30] {
-            parts.written.set(at(p), 1);
-        }
-        // Announced, not written: part 40.
-        parts.announced.set(at(40), PART);
         let layout = Layout {
             cards: vec![(at(30), at(31))],
             transient: (at(16), at(24)),
             regions: vec![Region { name: "pool", from: at(4), to: at(8) }],
         };
+        // Window 1: part 50 announced (the kernel tells it in window 2), part
+        // 40 announced and never written.
+        parts.announced.set(at(50), 1);
+        parts.announced.set(at(40), PART);
+        assert_eq!(compare(&parts, &layout, |_| true), (vec![], 0));
+        parts.roll();
+        // Window 2: announced and written, parts 0 and 1 (a range not on part
+        // bounds); written and not announced, part 5 (region "pool"), part 9
+        // (none), part 20 (the transient pool), part 30 (the card's own); part
+        // 50, announced the window before.
+        parts.announced.set(at(0) + 100, PART + 10);
+        parts.written.set(at(0), 2 * PART);
+        for p in [5, 9, 20, 30, 50] {
+            parts.written.set(at(p), 1);
+        }
         let (missed, extra) = compare(&parts, &layout, |_| true);
         assert_eq!(missed, vec![("pool", 1), ("elsewhere", 1)]);
-        assert_eq!(extra, 1);
+        assert_eq!(extra, 1, "part 40");
         // Parts not kept up to date are not compared.
-        let (missed, extra) = compare(&parts, &layout, |a| a < at(8));
-        assert_eq!((missed, extra), (vec![("pool", 1)], 0));
-        assert_eq!(parts.announced.take_runs(start, 64 * PART), vec![(at(0), at(2)), (at(40), at(41))]);
+        assert_eq!(compare(&parts, &layout, |a| a < at(8)), (vec![("pool", 1)], 0));
+        assert_eq!(parts.announced.take_runs(start, 64 * PART), vec![(at(0), at(2))]);
         assert_eq!(parts.announced.take_runs(start, 64 * PART), vec![]);
     }
 }

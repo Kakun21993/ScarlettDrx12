@@ -867,10 +867,7 @@ pub fn run(
     // writes (`heap_events`, from CNF-Larp), placed before the title runs.
     // Without the switches nothing is placed.
     #[cfg(windows)]
-    if execute
-        && darner_hle::heap_announce::level() != darner_hle::heap_announce::Level::Off
-        && std::env::var("DARNER_HEAP_TWIN").as_deref() == Ok("1")
-    {
+    if execute && darner_hle::heap_announce::asked() {
         match build.and_then(|b| b.hooks()) {
             Some(hooks) => crate::heap_events::heap_events(hooks, image.base()),
             None => darner_hle::heap_announce::say(true, format_args!("DARNER_HEAP_ANNOUNCE: no hook table for this build; nothing is placed")),

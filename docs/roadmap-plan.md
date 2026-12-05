@@ -154,6 +154,9 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
      - **Where the ranges go:** `darner-gpu` `heap_announce` keeps one atomic bit per 4 KiB part of the twin. No lock and no allocation on title threads.
      - **Darner's own writes** count as announced: `copy_mapped` into title memory, the relay's `Written` values and `heap_twin::ours`.
      - **`check`:** the twin still syncs by write-watch. At each flip, the parts write-watch found are compared with the announced ones, in kept-up chunks only, with the transient pool and the card's own ranges left out (as Larp's check does). The frame line counts misses by region and announcements nothing wrote.
+       - The compare lags one window, because write-watch only reports a write at the next sync, and that sync can come after the flip. A miss is a part written now that was announced neither now nor in the window before. An announcement counts as unwritten only if neither its window nor the next one wrote it.
+       - Windows with a write of ours of unknown range (`Step::Run`) are counted apart, with their misses.
+       - A test (`darner-game`) checks that no other change to title code (build patches, `DARNER_CBV_ALIGN`, write sites) overlaps a hooked entry.
      - **`replace`:** a sync copies the announced parts. A chunk's first sync, and any sync after a write of ours with no known range (`Step::Run`), still ask the kernel; the frame line counts those.
      - **Risk:** a wrong offset in a detour reads a wrong address on a title thread and can crash the game at start.
      - **Next:**

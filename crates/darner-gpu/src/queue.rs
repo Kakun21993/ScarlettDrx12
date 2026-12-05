@@ -1232,9 +1232,11 @@ impl Written {
     /// [`Written::From`], `bytes` bytes from there).
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         // (Into the graphics heap's twin's range: as if the title announced it,
-        // `DARNER_HEAP_ANNOUNCE`.)
+        // `DARNER_HEAP_ANNOUNCE`; a copy's through `copy_mapped`.)
         #[cfg(windows)]
-        crate::heap_announce::layer_wrote(at as usize, bytes);
+        if !matches!(self, Written::From(_)) {
+            crate::heap_announce::layer_wrote(at as usize, bytes);
+        }
         let value = match self {
             Written::From(src) => {
                 // As a copy at submission is done (`Step::Copy`): pages that
