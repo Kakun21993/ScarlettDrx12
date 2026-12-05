@@ -1275,6 +1275,14 @@ impl RemapQueue {
         let first = self.ranges.partition_point(|(sequence, _)| *sequence <= cursor);
         Some(self.ranges.iter().skip(first).map(|&(_, range)| range).collect())
     }
+
+    /// Current sequence for a newly created heap, sealing earlier unpublished
+    /// entries so later overlapping writes or compaction cannot bump their
+    /// sequence numbers past this heap's starting cursor.
+    fn cursor(&mut self) -> u64 {
+        self.published = self.latest;
+        self.latest
+    }
 }
 
 /// The lowest start and the highest end of any span of [`Spans`] so far
@@ -3692,7 +3700,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
-            remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
+            remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).cursor()),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
         };
@@ -11271,6 +11279,43 @@ void main() {
         }
         assert_eq!(small.evicted, 0);
         assert_eq!(small.compact_after, 0);
+    }
+
+    #[test]
+    fn new_heap_cursor_seals_prior_unpublished_ranges_against_coalescing() {
+        let mut history = RemapQueue::new();
+        // Wide pre-heap range recorded before the new heap exists.
+        assert!(!history.record(0x1000_0000, 0x1006_0000, REMAP_LIMIT));
+        let new_cursor = history.cursor();
+
+        // A smaller overlapping write after the heap is created must not bump
+        // the pre-heap range past `new_cursor`.
+        assert!(!history.record(0x1002_0000, 0x1003_0000, REMAP_LIMIT));
+        assert_eq!(
+            history.snapshot(new_cursor),
+            Some(vec![(0x1002_0000, 0x1003_0000)]),
+            "new heap snapshot must not include pre-heap portions"
+        );
+        // An older heap (cursor 0) still observes both entries.
+        assert_eq!(
+            history.snapshot(0),
+            Some(vec![(0x1000_0000, 0x1006_0000), (0x1002_0000, 0x1003_0000)])
+        );
+
+        // Full-queue unpublished compaction must also leave sealed pre-heap
+        // ranges behind `new_cursor`.
+        let mut compact = RemapQueue::new();
+        assert!(!compact.record(0x1000, 0x2000, 4));
+        assert!(!compact.record(0x3000, 0x4000, 4));
+        let compact_cursor = compact.cursor();
+        assert!(!compact.record(0x5000, 0x6000, 4));
+        assert!(!compact.record(0x7000, 0x8000, 4));
+        assert!(!compact.record(0x5800, 0x6800, 4));
+        assert_eq!(
+            compact.snapshot(compact_cursor),
+            Some(vec![(0x5000, 0x6800), (0x7000, 0x8000)]),
+            "compaction must not pull pre-heap ranges past the new heap's cursor"
+        );
     }
 
     #[test]
