@@ -149,7 +149,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_LISTS, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, TABLE_LIST_BASE, table_lists, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -2580,15 +2580,16 @@ mod tests {
 
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
+        use super::bitcode::opt::{ACROSS, WIDE};
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(all, 511, "every pass including WIDE");
-        assert_eq!(usual, all, "every pass, WIDE too");
+        assert_eq!(all, 511 | ACROSS, "every pass including WIDE and ACROSS");
+        assert_eq!(usual, all & !ACROSS, "every pass, WIDE too, but ACROSS");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("447")), all & !super::bitcode::opt::WIDE);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("447")), usual & !WIDE);
+        assert_eq!(parse_shader_opt(Some("511")), usual);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

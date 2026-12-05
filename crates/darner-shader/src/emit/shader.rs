@@ -29,6 +29,41 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// With [`table_lists`] (`DARNER_TABLE_LISTS=1`): the root SRV `t<SLOT_TABLE_LISTS>` in
+/// [`ROOT_CBV_SPACE`], a raw buffer of host view slots, one dword each. A view a shader loads
+/// through a root parameter of type `Table` at heap index `i` (the table's user-data dword plus
+/// the code's offsets, over 32) is the view at slot `i` when `i` is below [`TABLE_LIST_BASE`]
+/// (a table the host mirrors in the title's order, as without the switch), and otherwise the
+/// view at the slot in dword `i - TABLE_LIST_BASE` of this buffer: a table the host made as a
+/// list of slots, one per entry, which need not be consecutive. Samplers and views picked from
+/// the heap itself are left alone.
+///
+/// The model is CNF-Larp's (<https://git.gtahub.st/recklessfish/CNF-Larp>, GPL-3.0-or-later):
+/// `larp-shader`'s `SLOT_TABLES`, there for every table. Here the mirrored tables keep their
+/// dword, and cost nothing more than a compare.
+pub const SLOT_TABLE_LISTS: u8 = 249;
+/// The first heap index that is a list's dword ([`SLOT_TABLE_LISTS`]): past every host slot
+/// (2^22 with the raw twins), with room below 2^27 so that the byte offset, times 32, fits in
+/// the user-data dword.
+pub const TABLE_LIST_BASE: u32 = 1 << 24;
+
+#[cfg(test)]
+thread_local! {
+    /// [`table_lists`] for a test's thread alone.
+    pub(crate) static TABLE_LISTS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_TABLE_LISTS=1` (off by default): views through tables may be read through lists of
+/// host slots ([`SLOT_TABLE_LISTS`]). Keyed in the shader cache while on.
+pub fn table_lists() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_LISTS_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_TABLE_LISTS").is_some_and(|v| v == "1"))
+}
+
 /// Root SRV of guest buffer addresses by resource-heap slot. The first
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.

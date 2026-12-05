@@ -9655,7 +9655,36 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.table_listed(a.param, index, sampler))
+    }
+
+    /// The host slot of the view at heap index `index` through root parameter `param`: with
+    /// [`super::shader::table_lists`], a view through a table at an index past
+    /// [`super::shader::TABLE_LIST_BASE`] is the slot its list holds
+    /// ([`super::shader::SLOT_TABLE_LISTS`]); anything else is `index`.
+    fn table_listed(&mut self, param: usize, index: V, sampler: bool) -> V {
+        use super::shader::{SLOT_TABLE_LISTS, TABLE_LIST_BASE, table_lists};
+        if sampler || !table_lists() || self.x.native.layout.get(param).map(|p| p.root) != Some(RootType::Table) {
+            return index;
+        }
+        let c = self.cur;
+        let base = self.s.m.i32(TABLE_LIST_BASE);
+        let listed = self.s.m.cmp(c, pred::IUGE, index, base);
+        let at = self.s.m.bin(c, Bin::Sub, index, base);
+        // (Below the base the list's first dword is read, and not used.)
+        let zero = self.s.m.i32(0);
+        let at = self.s.m.select(c, listed, at, zero);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, at, two);
+        let h = self.s.root_srv_handle(SLOT_TABLE_LISTS);
+        let (u, mask, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, u, mask, align]);
+        // (The host writes the lists before the draw; shaders do not.)
+        self.s.m.tag(r, Tag::ViewMetadata);
+        let f = self.s.m.extract(c, r, 0);
+        let slot = self.as_int(f);
+        self.s.m.select(c, listed, slot, index)
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -9695,7 +9724,8 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.table_listed(a.param, index, sampler))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

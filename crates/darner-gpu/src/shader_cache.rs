@@ -238,6 +238,11 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"DARNER_SAMPLED_MARKS=1");
             bytes.push(0);
         }
+        // And table lists (`DARNER_TABLE_LISTS=1`), as above: a shader translated with
+        // `t249` (`SLOT_TABLE_LISTS`) reads it at every view through a table.
+        if darner_shader::emit::table_lists() {
+            bytes.extend_from_slice(b"DARNER_TABLE_LISTS=1\0");
+        }
         // (Programs with loop limits of their own are keyed apart, `host_shader`.)
         let named = darner_shader::emit::program_loop_limits();
         if !named.is_empty() {
@@ -1205,6 +1210,8 @@ mod tests {
             "DARNER_RDNA_FLOAT",
             // #404: keyed only when on, beside DARNER_BVH_NO_HIT.
             "DARNER_PORT_CBV",
+            // Keyed only when on, as DARNER_SAMPLED_MARKS (`build`).
+            "DARNER_TABLE_LISTS",
             // Keyed only when set, as above (program_loop_limit: the named programs' own key).
             "DARNER_SHADER_LOOP_LIMIT_OF",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).
