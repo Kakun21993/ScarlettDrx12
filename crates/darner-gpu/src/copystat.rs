@@ -259,7 +259,90 @@ fn bank() -> usize {
 }
 
 pub(crate) fn add(c: C, n: u64) {
-    COUNT[bank()].0[c as usize].fetch_add(n, Relaxed);
+    if n == 0 {
+        return;
+    }
+    let i = c as usize;
+    if HELD.try_with(|held| held.hold(i, n)).unwrap_or(false) {
+        return;
+    }
+    COUNT[bank()].0[i].fetch_add(n, Relaxed);
+}
+
+/// Words of [`Held::moved`].
+const MOVED: usize = COUNTERS.div_ceil(64);
+
+/// What a thread counts while a [`Batch`] of it is open, added to its set
+/// when the batch closes: an atomic addition for each counter that moved,
+/// not for each count (`draw.rs` `State::tables` counted some for every
+/// slot, every table entry).
+struct Held {
+    /// Batches open.
+    open: std::cell::Cell<u32>,
+    counts: [std::cell::Cell<u64>; COUNTERS],
+    /// A bit for each counter held.
+    moved: [std::cell::Cell<u64>; MOVED],
+}
+
+impl Held {
+    const fn new() -> Self {
+        Held {
+            open: std::cell::Cell::new(0),
+            counts: [const { std::cell::Cell::new(0u64) }; COUNTERS],
+            moved: [const { std::cell::Cell::new(0u64) }; MOVED],
+        }
+    }
+
+    /// Holds `n` of counter `i`, if a batch is open.
+    #[inline]
+    fn hold(&self, i: usize, n: u64) -> bool {
+        if self.open.get() == 0 {
+            return false;
+        }
+        self.counts[i].set(self.counts[i].get().wrapping_add(n));
+        let word = &self.moved[i / 64];
+        word.set(word.get() | 1u64 << (i % 64));
+        true
+    }
+
+    /// Adds what is held to `set`, and holds nothing.
+    fn release(&self, set: &[AtomicU64; COUNTERS]) {
+        for (w, word) in self.moved.iter().enumerate() {
+            let mut bits = word.replace(0);
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                set[i].fetch_add(self.counts[i].replace(0), Relaxed);
+            }
+        }
+    }
+}
+
+// (No destructor and a constant start: there for the allocator too.)
+thread_local!(static HELD: Held = const { Held::new() });
+
+/// While one is open, this thread's [`add`]s are held, and added to the
+/// counters when the outermost closes (dropped). A line that sums the
+/// counters while a batch is open counts what it holds in the next line.
+pub(crate) struct Batch(());
+
+impl Batch {
+    pub(crate) fn open() -> Self {
+        let _ = HELD.try_with(|held| held.open.set(held.open.get() + 1));
+        Batch(())
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|held| {
+            let open = held.open.get().saturating_sub(1);
+            held.open.set(open);
+            if open == 0 {
+                held.release(&COUNT[bank()].0);
+            }
+        });
+    }
 }
 
 /// What one thread spent inside the fill loop of `State::tables`
@@ -2175,6 +2258,42 @@ mod desc_tables_tests {
         create(|| ());
         fill_end(5);
         assert_eq!(taken(C::FillCreateCalls as usize), 0);
+    }
+
+    /// What a batch held goes to a set in one addition per counter, once.
+    #[test]
+    fn held_counts_go_to_the_set_once() {
+        let held = Held::new();
+        let set = Bank([const { AtomicU64::new(0) }; COUNTERS]);
+        let (a, b) = (C::TableEntries as usize, C::FillRestNs as usize);
+        assert!(!held.hold(a, 1), "nothing held while no batch is open");
+        held.open.set(1);
+        assert!(held.hold(a, 2) && held.hold(a, 3) && held.hold(b, 7));
+        assert_eq!(set.0[a].load(Relaxed), 0);
+        held.release(&set.0);
+        assert_eq!((set.0[a].load(Relaxed), set.0[b].load(Relaxed)), (5, 7));
+        assert!(held.counts.iter().all(|c| c.get() == 0) && held.moved.iter().all(|m| m.get() == 0));
+        held.release(&set.0);
+        assert_eq!(set.0[a].load(Relaxed), 5, "released once");
+    }
+
+    /// A thread's counts are held until its outermost batch closes.
+    #[test]
+    fn a_batch_holds_counts_until_the_outermost_closes() {
+        let open = || HELD.with(|held| held.open.get());
+        let kept = || HELD.with(|held| held.counts[C::UavQuiet as usize].get());
+        {
+            let _outer = Batch::open();
+            add(C::UavQuiet, 2);
+            {
+                let _inner = Batch::open();
+                add(C::UavQuiet, 3);
+                add(C::UavQuiet, 0);
+                assert_eq!(open(), 2);
+            }
+            assert_eq!((open(), kept()), (1, 5), "held while the outer batch is open");
+        }
+        assert_eq!((open(), kept()), (0, 0), "added when it closed");
     }
 
     #[test]

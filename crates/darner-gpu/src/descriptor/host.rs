@@ -6444,6 +6444,12 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        // A constant buffer view named whole by its record is never kept
+        // (below): not looked for. (Its list views are cleared, if due, at the
+        // next record that is looked for.)
+        if words[2] >> super::KIND_SHIFT == super::CONSTANT {
+            return None;
+        }
         let fast = fast_list_views();
         // The staging cache is shared across destination heaps. Use the
         // process-wide setting. A view can be reused by a different destination.
@@ -6676,7 +6682,10 @@ impl HostHeap {
 
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
+        // (Looked at first: most slots have no twin, and a swap is a locked
+        // write each time.)
         if let Some(made) = self.twins.get(index as usize)
+            && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             null_buffer_view(self.at(self.raw + index));
@@ -13918,6 +13927,27 @@ mod zero_alloc_tests {
         assert!(heap.kept_in(s0).is_none());
         assert!(matches!(crate::host::references(&buf_b), 1 | 2));
 
+        heap.release(heap.id(), s0, 1, true);
+    }
+
+    /// A constant buffer view its record names whole (the null one too) is
+    /// not kept in the list's views.
+    #[test]
+    fn a_constant_view_named_whole_is_not_kept() {
+        if host().is_none() {
+            return; // no host GPU
+        }
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let s0 = heap.dynamic(1).unwrap();
+        let recording = 0x6362_7673;
+        for (address, size) in [(0x10_0000, 256), (0, 0)] {
+            let [i, generation] = crate::descriptor::constant_words(address, size).expect("named whole");
+            let words = [VIEW_TAG, i, generation];
+            assert!(heap.make_listed(recording, words, s0).is_none());
+            assert!(listed_view(recording, words).is_none(), "not kept");
+        }
         heap.release(heap.id(), s0, 1, true);
     }
 }

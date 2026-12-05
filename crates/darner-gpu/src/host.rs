@@ -2964,7 +2964,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>>,
     /// Physical-page ownership tracker for aliased transient RTs (`crate::alias_rt`),
     /// so aliasing barriers are emitted only on cross-resource write handoffs.
     alias_tracker: Mutex<crate::alias_rt::ListAliasTracker>,
@@ -3257,6 +3257,7 @@ type Note = (String, Option<(u64, u64)>);
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -5829,7 +5830,7 @@ struct Deferred {
     /// slot shows it ([`HostList::constants_held`]).
     constants: std::collections::HashMap<(usize, usize), (ID3D12Resource, u64, usize, bool), std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -16037,9 +16038,22 @@ impl std::hash::Hasher for AddressHash {
     fn finish(&self) -> u64 {
         self.0
     }
+    /// Eight bytes a round, then the rest with its length in the top byte:
+    /// a record's three words (`descriptor::host::ListViews`) were thirteen
+    /// rounds one after another, a byte each.
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_usize(usize::from(b));
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            word[7] = rest.len() as u8;
+            self.write_u64(u64::from_le_bytes(word));
         }
     }
     fn write_usize(&mut self, n: usize) {
@@ -16051,6 +16065,84 @@ impl std::hash::Hasher for AddressHash {
     }
     fn write_u32(&mut self, n: u32) {
         self.write_usize(n as usize);
+    }
+}
+
+#[cfg(test)]
+mod address_hash_tests {
+    use super::AddressHash;
+    use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+
+    /// The hashes of `keys` all differ, spread over as many buckets as keys
+    /// (hashbrown's bucket: the low bits), and meet every value of the top
+    /// seven bits (its control byte).
+    fn spread(keys: &[[u32; 3]]) {
+        let hasher = BuildHasherDefault::<AddressHash>::default();
+        let hashes: Vec<u64> = keys.iter().map(|k| hasher.hash_one(k)).collect();
+        let mut distinct = hashes.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), keys.len(), "two keys hash alike");
+        let buckets = keys.len().next_power_of_two();
+        let mut load = vec![0u32; buckets];
+        for h in &hashes {
+            load[*h as usize & (buckets - 1)] += 1;
+        }
+        // (Random hashes use about 63 % of the buckets, at most 7 or so in one.)
+        let used = load.iter().filter(|&&n| n > 0).count();
+        let most = load.iter().copied().max().unwrap_or(0);
+        assert!(used * 100 >= buckets * 55 && most <= 12, "{used} of {buckets} buckets used, {most} in one");
+        let mut top = [false; 128];
+        for h in &hashes {
+            top[(h >> 57) as usize] = true;
+        }
+        assert!(top.iter().all(|&seen| seen), "a control byte value never met");
+    }
+
+    /// Records as `descriptor::host::ListViews` keys them: tag, index and
+    /// generation words.
+    #[test]
+    fn records_spread_over_the_buckets() {
+        const TAG: u32 = u32::from_le_bytes(*b"vVIE");
+        // Entries of the view table, two generations each.
+        let entries: Vec<[u32; 3]> = (0..2048).flat_map(|i| [[TAG, i, 1], [TAG, i, 2]]).collect();
+        spread(&entries);
+        // Constant views of 256 bytes, 256 bytes apart (kind and size in
+        // the third word).
+        let constants: Vec<[u32; 3]> = (0..4096u64)
+            .map(|k| {
+                let payload = 256u64 << 47 | (0x2_0000_0000 + k * 256);
+                [TAG, payload as u32, 1 << 30 | (payload >> 32) as u32]
+            })
+            .collect();
+        spread(&constants);
+        // Views of placed memory: 16 shapes, 64 KiB apart.
+        let placed: Vec<[u32; 3]> = (0..16u64)
+            .flat_map(|shape| {
+                (0..256u64).map(move |k| {
+                    let payload = shape << 40 | (0x10_0000_0000 + k * 0x1_0000);
+                    [TAG, payload as u32, 2 << 30 | (payload >> 32) as u32]
+                })
+            })
+            .collect();
+        spread(&placed);
+        // Only the high bits of the second word differ.
+        let high: Vec<[u32; 3]> = (0..4096).map(|k| [TAG, k << 20, 1]).collect();
+        spread(&high);
+    }
+
+    /// Bytes past the last eight count with their number.
+    #[test]
+    fn short_writes_differ() {
+        let hash = |bytes: &[u8]| {
+            let mut h = AddressHash::default();
+            h.write(bytes);
+            h.finish()
+        };
+        assert_ne!(hash(&[1]), hash(&[1, 0]));
+        assert_ne!(hash(&[0; 8]), hash(&[0; 9]));
+        assert_ne!(hash(&[]), hash(&[0]));
+        assert_ne!(hash(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), hash(&[1, 2, 3, 4, 5, 6, 7, 8, 10]));
     }
 }
 

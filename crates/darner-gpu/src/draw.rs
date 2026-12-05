@@ -7444,6 +7444,9 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
         {
+            // (Its counts, and those of what it calls, held on the thread
+            // and added when it returns: `copystat::Batch`.)
+            let _counts = crate::copystat::Batch::open();
             // (Timed with `DARNER_CALL_STATS=1` only, `copystat::timer`; counted always.)
             let started = crate::copystat::timer();
             let made = self.tables_inner(list, plan, compute);
@@ -7656,7 +7659,8 @@ impl State {
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                // (`known` as found above: nothing here changes the map.)
+                if once {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     known.note_ready(list.epoch(), reader, depth);
@@ -7739,8 +7743,9 @@ impl State {
                     }
                     if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
                         for k in 0..n {
-                            let read = group.entry(k).is_some() || selected.binary_search(&k).is_ok();
-                            if n <= 64 || group.entry(k).is_some() {
+                            let named = group.entry(k).is_some();
+                            let read = named || selected.binary_search(&k).is_ok();
+                            if n <= 64 || named {
                                 host.slot_tabled(title + k);
                             }
                             let at = table + u64::from(k) * 32;
@@ -7806,10 +7811,11 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let used = group.entry(k);
                 // A small placed buffer the shader reads, from its copy on
                 // the card. The copy is this list's: the table is not shared.
                 if card_table
-                    && group.entry(k).is_some_and(|u| u.kind == ResourceType::Srv)
+                    && used.is_some_and(|u| u.kind == ResourceType::Srv)
                     && let Some(view @ View::Placed(false, ..)) = crate::descriptor::view(table + u64::from(k) * 32)
                     && let Some((start, len, element)) = crate::descriptor::host::placed_buffer_bytes(&view)
                     && let Some(shadow) = crate::shadow::find(start, len)
@@ -7839,8 +7845,7 @@ impl State {
                     TABLES[7].fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::ListedHits, 1);
-                    let kind = group
-                        .entry(k)
+                    let kind = used
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
@@ -7893,7 +7898,6 @@ impl State {
                     }
                     continue;
                 }
-                let used = group.entry(k);
                 TABLES[8].fetch_add(1, Ordering::Relaxed);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
