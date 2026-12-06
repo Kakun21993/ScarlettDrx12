@@ -727,6 +727,8 @@ pub(crate) fn sync_heaps() {
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
+                    // (Never mirrored: a wait noted for it ends.)
+                    crate::stagetimes::standwait::gone(std::ptr::from_ref(host) as usize, index);
                 } else {
                     batch.mirror(index, start + u64::from(index) * step, false);
                 }
@@ -858,6 +860,9 @@ pub(crate) fn sync_heaps() {
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
                             host.copied_view_address_sync(index, start + u64::from(index) * step, record, in_place);
+                            // Never mirrored: a wait `DARNER_STREAM_STAGES`
+                            // noted for the record before ends here.
+                            crate::stagetimes::standwait::gone(std::ptr::from_ref(host) as usize, index);
                             out.tabled += 1;
                             continue;
                         }
@@ -1181,6 +1186,40 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     // SAFETY: registered heaps are live (removed when dropped).
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
+}
+
+/// `DARNER_STREAM_STAGES`: what is known now of title slots waiting for
+/// their texture, each `(host heap, slot, noted record)`, in order
+/// (`crate::stagetimes::standwait`); `None` where the host heap is gone.
+/// The heaps' list is held (so they stay) while each slot's lock is taken
+/// in turn.
+#[cfg(windows)]
+pub(crate) fn stand_states(slots: &[(usize, u32, u64)]) -> Vec<Option<crate::stagetimes::standwait::SlotState>> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let find = |host_heap: usize| {
+        heaps.iter().find_map(|&(_, _, h)| {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(h as *const Heap) };
+            let host = heap.host.get()?.as_ref()?;
+            (std::ptr::from_ref(host) as usize == host_heap).then_some((heap, host))
+        })
+    };
+    let mut out = vec![None; slots.len()];
+    let mut heap_ids: Vec<usize> = slots.iter().map(|s| s.0).collect();
+    heap_ids.sort_unstable();
+    heap_ids.dedup();
+    for id in heap_ids {
+        let Some((heap, host)) = find(id) else {
+            continue;
+        };
+        let mine: Vec<(usize, u32)> = slots.iter().enumerate().filter(|(_, s)| s.0 == id).map(|(n, s)| (n, s.1)).collect();
+        let indices: Vec<u32> = mine.iter().map(|m| m.1).collect();
+        let states = host.stand_states(&indices, |index| heap.handle(index));
+        for ((n, _), state) in mine.into_iter().zip(states) {
+            out[n] = Some(state);
+        }
+    }
+    out
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at

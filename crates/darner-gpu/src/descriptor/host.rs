@@ -5043,6 +5043,59 @@ impl HostHeap {
         }
     }
 
+    /// `DARNER_STREAM_STAGES`: what is known now of title slots `indices`
+    /// waiting for their texture (`handle` gives a slot's title handle), for
+    /// the stand-ins line ([`crate::stagetimes::standwait::SlotState`]).
+    /// One lock at a time: the flips' lists first, then each slot's own
+    /// (and what it shows, under it, as [`HostHeap::note_stand`]), then the
+    /// queue where its marks do not say.
+    pub(crate) fn stand_states(
+        &self,
+        indices: &[u32],
+        handle: impl Fn(u32) -> Option<u64>,
+    ) -> Vec<crate::stagetimes::standwait::SlotState> {
+        use std::sync::atomic::Ordering::Acquire;
+        let own = std::ptr::from_ref(self) as usize;
+        let mut flips: std::collections::HashSet<u32> =
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|f| f.heap == own).map(|f| f.index).collect();
+        flips.extend(
+            PENDING_LIST_FLIPS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|p| p.flip.heap == own)
+                .map(|p| p.flip.index),
+        );
+        let frame = crate::frame::current();
+        indices
+            .iter()
+            .map(|&index| {
+                if index >= self.count {
+                    return crate::stagetimes::standwait::SlotState::default();
+                }
+                let record = handle(index).map_or(0, record_key);
+                let (made, neutral) = {
+                    let _held = self.made.lock(index);
+                    (self.made.get(index).unwrap_or(0), self.raw_in(index).is_some_and(is_neutral))
+                };
+                let queued = self
+                    .queued(index)
+                    .unwrap_or_else(|| self.queue(super::queue_site::OTHER).entry(index).is_some());
+                let bit = 1u64 << (index % 64);
+                let spanned = self.spanned.0.get(index as usize / 64).is_some_and(|w| w.load(Acquire) & bit != 0);
+                crate::stagetimes::standwait::SlotState {
+                    record,
+                    made,
+                    neutral,
+                    queued,
+                    spanned,
+                    tabled: self.tabled_lately(index, frame),
+                    flip: flips.contains(&index),
+                }
+            })
+            .collect()
+    }
+
     /// What title slot `index`'s stand-in for the record `key` is, if it
     /// shows one still (what it holds is what was noted). Under the slot's
     /// lock.
@@ -7370,6 +7423,11 @@ impl HostHeap {
             }
             return None;
         };
+        // A wait `DARNER_STREAM_STAGES` noted ends when another record that
+        // is no texture's view replaces it (noted are texture views alone).
+        if shown != key && crate::stagetimes::on() && noneutral::class(&view) != noneutral::Class::Texture {
+            crate::stagetimes::standwait::gone(std::ptr::from_ref(self) as usize, index);
+        }
         let mut already_tabled = false;
         note_highest_slot(index, self.count);
         if shown != key {

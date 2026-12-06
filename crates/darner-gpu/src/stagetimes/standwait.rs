@@ -22,7 +22,18 @@
 //!
 //! Every 5 s, after the stage line, three lines: `stand-ins
 //! (DARNER_STREAM_STAGES)`, `stand-in waits by cause` and `stand-ins still
-//! waiting`.
+//! waiting`; with `DARNER_SAMPLED_MARKS=1` a fourth, what the shader marks
+//! said of the slots shown the neutral texture.
+//!
+//! The slots waiting over 10 s are classed when the third line is made, by
+//! what their host heap knows of each then ([`SlotState`], a slot's lock at
+//! a time, the book's let go): the record changed (the book missed it), made
+//! from the record by a route it does not hook, made from it but showing the
+//! neutral texture (a failed make counted as made), or truly waiting; and of
+//! these, whether the texture queue holds them, their span is in `Spans`, a
+//! draw's table read them lately, a flip is pending. A wait also ends when
+//! the slot's record is replaced by a view that is no texture, or copied
+//! into a slot a draw's table reads (never mirrored).
 //!
 //! The third is for the slots no route makes (first route passes at 1440p:
 //! the waits that end are short, a median of 12-29 ms, but 500-1,200 slots
@@ -272,6 +283,44 @@ impl Wait {
     }
 }
 
+/// What is known now of a slot waiting over [`STUCK_MS`], asked of its host
+/// heap when the line is made (`descriptor::stand_states`), each slot's lock
+/// alone: the record the title slot holds (0: none), the record the host
+/// slot is made from, whether it shows the neutral texture; in the texture
+/// queue, its span in `Spans`, a draw table's lately, a flip pending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlotState {
+    pub(crate) record: u64,
+    pub(crate) made: u64,
+    pub(crate) neutral: bool,
+    pub(crate) queued: bool,
+    pub(crate) spanned: bool,
+    pub(crate) tabled: bool,
+    pub(crate) flip: bool,
+}
+
+/// What a stuck slot is ([`class_of`]): its record changed since it was
+/// noted (the measurement missed the change); made from it by a route the
+/// book does not hook; made from it but showing the neutral texture (a
+/// make that failed counted as made, `DARNER_NO_NEUTRAL=0`); truly waiting;
+/// its heap gone.
+const CLASS_CHANGED: usize = 0;
+const CLASS_OTHER_WAY: usize = 1;
+const CLASS_NEUTRAL: usize = 2;
+const CLASS_WAITING: usize = 3;
+const CLASS_HEAP_GONE: usize = 4;
+const CLASSES: usize = 5;
+
+fn class_of(noted: u64, state: Option<&SlotState>) -> usize {
+    match state {
+        None => CLASS_HEAP_GONE,
+        Some(s) if s.record != noted => CLASS_CHANGED,
+        Some(s) if s.made == noted && s.neutral => CLASS_NEUTRAL,
+        Some(s) if s.made == noted => CLASS_OTHER_WAY,
+        Some(_) => CLASS_WAITING,
+    }
+}
+
 /// A wait that ended: its cause, ms, the part to the hand-off and after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Done {
@@ -458,14 +507,20 @@ impl Book {
 
     /// The period's figures; slots noted for [`GIVE_UP_MS`] are let go, the
     /// draws' reads of the others start again. `mark`: the newest streaming
-    /// write over memory (address, bytes), ms, asked of the stuck slots
-    /// after the locks are let go.
-    fn take(&self, now: u32, mark: impl Fn(u64, u64) -> Option<u32>) -> Report {
+    /// write over memory (address, bytes), ms, and `states`: what is known
+    /// now of (heap, slot, noted record) ([`SlotState`], `None` if the heap
+    /// is gone), both asked of the stuck slots after the locks are let go.
+    fn take(
+        &self,
+        now: u32,
+        mark: impl Fn(u64, u64) -> Option<u32>,
+        states: impl FnOnce(&[(usize, u32, u64)]) -> Vec<Option<SlotState>>,
+    ) -> Report {
         let mut done = Vec::new();
         let mut lost = 0;
         let (mut waiting, mut oldest) = (0u64, 0u32);
         let mut stuck = Stuck::default();
-        let mut held: Vec<(u32, Wait)> = Vec::new();
+        let mut held: Vec<(usize, u32, Wait)> = Vec::new();
         for shard in self.shards.iter() {
             let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
             done.append(&mut shard.done);
@@ -480,18 +535,32 @@ impl Book {
             });
             self.given_up.fetch_add((before - shard.waiting.len()) as u64, Relaxed);
             waiting += shard.waiting.len() as u64;
-            for (&(_, index), w) in shard.waiting.iter_mut() {
+            for (&(heap, index), w) in shard.waiting.iter_mut() {
                 let age = now.saturating_sub(w.at);
                 oldest = oldest.max(age);
                 stuck.ages[age_bucket(age)] += 1;
                 stuck.read_any += u64::from(w.reads > 0);
                 if age >= STUCK_MS {
-                    held.push((index, *w));
+                    held.push((heap, index, *w));
                 }
                 w.reads = 0;
             }
         }
-        for &(index, w) in &held {
+        // (The shards' locks let go: the slots' own, one at a time.)
+        let asked: Vec<(usize, u32, u64)> = held.iter().map(|&(heap, index, w)| (heap, index, w.key)).collect();
+        let known = if asked.is_empty() { Vec::new() } else { states(&asked) };
+        for (n, &(_, _, w)) in held.iter().enumerate() {
+            let state = known.get(n).copied().flatten();
+            let class = class_of(w.key, state.as_ref());
+            stuck.classes[class] += 1;
+            if let (CLASS_WAITING, Some(s)) = (class, state) {
+                stuck.truly[0] += u64::from(s.queued);
+                stuck.truly[1] += u64::from(s.spanned);
+                stuck.truly[2] += u64::from(s.tabled);
+                stuck.truly[3] += u64::from(s.flip);
+            }
+        }
+        for &(_, index, w) in &held {
             let age = now.saturating_sub(w.at);
             stuck.n += 1;
             stuck.sites[w.began.site()] += 1;
@@ -593,6 +662,11 @@ struct Stuck {
     read: u64,
     reads: u64,
     examples: Vec<Example>,
+    /// By [`class_of`], as known when the line is made.
+    classes: [u64; CLASSES],
+    /// Of the truly waiting: in the texture queue, their span in `Spans`, a
+    /// draw table's lately, a flip pending.
+    truly: [u64; 4],
 }
 
 /// A period's figures ([`Book::take`]); waits in ms.
@@ -664,7 +738,10 @@ impl Report {
         let mut third = format!(
             "stand-ins still waiting (DARNER_STREAM_STAGES): {} slots, {:?} by age (under 1 s, 1-10 s, 10-60 s, over 60 s), {} read by a draw this period; \
              of the {} waiting over {} s: {:?} by site (later, at once, shown after, new later); {:?} by the texture pass's last word ({}); \
-             {:?} by the newest stream mark over their memory ({}); {:?} by kind as written ({}); {} read by a draw this period, {} reads; oldest read:",
+             {:?} by the newest stream mark over their memory ({}); {:?} by kind as written ({}); \
+             now: record changed {}, made another way {}, kept neutral {}, truly waiting {} (heap gone {}); of the truly waiting \
+             {} in the texture queue, {} with their span in the spans, {} a draw table's lately, {} with a flip pending; \
+             {} read by a draw this period, {} reads; oldest read:",
             self.waiting,
             s.ages,
             s.read_any,
@@ -677,6 +754,15 @@ impl Report {
             MARK_NAMES.join(", "),
             s.kinds,
             KIND_NAMES.join(", "),
+            s.classes[CLASS_CHANGED],
+            s.classes[CLASS_OTHER_WAY],
+            s.classes[CLASS_NEUTRAL],
+            s.classes[CLASS_WAITING],
+            s.classes[CLASS_HEAP_GONE],
+            s.truly[0],
+            s.truly[1],
+            s.truly[2],
+            s.truly[3],
             s.read,
             s.reads,
         );
@@ -831,14 +917,18 @@ pub(crate) fn route(in_pass: bool, for_draw: bool) -> Route {
     }
 }
 
-/// The memory a texture view reads (address, bytes), for the marks.
+/// The memory a texture view reads (address, bytes), for the marks: of a
+/// placed view, from its first level on, as the texture pass and `Spans`
+/// take it (the whole texture named marks over levels the view does not
+/// read).
 #[cfg(windows)]
 pub(crate) fn view_memory(view: &crate::descriptor::View) -> Option<(u64, u64)> {
     use crate::descriptor::View;
     match view {
         View::Placed(false, resource, desc) => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            (address != 0).then(|| crate::resource::placed_bytes(resource).map(|len| (address, len))).flatten()
+            let first = crate::resource::first_mip(desc);
+            (address != 0).then(|| crate::resource::placed_bytes_from(resource, first).map(|len| (address, len))).flatten()
         }
         View::Shader(r, _) if *r != 0 => crate::texture::title_span(*r as crate::object::This, 0),
         _ => None,
@@ -896,18 +986,38 @@ pub(super) fn line(secs: f64) {
     let Some(book) = BOOK.get() else {
         return;
     };
-    let report = book.take(super::now_ms(), super::newest_mark);
     #[cfg(windows)]
-    let marked = {
-        static LAST: AtomicU64 = AtomicU64::new(0);
-        let now = crate::descriptor::noneutral::COUNTS.neutral_marked.load(Relaxed);
-        now.saturating_sub(LAST.swap(now, Relaxed))
+    let states = crate::descriptor::stand_states;
+    #[cfg(not(windows))]
+    let states = |slots: &[(usize, u32, u64)]| vec![None; slots.len()];
+    let report = book.take(super::now_ms(), super::newest_mark, states);
+    // The shader marks of title slots shown the neutral texture
+    // (`noneutral`, asked every 600 frames), since the last line: marked,
+    // not marked, the marks could not say.
+    #[cfg(windows)]
+    let marks = {
+        static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let c = &crate::descriptor::noneutral::COUNTS;
+        let now = [&c.neutral_marked, &c.neutral_unmarked, &c.neutral_unknown].map(|n| n.load(Relaxed));
+        [0, 1, 2].map(|i| now[i].saturating_sub(LAST[i].swap(now[i], Relaxed)))
     };
     #[cfg(not(windows))]
-    let marked = 0;
-    for line in report.lines(secs, marked, pressured()) {
+    let marks = [0u64; 3];
+    for line in report.lines(secs, marks[0], pressured()) {
         tracing::info!("{line}");
     }
+    if crate::asked_for!("DARNER_SAMPLED_MARKS") {
+        tracing::info!("{}", marks_line(secs, marks));
+    }
+}
+
+/// The fourth line, with `DARNER_SAMPLED_MARKS=1`: what the shader marks
+/// said of the title slots shown the neutral texture ([`line`]).
+fn marks_line(secs: f64, [marked, unmarked, unknown]: [u64; 3]) -> String {
+    format!(
+        "stand-in shader marks (DARNER_STREAM_STAGES, DARNER_SAMPLED_MARKS): last {secs:.1} s; title slots shown the neutral texture \
+         that a shader marked since {marked}, not marked {unmarked}, the marks could not say {unknown} (asked every 600 frames)"
+    )
 }
 
 #[cfg(test)]
@@ -924,7 +1034,7 @@ mod tests {
 
         /// [`Book::take`] with no stream marks.
         fn taken(&self, now: u32) -> Report {
-            self.take(now, |_, _| None)
+            self.take(now, |_, _| None, |slots| vec![None; slots.len()])
         }
     }
 
@@ -955,7 +1065,7 @@ mod tests {
         book.read(HEAP, 4);
         // A read of a slot not noted: not tied.
         book.read(HEAP, 5);
-        let r = book.take(20_000, |at, _| Some(if at == 0x10_0000 { 50 } else { 0 }));
+        let r = book.take(20_000, |at, _| Some(if at == 0x10_0000 { 50 } else { 0 }), |slots| vec![None; slots.len()]);
         let s = &r.stuck;
         assert_eq!(r.waiting, 4);
         assert_eq!(s.ages, [0, 1, 3, 0]);
@@ -1090,6 +1200,64 @@ mod tests {
         assert_eq!(cause_of(Began::NotAllowed, SAME, false), Cause::Look);
         assert_eq!(cause_of(Began::NotAllowed, PRESSURE, false), Cause::Other);
         assert_eq!(cause_of(Began::NotAllowed, 0, true), Cause::Streamed);
+    }
+
+    #[test]
+    fn the_stuck_slots_are_classed_by_what_is_known_now() {
+        let state = |record, made, neutral| SlotState { record, made, neutral, ..SlotState::default() };
+        assert_eq!(class_of(5, None), CLASS_HEAP_GONE);
+        // Another record (or none) in the title slot now: before what it
+        // shows is looked at.
+        assert_eq!(class_of(5, Some(&state(6, 5, true))), CLASS_CHANGED);
+        assert_eq!(class_of(5, Some(&state(0, 0, false))), CLASS_CHANGED);
+        assert_eq!(class_of(5, Some(&state(5, 5, true))), CLASS_NEUTRAL);
+        assert_eq!(class_of(5, Some(&state(5, 5, false))), CLASS_OTHER_WAY);
+        assert_eq!(class_of(5, Some(&state(5, 0, true))), CLASS_WAITING);
+        assert_eq!(class_of(5, Some(&state(5, 4, false))), CLASS_WAITING);
+
+        let book = Book::new();
+        for index in 0..6 {
+            book.note(HEAP, index, 10 + u64::from(index), Began::Placed, 0, false);
+        }
+        // Young: not asked.
+        book.note(HEAP, 9, 19, Began::Placed, 15_000, false);
+        // The stuck ones alone are asked, with their noted records; an
+        // answer short of them counts the rest as of a heap gone.
+        let r = book.take(20_000, |_, _| None, |slots| {
+            let mut slots = slots.to_vec();
+            slots.sort_unstable();
+            assert_eq!(slots, (0..6).map(|i| (HEAP, i, 10 + u64::from(i))).collect::<Vec<_>>());
+            Vec::new()
+        });
+        assert_eq!(r.stuck.classes, [0, 0, 0, 0, 6]);
+        let r = book.take(20_000, |_, _| None, |slots| {
+            slots
+                .iter()
+                .map(|&(_, index, key)| match index {
+                    0 => Some(SlotState { record: key + 1, ..SlotState::default() }),
+                    1 => Some(SlotState { record: key, made: key, ..SlotState::default() }),
+                    2 => Some(SlotState { record: key, made: key, neutral: true, ..SlotState::default() }),
+                    3 => Some(SlotState { record: key, queued: true, spanned: true, ..SlotState::default() }),
+                    4 => Some(SlotState { record: key, tabled: true, flip: true, ..SlotState::default() }),
+                    _ => None,
+                })
+                .collect()
+        });
+        assert_eq!(r.stuck.classes, [1, 1, 1, 2, 1]);
+        assert_eq!(r.stuck.truly, [1, 1, 1, 1]);
+        let third = &r.lines(5.0, 0, false)[2];
+        assert!(
+            third.contains(
+                "now: record changed 1, made another way 1, kept neutral 1, truly waiting 2 (heap gone 1); of the truly waiting \
+                 1 in the texture queue, 1 with their span in the spans, 1 a draw table's lately, 1 with a flip pending;"
+            ),
+            "{third}"
+        );
+        assert_eq!(
+            marks_line(5.0, [3, 4, 5]),
+            "stand-in shader marks (DARNER_STREAM_STAGES, DARNER_SAMPLED_MARKS): last 5.0 s; title slots shown the neutral texture \
+             that a shader marked since 3, not marked 4, the marks could not say 5 (asked every 600 frames)"
+        );
     }
 
     #[test]
