@@ -1,8 +1,8 @@
 # larp ports in Darner
 
 larp v1.1.0 is a GPL-3.0-or-later fork of Darner. Its source is kept read-only in
-`reference/larp/` (see `reference/README.md`): it is never built or run. Parts of it are already
-in Darner, each behind a `DARNER_` switch. This page lists them. Every switch here is off by
+`reference/larp/` (see `reference/README.md`): it is never built or run. This page
+lists the parts that have landed in Darner. Every Darner switch here is off by
 default unless the table says otherwise. ROADMAP task S3 keeps this page current.
 
 In the table, "larp source" paths are under `reference/larp/`, and "Darner file(s)" paths are
@@ -26,6 +26,9 @@ with the port. The branch is not public, so where the ROADMAP says nothing, the 
 | `DARNER_STREAM_BUDGET_MB` | The title's stream pool and its category budgets are lowered to the given size at the pager's start. | `--stream-budget` and the menu's stream budget (`crates/larp-hle/src/settings/extra.rs:71-76`), passed to `crates/larp-gpu/src/pager.rs` (`install`, line 162). Off in larp unless chosen. | `crates/darner-hle/src/pager.rs` (lines 920-990), `apps/darner/src/run.rs` | Off (unset or `0`). A size in MB; only lowers (`pager.rs:940`). | Not applied when `DARNER_STREAM_ARENA=1` (`run.rs:900`); known build only (`run.rs:902`). | Removed with the file: rebar deletes `crates/darner-hle/src/pager.rs` and brings `crates/darner-gpu/src/pager.rs` and `apps/darner/src/stream_pager.rs` (A9). |
 | `DARNER_STREAM_ARENA` | The title's streaming pager is replaced by an arena of ours, committed as it is handed out, in place of its physical pool. | `crates/larp-gpu/src/pager.rs`, `apps/larp/src/hooks.rs` (`stream_pager`). Always on in larp (`apps/larp/src/run.rs:213`). | `crates/darner-hle/src/pager.rs`, `apps/darner/src/run.rs` | Off. `1` turns it on (`pager.rs:68`). | Work in progress: commit d17debbc4 says it "crashes without the texture port"; marked experimental (`run.rs:894`). | Removed with the file, as `DARNER_STREAM_BUDGET_MB` (A9). |
 | `DARNER_PIPELINE_RELEASE` | A graphics pipeline made ahead that no draw has asked for is let go once made; a draw that needs it later loads it from the pipeline library. | `crates/larp-gpu/src/pipeline/make.rs` (`Pending::make`, lines 174-190). Always on in larp (no switch found). | `crates/darner-gpu/src/pipeline/make.rs` (lines 493-511) | **On.** `0` turns it off (`make.rs:509-510`). | The doc comment still ends "Off by default until measured" (`make.rs:503`); the code is on (note 7). | Not stated (rebar not public). |
+| `DARNER_RELEASE_HELD` | A submission or queue wait can leave held work to the thread already releasing it. | `crates/larp-gpu/src/queue.rs` and `perf_flags.rs` (`LARP_OPT_RELEASE_HELD`, on by default in larp). | `crates/darner-gpu/src/queue.rs` | Off. `1` enables the try-lock path. | The queue's `behind` line handles its own work. Fences, presents and forced passes still wait (note 8). | Not stated. D2b covers a possible default change. |
+| `DARNER_SHADER_REPLACE` | Loads replacement DXIL by program hash and stage while keeping the translated shader's binding interface. | `crates/larp-gpu/src/shader_replace.rs`. Larp can find a default replacement folder. | `crates/darner-gpu/src/pipeline/replace.rs`, `pipeline.rs` | Off when unset, empty or `0`. A folder path enables it. | Programs needing `.views` or `.interface` sidecars use the original translation when available (note 9). | Not stated. |
+| `DARNER_KEYBOARD_DRIVING` | In the driver's seat, the native mouse path adds a configurable handbrake key and maps Shift and Ctrl to lean. | `crates/larp-hle/src/vehicle.rs` and `modules/gameinput/mouse.rs` (`LARP_KEYBOARD_DRIVING=1`, opt-in). | `crates/darner-hle/src/modules/mnk.rs`, `modules/mnk/vehicle.rs`, `modules/gameinput.rs` | Off. `1` enables the driver bindings. `DriverHandbrake` in `bindings.ini` defaults to Space. | The port is scoped to the native mouse path and the driver seat. | Not stated. |
 
 ## Notes
 
@@ -65,9 +68,26 @@ with the port. The branch is not public, so where the ROADMAP says nothing, the 
    [make.rs:493-495](../crates/darner-gpu/src/pipeline/make.rs#L493)). Compute pipelines are
    always kept.
 
+8. **Held queue work.** Darner ports the try-lock and the unforced recheck in
+   [`queue.rs`](../crates/darner-gpu/src/queue.rs#L372). Larp's switch also
+   covers a bounded COM reaper. The try-lock in Darner applies to the path
+   outside the `behind` line, which wakes its own queue worker.
+9. **Replacement shader cache.** B1a keeps the original translation in the
+   shader cache. Pipeline library names already hash the final code, which
+   is why the ROADMAP marked B2 unnecessary. Binding sidecars and an
+   interface for programs the translator refuses belong to B1b.
+
+## F1 menu
+
+[F6a (#723)](https://git.gtahub.st/TrustNo1/Darner/pulls/723) brings the
+text-fit and value-list behaviour from
+[larp's menu rendering](../reference/larp/crates/larp-hle/src/settings/look.rs).
+Darner's [F1 menu](../crates/darner-gpu/src/host/menu.rs) shortens text that
+doesn't fit and lists the possible values near the current setting.
+
 ## Where each port came from
 
-All were added in the maintainer's ports of 2026-12-05:
+The original set landed in the maintainer's ports of 2026-12-05. The later entries link their PRs.
 
 | Switch | Commit |
 |---|---|
@@ -83,8 +103,11 @@ All were added in the maintainer's ports of 2026-12-05:
 | `DARNER_RECORD_THREADS` | 3fa26046a |
 | `DARNER_COMPUTE_QUEUE` | ace6ee425 |
 | `DARNER_STREAM_BUDGET_MB`, `DARNER_STREAM_ARENA`, `DARNER_PIPELINE_RELEASE` | d17debbc4 |
+| `DARNER_RELEASE_HELD` | [b8cb69d70 (#740)](https://git.gtahub.st/TrustNo1/Darner/pulls/740) |
+| `DARNER_SHADER_REPLACE` | [e76f1894d (#745)](https://git.gtahub.st/TrustNo1/Darner/pulls/745) |
+| `DARNER_KEYBOARD_DRIVING` | [6bed6e7f2 (#750)](https://git.gtahub.st/TrustNo1/Darner/pulls/750) |
 
-How this list was made: `git grep -n <switch>` and `git log -S<switch>` on `Main` at 33ff92cc4,
-the matching files in `reference/larp/` (larp v1.1.0), and the ROADMAP's Frozen section for the
-Rebar column. Known problems are only those written down in the code, commit messages or open
-issues and pull requests; none of these switches was run for this page.
+The initial comparison used `git grep -n <switch>` and `git log -S<switch>` at
+`33ff92cc4`, the matching larp v1.1.0 files and the ROADMAP's Frozen section.
+S3 checked the new entries against `main` at `8f2b058` and their merge PRs.
+The notes describe behaviour documented in code, commits or review.
