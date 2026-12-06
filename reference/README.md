@@ -7,9 +7,12 @@ and do not copy files out of it except as a roadmap task describes.
 
 ## larp/
 
-larp v1.1.0, a GPL-3.0-or-later fork of Darner, as published on 2026-12-05
-(the `larp-main` source archive). Its own `LICENSE` is kept beside it. Left
-out: its README and its launcher scripts. Nothing else was changed.
+larp, a GPL-3.0-or-later fork of Darner: v1.1.0 as published on 2026-12-05,
+updated on 2026-12-06 to a newer `larp-main` source archive. Its own `LICENSE`
+is kept beside it. Left out: its README, CONTRIBUTING, `.github`, launcher
+scripts, and `crates/larp-formats/src/bcpack-tables.bin` (a binary of BCPack
+format tables whose source the archive does not give; `bcpack.rs` includes
+it). Nothing else was changed.
 
 The roadmap (the pinned ROADMAP issue) names files here as
 `reference/larp/<path>`. `reference/larp/shaders/replace/` holds larp's
