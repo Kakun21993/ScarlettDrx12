@@ -139,6 +139,12 @@ into 32 bits as 0. With the cache, the second run had 237 pipelines still
 being made at 90 seconds where the first had 508 at two minutes, and none left
 a minute sooner (RTX 3080 Ti, driver 620.73.04).
 
+Keep `darner.exe` at a fixed path between runs. On NVIDIA under Proton,
+launching a build from a different directory or name can leave its driver
+cache cold even when `__GL_SHADER_DISK_CACHE_PATH` points to the same
+folder. If you keep builds in versioned directories, use one launch path
+for repeated runs so a path change does not skew the comparison.
+
 ## The picture is soft unless the window is borderless
 
 Without `DARNER_FULLSCREEN=1` the title's window is fitted to the work area
@@ -170,6 +176,17 @@ With the files there the launcher does not try to download them.
 ```sh
 scripts/get-nvidia-dlss.sh "$HOME/Games/darner-prefix"
 ```
+
+DLSS also needs `nvngx.dll` and `_nvngx.dll` from the Linux NVIDIA driver.
+NVIDIA lists their install location as `/usr/lib/nvidia/wine`. Distribution
+packages may place them in another library directory. Proton 11 looks
+for `nvidia/wine` beside the resolved `libGLX_nvidia.so.0` and makes the
+DLLs available in the prefix's `drive_c/windows/system32` when it finds
+them. If `upscaler-check --device` fails to load NGX, check that both
+DLLs are available in the driver installation and in the prefix you
+launched. [NVIDIA driver files](https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/README/installedcomponents.html)
+· [Proton detection](https://github.com/ValveSoftware/Proton/blob/e78e12322b45bb31e95420a98d41e9aa13c2c07f/proton#L413-L460)
+· [Proton prefix setup](https://github.com/ValveSoftware/Proton/blob/e78e12322b45bb31e95420a98d41e9aa13c2c07f/proton#L1247-L1255).
 
 Checked on 2026-11-28 with `darner upscaler-check --device`, which runs DLSS
 on stand-in textures and needs no game files:
