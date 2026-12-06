@@ -11,6 +11,9 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging as wm},
 };
 
+#[path = "mnk/vehicle.rs"]
+pub(super) mod vehicle;
+
 /// Whether `vk` names a mouse button (`Mouse1`…`Mouse5` are the Windows
 /// virtual-key codes 1, 2, 4, 5 and 6).
 fn is_mouse_button(vk: u8) -> bool {
@@ -167,6 +170,7 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
     sensitivity: f32,
+    driver_handbrake: u8,
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -208,6 +212,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         buttons: Vec::new(),
         axes: Default::default(),
         sensitivity: 0.045,
+        driver_handbrake: vehicle::DEFAULT_HANDBRAKE,
     };
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -224,6 +229,10 @@ fn parse(file: &str) -> Result<Bindings, String> {
                 .ok()
                 .filter(|s| s.is_finite() && *s > 0.0)
                 .ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("DriverHandbrake") {
+            b.driver_handbrake = vehicle::handbrake_key(input).ok_or_else(err)?;
             continue;
         }
         let keys = input

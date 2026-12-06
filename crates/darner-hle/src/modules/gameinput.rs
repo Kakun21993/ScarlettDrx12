@@ -565,6 +565,10 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         return scale_key_sticks_live(state, false);
     }
     #[cfg(windows)]
+    if native_mouse_enabled() && let Some(pad) = mnk::vehicle::native_pad(keys, seat) {
+        return pad;
+    }
+    #[cfg(windows)]
     let bound = mnk::bound_buttons();
     #[cfg(not(windows))]
     let bound: Option<Vec<(u8, u32)>> = None;

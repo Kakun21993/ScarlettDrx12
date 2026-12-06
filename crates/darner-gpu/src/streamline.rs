@@ -31,6 +31,19 @@
 //! hooked globally; only the objects handed to `slUpgradeInterface` are
 //! proxies (the device that makes the direct queue, the factory that makes
 //! the swap chain, and what they make).
+//!
+//! larp v1.1.0's `reference/larp/crates/larp-gpu/src/dlss.rs` and `reflex.rs`
+//! (roadmap E5c) have nothing this file lacks. Both are the files on Darner's
+//! `Merge` branch (commit 56d937bf5, 2026-12-05) with three changes: DittoSR, a
+//! second FidelityFX runtime, as a third answer to the title's upscaler (left
+//! out: see `darner-hle`'s `fidelityfx/pc.rs` and roadmap E5b); their status texts
+//! through larp's translations (this file has no such status text; its notices
+//! are drawn in capitals by the picture's own font); and Reflex sent through
+//! Streamline while larp's Streamline frame generation runs, forced on there,
+//! which this file already does (`slReflexSleep`, `slReflexSetOptions`, PCL
+//! markers, and `effective_reflex_mode`). Neither larp's `dlss.rs` nor this
+//! file changes the DLSS preset while the title runs (the Merge branch does);
+//! here `DARNER_DLSS_PRESET` and the F1 menu pick it for the next start.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
