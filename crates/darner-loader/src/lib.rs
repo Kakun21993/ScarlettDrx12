@@ -133,6 +133,12 @@ pub enum ConsoleKind {
     Mwaitx,
     /// `clzero; add rax, 40h; cmp rax, reg; jb` (12 bytes).
     ClzeroLoop,
+    /// `monitorx; mov rdx, [rdi]` (6 bytes): room for a 5-byte jump to a stub (`umonitor`
+    /// on a CPU with WAITPKG), the `mov` run in the stub.
+    MonitorxMov,
+    /// `mwaitx; mov rdx, [rdi]` (6 bytes), after `mov ecx, 2; xor eax, eax`: a timed
+    /// `umwait` in a stub on a CPU with WAITPKG.
+    MwaitxMov,
 }
 
 /// Where a [`ConsoleKind`] is in a build's image, and its bytes there.
