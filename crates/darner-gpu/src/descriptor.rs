@@ -1957,6 +1957,7 @@ impl Views {
             return;
         }
         self.index.remove(&view);
+        entries_moved();
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
     }
@@ -1967,6 +1968,7 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
+                        entries_moved();
                         self.list[i as usize].0 = view.clone();
                         i
                     }
@@ -2987,6 +2989,7 @@ pub(crate) fn forget(resource: usize) {
     // (Before the generations move below, under the same lock: a visit that
     // read the old count saw the views alive.)
     FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    entries_moved();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -3009,6 +3012,9 @@ pub(crate) fn forget(resource: usize) {
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    if generation >> KIND_SHIFT == 0 && crate::unshared::here() {
+        return own_view_at(i, generation);
+    }
     with_view_at(i, generation, View::clone)
 }
 
@@ -3029,6 +3035,51 @@ pub(super) fn view_address_at(i: u32, generation: u32) -> u64 {
         0 => with_view_at(i, generation, host::view_address).flatten().unwrap_or(0),
         _ => 0,
     }
+}
+
+/// Changes of what an entry of [`Views`] holds at a generation, counted (only with
+/// `DARNER_LIST_UNSHARED=1`, [`crate::unshared`]): raised under the table's write lock
+/// before an entry's generation moves ([`forget`], `Views::free_ownerless`) and before a
+/// freed entry is given another view (`Views::entry_made`). The list threads' own copies
+/// of views ([`ViewCache`](crate::unshared::ViewCache)) hold while it stays.
+pub(crate) static VIEW_ENTRIES_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn entries_moved() {
+    if crate::unshared::on() {
+        VIEW_ENTRIES_MOVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    /// This list thread's views of [`Views`] entries (`DARNER_LIST_UNSHARED=1`).
+    static OWN_VIEWS: std::cell::RefCell<crate::unshared::ViewCache<View>> =
+        const { std::cell::RefCell::new(crate::unshared::ViewCache::new()) };
+}
+
+/// [`view_at`] of an object view (kind 0) on a list thread with `DARNER_LIST_UNSHARED=1`:
+/// the thread's own copy, taking no lock, while [`VIEW_ENTRIES_MOVED`] is as it was read
+/// before the table was (so a copy made across a change is never used). Only for the
+/// clone: readers that look into the view's resource keep [`with_view_at`]'s lock.
+fn own_view_at(i: u32, generation: u32) -> Option<View> {
+    use crate::unshared::{VIEW_HIT, VIEW_LOOKED_UP, VIEW_STALE, count};
+    let changes = VIEW_ENTRIES_MOVED.load(std::sync::atomic::Ordering::SeqCst);
+    match OWN_VIEWS.with_borrow_mut(|own| own.get(i, generation, changes)) {
+        Ok(Some(view)) => {
+            count(VIEW_HIT);
+            return Some(view);
+        }
+        Ok(None) => {}
+        Err(()) => count(VIEW_STALE),
+    }
+    count(VIEW_LOOKED_UP);
+    let view = {
+        let views = views_read();
+        let (view, current) = views.list.get(i as usize)?;
+        (*current == generation).then(|| view.clone())?
+    };
+    OWN_VIEWS.with_borrow_mut(|own| own.put(i, generation, changes, view.clone()));
+    Some(view)
 }
 
 /// For object-backed views, keep the record live while reading the resource's

@@ -10647,7 +10647,8 @@ fn readable_visit(list: &HostList, kind: ResourceType, view: &View) -> u8 {
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    // (`DARNER_LIST_UNSHARED`: the thread's own answer for the stream, no count touched.)
+    let _ = crate::descriptor::host::with_buffer_copy(view, |shadow, address, len| {
         let _naming = crate::winused::naming(crate::winused::Namer::Table);
         shadow.refresh(list, address, len);
         if !shadow.refresh_free() {
@@ -10666,7 +10667,7 @@ fn readable_visit(list: &HostList, kind: ResourceType, view: &View) -> u8 {
                 }
             }
         }
-    }
+    });
     #[cfg(feature = "diagnostics")]
     crate::copystat::stage("rd.buffer", &mut mark);
     match (view, kind) {

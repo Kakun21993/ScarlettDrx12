@@ -76,6 +76,12 @@ pub(crate) struct Gathering {
     outer: bool,
 }
 
+/// Whether this thread is in [`gather`] (translating a stream of a list).
+#[inline]
+pub(crate) fn gathering() -> bool {
+    TALLY.with(|t| t.on.get())
+}
+
 pub(crate) fn gather() -> Gathering {
     Gathering { outer: TALLY.with(|t| !t.on.replace(true)) }
 }

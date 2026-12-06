@@ -484,6 +484,7 @@ impl Recording {
         crate::tally::add(&RAN_ON[ran_on], 1);
         crate::tally::add(&RAN_ON_CYCLES[ran_on], spent);
         drop(tally);
+        crate::unshared::span_end();
         span.end();
         let us = began.elapsed().as_micros() as u64;
         CYCLES.fetch_add(spent, Relaxed);
@@ -657,8 +658,9 @@ pub(crate) fn line(frames: f64) {
     let draws = draws_now.wrapping_sub(DRAWS_LINE.swap(draws_now, Relaxed)) as f64 / frames;
     let per_draw = |ms: f64| if draws > 0.0 { ms * 1e3 / draws } else { 0.0 };
     let ran_on = ran_on_text();
+    let unshared = crate::unshared::line_part(frames);
     tracing::info!(
-        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}; on a processor {:.1} ms ({:.0}% of the elapsed); per draw or dispatch ({:.0}) {:.1} us elapsed, {:.1} us on a processor{ran_on}",
+        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}; on a processor {:.1} ms ({:.0}% of the elapsed); per draw or dispatch ({:.0}) {:.1} us elapsed, {:.1} us on a processor{ran_on}{unshared}",
         s[0],
         s[1] / 1000.0,
         s[2],
