@@ -41,6 +41,19 @@
 //!   the cores its mask names. A host with fewer than fourteen such cores gets
 //!   no placement (the masks are not passed on).
 //! - `free`: nothing is bound and the title's group masks are not passed on.
+//!
+//! `DARNER_TITLE_THREADS_LOG=1` (off by default) logs the title's threads as
+//! they are made and placed, one line each with the thread's id, so that a
+//! run's lines join a table of per-thread counters by id: each thread a title
+//! image creates (its number in creation order, start routine, stack size,
+//! flags, creator and the first words its parameter points at), each mask it
+//! asks for (`SetThreadGroupAffinity`, `SetThreadAffinityMask`), each priority
+//! (`SetThreadPriority`), name and ideal processor, and the main thread. Which
+//! of the title's threads asks for which of its masks was not known: one old
+//! log shows none, 0-13, 8-12 (the five recording threads), 0-7, 13 and 8-13.
+//! With it on and `DARNER_CORES` unset this module is listed for the logging
+//! alone: `CreateThread` and `SetThreadAffinityMask` then do exactly what the
+//! host's do.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -303,6 +316,13 @@ pub(crate) fn title_thread() {
 /// Binds the title's main thread (`spawn_main`'s), made just before.
 pub fn bind_main<T>(main: &std::thread::JoinHandle<T>) {
     use std::os::windows::io::AsRawHandle;
+    if threads_log() {
+        tracing::info!(
+            tid = thread_id(main.as_raw_handle()),
+            bound = bound_to().map(|m| listed(m as u64)).unwrap_or_default(),
+            "title threads: the main thread"
+        );
+    }
     bind(main.as_raw_handle(), Side::Title);
 }
 
@@ -330,14 +350,33 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     use windows_sys::Win32::System::Threading::{CreateThread as host_create, ResumeThread};
-    if bound_to().is_none() {
+    let log = threads_log();
+    if bound_to().is_none() && !log {
         // SAFETY: the title's arguments, as given.
         return unsafe { host_create(attributes.cast(), stack, start, parameter, flags, id) };
     }
+    // (Read before the thread runs and may free it.)
+    let words = if log { parameter_words(parameter as usize) } else { String::new() };
+    // The id is wanted for the log where the title does not ask for it.
+    let mut own_id = 0u32;
+    let id_out = if log && id.is_null() { &raw mut own_id } else { id };
+    if bound_to().is_none() {
+        // SAFETY: the title's arguments, as given (the id into ours where it gave none).
+        let thread = unsafe { host_create(attributes.cast(), stack, start, parameter, flags, id_out) };
+        if !thread.is_null() {
+            // SAFETY: written by the call that made the thread.
+            created(start, stack, flags, unsafe { *id_out }, &words);
+        }
+        return thread;
+    }
     // SAFETY: as above, suspended.
-    let thread = unsafe { host_create(attributes.cast(), stack, start, parameter, flags | CREATE_SUSPENDED, id) };
+    let thread = unsafe { host_create(attributes.cast(), stack, start, parameter, flags | CREATE_SUSPENDED, id_out) };
     if thread.is_null() {
         return thread;
+    }
+    if log {
+        // SAFETY: written by the call that made the thread.
+        created(start, stack, flags, unsafe { *id_out }, &words);
     }
     bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
@@ -352,6 +391,14 @@ pub extern "system" fn CreateThread(
 /// better cores); otherwise the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
+    if threads_log() {
+        tracing::info!(
+            tid = thread_id(thread),
+            mask = listed(mask as u64),
+            by = caller_id(),
+            "title threads: SetThreadAffinityMask"
+        );
+    }
     match bound_to() {
         Some(bound) => {
             SAID.call_once(|| {
@@ -506,12 +553,191 @@ pub(crate) fn set_thread_group_affinity(
     })
 }
 
+/// `DARNER_TITLE_THREADS_LOG=1` (off by default): the title's threads logged
+/// as they are made and placed (the module's text). Read once.
+pub(crate) fn threads_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_TITLE_THREADS_LOG").is_some_and(|v| v == "1"))
+}
+
+/// The id of the thread `thread` is a handle of (also the current thread's
+/// pseudo handle); 0 where the host does not say.
+pub(crate) fn thread_id(thread: *mut c_void) -> u32 {
+    // SAFETY: a thread handle of ours or the title's; a bad one gives 0.
+    unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) }
+}
+
+/// The calling thread's id.
+pub(crate) fn caller_id() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// Threads the title's images have created, for their number in creation order.
+static CREATED: AtomicU64 = AtomicU64::new(0);
+
+/// Logs a thread a title image created.
+fn created(start: LPTHREAD_START_ROUTINE, stack: usize, flags: u32, tid: u32, words: &str) {
+    let n = CREATED.fetch_add(1, Relaxed);
+    let start = start.map_or_else(|| "none".to_owned(), |f| darner_loader::locate(f as usize));
+    tracing::info!(
+        n,
+        tid,
+        start = %start,
+        stack = format_args!("{stack:#x}"),
+        flags = format_args!("{flags:#x}"),
+        by = caller_id(),
+        parameter = %words,
+        "title threads: created"
+    );
+}
+
+/// How many of the `len` bytes from `at` may be read: those inside a committed
+/// region the host says is readable (`VirtualQuery`), else none.
+fn readable(at: usize, len: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+        PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    if at < 0x10000 {
+        return 0;
+    }
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query of our own process's memory into a local.
+    if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return 0;
+    }
+    let read = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if info.State != MEM_COMMIT || info.Protect & read == 0 || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        return 0;
+    }
+    len.min((info.BaseAddress as usize + info.RegionSize).saturating_sub(at))
+}
+
+/// Up to `len` bytes from `at`, as many as [`readable`] allows.
+fn read_bytes(at: usize, len: usize) -> Vec<u8> {
+    let n = readable(at, len);
+    // SAFETY: `n` bytes the host says are committed and readable.
+    (0..n).map(|i| unsafe { ((at + i) as *const u8).read_volatile() }).collect()
+}
+
+/// Printable text at the start of `bytes`, quoted: four characters or more of
+/// narrow or wide (UTF-16, ASCII only) text, ended by a zero or by the bytes.
+fn text_of(bytes: &[u8]) -> Option<String> {
+    let printable = |c: u16| (0x20..0x7f).contains(&c);
+    let narrow = bytes.iter().take_while(|&&b| printable(u16::from(b))).count();
+    if narrow >= 4 && (narrow == bytes.len() || bytes[narrow] == 0) {
+        return Some(format!("{:?}", String::from_utf8_lossy(&bytes[..narrow])));
+    }
+    let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let n = wide.iter().take_while(|&&c| printable(c)).count();
+    (n >= 4 && (n == wide.len() || wide[n] == 0)).then(|| format!("{:?}", String::from_utf16_lossy(&wide[..n])))
+}
+
+/// A word of a thread's parameter: image + offset where it points into a
+/// title image, quoted text where it points at some, else the number.
+fn word_of(word: u64) -> String {
+    let at = word as usize;
+    if crate::runtime::image_containing(at).is_some() {
+        return darner_loader::locate(at);
+    }
+    text_of(&read_bytes(at, 64)).unwrap_or_else(|| format!("{word:#x}"))
+}
+
+/// The first four words `parameter` points at, each by [`word_of`]; those
+/// not readable left out ("none" for a parameter of none).
+fn parameter_words(parameter: usize) -> String {
+    if parameter == 0 {
+        return "none".to_owned();
+    }
+    let bytes = read_bytes(parameter, 32);
+    let words: Vec<String> =
+        bytes.chunks_exact(8).map(|c| word_of(u64::from_le_bytes(c.try_into().expect("eight bytes")))).collect();
+    let at = word_of(parameter as u64);
+    format!("{at} -> [{}]", words.join(", "))
+}
+
+/// Logs a mask the title asks for with `SetThreadGroupAffinity` (its own
+/// numbers, as asked), under [`threads_log`].
+pub(crate) fn log_group_affinity(thread: *mut c_void, affinity: *const GROUP_AFFINITY) {
+    if !threads_log() {
+        return;
+    }
+    if affinity.is_null() {
+        tracing::info!(tid = thread_id(thread), by = caller_id(), "title threads: SetThreadGroupAffinity of none");
+        return;
+    }
+    // SAFETY: the title passes a `GROUP_AFFINITY`.
+    let asked = unsafe { affinity.read_unaligned() };
+    tracing::info!(
+        tid = thread_id(thread),
+        mask = listed(asked.Mask as u64),
+        group = asked.Group,
+        by = caller_id(),
+        "title threads: SetThreadGroupAffinity"
+    );
+}
+
+/// Logs a priority the title asks for and the one given, under [`threads_log`].
+pub(crate) fn log_priority(thread: *mut c_void, asked: i32, given: i32) {
+    if threads_log() {
+        tracing::info!(tid = thread_id(thread), asked, given, by = caller_id(), "title threads: SetThreadPriority");
+    }
+}
+
+/// A title image names a thread: logged, then the host's call.
+pub extern "system" fn SetThreadDescription(thread: *mut c_void, name: *const u16) -> i32 {
+    let text = if name.is_null() {
+        String::new()
+    } else {
+        // SAFETY: the title passes a string ended by a zero; at most 256 characters read.
+        let len = (0..256).take_while(|&i| unsafe { *name.add(i) } != 0).count();
+        // SAFETY: `len` characters just read.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
+    };
+    tracing::info!(tid = thread_id(thread), name = %text, by = caller_id(), "title threads: SetThreadDescription");
+    // SAFETY: the title's arguments, as given.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadDescription(thread, name) }
+}
+
+/// A title image gives a thread an ideal processor: logged, then the host's call.
+pub extern "system" fn SetThreadIdealProcessorEx(
+    thread: *mut c_void,
+    ideal: *const windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER,
+    previous: *mut windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER,
+) -> i32 {
+    if ideal.is_null() {
+        tracing::info!(tid = thread_id(thread), by = caller_id(), "title threads: SetThreadIdealProcessorEx of none");
+    } else {
+        // SAFETY: the title passes a `PROCESSOR_NUMBER`.
+        let asked = unsafe { ideal.read_unaligned() };
+        tracing::info!(
+            tid = thread_id(thread),
+            group = asked.Group,
+            processor = asked.Number,
+            by = caller_id(),
+            "title threads: SetThreadIdealProcessorEx"
+        );
+    }
+    // SAFETY: the title's arguments, as given.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadIdealProcessorEx(thread, ideal, previous) }
+}
+
 /// The module, where `DARNER_CORES` is set: the title's `CreateThread` and
-/// `SetThreadAffinityMask` are ours. Unset, there is none and those calls go
-/// to the host as before.
+/// `SetThreadAffinityMask` are ours; with `DARNER_TITLE_THREADS_LOG=1` also
+/// (logging alone where `DARNER_CORES` is unset) its `SetThreadDescription`
+/// and `SetThreadIdealProcessorEx`. Both unset, there is none and those calls
+/// go to the host as before.
 pub(crate) fn module() -> Option<HleModule> {
-    mode()?;
+    if mode().is_none() && !threads_log() {
+        return None;
+    }
     start();
+    let mut exports = vec![hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)];
+    if threads_log() {
+        tracing::info!("title threads: logged as they are made and placed (DARNER_TITLE_THREADS_LOG=1)");
+        exports.extend([hle_export!(SetThreadDescription), hle_export!(SetThreadIdealProcessorEx)]);
+    }
     Some(HleModule {
         name: "placement",
         dlls: &[
@@ -520,7 +746,7 @@ pub(crate) fn module() -> Option<HleModule> {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports,
     })
 }
 
@@ -602,6 +828,23 @@ mod tests {
         assert_eq!(listed(0x1f00), "8-12");
         assert_eq!(listed(0x20ff), "0-7, 13");
         assert_eq!(listed(0), "");
+    }
+
+    #[test]
+    fn placement_log_reads_text_and_words() {
+        assert_eq!(text_of(b"Worker\0junk").as_deref(), Some("\"Worker\""));
+        assert_eq!(text_of(b"Job1").as_deref(), Some("\"Job1\""));
+        assert_eq!(text_of(b"abc\0"), None);
+        assert_eq!(text_of(&[0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0]), None);
+        let wide: Vec<u8> = "Audio\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(text_of(&wide).as_deref(), Some("\"Audio\""));
+        // Memory of ours: a parameter pointing at text, and at nothing readable.
+        let name = b"title-job\0".to_vec();
+        let words = [name.as_ptr() as u64, 7, 0, 0];
+        let shown = parameter_words(words.as_ptr() as usize);
+        assert!(shown.ends_with("[\"title-job\", 0x7, 0x0, 0x0]"), "{shown}");
+        assert_eq!(parameter_words(0), "none");
+        assert_eq!(read_bytes(8, 32), Vec::<u8>::new());
     }
 
     #[test]

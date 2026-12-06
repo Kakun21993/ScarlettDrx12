@@ -976,6 +976,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         );
     }
     drop(asked);
+    #[cfg(windows)]
+    super::placement::log_priority(thread, priority, given);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
 }
@@ -1232,6 +1234,7 @@ pub extern "system" fn SetThreadGroupAffinity(
     use windows_sys::Win32::System::Threading::{
         GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
     };
+    super::placement::log_group_affinity(thread, affinity);
     // `DARNER_CORES` set: its placement instead of `DARNER_TITLE_AFFINITY`.
     if let Some(done) = super::placement::set_thread_group_affinity(thread, affinity, previous) {
         return done;

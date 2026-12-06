@@ -91,8 +91,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
-    // `DARNER_CORES` (unset: none): the title's `CreateThread` and
-    // `SetThreadAffinityMask` are ours.
+    // `DARNER_CORES` or `DARNER_TITLE_THREADS_LOG=1` (both unset: none): the
+    // title's `CreateThread` and `SetThreadAffinityMask` are ours.
     #[cfg(windows)]
     all.extend(placement::module());
     // Hardware ray tracing (`DARNER_HW_RT=1`): the title's `XboxBvhBuilder.dll` is ours.
