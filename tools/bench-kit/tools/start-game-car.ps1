@@ -154,8 +154,8 @@ if ($Remote) { $Remote | Set-Content (Join-Path $research 'remote-name.txt') } e
 $t0 = Get-Date
 Start-Process powershell.exe -WindowStyle Hidden -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'play.ps1')`"", '-RamGB', '0') + $playArgs + @('-Set', "DARNER_INPUT_REPLAY=$input_file$(if ($Remote) { ",DARNER_REMOTE=$Remote" })$(if ($Remote -and $RemotePatch) { ',DARNER_REMOTE_PATCH=1' })$(if ($Remote -and -not [string]::IsNullOrEmpty($BenchCsv)) { ",DARNER_BENCH_CSV=$BenchCsv" })$(if ($ExtraSet) { ",$ExtraSet" })"))
 "{0:HH:mm:ss} launched (car replay: stand {1} s, Y at {2} s and {5} s, nudges {3}..{4} s)" -f $t0, $StandAt, $EnterAt, $NudgeFrom, ($NudgeFrom + $NudgeSeconds), $EnterAt2 | Set-Content $titleLog
-"LAUNCHED {0:F3}" -f (([DateTimeOffset]$t0).ToUnixTimeMilliseconds() / 1000.0)
-"{0:F3}" -f (([DateTimeOffset]$t0).ToUnixTimeMilliseconds() / 1000.0) | Set-Content (Join-Path $research 'launch-time.txt')
+[string]::Format([Globalization.CultureInfo]::InvariantCulture, 'LAUNCHED {0:F3}', (([DateTimeOffset]$t0).ToUnixTimeMilliseconds() / 1000.0))
+[string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:F3}', (([DateTimeOffset]$t0).ToUnixTimeMilliseconds() / 1000.0)) | Set-Content (Join-Path $research 'launch-time.txt')
 
 $last = ''
 $deadline = $t0.AddSeconds($WaitSeconds)
