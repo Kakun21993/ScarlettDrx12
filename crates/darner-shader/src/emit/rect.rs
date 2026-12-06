@@ -407,6 +407,7 @@ mod tests {
         }
         let host = |stage, s: Shader| super::super::HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage,
             dxil: s.finish(),
             user_data: Vec::new(),

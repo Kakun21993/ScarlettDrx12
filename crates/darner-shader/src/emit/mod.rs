@@ -151,6 +151,7 @@ pub use shader::{
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
     SLOT_STRIDES_COUNT, SLOT_TABLE_LISTS, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, TABLE_LIST_BASE, table_lists, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_TABLE_CBV_BASE, SLOT_TABLE_CBV_MAX, TABLE_CBV_STAGE_MAX, table_cbv_root,
 };
 
 /// The loop limit without an override: 2^20.
@@ -682,6 +683,24 @@ pub struct HostShader {
     /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
     /// without any).
     pub ray_queries: RayQueries,
+    /// With [`table_cbv_root`]: the constant buffers it reads through tables
+    /// as root SRVs (each register also in `root_srvs`); empty otherwise.
+    pub table_cbvs: Vec<TableCbv>,
+}
+
+/// A constant buffer a shader reads through a descriptor table, read from a
+/// root SRV the host binds instead ([`table_cbv_root`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableCbv {
+    /// `t<register>` in [`ROOT_CBV_SPACE`], in [`SLOT_TABLE_CBV_BASE`]'s range.
+    pub register: u8,
+    /// Root parameter of the table in the title's root signature.
+    pub slot: u8,
+    /// Dword of the table that holds the constant buffer's descriptor.
+    pub dword: u32,
+    /// Bytes from the view's start the shader's loads reach (all at offsets
+    /// the code names): what the host binds must hold that many.
+    pub reach: u32,
 }
 
 impl HostShader {
@@ -2170,6 +2189,7 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
+        table_cbvs: l.table_cbvs,
     };
     Ok((shader, wave_size))
 }
@@ -3263,6 +3283,7 @@ mod tests {
         };
         let ps = super::HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -3276,6 +3297,7 @@ mod tests {
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -4306,6 +4328,7 @@ mod tests {
         };
         let cs = super::HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4448,6 +4471,7 @@ mod tests {
         let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
         let cs = super::HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4597,6 +4621,7 @@ mod tests {
             };
             let cs = super::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4760,6 +4785,7 @@ mod tests {
             };
             let cs = super::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4791,6 +4817,175 @@ mod tests {
                 .unwrap();
             assert_eq!(out[0][..4], want[..], "switch {raw}: {out:x?}");
         }
+    }
+
+    /// A compute program that reads 16 bytes at 0x10 of a constant buffer in
+    /// the table of root parameter 1 (its dword 8) with `s_buffer_load_dwordx4`,
+    /// through `soffset` s3 when `computed`, and stores them through the UAV at
+    /// the table's dword 0.
+    fn table_cbv_program(computed: bool) -> super::NativeProgram {
+        let mut words: Vec<u32> = vec![
+            0xBE88_0302, // s_mov_b32 s8, s2
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0xF408_0304,
+            0xFA00_0000, // s_load_dwordx4 s[12:15], s[8:9], 0x0 (the UAV)
+            0xF408_0104,
+            0xFA00_0020, // s_load_dwordx4 s[4:7], s[8:9], 0x20 (the constant buffer)
+            0xF428_0402,
+            if computed { 0x0600_0010 } else { 0xFA00_0010 }, // s_buffer_load_dwordx4 s[16:19], s[4:7], 0x10 (+ s3)
+        ];
+        for (out, s) in (16..20u32).enumerate() {
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | s);
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out as u32));
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let used = |kind, table_offset_dwords, stride| crate::UsedResource {
+            kind,
+            root: crate::RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride,
+            dwords: 4,
+            user_data: 2,
+            slot: 1,
+        };
+        super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+                // (s3, the computed offset: a root constant.)
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 3,
+                    slot: 2,
+                },
+            ],
+            used: vec![used(crate::ResourceType::Uav, 0, 4), used(crate::ResourceType::Cbv, 8, 0)],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 4 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// `program` lowered with [`super::shader::table_cbv_root`] as `on` (`None`: as the
+    /// environment says, unset in tests).
+    fn lowered_with_table_cbv_root(native: &super::NativeProgram, on: Option<bool>) -> super::lower::Lowered {
+        super::shader::TABLE_CBV_ROOT_HERE.set(on);
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let l = super::lower::lower(&super::lower::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        super::shader::TABLE_CBV_ROOT_HERE.set(None);
+        l
+    }
+
+    /// `DARNER_TABLE_CBV_ROOT=1`: a table's constant buffer read only by scalar
+    /// loads at offsets the code names is read through a root SRV in the
+    /// reserved range, listed with its table slot, dword and reach; off, the
+    /// output is the same bytes as with the switch unset.
+    #[test]
+    fn a_tables_constant_buffer_becomes_a_root_srv_with_table_cbv_root() {
+        let native = table_cbv_program(false);
+        let unset = lowered_with_table_cbv_root(&native, None);
+        let off = lowered_with_table_cbv_root(&native, Some(false));
+        let on = lowered_with_table_cbv_root(&native, Some(true));
+        assert_eq!(off.dxil, unset.dxil, "off is as before, byte for byte");
+        assert!(off.table_cbvs.is_empty());
+        assert!(!off.root_srvs.contains(&super::SLOT_TABLE_CBV_BASE));
+        let want = super::TableCbv { register: super::SLOT_TABLE_CBV_BASE, slot: 1, dword: 8, reach: 0x20 };
+        assert_eq!(on.table_cbvs, vec![want]);
+        assert!(on.root_srvs.contains(&super::SLOT_TABLE_CBV_BASE));
+        assert_ne!(on.dxil, off.dxil);
+        let mut dxil = on.dxil.clone();
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).unwrap();
+        }
+    }
+
+    /// The same load at an offset the program computes (`soffset`) keeps the
+    /// constant buffer in its table: its reach is not known.
+    #[test]
+    fn a_tables_constant_buffer_read_at_a_computed_offset_stays_in_its_table() {
+        let native = table_cbv_program(true);
+        let on = lowered_with_table_cbv_root(&native, Some(true));
+        let off = lowered_with_table_cbv_root(&native, Some(false));
+        assert!(on.table_cbvs.is_empty());
+        assert!(!on.root_srvs.contains(&super::SLOT_TABLE_CBV_BASE));
+        assert_eq!(on.dxil, off.dxil);
+    }
+
+    /// With the switch, the root SRV gives the constant buffer's dwords when
+    /// dispatched on WARP.
+    #[test]
+    #[cfg(windows)]
+    fn a_tables_constant_buffer_as_a_root_srv_reads_its_bytes_on_warp() {
+        let l = lowered_with_table_cbv_root(&table_cbv_program(false), Some(true));
+        let data: Vec<u32> = (0..16u32).map(|i| 0x0303_0303u32.wrapping_mul(i + 7) ^ 0x5000_0000).collect();
+        let want: Vec<u32> = data[4..8].to_vec();
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dxil = l.dxil;
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).unwrap();
+        }
+        let Ok(host) = super::host::Host::new(true) else {
+            eprintln!("no software adapter; the dispatch is skipped");
+            return;
+        };
+        let cs = super::HostShader {
+            ray_queries: Default::default(),
+            table_cbvs: l.table_cbvs,
+            stage: super::HwStage::Cs,
+            dxil,
+            user_data: l.user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap();
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    // (Root parameter 1: the first root view, `t192`.)
+                    roots: vec![(1, super::host::Root::View { srv: true, data })],
+                    views: &[super::host::View::RawUav(4)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        assert_eq!(out[0][..4], want[..], "{out:x?}");
     }
 
     #[test]
@@ -4902,6 +5097,7 @@ mod tests {
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -5347,6 +5543,7 @@ mod barycentric_tests {
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

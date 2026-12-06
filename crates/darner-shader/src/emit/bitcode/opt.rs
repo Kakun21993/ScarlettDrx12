@@ -6615,6 +6615,7 @@ mod tests {
             let elapsed = t0.elapsed();
             let shader = HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: HwStage::Cs,
                 dxil,
                 user_data: (0..4)
@@ -6717,6 +6718,7 @@ mod tests {
             let elapsed = t0.elapsed();
             let shader = HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: HwStage::Cs,
                 dxil,
                 user_data: (0..4)
@@ -6845,6 +6847,7 @@ mod tests {
             let elapsed = t0.elapsed();
             let shader = HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: HwStage::Cs,
                 dxil: lowered.dxil,
                 user_data: lowered.user_data,
@@ -7240,6 +7243,7 @@ mod tests {
                 });
                 let shader = HostShader {
                     ray_queries: Default::default(),
+                    table_cbvs: Vec::new(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
                     user_data: lowered.user_data,
@@ -7422,6 +7426,7 @@ mod tests {
                 assert_eq!(lowered.wave_size, Some(32), "expected Wave32 split_lds lowering");
                 let shader = HostShader {
                     ray_queries: Default::default(),
+                    table_cbvs: Vec::new(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
                     user_data: lowered.user_data,
@@ -7722,6 +7727,7 @@ mod tests {
                 validate_dxil(&dxil);
                 let shader = HostShader {
                     ray_queries: Default::default(),
+                    table_cbvs: Vec::new(),
                     stage: HwStage::Cs,
                     dxil,
                     user_data: Vec::new(),
@@ -7927,6 +7933,7 @@ mod tests {
                 validate_dxil(&lowered.dxil);
                 let wf_shader = HostShader {
                     ray_queries: Default::default(),
+                    table_cbvs: Vec::new(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
                     user_data: lowered.user_data,

@@ -415,6 +415,7 @@ fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> H
 
     let shader = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1101,6 +1102,7 @@ fn build_wave64_halves_cs(op_words: &[u32]) -> HostShader {
 
     let shader = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1482,6 +1484,7 @@ fn run_pixel_quad_edge(divergent_op: Option<[u32; 2]>) {
     s.m.terminate(s.entry, Term::Ret);
     let vs = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Vs,
         dxil: s.finish(),
         user_data: Vec::new(),

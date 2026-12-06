@@ -75,10 +75,17 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    /// `DARNER_TABLE_CBV_ROOT`: the descriptors (by number) of constant
+    /// buffers the shader reads as root views, left out of the entries (sorted).
+    rooted: Vec<u32>,
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+    /// The table groups of a stage's used resources; the constant buffers in
+    /// `rooted` (the shader reads them as root views, `DARNER_TABLE_CBV_ROOT`)
+    /// are none of a group's entries, unless the group is also read at a
+    /// descriptor a root constant picks (`indexed`), which could be one of them.
+    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView], rooted: &[darner_shader::emit::TableCbv]) -> Self {
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
@@ -96,6 +103,7 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                rooted: Vec::new(),
             })
             .collect();
         let mut direct = Vec::new();
@@ -104,6 +112,14 @@ impl TablePlan {
                 .binary_search(&u.slot)
                 .expect("table slot collected from these declarations");
             let group = &mut groups[i];
+            if u.kind == ResourceType::Cbv
+                && group.indexed.is_empty()
+                && u.table_offset_dwords.is_multiple_of(8)
+                && rooted.iter().any(|c| c.slot == u.slot && c.dword == u.table_offset_dwords)
+            {
+                group.rooted.push(u.table_offset_dwords / 8);
+                continue;
+            }
             group.has_cbv |= u.kind == ResourceType::Cbv;
             group.has_uav |= u.kind == ResourceType::Uav;
             group.max_dword = group.max_dword.max(u.table_offset_dwords);
@@ -116,6 +132,27 @@ impl TablePlan {
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
+            group.rooted.sort_unstable();
+            group.rooted.dedup();
+        }
+        // A table every entry of which is a constant buffer read as a root view
+        // is no group: nothing reads the table itself.
+        let kept: Vec<bool> = groups.iter().map(|g| !g.entries.is_empty() || !g.indexed.is_empty()).collect();
+        if kept.contains(&false) {
+            let mut at = Vec::with_capacity(kept.len());
+            let mut n = 0;
+            for &k in &kept {
+                at.push(n);
+                n += usize::from(k);
+            }
+            for d in &mut direct {
+                d.0 = at[d.0];
+            }
+            let mut i = 0;
+            groups.retain(|_| {
+                i += 1;
+                kept[i - 1]
+            });
         }
         Self { groups, direct }
     }
@@ -178,6 +215,13 @@ pub(crate) fn table_line(frames: f64) {
         t[0], t[1], t[2], t[3], t[4], t[10], t[5], t[9], t[6], t[7], t[8],
         VISITED_HITS.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)
     );
+    if darner_shader::emit::table_cbv_root() {
+        let r: Vec<f64> = TABLE_CBV_ROOTS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+        tracing::info!(
+            "tables' constant buffers bound as root views (DARNER_TABLE_CBV_ROOT) per frame: {:.0} in the heap's twin, {:.0} in place, {:.0} copied; {:.0} zeros bound",
+            r[TABLE_CBV_TWIN], r[TABLE_CBV_IN_PLACE], r[TABLE_CBV_COPIED], r[TABLE_CBV_ZEROS]
+        );
+    }
     if table_lists() {
         let l: Vec<f64> = LISTED.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
         tracing::info!(
@@ -4367,7 +4411,16 @@ impl State {
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &RootViewBinding { slot, param, biased } in views {
+                for &RootViewBinding { slot, param, biased, one_view } in views {
+                    if srv && crate::pipeline::host::table_cbv_register(slot) {
+                        // Ours (`DARNER_TABLE_CBV_ROOT`): a table's constant
+                        // buffer, as its record is now.
+                        let c = t.host.table_cbvs.iter().find(|c| c.register == slot).copied();
+                        if !self.table_cbv(list, compute, c, param, one_view) {
+                            return false;
+                        }
+                        continue;
+                    }
                     if srv && slot == darner_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         // (The directory lives as long as the process and
@@ -4677,6 +4730,76 @@ impl State {
     /// view (no address, no host copy, or an address not on 16 bytes). One
     /// dynamic slot per address per list, given back with the list's
     /// others. False if no slot could be had or no view heap is bound.
+    /// `DARNER_TABLE_CBV_ROOT`: binds at `param` the constant buffer `c` the
+    /// shader reads as a root SRV, as the title's table holds it now (the
+    /// address taken here, when the draw is recorded): its bytes where the
+    /// card reads them ([`constants_for_root`]), or zeros without one. With
+    /// `one_view` (the root signature had no room for a descriptor) a raw view
+    /// of them in a slot of the list's own. False: the draw is dropped.
+    fn table_cbv(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        c: Option<darner_shader::emit::TableCbv>,
+        param: u32,
+        one_view: bool,
+    ) -> bool {
+        let view = c.and_then(|c| match self.roots_ref(compute).get(usize::from(c.slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(c.dword) * 4).map(|v| (c, v)),
+            _ => None,
+        });
+        let found = match view {
+            Some((c, View::Constant(address, size))) => constants_for_root(list, address, size, c.reach, one_view),
+            _ => None,
+        };
+        let (buffer, gpu, len) = match found {
+            Some((buffer, gpu, len, how)) => {
+                TABLE_CBV_ROOTS[how].fetch_add(1, Ordering::Relaxed);
+                (buffer, gpu, len)
+            }
+            None => {
+                TABLE_CBV_ROOTS[TABLE_CBV_ZEROS].fetch_add(1, Ordering::Relaxed);
+                let Some((buffer, gpu)) = table_cbv_zeros() else {
+                    once!("no buffer of zeros for a table's constant buffer read as a root view: the draw is dropped");
+                    return false;
+                };
+                (Some(buffer), gpu, TABLE_CBV_ZEROS_LEN)
+            }
+        };
+        if !one_view {
+            self.root_arg(&list.list, compute, param, crate::root_args::Kind::Srv, gpu);
+            return true;
+        }
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let (Some((heap, host)), Some(buffer)) = (heap.and_then(|h| Some((h, h.host()?))), buffer) else {
+            once!("a table's constant buffer as a one-view table without a view heap: the draw is dropped");
+            return false;
+        };
+        let key = std::ptr::from_ref(heap) as usize;
+        let Some(index) = host.dynamic(1).or_else(|| unparked_room(key, host, 1)).or_else(|| {
+            crate::host::settle_for_fence();
+            host.dynamic(1)
+        }) else {
+            return false;
+        };
+        self.dynamic.push((key, host.id(), index, 1));
+        // SAFETY: a live buffer.
+        let offset = gpu - unsafe { buffer.GetGPUVirtualAddress() };
+        if offset.is_multiple_of(16) {
+            host.raw_at(index, &buffer, offset, len);
+        } else {
+            once!("a table's constant buffer not on 16 bytes as a one-view table reads zeros");
+            host.null_raw_at(index);
+        }
+        let handle = host.gpu_handle(index);
+        // (The slot is in the bound view heap.)
+        self.root_arg(&list.list, compute, param, crate::root_args::Kind::Table, handle.ptr);
+        true
+    }
+
     fn root_srv_table(
         &mut self,
         list: &HostList,
@@ -8113,6 +8236,11 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
+                // (Slots left null for constant buffers read as root views make
+                // another table than one with their views.)
+                for &k in &group.rooted {
+                    h.add([k, u32::MAX, 0x726f_6f74]);
+                }
                 (table, n, h.0)
             };
             #[cfg(feature = "diagnostics")]
@@ -8333,6 +8461,12 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                // A constant buffer the shader reads as a root view
+                // (`DARNER_TABLE_CBV_ROOT`): nothing reads it here.
+                if group.rooted.binary_search(&k).is_ok() {
+                    host.make_null(index);
+                    continue;
+                }
                 let used = group.entry(k);
                 // A small placed buffer the shader reads, from its copy on
                 // the card. The copy is this list's: the table is not shared.
@@ -9066,6 +9200,17 @@ impl State {
                         || slot == darner_shader::emit::SLOT_TABLE_STRIDES
                         || slot == darner_shader::emit::SLOT_TABLE_LISTS
                     {
+                        continue;
+                    }
+                    // (A table's constant buffer, `DARNER_TABLE_CBV_ROOT`: its view's bytes.)
+                    if !write && crate::pipeline::host::table_cbv_register(slot) {
+                        if let Some(c) = t.host.table_cbvs.iter().find(|c| c.register == slot)
+                            && let Some(&Root::Table(table)) = roots.get(usize::from(c.slot))
+                            && let Some(v) = crate::descriptor::view(table + u64::from(c.dword) * 4)
+                            && !view(&mut a, &v)
+                        {
+                            return None;
+                        }
                         continue;
                     }
                     let Some(&Root::View(address)) = roots.get(usize::from(slot)) else {
@@ -9975,6 +10120,79 @@ fn constant_at(
         Some((buffer, gpu)) => host.constant_at(index, &buffer, gpu, size),
         None => host.make_null(index),
     }
+}
+
+/// `DARNER_TABLE_CBV_ROOT`, since the last [`table_line`]: tables' constant
+/// buffers bound as root views in the graphics heap's twin, in title memory in
+/// place, copied; zeros bound (no constant view in the table there).
+static TABLE_CBV_ROOTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const TABLE_CBV_TWIN: usize = 0;
+const TABLE_CBV_IN_PLACE: usize = 1;
+const TABLE_CBV_COPIED: usize = 2;
+const TABLE_CBV_ZEROS: usize = 3;
+/// Bytes of [`table_cbv_zeros`]: a constant buffer's most.
+const TABLE_CBV_ZEROS_LEN: u64 = 1 << 16;
+
+/// `DARNER_TABLE_CBV_ROOT`: where the card reads `size` bytes of constants at title `address`
+/// for a shader whose loads reach `reach` bytes from it (all of which lie in what is given):
+/// the buffer (`None` only from a shared fill, never with `need_buffer`), the host address,
+/// the bytes there, and how ([`TABLE_CBV_ROOTS`]). In order: in the graphics heap's twin;
+/// in title memory in place where a table's would be (`crate::port_cbv::in_place_on`, as
+/// [`constant_at`]); else a copy at the list's submission, as a table's (zeros past `size`).
+fn constants_for_root(
+    list: &HostList,
+    address: u64,
+    size: u32,
+    reach: u32,
+    need_buffer: bool,
+) -> Option<(Option<ID3D12Resource>, u64, u64, usize)> {
+    if size == 0 {
+        return None;
+    }
+    let need = u64::from(size.max(reach));
+    if let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, need) {
+        return Some((Some(buffer), gpu, need, TABLE_CBV_TWIN));
+    }
+    if crate::port_cbv::in_place_on()
+        && let Some(shadow) = crate::shadow::find(address, need).filter(|s| s.in_place())
+    {
+        list.keep(&shadow.buffer);
+        return Some((Some(shadow.buffer.clone()), shadow.gpu(address), need, TABLE_CBV_IN_PLACE));
+    }
+    // (Copies take 256-byte pieces: reads to the piece's end stay in it.)
+    if need <= u64::from(size).next_multiple_of(256) {
+        if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+            list.keep(&buffer);
+            return Some((Some(buffer), gpu, need, TABLE_CBV_COPIED));
+        }
+        if !need_buffer {
+            return list
+                .fill_scratch(address as *const u8, u64::from(size))
+                .map(|gpu| (None, gpu, need, TABLE_CBV_COPIED));
+        }
+    }
+    let (buffer, gpu, data) = list.scratch_held(need)?;
+    // SAFETY: `need` bytes of the list's scratch, ours until it is reset; the
+    // title's `size` bytes are copied into the first of them at its submission.
+    unsafe { std::ptr::write_bytes(data.add(size as usize), 0, (need - u64::from(size)) as usize) };
+    list.defer_fill(data, address as *const u8, size as usize);
+    Some((Some(buffer), gpu, need, TABLE_CBV_COPIED))
+}
+
+/// `DARNER_TABLE_CBV_ROOT`: 64 KiB of zeros (made once, kept), bound where a
+/// shader's table holds no constant view.
+fn table_cbv_zeros() -> Option<(ID3D12Resource, u64)> {
+    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            let (buffer, data) = crate::host::host()?.upload_buffer(TABLE_CBV_ZEROS_LEN)?;
+            // SAFETY: the buffer's mapped bytes; its GPU address while it lives (always).
+            unsafe {
+                std::ptr::write_bytes(data, 0, TABLE_CBV_ZEROS_LEN as usize);
+                Some((buffer.clone(), buffer.GetGPUVirtualAddress()))
+            }
+        })
+        .clone()
 }
 
 /// `DARNER_TABLE_LISTS`: the host address of 256 bytes of zeros, bound as

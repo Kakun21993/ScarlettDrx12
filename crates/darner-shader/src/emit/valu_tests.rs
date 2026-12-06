@@ -210,6 +210,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 
     let shader = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2397,6 +2398,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
 
     let shader = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2610,6 +2612,7 @@ fn build_table_typed_cs(
     })?;
     let shader = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -3580,6 +3583,7 @@ fn add_scc_carry_in_table_and_code_addresses_runs_on_host() {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -3739,6 +3743,7 @@ fn build_cube_cs(body: &[u32], uav_dwords: u8) -> HostShader {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -4091,6 +4096,7 @@ fn three_xor_swap_tracks_table_through_vcc_and_64bit_pair() {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -4207,6 +4213,7 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

@@ -262,6 +262,11 @@ fn build() -> [u8; 32] {
         if darner_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"DARNER_PORT_CBV=1");
         }
+        // Tables' constant buffers read as root SRVs (`DARNER_TABLE_CBV_ROOT=1`):
+        // only when on, as above.
+        if darner_shader::emit::table_cbv_root() {
+            bytes.extend_from_slice(b"DARNER_TABLE_CBV_ROOT=1\0");
+        }
         // Hardware ray tracing (`DARNER_HW_RT=1`): traversal loops lifted to
         // `RayQuery`. Only when on, as above.
         if darner_shader::emit::hw_rt() {
@@ -646,16 +651,28 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
-        + ray_queries_len(&s.ray_queries)
+        + ray_queries_len(s)
+        + table_cbvs_len(s)
 }
 
 /// With `DARNER_HW_RT=1`: the ray queries' record after the rest, none for
-/// a program without any (so the entries of every other one are as before).
-fn ray_queries_len(q: &darner_shader::emit::RayQueries) -> usize {
-    if *q == darner_shader::emit::RayQueries::default() {
+/// a program without any (so the entries of every other one are as before),
+/// unless the record of tables' constant buffers follows.
+fn ray_queries_len(s: &HostShader) -> usize {
+    let q = &s.ray_queries;
+    if *q == darner_shader::emit::RayQueries::default() && s.table_cbvs.is_empty() {
         return 0;
     }
     16 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len)
+}
+
+/// With `DARNER_TABLE_CBV_ROOT=1`: the record of tables' constant buffers read
+/// as root SRVs after the ray queries', none for a program without any.
+fn table_cbvs_len(s: &HostShader) -> usize {
+    if s.table_cbvs.is_empty() {
+        return 0;
+    }
+    4 + 16 * s.table_cbvs.len()
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -717,7 +734,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
         }
     }
     let q = &s.ray_queries;
-    if ray_queries_len(q) > 0 {
+    if ray_queries_len(s) > 0 {
         word(&mut out, q.tlas_srvs.len() as u32);
         for &(tlas, table, dword) in &q.tlas_srvs {
             word(&mut out, u32::from(tlas));
@@ -729,6 +746,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
         let why = q.why.as_deref().unwrap_or("");
         word(&mut out, why.len() as u32);
         out.extend(why.as_bytes());
+    }
+    if table_cbvs_len(s) > 0 {
+        word(&mut out, s.table_cbvs.len() as u32);
+        for c in &s.table_cbvs {
+            for v in [u32::from(c.register), u32::from(c.slot), c.dword, c.reach] {
+                word(&mut out, v);
+            }
+        }
     }
     out
 }
@@ -822,6 +847,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             ray_queries.why = Some(String::from_utf8(why).ok()?);
         }
     }
+    let mut table_cbvs = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.count(16)?;
+        for _ in 0..n {
+            table_cbvs.push(darner_shader::emit::TableCbv {
+                register: u8::try_from(r.word()?).ok()?,
+                slot: u8::try_from(r.word()?).ok()?,
+                dword: r.word()?,
+                reach: r.word()?,
+            });
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -833,6 +870,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         ray_queries,
+        table_cbvs,
     })
 }
 
@@ -843,6 +881,7 @@ mod tests {
     fn shader() -> HostShader {
         HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {
@@ -888,6 +927,23 @@ mod tests {
         assert_eq!(back.ray_queries, lifted.ray_queries);
         assert_eq!(decode(&encode(&plain)).expect("decoded").ray_queries, Default::default());
         assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
+    }
+
+    #[test]
+    fn tables_constant_buffers_as_root_views_come_back_with_or_without_ray_queries() {
+        let cbv = darner_shader::emit::TableCbv { register: darner_shader::emit::SLOT_TABLE_CBV_BASE, slot: 1, dword: 8, reach: 48 };
+        let mut alone = shader();
+        alone.table_cbvs = vec![cbv];
+        let bytes = encode(&alone);
+        assert_eq!(bytes.len(), encoded_len(&alone));
+        assert_eq!(decode(&bytes), Some(alone.clone()));
+        assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
+        let mut both = alone;
+        both.ray_queries.found = [1, 0];
+        both.ray_queries.tlas_srvs = vec![(darner_shader::emit::SLOT_TLAS_BASE, 2, 0)];
+        let bytes = encode(&both);
+        assert_eq!(bytes.len(), encoded_len(&both));
+        assert_eq!(decode(&bytes), Some(both));
     }
 
     #[test]
@@ -1212,6 +1268,8 @@ mod tests {
             "DARNER_PORT_CBV",
             // Keyed only when on, as DARNER_SAMPLED_MARKS (`build`).
             "DARNER_TABLE_LISTS",
+            // Keyed only when on, as DARNER_TABLE_LISTS.
+            "DARNER_TABLE_CBV_ROOT",
             // Keyed only when set, as above (program_loop_limit: the named programs' own key).
             "DARNER_SHADER_LOOP_LIMIT_OF",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).

@@ -354,6 +354,38 @@ pub fn constants_raw() -> bool {
     *ON.get_or_init(|| std::env::var("DARNER_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// With [`table_cbv_root`]: the first root SRV `t<n>` in [`ROOT_CBV_SPACE`] of a constant
+/// buffer the shader reads through a descriptor table, read as raw bytes from where the host
+/// binds it as a root view (`t192..=t229`: below the ray-tracing structures' range, above any
+/// title root parameter). The host keeps its own register numbers apart from the title's slots.
+pub const SLOT_TABLE_CBV_BASE: u8 = 192;
+/// Last register of [`SLOT_TABLE_CBV_BASE`]'s range.
+pub const SLOT_TABLE_CBV_MAX: u8 = 229;
+/// Constant buffers of one stage bound as root views at most (two dwords each of the root
+/// signature's 64); the others are read through their tables as before.
+pub const TABLE_CBV_STAGE_MAX: usize = 6;
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`table_cbv_root`].
+    pub(crate) static TABLE_CBV_ROOT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_TABLE_CBV_ROOT=1` (off by default): a constant buffer a shader reads through a
+/// descriptor table, at a dword of the table the code names, only by scalar loads at offsets
+/// the code names, is read from a root SRV ([`SLOT_TABLE_CBV_BASE`]) the host binds at every
+/// draw, instead of through the table: such a table no longer needs slots of its own for its
+/// constant buffers. A root SRV starts on any 4 bytes, so the title's 16-byte constants are
+/// bound where they lie. Part of the translation: the shader cache keys on the switch.
+pub fn table_cbv_root() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_CBV_ROOT_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_TABLE_CBV_ROOT").is_some_and(|v| v == "1"))
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]

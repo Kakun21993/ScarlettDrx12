@@ -134,6 +134,7 @@ fn lowered_counted(
     let lowered = lowered?;
     Ok(HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -405,6 +406,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -938,6 +940,7 @@ fn lowered_with_wave(
     let lowered = lowered.expect("lower");
     let shader = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1902,6 +1905,7 @@ fn run_wave32_lds_on_hardware(
     }
     let shader = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: low.dxil,
         user_data: low.user_data,
@@ -2834,6 +2838,7 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
         );
         let shader = HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,
@@ -3023,6 +3028,7 @@ fn cndmask_saved_exec_respects_dispatch_x_partial_active() {
             root_uavs: lowered.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -3986,6 +3992,7 @@ fn lower_uav_order_case(
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
     };
     (wave_size, shader)
 }

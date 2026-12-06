@@ -416,14 +416,54 @@ pub(crate) struct RootViewBinding {
     pub(crate) param: u32,
     /// The shader adds the byte offset of a raw SRV whose view starts early.
     pub(crate) biased: bool,
+    /// Of a table's constant buffer read as a root SRV (`DARNER_TABLE_CBV_ROOT`,
+    /// [`table_cbv_register`]): a one-view table, not a root descriptor, as the
+    /// root signature had no room left for the descriptor's two dwords.
+    pub(crate) one_view: bool,
 }
 
 impl RootViewBinding {
     fn new(slot: u8, param: u32, kind: D3D12_ROOT_PARAMETER_TYPE, words: &[UserData]) -> Self {
         let biased = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
             && words.iter().any(|word| word.slot == slot && word.root == RootType::Other(USER_VIEW_BIAS));
-        Self { slot, param, biased }
+        Self { slot, param, biased, one_view: false }
     }
+}
+
+/// Whether root SRV `slot` is a table's constant buffer read as a root view
+/// (`DARNER_TABLE_CBV_ROOT`, `darner_shader::emit::SLOT_TABLE_CBV_BASE`).
+pub(crate) fn table_cbv_register(slot: u8) -> bool {
+    (darner_shader::emit::SLOT_TABLE_CBV_BASE..=darner_shader::emit::SLOT_TABLE_CBV_MAX).contains(&slot)
+}
+
+/// The dwords of a root signature: 64 at most.
+const ROOT_DWORDS: u32 = 64;
+
+/// What a root parameter costs of [`ROOT_DWORDS`].
+fn root_cost(p: &D3D12_ROOT_PARAMETER1) -> u32 {
+    match p.ParameterType {
+        // SAFETY: the union's member for that type.
+        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+        _ => 2,
+    }
+}
+
+/// Of the root parameters `params`, the root descriptors at `rooted` (tables'
+/// constant buffers, in the order made) that become one-view tables, last
+/// first, until the signature fits in [`ROOT_DWORDS`] (or none is left):
+/// their positions in `rooted`. Each such saves a dword.
+fn rooted_over_budget(params: &[D3D12_ROOT_PARAMETER1], rooted: &[usize]) -> Vec<usize> {
+    let mut cost: u32 = params.iter().map(root_cost).sum();
+    let mut out = Vec::new();
+    for (k, _) in rooted.iter().enumerate().rev() {
+        if cost <= ROOT_DWORDS {
+            break;
+        }
+        cost -= 1;
+        out.push(k);
+    }
+    out
 }
 
 /// One stage of a host pipeline and where its bindings go.
@@ -543,6 +583,10 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        // Tables' constant buffers as root descriptors (`DARNER_TABLE_CBV_ROOT`):
+        // their parameters, and their stage and place in its root SRVs.
+        let mut rooted: Vec<usize> = Vec::new();
+        let mut rooted_at: Vec<(usize, usize)> = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
@@ -605,7 +649,13 @@ impl HostPipeline {
                             // (a hardware ray tracing structure, `DARNER_HW_RT`)
                             || (darner_shader::emit::SLOT_TLAS_BASE..=darner_shader::emit::SLOT_TLAS_MAX)
                                 .contains(&slot)
+                            // (a table's constant buffer, `DARNER_TABLE_CBV_ROOT`)
+                            || table_cbv_register(slot)
                     };
+                    if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && table_cbv_register(slot) {
+                        rooted.push(params.len());
+                        rooted_at.push((bound.len(), out.len() - 1));
+                    }
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
@@ -669,6 +719,31 @@ impl HostPipeline {
                 });
             }
             bound.push(stage);
+        }
+        // Over 64 dwords with tables' constant buffers as root descriptors: the
+        // last of them one-view tables instead (one dword each), bound with a
+        // view of their own at each draw, never a pipeline refused for them.
+        for k in rooted_over_budget(&params, &rooted) {
+            let p = &mut params[rooted[k]];
+            // SAFETY: the union's member of a root descriptor, which it is.
+            let register = unsafe { p.Anonymous.Descriptor.ShaderRegister };
+            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: register,
+                RegisterSpace: ROOT_CBV_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 0,
+            }));
+            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+            p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            p.Anonymous = D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+            };
+            let (stage, at) = rooted_at[k];
+            bound[stage].root_srvs[at].one_view = true;
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("a root signature over 64 dwords: some tables' constant buffers are one-view tables (DARNER_TABLE_CBV_ROOT)"));
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
@@ -1460,6 +1535,35 @@ mod tests {
         assert!(!RootViewBinding::new(2, 17, D3D12_ROOT_PARAMETER_TYPE_SRV, &[]).biased);
     }
 
+    #[test]
+    fn tables_constant_buffers_over_the_root_budget_become_one_view_tables_last_first() {
+        let constants = |n: u32| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: n },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let srv = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 192, RegisterSpace: 1, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        // 58 + 2 + 3 * 2 = 66 dwords: two of the three rooted ones go.
+        let params = [constants(58), srv, srv, srv, srv];
+        assert_eq!(rooted_over_budget(&params, &[2, 3, 4]), vec![2, 1]);
+        // 56 + 4 * 2 = 64: none.
+        let params = [constants(56), srv, srv, srv, srv];
+        assert!(rooted_over_budget(&params, &[1, 2, 3, 4]).is_empty());
+        // Over budget for other reasons than these: all of them, no more.
+        let params = [constants(70), srv];
+        assert_eq!(rooted_over_budget(&params, &[1]), vec![0]);
+        assert!(table_cbv_register(darner_shader::emit::SLOT_TABLE_CBV_BASE));
+        assert!(!table_cbv_register(darner_shader::emit::SLOT_TLAS_BASE));
+    }
+
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
         [outputtopology(\"triangle\")] [numthreads(1, 1, 1)]
@@ -1961,6 +2065,7 @@ mod tests {
         let _ = translated.set(Some(Translated {
             host: darner_shader::emit::HostShader {
                 ray_queries: Default::default(),
+                table_cbvs: Vec::new(),
                 stage: hw,
                 dxil,
                 user_data,
@@ -1974,7 +2079,7 @@ mod tests {
             mesh_requires_link: false,
             threads: (hw == darner_shader::HwStage::Cs).then_some([1, 1, 1]),
             used: Vec::new(),
-            tables: crate::draw::TablePlan::new(&[], &[]),
+            tables: crate::draw::TablePlan::new(&[], &[], &[]),
             stores,
             stores_by_address: false,
             writes: stores,

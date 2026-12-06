@@ -83,6 +83,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// See [`super::HostShader::tlas_srvs`].
     pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// See [`super::HostShader::table_cbvs`].
+    pub table_cbvs: Vec<super::TableCbv>,
     /// Ray queries lifted to `RayQuery`, of the traversal loops found
     /// ([`rayquery::Plan::counts`]), and why the first one left was not.
     pub ray_queries: super::RayQueries,
@@ -742,6 +744,12 @@ struct Lower<'a> {
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
     tlas_srvs: Vec<(u8, u8, u32)>,
+    /// With `DARNER_TABLE_CBV_ROOT=1`: the tables' constant buffers that may be read as root
+    /// SRVs, by (table slot, dword), and the bytes their loads reach ([`Lower::table_cbv_plan`]);
+    /// made at the first ask.
+    table_cbv_plan: Option<HashMap<(u8, u32), u32>>,
+    /// Of those, the ones read so, with their registers, in the order first read.
+    table_cbvs: Vec<super::TableCbv>,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -2087,6 +2095,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             half_meet_count: 0,
             tlas_srvs: rq.tlas_bindings.clone(),
+            table_cbv_plan: None,
+            table_cbvs: Vec::new(),
             rq,
             rq_handles: HashMap::new(),
             rq_merge_phis: HashMap::new(),
@@ -2905,6 +2915,7 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().chain(&self.s.root_tlas).map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
+        let table_cbvs = std::mem::take(&mut self.table_cbvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         if let Some(what) = self.meet_refuse {
@@ -2974,6 +2985,7 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
             tlas_srvs,
+            table_cbvs,
             ray_queries: super::RayQueries::default(),
         })
     }
@@ -8477,6 +8489,9 @@ impl<'a> Lower<'a> {
     /// Anything else (a descriptor built otherwise, or chosen between kinds of
     /// parameter) stays a constant buffer.
     fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<V>, Why> {
+        if let Some(h) = self.table_cbv_root(src) {
+            return Ok(Some(h));
+        }
         if !super::shader::constants_raw() {
             return Ok(None);
         }
@@ -8516,6 +8531,112 @@ impl<'a> Lower<'a> {
         }
         // (Raw, so `raw_twin` gives the twin's index.)
         Ok(Some(self.handle(site, src, false, (11, 0))?))
+    }
+
+    /// `DARNER_TABLE_CBV_ROOT=1` ([`super::shader::table_cbv_root`]): the root SRV a constant
+    /// buffer `src` of a table is read through as raw bytes, the host binding there the view's
+    /// bytes at every draw; `None` to read it as before. Only one [`Lower::table_cbv_plan`]
+    /// allows, and at most [`super::shader::TABLE_CBV_STAGE_MAX`] of them in a stage (the
+    /// others as before, all their loads alike).
+    fn table_cbv_root(&mut self, src: &Source) -> Option<V> {
+        use super::shader::{SLOT_TABLE_CBV_BASE, TABLE_CBV_STAGE_MAX};
+        if !super::shader::table_cbv_root() {
+            return None;
+        }
+        let Source::Loaded { load, first } = *src else {
+            return None;
+        };
+        let a = *self.scalar.get(&load)?;
+        let slot = self.x.native.layout.get(a.param)?.slot;
+        let key = (slot, a.offset / 4 + u32::from(first));
+        if self.table_cbv_plan.is_none() {
+            self.table_cbv_plan = Some(self.table_cbv_plan());
+        }
+        let reach = *self.table_cbv_plan.as_ref()?.get(&key)?;
+        let register = match self.table_cbvs.iter().find(|c| (c.slot, c.dword) == key) {
+            Some(c) => c.register,
+            None if self.table_cbvs.len() < TABLE_CBV_STAGE_MAX => {
+                let register = SLOT_TABLE_CBV_BASE + self.table_cbvs.len() as u8;
+                self.table_cbvs.push(super::TableCbv { register, slot, dword: key.1, reach });
+                register
+            }
+            None => return None,
+        };
+        Some(self.s.root_srv_handle(register))
+    }
+
+    /// The tables' constant buffers [`Lower::table_cbv_root`] may read as root SRVs, by (table
+    /// slot, dword): a used-resource entry of kind CBV at exactly that dword, and every
+    /// descriptor of the program read there read straight from that table entry, by a scalar
+    /// buffer load at an offset the code names; and the bytes those loads reach (at most 64 KiB,
+    /// a constant buffer's most). Anything else that reads the entry (a vector load, a texture
+    /// instruction, a descriptor chosen by control flow or per lane) keeps it in its table, and
+    /// so does every entry of a table the program also reads at a dword it computes or picks by
+    /// a root constant: the host could not leave it out of the table for that read.
+    fn table_cbv_plan(&self) -> HashMap<(u8, u32), u32> {
+        let mut reach: HashMap<(u8, u32), u32> = HashMap::new();
+        let mut refused: HashSet<(u8, u32)> = HashSet::new();
+        let mut computed: HashSet<u8> = self.x.res.root_indexed_views.iter().map(|v| v.table_slot).collect();
+        // (In a map's order: the result does not depend on it.)
+        for (&(site, _), &src) in &self.descriptors {
+            let direct = match *src {
+                Source::Loaded { load, first } => Some((load, first)),
+                _ => None,
+            };
+            for leaf in src.leaves() {
+                let (Source::Loaded { load, first } | Source::Fetched { load, first }) = *leaf else {
+                    continue;
+                };
+                let Some(a) = self.scalar.get(&load) else {
+                    continue;
+                };
+                let Some(rp) = self.x.native.layout.get(a.param).filter(|p| p.root == RootType::Table) else {
+                    continue;
+                };
+                if a.dynamic.is_some() || a.dynamic2.is_some() || !a.offset.is_multiple_of(4) {
+                    computed.insert(rp.slot);
+                    continue;
+                }
+                let key = (rp.slot, a.offset / 4 + u32::from(first));
+                let constant = self.x.native.used.iter().any(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords == key.1
+                        && u.kind == ResourceType::Cbv
+                });
+                match (direct == Some((load, first)) && constant).then(|| self.constant_reach(site)).flatten() {
+                    Some(r) => {
+                        let e = reach.entry(key).or_default();
+                        *e = (*e).max(r);
+                    }
+                    None => {
+                        refused.insert(key);
+                    }
+                }
+            }
+        }
+        reach.retain(|key, _| !refused.contains(key) && !computed.contains(&key.0));
+        reach
+    }
+
+    /// The bytes from a constant buffer's start the scalar buffer load at `site` reads, if it
+    /// is one at an offset the code names (no `soffset`), within 64 KiB.
+    fn constant_reach(&self, site: Site) -> Option<u32> {
+        let inst: &Inst = &self.x.p.blocks[site.0].insts[site.1];
+        let count = match inst.name().strip_prefix("s_buffer_load_dword")? {
+            "" => 1,
+            "x2" => 2,
+            "x4" => 4,
+            "x8" => 8,
+            "x16" => 16,
+            _ => return None,
+        };
+        let Fields::Smem { offset, soffset: Operand::Scalar { code: NULL, .. }, .. } = inst.fields else {
+            return None;
+        };
+        let offset = u32::try_from(offset).ok()?;
+        // (The console drops the two low bits of the address, `smem`.)
+        Some((offset & !3) + 4 * count).filter(|&r| r <= 1 << 16)
     }
 
     /// The dword at a computed byte address of a constant buffer.

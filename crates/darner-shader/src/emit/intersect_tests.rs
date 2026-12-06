@@ -186,6 +186,7 @@ pub(super) fn build_compute_shader(
     })?;
     let shader = HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -984,6 +985,7 @@ fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
         .expect("lower");
         HostShader {
             ray_queries: Default::default(),
+            table_cbvs: Vec::new(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,
