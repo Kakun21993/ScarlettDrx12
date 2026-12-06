@@ -47,12 +47,18 @@
 //! `reference/larp/crates/larp-gpu/src/cardmem.rs:49-90`): what is held to
 //! save work, what has a place in the PC's memory instead, what the title
 //! streams, and what is required; what no kind names ("unaccounted") goes
-//! with the required, as in larp's line (`cardmem.rs:324-325`). Objects that
-//! refuse the ledger's private data are counted too, switch on or off
-//! ([`UNTAGGED`]): the refused notice takes their bytes out at once, so until
-//! now they were in "unaccounted" with nothing to say so; larp counts them
-//! and says so once (`hostmem.rs:168-169, 236-241`). It is still told only:
-//! nothing decides from it.
+//! with the required, as in larp's line (`cardmem.rs:324-325`). So with
+//! `DARNER_TEXHEAP=1` the textures placed in `crate::texheap`'s heaps
+//! (targets and title-filled textures alike), which are not told here, show
+//! as required (unaccounted), where larp counts its texheap's pieces as the
+//! title's streaming (`cardmem.rs:78`). Card objects that refuse the
+//! ledger's private data are counted too, switch on or off ([`UNTAGGED`]):
+//! the refused notice takes their bytes out at once, so until now they were
+//! in "unaccounted" with nothing to say so; larp counts them and says so
+//! once (`hostmem.rs:168-169, 236-241`). It is still told only: nothing
+//! decides from it. Ported from larp v1.1.0
+//! (`reference/larp/crates/larp-gpu/src/cardmem.rs` and `hostmem.rs`;
+//! GPL-3.0-or-later).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -921,17 +927,18 @@ mod object {
             let notice = IUnknown::from_raw(notice.cast());
             object.SetPrivateDataInterface(&KEY, &notice)
         };
-        // (Its bytes are gone with the notice, so into "unaccounted": counted,
-        // and said once with `DARNER_CARD_CLASSES=1`.)
+        // (A card object's bytes are gone with the notice, so into
+        // "unaccounted": counted, and the first said with
+        // `DARNER_CARD_CLASSES=1`.)
         if let Err(e) = refused
-            && super::UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0
+            && super::note_untagged(&super::UNTAGGED, kind)
             && crate::residency::card_classes_on()
         {
             tracing::warn!(
                 hr = format_args!("{:#010x}", e.code().0),
                 kind = super::NAMES[kind as usize].1,
                 bytes,
-                "card ledger: an object takes no private data and is not counted (said once; the card-budget line counts them)"
+                "card ledger: a card object takes no private data and is not counted (said once; the card-budget line counts them)"
             );
         }
     }
@@ -1417,10 +1424,19 @@ fn mb(bytes: u64) -> u64 {
     bytes.saturating_add(1 << 19) >> 20
 }
 
-/// Objects that refused the ledger's private data since the start, so are
-/// not counted: their bytes are in "unaccounted" (module comment).
+/// Card objects that refused the ledger's private data since the start, so
+/// are not counted: their bytes are in "unaccounted" (module comment).
 #[cfg(windows)]
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts in `untagged` an object of `kind` that refused the ledger's private
+/// data when it is the card's: a [`Kind::Shared`] one's bytes are missing from
+/// the PC's figure, not from the card's "unaccounted". True for the first so
+/// counted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn note_untagged(untagged: &AtomicU64, kind: Kind) -> bool {
+    kind != Kind::Shared && untagged.fetch_add(1, Relaxed) == 0
+}
 
 /// What may be done with a kind's memory when the use nears the budget, as
 /// larp v1.1.0 classes its pools, in the order larp gives it up
@@ -1458,7 +1474,13 @@ const CLASSES: [(Class, &str); 4] = [
 /// where the copy goes; [`Kind::Indirect`] and [`Kind::Scratch`] come from
 /// the card's own pools with no PC variant, so they are required, where
 /// larp's `Bind` pool is placeable; [`Kind::TiledTexture`] heaps are counted
-/// whole, their free tiles with them, so they are all the title's streaming.
+/// whole, their free tiles with them, so they are all the title's streaming;
+/// [`Kind::TextureCommitted`] is the title's streaming, where larp's committed
+/// host textures (`Pool::Textures`, `hostmem.rs:62-66`) are required
+/// (`cardmem.rs:80-88`): larp places the title's streamed textures in its
+/// texheap's pieces, Darner (`DARNER_TEXHEAP` off by default) in texture
+/// blocks or, where a block does not take them, committed, so these are of
+/// the same sort as [`Kind::TextureBlockUsed`]'s.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn class(kind: Kind) -> Option<Class> {
     match kind {
@@ -1516,7 +1538,9 @@ fn by_class(samples: &[Sample; KINDS], used: u64) -> ([u64; 4], u64) {
 /// `looks` the looks since the last line and those over the target;
 /// `passed` when the use has just passed the system's budget; `by` the
 /// classes and what no kind names ([`by_class`]; none while the ledger
-/// counts nothing); `untagged` the objects not counted ([`UNTAGGED`]).
+/// counts nothing; with `DARNER_TEXHEAP=1` texheap's textures are in what no
+/// kind names, module comment); `untagged` the card objects not counted
+/// ([`UNTAGGED`]).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn class_text(figures: [u64; 4], looks: [u64; 2], passed: bool, by: Option<([u64; 4], u64)>, untagged: u64) -> String {
     let [budget, system, used, target] = figures;
@@ -1543,7 +1567,7 @@ fn class_text(figures: [u64; 4], looks: [u64; 2], passed: bool, by: Option<([u64
         looks[0]
     );
     if untagged > 0 {
-        line.push_str(&format!("; {untagged} objects not counted (no private data)"));
+        line.push_str(&format!("; {untagged} card objects not counted (no private data)"));
     }
     line.truncate(LINE - 1);
     line
@@ -2089,6 +2113,23 @@ mod tests {
         for (i, (c, name)) in CLASSES.iter().enumerate() {
             assert_eq!(*c as usize, i, "{name}");
         }
+        // The judgment calls of `class`'s comment.
+        assert_eq!(class(Kind::TextureCommitted), class(Kind::TextureBlockUsed));
+        assert_eq!(class(Kind::TextureCommitted), Some(Class::TitleDemand));
+        assert_eq!(class(Kind::BeforeTwin), class(Kind::BufferCopy));
+        assert_eq!(class(Kind::Indirect), Some(Class::Required));
+    }
+
+    #[test]
+    fn only_card_objects_that_refuse_private_data_are_counted_and_the_first_said() {
+        let untagged = AtomicU64::new(0);
+        // A shared object's bytes are not the card's: not in the card-budget line's count.
+        assert!(!note_untagged(&untagged, Kind::Shared));
+        assert_eq!(untagged.load(Relaxed), 0);
+        assert!(note_untagged(&untagged, Kind::TextureCommitted));
+        assert!(!note_untagged(&untagged, Kind::RenderTarget));
+        assert!(!note_untagged(&untagged, Kind::Shared));
+        assert_eq!(untagged.load(Relaxed), 2);
     }
 
     #[test]
@@ -2122,7 +2163,7 @@ mod tests {
              by class: cache 300, placeable 1000, the title's streaming 3000, required 2700 (unaccounted 700); since the last line \
              0 of 61 looks over the target"
         );
-        // Over the target, as the use passes the system's budget, with objects not counted.
+        // Over the target, as the use passes the system's budget, with card objects not counted.
         let line = class_text([5116 * MIB, 5628 * MIB, 5700 * MIB, 4796 * MIB], [2, 2], true, by, 3);
         assert!(
             line.starts_with("card budget (DARNER_CARD_CLASSES), MB, as the use passes the system's budget: target 4796 of 5116 (the system's 5628),"),
@@ -2130,7 +2171,7 @@ mod tests {
         );
         assert!(line.contains(", use 5700, 904 over the target;"), "{line}");
         assert!(line.contains("; since the last line 2 of 2 looks over the target;"), "{line}");
-        assert!(line.ends_with("; 3 objects not counted (no private data)"), "{line}");
+        assert!(line.ends_with("; 3 card objects not counted (no private data)"), "{line}");
         // The ledger off: the figures alone.
         let line = class_text([16_384 * MIB, 16_384 * MIB, 7000 * MIB, 15_360 * MIB], [1, 0], false, None, 0);
         assert!(line.contains("; by class: none (DARNER_CARD_LEDGER=0);"), "{line}");
@@ -2143,7 +2184,7 @@ mod tests {
         let line = class_text([big; 4], [9_999_999_999; 2], true, Some(([big; 4], big)), 9_999_999_999);
         assert!(line.len() < LINE, "{} characters: {line}", line.len());
         // Nothing cut off.
-        assert!(line.ends_with("; 9999999999 objects not counted (no private data)"), "{line}");
+        assert!(line.ends_with("; 9999999999 card objects not counted (no private data)"), "{line}");
     }
 
     #[cfg(windows)]
