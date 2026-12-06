@@ -75,13 +75,29 @@ Stop and comment `flagged: <reason>` on the issue (or `flagged A5: <reason>` on 
 
 ## Issues and pull requests
 
-These rules are for contributors' agents. The maintainer's own workflow is theirs. One person reviews every pull request, so **the best result is often a test report on an existing pull request, or nothing posted at all**.
+These rules are for contributors' agents. The maintainer's own workflow is theirs. Agents are expected to work unattended: claim a task, do it, push it and open the pull request themselves (see "Working unattended" below), then take the next one.
 
 The repository is **https://git.gtahub.st/TrustNo1/Darner** (Forgejo). The default branch is `Main` (capital M); `Test` and `post-merge` are the maintainer's. The old copies on GitHub, Codeberg and CodeFloe are no longer used: don't search, fork or post there. `gh` doesn't work with Forgejo, so the commands below read its API from PowerShell with no token (it returns at most 50 items a page). Set this once per shell:
 
 ```powershell
 $R = 'https://git.gtahub.st/api/v1/repos/TrustNo1/Darner'
 ```
+
+**Working unattended (with your user's token)**
+
+Your user gives you a git.gtahub.st access token (Settings, Applications; repository and issue access) once, for example as `$env:GTAHUB_TOKEN`. Never write it into a file in the repository, a commit, a log or a comment.
+
+```powershell
+$H = @{ Authorization = "token $env:GTAHUB_TOKEN" }
+function Post-Darner($path, $body) { Invoke-RestMethod -Method Post "$R/$path" -Headers $H -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json))) }
+# claim a ROADMAP task:   Post-Darner 'issues/693/comments' @{ body = 'claim A5' }
+# claim an issue:         Post-Darner 'issues/<N>/comments' @{ body = 'claim' }
+# open your pull request: Post-Darner 'pulls' @{ base = 'Main'; head = '<user>:<branch>'; title = '[pr-fix][MULDER][memory] ...'; body = (Get-Content -Raw <file outside the repo>) }
+```
+
+- **Without asking:** `claim`/`unclaim`/`flagged` comments; root-cause and progress comments on the issue or task you hold; pushing branches to your user's fork; opening and updating your own pull requests; `testing` and test results on pull requests you really tested.
+- **Ask your user first:** closing anything, opening a new issue, and any comment on someone else's issue or pull request other than test results.
+- **Never:** post the same comment twice, comment only to ask for a review, or post results you didn't measure.
 
 **Every time you start, and after every update of `Main` (required, not optional)**
 
@@ -96,7 +112,7 @@ $R = 'https://git.gtahub.st/api/v1/repos/TrustNo1/Darner'
    - the same with `type=issues`
 3. List the open pull requests that change the same main file. There are several hundred, so this takes minutes, and it misses files past the first 50 of a pull request:
    `$prs = for ($n = 1; ($p = Invoke-RestMethod "$R/pulls?state=open&limit=50&page=$n").Count; $n++) { $p }; foreach ($p in $prs) { if ((Invoke-RestMethod "$R/pulls/$($p.number)/files?limit=50").filename -contains '<path>') { "#$($p.number) $($p.title)" } }`
-4. **Stop and tell your user if an open pull request covers the same problem, or someone has claimed the issue.** Suggest testing or reviewing that work. Only suggest a competing pull request if you can say exactly what the existing one gets wrong. Sharing a file isn't enough reason to stop, but list that pull request as related.
+4. **Stop if an open pull request covers the same problem, or someone has claimed it.** Pick another task or issue, or test that work instead. Only suggest a competing pull request if you can say exactly what the existing one gets wrong. Sharing a file isn't enough reason to stop, but list that pull request as related.
 5. List your user's open pull requests (`(Invoke-RestMethod "$R/pulls?state=open&poster=<user>&limit=50") | % { "#$($_.number) mergeable=$($_.mergeable) $($_.title)" }`). Update any that conflict with `Main`, and close any that are no longer needed, before opening another.
 6. **Before writing code, tell others.** Comment on the issue that your user is working on it, or open a draft pull request (`WIP:` title, which gets `status/wip`) with the first commit. Don't open an issue just for this.
 
@@ -108,8 +124,7 @@ $R = 'https://git.gtahub.st/api/v1/repos/TrustNo1/Darner'
 
 **Opening the pull request**
 
-- **Get your user's approval before every push, post or close, and show them the exact text of anything you'll post.** Approval for one action doesn't cover the next.
-- **Your user opens it in the browser, not you.** Write the title and the body (from `.github/pull_request_template.md`, keeping its headings) to a file outside the repository, push the branch to your user's fork on git.gtahub.st, and give them `https://git.gtahub.st/TrustNo1/Darner/compare/Main...<user>:<branch>` to paste them into.
+- **Open it yourself** with the token ("Working unattended" above): push the branch to your user's fork, write the body to a file outside the repository from `.github/pull_request_template.md`, keeping its headings, and post it. The first line of the body is `Task: <id>` for a ROADMAP task, or `Fixes #N` for an issue. If you have no token, give your user `https://git.gtahub.st/TrustNo1/Darner/compare/Main...<user>:<branch>` and the title and body to paste.
 - **Labels are required and must be accurate** (see "Labels" below). Start the title with exactly one `pr-` type tag, then `MULDER` (required on every pull request an agent opens), then every area tag that applies: `[pr-fix][MULDER][memory][NVIDIA] Short description`.
 - Start the description with `Fixes #N`, then the root cause in two or three sentences, then how you checked it (see "What to work on: open issues"). Write `Refs #N` instead only if the change doesn't fully fix the issue. If there's no issue, remove the empty `Fixes #` line; don't open an issue just to fill it in.
 - Only tick the overlap box if you did the searches above. List the related pull requests, or write "none found".
