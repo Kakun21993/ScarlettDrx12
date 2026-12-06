@@ -2198,8 +2198,12 @@ close" after 4-20 minutes.
 - **On main for the next release**: an anti-aliased F1 menu and slimmer F3
   panel, and the menu in pages with presets
   ([the F1 guide](#the-f1-menu-every-setting-explained) describes it).
-- **A mods folder**: every DLL in `%LOCALAPPDATA%\darner\mods` is loaded at
-  start.
+- **A mods folder**: `.dll` and `.asi` files in `%LOCALAPPDATA%\darner\mods`
+  are loaded at start, but only with `DARNER_MODS=1` (`darner play --set
+  DARNER_MODS=1`, or that line in `darner-settings.txt`). Without it, Darner
+  says the files were not loaded and how to turn them on. Links and empty files
+  are refused; each loaded file is logged with its size and BLAKE3. A mod is
+  third-party code that runs with your rights.
 - **Command-line tools**: `darner.exe play --help`, `preload`, `get-dlss`,
   `get-fsr`, `get-d3d12` and `get-mfg`.
 - **For testers**: controller recording and replay

@@ -6,6 +6,8 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod mods;
+#[cfg(windows)]
 mod nvprofile;
 #[cfg(windows)]
 mod play;
@@ -727,8 +729,8 @@ fn main() -> Result<()> {
             darner_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
-            // Other mods, each in its own place: after MFG's slot, before the title runs.
-            play::load_mods();
+            // The mods folder (off unless DARNER_MODS=1): after MFG's slot, before the title runs.
+            mods::load();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             // Every question is asked and answered: the console goes out of the way.
             play::minimise_console(own_console);
@@ -936,10 +938,10 @@ fn main() -> Result<()> {
                 } else {
                     play::load_mfg_from_menu();
                 }
+                // The mods folder (off unless DARNER_MODS=1), only when the title is executed:
+                // `darner run` without `--execute` binds the image and loads no third-party code.
+                mods::load();
             }
-            // The mods folder is every path's, not only play's: a script that runs the
-            // title directly loads the same DLLs.
-            play::load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
