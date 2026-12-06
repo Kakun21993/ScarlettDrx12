@@ -553,10 +553,14 @@ pub extern "system" fn XMemVirtualAlloc(
 ) -> *mut c_void {
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
-        // A commit in a view left uncommitted (`DARNER_PLACEHOLDER_LAZY`):
-        // through us, so that the section's record has it.
+        // A commit in views left uncommitted (`DARNER_PLACEHOLDER_LAZY`):
+        // all in them, recorded and left to the first touches; else through
+        // us, so that the section's record has it.
         if kind & MEM_COMMIT != 0 {
-            uncommitted::commit_range(base as usize, size);
+            if uncommitted::defer_commit(base as usize, size, kind & !PAGES_64K, protect & HOST_PROTECTION) {
+                return base;
+            }
+            uncommitted::commit_range(base as usize, size, darner_gpu::alias_pool::By::TitleCommit);
         }
         materialize_for(base as usize, size, Touch::TitleCall);
     }
@@ -943,7 +947,7 @@ pub extern "system" fn XMemVirtualQuery(
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // A lazy view is committed memory to the title; so is one left
     // uncommitted (`DARNER_PLACEHOLDER_LAZY`): its page is committed first.
-    uncommitted::commit_range(address as usize, 1);
+    uncommitted::commit_range(address as usize, 1, darner_gpu::alias_pool::By::TitleQuery);
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
@@ -1296,6 +1300,10 @@ struct Section {
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
     texture_tags: OnceLock<Mutex<texture_trim::Tags>>,
+    /// A view of it is left uncommitted (`DARNER_PLACEHOLDER_LAZY`): 0 none,
+    /// else 1 + its `darner_gpu::alias_pool::Lazy`; what commits its pages
+    /// otherwise is counted ([`uncommitted::counted`]).
+    lazy: std::sync::atomic::AtomicU8,
 }
 
 mod texture_trim;
@@ -1378,6 +1386,7 @@ impl Section {
             committed: (0..pages.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            lazy: Default::default(),
         })
     }
 
@@ -1402,6 +1411,7 @@ impl Section {
             window: OnceLock::from(k.window),
             committed: k.committed,
             texture_tags: OnceLock::new(),
+            lazy: Default::default(),
         }
     }
 
@@ -1426,6 +1436,14 @@ impl Section {
 
     fn commit_view(&self, base: usize, len: usize) -> bool {
         !self.reserved || commit(base, len)
+    }
+
+    /// Sets the bits of pages `[first, first + n)`; how many were not set.
+    fn mark(&self, first: usize, n: usize) -> usize {
+        use std::sync::atomic::Ordering;
+        (first..first + n)
+            .filter(|&p| self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel) & 1 << (p % 64) == 0)
+            .count()
     }
 
     /// Where bytes of `n` pages from page `index` on can be written,
@@ -1467,9 +1485,8 @@ impl Section {
             if !self.commit_view(base + page * PAGE, run * PAGE) {
                 return None;
             }
-            for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
-            }
+            let fresh = self.mark(page, run);
+            uncommitted::counted(self, darner_gpu::alias_pool::By::SectionWindow, fresh * PAGE);
             page += run;
         }
         Some(base + index * PAGE)
@@ -1493,10 +1510,8 @@ impl Section {
         if self.reserved && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
-        for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
-        }
+        let fresh = self.mark(pages.start, pages.len());
+        uncommitted::counted(self, darner_gpu::alias_pool::By::OtherView, fresh * PAGE);
         true
     }
 }
@@ -2160,6 +2175,8 @@ impl View {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
+        // (Not marked, as before: counted as committed whatever was.)
+        uncommitted::counted(&slice.section, darner_gpu::alias_pool::By::WriteView, len);
         Some(view)
     }
 
@@ -4300,7 +4317,7 @@ fn soft_views() -> u8 {
 fn use_soft_views() {
     darner_gpu::use_soft_views(darner_gpu::SoftViews {
         materialize: |at, len| {
-            uncommitted::commit_range(at, len);
+            uncommitted::commit_range(at, len, darner_gpu::alias_pool::By::GpuAhead);
             materialize_for(at, len, Touch::Asked)
         },
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
@@ -5098,12 +5115,26 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     ok
 }
 
+/// The title's own `VirtualAlloc`, with `DARNER_PLACEHOLDER_LAZY=1` only: a
+/// commit in views left uncommitted is recorded or made through us
+/// ([`uncommitted`]), as in [`XMemVirtualAlloc`]; the call as asked after.
+extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    if !address.is_null() && kind & MEM_COMMIT != 0 {
+        if uncommitted::defer_commit(address as usize, size, kind, protect) {
+            return address.cast_mut();
+        }
+        uncommitted::commit_range(address as usize, size, darner_gpu::alias_pool::By::TitleCommit);
+    }
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualAlloc(address, size, kind, protect) }
+}
+
 /// The title's own `VirtualQuery`, while views are kept in the books alone
 /// ([`soft_views`]): such a view at the address is a view to the title, not
 /// the placeholder the host has.
 extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
     use darner_gpu::memcalls::sys::VirtualQuery;
-    uncommitted::commit_range(address as usize, 1);
+    uncommitted::commit_range(address as usize, 1, darner_gpu::alias_pool::By::TitleQuery);
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     unsafe { VirtualQuery(address, out, size) }
@@ -5121,7 +5152,9 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
         darner_gpu::title_memory_freeing(address as usize, size.max(1));
     }
     // (Windows refuses to protect pages that are not committed.)
-    uncommitted::commit_range(address as usize, size);
+    // Not deferred as a commit is ([`uncommitted::defer_commit`]): the
+    // protection would have to wait for each page's first touch.
+    uncommitted::commit_range(address as usize, size, darner_gpu::alias_pool::By::TitleProtect);
     materialize_for(address as usize, size, Touch::TitleCall);
     // The console's GPU bits are no host CPU protection: forward the CPU part
     // only (Windows refuses a value with them, and then the GPU change was
@@ -5348,6 +5381,11 @@ pub(crate) fn module() -> HleModule {
         ]
         .into_iter()
         .chain(soft.then_some(asks).into_iter().flatten())
+        // (`DARNER_PLACEHOLDER_LAZY` only: the title's commits there.)
+        .chain(
+            darner_gpu::alias_pool::placeholder_lazy()
+                .then_some(crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize }),
+        )
         .chain([
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -6168,6 +6206,19 @@ mod tests {
         assert_eq!(state(touched), MEM_COMMIT);
         assert!(marked());
         assert_eq!(state(untouched), MEM_RESERVE);
+        // The title's commits all inside the view: answered, recorded, and
+        // left to the first touch.
+        let asked = pool.wrapping_byte_add(9 * PAGE);
+        assert_eq!(XMemVirtualAlloc(asked, 2 * PAGE, MEM_COMMIT, 0, PAGE_READWRITE), asked);
+        let own = pool.wrapping_byte_add(11 * PAGE);
+        assert_eq!(title_virtual_alloc(own, PAGE, MEM_COMMIT, PAGE_READWRITE), own);
+        for at in [asked as usize, asked as usize + PAGE, own as usize] {
+            assert_eq!(state(at), MEM_RESERVE);
+        }
+        // SAFETY: a page of the view, committed by the fault.
+        unsafe { std::ptr::write_volatile((own as usize + 16) as *mut u64, 7) };
+        assert_eq!(state(own as usize), MEM_COMMIT);
+        assert_eq!(state(asked as usize), MEM_RESERVE);
         // The page through a view of its own, committed as marked: the same bytes.
         assert_eq!(XMemMapPhysicalPages(other, 1, pages[5..].as_ptr()), other);
         assert_eq!(state(other as usize), MEM_COMMIT);

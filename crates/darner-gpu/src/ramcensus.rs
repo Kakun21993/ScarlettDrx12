@@ -270,7 +270,7 @@ impl Modules {
 
     /// Who a record's return addresses say reserved it: the first module
     /// outside [`PASSERS`]; for darner.exe its first two addresses there.
-    fn maker(&mut self, frames: &[usize]) -> String {
+    pub(crate) fn maker(&mut self, frames: &[usize]) -> String {
         let frames: Vec<usize> = frames.iter().copied().filter(|&f| f != 0).collect();
         let Some(k) = frames.iter().position(|&f| !self.of(f).is_some_and(|(_, n)| PASSERS.contains(&n.as_str()))) else { return "system modules only".into() };
         let first = frames[k];

@@ -30,7 +30,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, RwLock};
 
-use darner_gpu::alias_pool::Lazy;
+use darner_gpu::alias_pool::{By, Lazy};
 
 use super::{PAGE, Slice};
 
@@ -91,8 +91,10 @@ pub(super) fn noted(base: usize, len: usize, slice: &Slice, kind: Lazy) {
     static HOOKS: std::sync::Once = std::sync::Once::new();
     HOOKS.call_once(|| {
         darner_gpu::alias_pool::use_placeholder_lazy(fault);
+        darner_gpu::alias_pool::use_placeholder_census(now);
         darner_gpu::use_lazy_views(touch_ahead);
     });
+    slice.section.lazy.store(1 + kind as u8, Ordering::Release);
     let before = VIEWS.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone(), kind));
     if before.is_none() {
         N.fetch_add(1, Ordering::AcqRel);
@@ -143,7 +145,7 @@ fn fault(at: usize, code: usize, write: bool) -> bool {
             return false;
         }
         if word.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
-            darner_gpu::alias_pool::lazy_committed(*kind, PAGE);
+            darner_gpu::alias_pool::lazy_committed(*kind, By::Touch, PAGE, code);
         }
         darner_gpu::alias_pool::lazy_touched_by(code);
         return true;
@@ -175,22 +177,10 @@ fn fault(at: usize, code: usize, write: bool) -> bool {
 
 /// Commits and marks the pages of `[at, at + len)` that views here show and
 /// that are not committed yet: ahead of a touch the fault handler does not
-/// see. Whether any such view was there.
-pub(super) fn commit_range(at: usize, len: usize) -> bool {
-    if N.load(Ordering::Acquire) == 0 || !darner_gpu::alias_pool::lazy_region(at, len) {
-        return false;
-    }
+/// see (`by`: whose, for the counts). Whether any such view was there.
+pub(super) fn commit_range(at: usize, len: usize, by: By) -> bool {
+    let hit = overlapping(at, len);
     let end = at.saturating_add(len.max(1));
-    // Taken out of the books first: the commit may free memory of the GPU
-    // side's on the commit limit ([`super::commit`]), which takes its locks.
-    let hit: Vec<(usize, usize, Slice, Lazy)> = VIEWS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .range(..end)
-        .rev()
-        .take_while(|(base, view)| **base + view.0 > at)
-        .map(|(&base, (size, slice, kind))| (base, *size, slice.clone(), *kind))
-        .collect();
     for (base, size, slice, kind) in &hit {
         let missing = |page: usize| {
             let (word, bit) = bit(slice, page);
@@ -205,11 +195,9 @@ pub(super) fn commit_range(at: usize, len: usize) -> bool {
             }
             let run = (page..to).take_while(|&p| missing(p)).count();
             if super::commit(base + page * PAGE, run * PAGE) {
-                for p in page..page + run {
-                    let (word, bit) = bit(slice, p);
-                    if word.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
-                        darner_gpu::alias_pool::lazy_committed(*kind, PAGE);
-                    }
+                let fresh = slice.section.mark(slice.index + page, run);
+                if fresh != 0 {
+                    darner_gpu::alias_pool::lazy_committed(*kind, by, fresh * PAGE, 0);
                 }
             } else {
                 // (A touch there then faults, and the handler tries again.)
@@ -225,6 +213,103 @@ pub(super) fn commit_range(at: usize, len: usize) -> bool {
 /// (`darner_gpu::use_lazy_views`): commits here, then makes lazy views real
 /// ([`super::materialize`]); says what that says.
 pub(super) fn touch_ahead(at: usize, len: usize) -> bool {
-    commit_range(at, len);
+    commit_range(at, len, By::GpuAhead);
     super::materialize(at, len)
+}
+
+/// The views here that overlap `[at, at + len)`, highest first: address,
+/// bytes, what they show, which they are. Taken out of the books: a commit
+/// may free memory of the GPU side's on the commit limit
+/// ([`super::commit`]), which takes its locks.
+fn overlapping(at: usize, len: usize) -> Vec<(usize, usize, Slice, Lazy)> {
+    if N.load(Ordering::Acquire) == 0 || !darner_gpu::alias_pool::lazy_region(at, len) {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len.max(1));
+    VIEWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..end)
+        .rev()
+        .take_while(|(base, view)| **base + view.0 > at)
+        .map(|(&base, (size, slice, kind))| (base, *size, slice.clone(), *kind))
+        .collect()
+}
+
+/// The title asks to commit `[at, at + len)` (`kind`: the host's allocation
+/// type, `protect`: the host's protection): if all of it lies in views here
+/// and it is a plain read-write commit, it is recorded and not done, and
+/// `true` says the call is answered (the pages are committed when touched,
+/// as the rest of the views'). A page committed through any view is so for
+/// all, so nothing the title then reads or writes differs.
+pub(super) fn defer_commit(at: usize, len: usize, kind: u32, protect: u32) -> bool {
+    use darner_gpu::memcalls::sys::{MEM_COMMIT, PAGE_READWRITE};
+    if kind != MEM_COMMIT || protect != PAGE_READWRITE || len == 0 || at % 0x1000 != 0 {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    let mut hit = overlapping(at, len);
+    hit.reverse();
+    // All of it, view after view with no gap.
+    let mut from = at;
+    for (base, size, _, _) in &hit {
+        if *base > from {
+            return false;
+        }
+        from = from.max(base + size);
+    }
+    if from < end || hit.is_empty() {
+        return false;
+    }
+    for (base, size, _, kind) in &hit {
+        let bytes = end.min(base + size) - at.max(*base);
+        darner_gpu::alias_pool::lazy_committed(*kind, By::TitleCommitDeferred, bytes, 0);
+    }
+    true
+}
+
+/// Pages of `section` were committed (and marked) by `by` outside this
+/// module: counted if a view of it is left uncommitted here.
+pub(super) fn counted(section: &super::Section, by: By, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let kind = match section.lazy.load(Ordering::Acquire) {
+        1 => Lazy::Alias,
+        2 => Lazy::Stream,
+        _ => return,
+    };
+    darner_gpu::alias_pool::lazy_committed(kind, by, bytes, 0);
+}
+
+/// For the line every 600 frames (`darner_gpu::alias_pool`): per kind, the
+/// bytes the views here span and what Windows says is committed of them.
+fn now() -> [(u64, u64); 2] {
+    use darner_gpu::memcalls::sys::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let views: Vec<(usize, usize, Lazy)> =
+        VIEWS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&base, (size, _, kind))| (base, *size, *kind)).collect();
+    let mut out = [(0u64, 0u64); 2];
+    for (base, size, kind) in views {
+        let o = &mut out[kind as usize];
+        o.0 += size as u64;
+        let mut at = base;
+        while at < base + size {
+            // SAFETY: plain data filled in by the query of our own memory.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: as above. (The view may go meanwhile: the walk then
+            // reads what is there, a figure for the log only.)
+            if unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || info.RegionSize == 0 {
+                break;
+            }
+            let to = (info.BaseAddress as usize + info.RegionSize).min(base + size);
+            if to <= at {
+                break;
+            }
+            if info.State == MEM_COMMIT {
+                o.1 += (to - at) as u64;
+            }
+            at = to;
+        }
+    }
+    out
 }

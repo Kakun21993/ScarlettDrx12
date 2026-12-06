@@ -299,18 +299,90 @@ pub fn use_placeholder_lazy(commit: fn(usize, usize, bool) -> bool) {
     install();
 }
 
-/// Per [`Lazy`]: 64 KiB blocks committed on first touch, and their bytes,
-/// since the start.
-static LAZY_STATS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+/// `xmem`'s answer, per [`Lazy`], to how much its views left uncommitted
+/// span and how much of that Windows says is committed now (bytes; a walk
+/// of the views with `VirtualQuery`).
+static LAZY_NOW: std::sync::OnceLock<fn() -> [(u64, u64); 2]> = std::sync::OnceLock::new();
+
+/// `xmem`'s walk for [`line`] ([`LAZY_NOW`]).
+pub fn use_placeholder_census(now: fn() -> [(u64, u64); 2]) {
+    let _ = LAZY_NOW.set(now);
+}
+
+/// What committed pages of a view left uncommitted, or of its section.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum By {
+    /// An access that faulted there (the first touch).
+    Touch = 0,
+    /// The title's commit there (`XMemVirtualAlloc`, `VirtualAlloc`).
+    TitleCommit = 1,
+    /// The title's commit of a range all in such views: recorded, not done
+    /// (the pages are committed when touched).
+    TitleCommitDeferred = 2,
+    /// The title's `VirtualProtect` there (Windows protects committed pages
+    /// only).
+    TitleProtect = 3,
+    /// The title's question about the memory (`XMemVirtualQuery`, `VirtualQuery`).
+    TitleQuery = 4,
+    /// The GPU side ahead of a touch its handler does not see.
+    GpuAhead = 5,
+    /// The section's own view (DirectStorage's writes, reads of the pages).
+    SectionWindow = 6,
+    /// Another view of the pages, mapped and committed as views are.
+    OtherView = 7,
+    /// A view made for one write (`DARNER_SECTION_WINDOW=0`).
+    WriteView = 8,
+}
+
+const BY: usize = 9;
+const BY_NAMES: [&str; BY] = [
+    "first touch",
+    "title commit call",
+    "title commit call deferred",
+    "title protect call",
+    "title query",
+    "GPU-side touch-ahead",
+    "section window",
+    "another view",
+    "view for a write",
+];
+
+/// Per [`Lazy`] and [`By`]: 64 KiB blocks and bytes, since the start.
+static LAZY_STATS: [[[AtomicU64; 2]; BY]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; BY] }; 2];
+
+/// Per [`Lazy`] and [`By`]: the first caller's return addresses (or the
+/// faulting code, first), 0 where none.
+static LAZY_FIRST: [[[AtomicUsize; 6]; BY]; 2] = [const { [const { [const { AtomicUsize::new(0) }; 6] }; BY] }; 2];
 
 /// The first distinct code addresses whose access committed a block (0:
 /// none yet).
 static LAZY_CODES: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
 
-/// A block of `bytes` of `pool` was committed by a touch (`xmem`).
-pub fn lazy_committed(pool: Lazy, bytes: usize) {
-    LAZY_STATS[pool as usize][0].fetch_add(1, Ordering::Relaxed);
-    LAZY_STATS[pool as usize][1].fetch_add(bytes as u64, Ordering::Relaxed);
+/// `bytes` of `pool` were committed (or recorded, [`By::TitleCommitDeferred`])
+/// by `by` (`xmem`). `code`: the faulting code for [`By::Touch`] (the fault
+/// handler calls it: no stack walk then); else the caller is taken from the
+/// stack the first time.
+pub fn lazy_committed(pool: Lazy, by: By, bytes: usize, code: usize) {
+    let s = &LAZY_STATS[pool as usize][by as usize];
+    s[0].fetch_add(bytes.div_ceil(PAGE) as u64, Ordering::Relaxed);
+    s[1].fetch_add(bytes as u64, Ordering::Relaxed);
+    let first = &LAZY_FIRST[pool as usize][by as usize];
+    if first[0].load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    if by == By::Touch {
+        let _ = first[0].compare_exchange(0, code.max(1), Ordering::AcqRel, Ordering::Relaxed);
+        return;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut raw = [std::ptr::null_mut(); 6];
+    // SAFETY: a buffer of as many entries as asked for.
+    let n = unsafe { RtlCaptureStackBackTrace(1, raw.len() as u32, raw.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    if first[0].compare_exchange(0, (raw[0] as usize).max(1), Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        for (slot, frame) in first.iter().zip(&raw[..n]).skip(1) {
+            slot.store(*frame as usize, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Code at `code` touched a view left uncommitted: kept if it is one of the
@@ -328,17 +400,21 @@ pub fn lazy_touched_by(code: usize) {
     }
 }
 
-/// Blocks and bytes committed on first touch since the start, per [`Lazy`].
-pub fn lazy_stats() -> [(u64, u64); 2] {
-    std::array::from_fn(|p| (LAZY_STATS[p][0].load(Ordering::Relaxed), LAZY_STATS[p][1].load(Ordering::Relaxed)))
+/// Per [`Lazy`] and [`By`]: blocks and bytes since the start.
+pub fn lazy_stats(pool: Lazy, by: By) -> (u64, u64) {
+    let s = &LAZY_STATS[pool as usize][by as usize];
+    (s[0].load(Ordering::Relaxed), s[1].load(Ordering::Relaxed))
 }
 
 /// Frames since the last [`line`].
 static FRAMES: Mutex<f64> = Mutex::new(0.0);
 
 /// With the frame-rate line, while [`placeholder_lazy`] is on: every 600
-/// frames, the blocks committed on first touch per view since the start,
-/// and the first code addresses that touched them.
+/// frames, on a thread of its own (the walk of the views asks Windows once
+/// per run of pages), per view: the blocks committed on first touch and by
+/// what else, since the start, with the first caller of the largest of the
+/// others; what Windows says is committed now; and the first code
+/// addresses that touched the views.
 pub(crate) fn line(frames: f64) {
     if !placeholder_lazy() {
         return;
@@ -351,22 +427,41 @@ pub(crate) fn line(frames: f64) {
         }
         *since = 0.0;
     }
-    let [alias, stream] = lazy_stats();
+    let _ = std::thread::Builder::new().name("darner-placeholder-line".into()).spawn(|| tracing::info!("{}", line_text()));
+}
+
+/// [`line`]'s text.
+fn line_text() -> String {
+    use std::fmt::Write;
+    let now = LAZY_NOW.get().map(|f| f()).unwrap_or_default();
     let mut modules = crate::ramcensus::Modules::new();
+    let mut text = String::from("placeholder views (DARNER_PLACEHOLDER_LAZY), since the start");
+    for (pool, name) in [(Lazy::Alias, "alias pool"), (Lazy::Stream, "stream pool placeholder")] {
+        let (blocks, bytes) = lazy_stats(pool, By::Touch);
+        let _ = write!(text, "; {name}: first touch {blocks} blocks ({} MB), ahead of a touch", bytes >> 20);
+        let ahead: Vec<(usize, u64)> = (1..BY).map(|b| (b, LAZY_STATS[pool as usize][b][1].load(Ordering::Relaxed))).collect();
+        for (b, bytes) in &ahead {
+            let _ = write!(text, " {} {} MB,", BY_NAMES[*b], bytes >> 20);
+        }
+        if let Some(&(b, bytes)) = ahead.iter().max_by_key(|(_, bytes)| *bytes)
+            && bytes != 0
+        {
+            let frames: Vec<usize> = LAZY_FIRST[pool as usize][b].iter().map(|f| f.load(Ordering::Relaxed)).collect();
+            let _ = write!(text, " the largest ({}) first from {}", BY_NAMES[b], modules.maker(&frames));
+        } else {
+            text.pop();
+        }
+        let (span, committed) = now[pool as usize];
+        let _ = write!(text, "; committed now {} MB of {} MB in such views", committed >> 20, span >> 20);
+    }
     let codes: Vec<String> = LAZY_CODES
         .iter()
         .map(|c| c.load(Ordering::Relaxed))
         .take_while(|&c| c != 0)
         .map(|c| modules.place(c))
         .collect();
-    tracing::info!(
-        "placeholder views committed on first touch (DARNER_PLACEHOLDER_LAZY), since the start: alias pool {} blocks ({} MB), stream pool placeholder {} blocks ({} MB); first touching code: {}",
-        alias.0,
-        alias.1 >> 20,
-        stream.0,
-        stream.1 >> 20,
-        if codes.is_empty() { "none".to_string() } else { codes.join(", ") }
-    );
+    let _ = write!(text, "; first touching code: {}", if codes.is_empty() { "none".to_string() } else { codes.join(", ") });
+    text
 }
 
 /// The handler for accesses that come before `crate::watch`'s is installed.
