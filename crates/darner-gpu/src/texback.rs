@@ -951,6 +951,7 @@ mod tests {
         };
         use crate::memcalls::sys::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
+        let _one = crate::watch::one_view_test();
         let _serial = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else {
             return;

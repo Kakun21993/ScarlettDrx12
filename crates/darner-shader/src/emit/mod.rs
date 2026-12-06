@@ -444,13 +444,6 @@ pub fn bvh_miss() -> bool {
     lower::intersect::bvh_miss()
 }
 
-/// The name of every `DARNER_*` switch the translator's source reads (found
-/// by `build.rs`; its tests' own among them). For whoever keys a cache on a
-/// translation, to notice a switch that is not in the key yet.
-pub fn switches() -> impl Iterator<Item = &'static str> {
-    env!("DARNER_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
-}
-
 /// Pure decision for [`bvh_no_hit`], for testing.
 pub(crate) fn bvh_no_hit_for(
     no_hit_env: Option<&std::ffi::OsStr>,
@@ -634,35 +627,6 @@ fn parse_mask(value: &str) -> Option<u32> {
 /// comma-separated): for a cache's check that each one that changes a
 /// translation is in its key (`darner-gpu`'s shader cache).
 pub const SWITCHES: &str = env!("DARNER_SHADER_SWITCHES");
-
-/// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `DARNER_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
-pub fn translation_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("DARNER_SHADER_SOURCE_HASH").as_bytes());
-    out.push(u8::from(cfg!(feature = "diagnostics")));
-    out.push(u8::from(cfg!(debug_assertions)));
-    for name in SWITCHES.split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&loop_limit().to_le_bytes());
-    out.push(group_sync());
-    out.extend_from_slice(&shader_opt().to_le_bytes());
-    out
-}
 
 /// `DARNER_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.

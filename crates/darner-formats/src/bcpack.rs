@@ -41,6 +41,14 @@ const ROUND_BYTES: usize = 8;
 /// Sentinel for an absent byte in `Lane::latch` and `Lane::out`.
 const NONE: i16 = -1;
 
+/// What fixes a decode's bytes: this decoder's sources and its tables. A
+/// cache of decoded results is keyed by it (DirectStorage's decoded store).
+pub const IDENTITY: [&[u8]; 3] = [
+    include_bytes!("bcpack.rs"),
+    include_bytes!("bcpack_bc2_tables.rs"),
+    include_bytes!("bcpack-tables.bin"),
+];
+
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
     + 256

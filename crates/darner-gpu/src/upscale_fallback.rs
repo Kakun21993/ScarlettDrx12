@@ -252,6 +252,7 @@ mod tests {
     /// half, over four output pixels: red, blends, green.
     #[test]
     fn the_render_region_is_stretched_over_the_output() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             eprintln!("skipping: no D3D12 device");
             return;

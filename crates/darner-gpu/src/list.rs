@@ -20,6 +20,8 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+pub(crate) mod enhanced;
+#[cfg(windows)]
 pub(crate) mod thin;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -448,7 +450,9 @@ fn lazy() -> bool {
 }
 
 /// A host list open for recording: one that has run, as a title's list is
-/// after its reset, or a new one.
+/// after its reset, or a new one. (With `DARNER_SHARED_ALLOCATORS=1`
+/// closed instead, on no allocator: the title's reset opens it on the
+/// recording thread's, or [`crate::host::HostList::open_for_recording`].)
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
@@ -461,7 +465,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_closed().ok()),
     }
 }
 
@@ -493,8 +497,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay (with shared allocators, it gives its
+        // allocator back and stays closed).
+        host.reset_landed();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
@@ -558,6 +563,8 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     current.close();
+    // (After the close: it may take the allocator the part just closed.)
+    fresh.open_for_recording();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
@@ -4299,6 +4306,15 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             return;
         }
     }
+    // `DARNER_ENHANCED_BARRIERS`: the call as enhanced barriers, its
+    // texture entries as moves of the list's states ([`enhanced`]).
+    #[cfg(windows)]
+    if count > 0 && !groups.is_null() && enhanced::on() {
+        // SAFETY: the title's groups, for this call.
+        let entries = unsafe { enhanced::pack(count, groups) };
+        enhanced::record(this, &entries);
+        return;
+    }
     #[cfg(windows)]
     if count > 0 {
         if crate::host::place::narrow_groups() {
@@ -4954,6 +4970,7 @@ mod tests {
     fn a_cleared_target_of_a_kind_copied_back_reaches_title_memory() {
         use crate::object::guid;
         use crate::resource::{create_committed, target_readback_test_descriptions};
+        let _one = crate::watch::one_view_test();
         let Some(device) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -5168,6 +5185,7 @@ mod tests {
         };
         use windows::core::{GUID, Interface};
 
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return;
         };

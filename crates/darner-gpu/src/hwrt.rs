@@ -292,7 +292,7 @@ fn blas_builds_on() -> bool {
     })
 }
 
-/// `DARNER_HW_RT_TLAS_FRESH=1` (a test, #343; off): every TLAS build gets a buffer of its
+/// `DARNER_HW_RT_TLAS_FRESH` (on; `=0` off; #343): every TLAS build gets a buffer of its
 /// own instead of rebuilding the last one in place. A TLAS copy makes its destination name
 /// the source's buffer at record time, and lists are recorded on several threads in another
 /// order than they run: a build recorded before the copy rebuilds in place the buffer that
@@ -301,9 +301,11 @@ fn blas_builds_on() -> bool {
 fn tlas_fresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_HW_RT_TLAS_FRESH").is_some_and(|v| v == "1");
+        // On by default since 2026-12-05: with it a tester's hardware-RT run went ~1.5 h
+        // without the device hang it otherwise met (#567).
+        let on = std::env::var_os("DARNER_HW_RT_TLAS_FRESH").is_none_or(|v| v != "0");
         if on {
-            tracing::info!("hardware RT: every TLAS build gets a buffer of its own (DARNER_HW_RT_TLAS_FRESH=1)");
+            tracing::info!("hardware RT: every TLAS build gets a buffer of its own (DARNER_HW_RT_TLAS_FRESH=0 turns it off)");
         }
         on
     })
@@ -3430,7 +3432,9 @@ impl HwRtManager {
             );
             list.Close()?;
             let cl: ID3D12CommandList = list.cast()?;
+            let _cq = crate::host::compute_queue::to_queue(&queue);
             queue.ExecuteCommandLists(&[Some(cl)]);
+            drop(_cq);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             queue.Signal(&fence, 1)?;
             while fence.GetCompletedValue() < 1 {

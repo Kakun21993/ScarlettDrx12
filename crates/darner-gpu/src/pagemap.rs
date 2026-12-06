@@ -58,7 +58,6 @@ const EVERY: u64 = 600;
 const CPU_WRITE: usize = 0;
 const GPU_READ: usize = 1;
 const GPU_WRITE: usize = 2;
-const CPU_READ: usize = 3;
 
 /// One 64 KiB page of title memory. All zero is a page nothing is known of.
 #[repr(C)]
@@ -277,13 +276,6 @@ pub(crate) fn gpu_read(addr: u64, len: u64, frame: u64) {
 pub(crate) fn gpu_wrote(addr: u64, len: u64, frame: u64) {
     if let Some(table) = table() {
         table.touch(GPU_WRITE, addr, len, frame);
-    }
-}
-
-/// The title read the range.
-pub(crate) fn cpu_read(addr: u64, len: u64, frame: u64) {
-    if let Some(table) = table() {
-        table.touch(CPU_READ, addr, len, frame);
     }
 }
 

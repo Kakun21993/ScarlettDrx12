@@ -5,6 +5,7 @@
 
 pub mod prompts;
 pub mod sgd5;
+pub mod subrender;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +34,82 @@ pub struct KnownBuild {
     /// Offsets in the mapped image of flag stores that `DARNER_WRITE_SITES=auto`
     /// makes look first (`darner_loader::write_sites`).
     pub write_sites: &'static [u32],
+    /// The title's streaming pager, which `DARNER_STREAM_ARENA=1` replaces
+    /// whole with an arena of ours (`darner_hle::pager`).
+    pub stream_pager: Option<StreamPager>,
+    /// The title's two descriptor table fills, `descriptor_table_fill`
+    /// (graphics) and `cctx_descriptor_table_fill_impl` (async compute),
+    /// `fn(binding block, layout, table)`, whose entries
+    /// `DARNER_TABLEFILL=1` hooks (`darner_hle::tablefill`).
+    pub table_fills: Option<[TitleFn; 2]>,
+    /// The title's write-combined heap's allocator, whose hand-outs
+    /// `DARNER_WC_ON_DEMAND=1` commits as they are made (`darner_hle::wcdemand`).
+    pub wc_heap: Option<WcHeap>,
+}
+
+/// The allocator of the title's write-combined heap (memtype 2, the heap
+/// `xmem_init_memtype_heaps` commits whole at start). Taken from the CNF
+/// layer's table for this build (GPL-3.0, as ours).
+#[derive(Debug, Clone, Copy)]
+pub struct WcHeap {
+    /// `g_mem_wc_heap_allocator`, the heap's allocator object.
+    pub allocator: u32,
+    /// `xmem_extheap_alloc_vfn(allocator, size, align) -> address` and
+    /// `xmem_extheap_free_vfn(allocator, address)`: the two entries of the
+    /// allocator's class every hand-out and free of the heap ends in.
+    pub alloc: TitleFn,
+    pub free: TitleFn,
+}
+
+/// A title function replaced whole: its offset and first whole
+/// instructions, compared before the jump is written over them.
+#[derive(Debug, Clone, Copy)]
+pub struct TitleFn {
+    pub rva: u32,
+    pub entry: &'static [u8],
+}
+
+/// The title functions `xmem_readback_item_alloc_dest_q` calls, by offset
+/// (read in its disassembly).
+#[derive(Debug, Clone, Copy)]
+pub struct ReadbackCalls {
+    pub substitute: u32,
+    pub blocks: u32,
+    pub bits: u32,
+    pub getter: u32,
+    pub set_getter: u32,
+    pub copy_wanted: u32,
+    pub new16: u32,
+    pub plain_size: u32,
+}
+
+/// The streaming pager's entry points and globals (offsets in the image).
+/// Taken from the CNF layer's table for this build (GPL-3.0, as ours).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamPager {
+    pub init: TitleFn,
+    pub alloc_map: TitleFn,
+    pub free_map: TitleFn,
+    pub span_encode: TitleFn,
+    pub readback_dest: TitleFn,
+    pub readback_calls: ReadbackCalls,
+    /// `g_xmem_pager_lock` and the title's functions that take and give it.
+    pub lock: u32,
+    pub lock_fn: u32,
+    pub unlock_fn: u32,
+    /// `g_mem_stream_pool_used`, `_budget`, `g_mem_stream_starved`, the
+    /// peak, and the ten category budgets.
+    pub used: u32,
+    pub budget: u32,
+    pub starved: u32,
+    pub peak: u32,
+    pub categories: u32,
+    /// The prereserved window and its size; window A, the size, window B.
+    pub prereserved: u32,
+    pub prereserved_size: u32,
+    pub window_a: u32,
+    pub window_size: u32,
+    pub window_b: u32,
 }
 
 /// How the title asks for its graphics heap: one reservation below 4 GiB of
@@ -230,6 +307,54 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     // `or byte [r9+9eh], 1` and `or byte [r9+31h], 80h`: "drawn this frame"
     // flags raised again at nearly every use, in memory the card reads.
     write_sites: &[0x4e9_d2ae, 0x4e9_d821],
+    stream_pager: Some(StreamPager {
+        // Four pushes (r15, r14, r13, r12).
+        init: TitleFn { rva: 0x1e6_c110, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
+        // Four pushes (r14, rsi, rdi, rbx).
+        alloc_map: TitleFn { rva: 0x14_c640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53] },
+        // Three pushes (r15, r14, r13).
+        free_map: TitleFn { rva: 0x4f8_ed40, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55] },
+        // Four pushes (r14, rsi, rdi, rbx).
+        span_encode: TitleFn { rva: 0x4ff_d920, entry: &[0x41, 0x56, 0x56, 0x57, 0x53] },
+        // Six pushes (r15, r14, rsi, rdi, rbp, rbx).
+        readback_dest: TitleFn { rva: 0x97_99e0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53] },
+        readback_calls: ReadbackCalls {
+            substitute: 0x248_4b20,
+            blocks: 0x515_1f10,
+            bits: 0x4d9_f3c0,
+            getter: 0x97_9bc0,
+            set_getter: 0x19_c380,
+            copy_wanted: 0x4f6_68f0,
+            new16: 0x4f9_7130,
+            plain_size: 0x97_9820,
+        },
+        lock: 0x71b_fad8,
+        lock_fn: 0x4b40,
+        unlock_fn: 0x4d9_dab0,
+        used: 0x98d_26d8,
+        budget: 0x9c3_e060,
+        starved: 0x98d_26d0,
+        peak: 0x75d_db98,
+        categories: 0x98d_26e0,
+        prereserved: 0x71b_f970,
+        prereserved_size: 0x71b_f980,
+        window_a: 0x9e1_dac0,
+        window_size: 0x9e1_dac8,
+        window_b: 0x9e1_dad0,
+    }),
+    // From the CNF layer's table for this build: each fill begins with
+    // eight pushes; the first four (r15, r14, r13, r12) are the prologue.
+    table_fills: Some([
+        TitleFn { rva: 0x4d9_efd0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
+        TitleFn { rva: 0x4ee_c8e0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
+    ]),
+    wc_heap: Some(WcHeap {
+        allocator: 0x71c_2808,
+        // Four pushes (r14, rsi, rdi, rbx) and the frame's allocation.
+        alloc: TitleFn { rva: 0x221_a620, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28] },
+        // Three pushes (rsi, rdi, rbx) and the frame's allocation.
+        free: TitleFn { rva: 0x53e_a000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20] },
+    }),
 }];
 
 /// What is wrong with a package's required files: those not there, and

@@ -233,9 +233,6 @@ pub fn sites() -> Vec<Site> {
 /// title's code (see the file).
 mod frame_users;
 
-/// The pool hooks' places, made by a script from the title's code.
-mod pool_users;
-
 /// The sites [`sites`] adds to renderer port #2's.
 const OWN: [Site; 31] = [
     // The frame allocator's node functions (+0x188430 and its copy +0x2474a90,
@@ -1477,171 +1474,6 @@ pub unsafe fn apply(
     Ok((made.into_iter().map(|m| m.0).collect(), mirror))
 }
 
-/// What the pool hooks' places became: the stubs (as [`apply`]'s), and the
-/// mirror of the special pool's place the stubs compare first.
-#[derive(Debug, Clone)]
-pub struct PoolHooked {
-    pub stubs: Vec<Hooked>,
-    pub mirror: usize,
-}
-
-/// The pool hooks (`DARNER_POOL_HOOKS=1`; `darner-gpu`'s `pool_hooks`), all
-/// of them or none: the general pools' fill (`memcpy` at +0x4f3f877) becomes a
-/// call of `copy` (`extern "system" fn(dest, src, len) -> dest`); the two free
-/// lists' links calls of `link(address, value)`; the special pool's stores
-/// stores through our view, noted in the cells at `special` (whose way to our
-/// view `resolve` gives), the switch's cases by its table's entries. What became
-/// of them, or why none was hooked (a place whose window differs is named with
-/// the tag found there, never with the title's bytes).
-///
-/// # Safety
-/// As [`apply`]'s; `copy`, `link` and `resolve` stay valid while the image runs.
-#[cfg(windows)]
-pub unsafe fn apply_pools(
-    base: usize,
-    size: usize,
-    special: usize,
-    resolve: usize,
-    link: usize,
-    copy: usize,
-) -> Result<PoolHooked, String> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{
-        PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let there = |at: usize, len: usize| -> Option<&[u8]> {
-        // SAFETY: inside the mapped image (checked).
-        (at.checked_add(len)? <= size)
-            .then(|| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) })
-    };
-    let mut differ = Vec::new();
-    let mut check = |name: &str, at: usize, len: u16, digest: u64, tls: &[Tls]| {
-        match there(at, usize::from(len)) {
-            Some(found) if recorded(len, digest, tls, found).is_some() => {}
-            Some(found) => differ.push(format!(
-                "{name} (title+{at:#x}: {len} bytes whose BLAKE3-64 is {:016x}, not the recorded {digest:016x})",
-                Site::tag(found)
-            )),
-            None => differ.push(format!("{name} (title+{at:#x}: outside the image)")),
-        }
-    };
-    let (copy_at, copy_len, copy_digest, copy_tls, call) = pool_users::COPY;
-    check("pool copy", copy_at, copy_len, copy_digest, copy_tls);
-    for s in pool_users::LINKS.iter().chain(pool_users::SPECIAL) {
-        check(s.name, s.window, s.len, s.digest, s.tls);
-    }
-    let (table_at, table_len, table_digest) = pool_users::TABLE;
-    check("pool switch table", table_at, table_len, table_digest, &[]);
-    for (_, s) in pool_users::CASES {
-        check(s.name, s.window, s.len, s.digest, s.tls);
-    }
-    if !differ.is_empty() {
-        return Err(format!(
-            "the title's bytes differ at {} places (another build?): {}",
-            differ.len(),
-            differ.join(", ")
-        ));
-    }
-    if !std::is_x86_feature_detected!("avx") {
-        return Err("the CPU has no AVX, which the stubs keep the vector registers with".into());
-    }
-    let place = room(base, 1 << 20).ok_or("no room for code near the title's")?;
-    let mirror = place;
-    let slow_at = place + 64;
-    let slow = slow(slow_at, resolve).ok_or("the call's code could not be made")?;
-    let tramp = (slow_at + slow.len()).next_multiple_of(16);
-    // mov rax, copy ; jmp rax
-    let mut jump_copy = vec![0x48, 0xb8];
-    jump_copy.extend((copy as u64).to_le_bytes());
-    jump_copy.extend([0xff, 0xe0]);
-    let mut used = (tramp - place + jump_copy.len()).next_multiple_of(16);
-    let mut code: Vec<(usize, Vec<u8>)> = vec![(slow_at, slow), (tramp, jump_copy)];
-    let mut stubs = Vec::new();
-    let mut make =
-        |s: &Site, used: &mut usize, code: &mut Vec<(usize, Vec<u8>)>| -> Result<usize, String> {
-            let (at, to) = (base + s.window + s.span, place + *used);
-            let here = there(s.window, usize::from(s.len)).ok_or("outside the image")?;
-            // As in the heap's own sites: the title's bytes, from the image, once the
-            // tag says they are the ones this row stands for.
-            let table = s.window(here).ok_or("not the recorded bytes")?;
-            let body =
-                stub_with(s, &table, here, at, to, special, slow_at, mirror, link).ok_or_else(|| {
-                    format!(
-                        "{} (title+{:#x}): not a store the stubs take",
-                        s.name, s.window
-                    )
-                })?;
-            *used += body.len().next_multiple_of(16);
-            stubs.push(Hooked {
-                name: s.name,
-                span: s.window + s.span,
-                stub: to,
-                len: body.len(),
-            });
-            code.push((to, body));
-            Ok(to)
-        };
-    let mut spans = Vec::new();
-    for s in pool_users::LINKS.iter().chain(pool_users::SPECIAL) {
-        let to = make(s, &mut used, &mut code)?;
-        let jump = crate::console_insn::jump(base + s.window + s.span, to).ok_or("out of reach")?;
-        spans.push((base + s.window + s.span, s.span_len(), jump));
-    }
-    let table = base + pool_users::TABLE.0;
-    let mut entries = Vec::new();
-    for (index, s) in pool_users::CASES {
-        let to = make(s, &mut used, &mut code)?;
-        let rel = i32::try_from(to as i64 - table as i64)
-            .map_err(|_| "the switch's table cannot reach the stubs")?;
-        entries.push((table + 4 * index, rel));
-    }
-    let call_at = base + copy_at + call;
-    let rel = i32::try_from(tramp as i64 - (call_at + 5) as i64)
-        .map_err(|_| "the copy's call cannot reach its stub")?;
-    if used > 1 << 20 {
-        return Err("no room for code near the title's".into());
-    }
-    for (at, body) in &code {
-        // SAFETY: our own code memory, which nothing runs yet.
-        unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), *at as *mut u8, body.len()) };
-    }
-    let write = |at: usize, bytes: &[u8], protect: u32| -> Result<(), String> {
-        let mut old = 0;
-        // SAFETY: the title's code and its table, which nothing runs yet, each
-        // made writable for this and put back.
-        unsafe {
-            if VirtualProtect(at as *const _, bytes.len(), protect, &mut old) == 0 {
-                return Err(format!(
-                    "Windows would not make title+{:#x} writable",
-                    at - base
-                ));
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-            VirtualProtect(at as *const _, bytes.len(), old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
-        }
-        Ok(())
-    };
-    for (at, len, jump) in spans {
-        let mut bytes = vec![0x90; len];
-        bytes[..5].copy_from_slice(&jump);
-        write(at, &bytes, PAGE_EXECUTE_READWRITE)?;
-    }
-    for (at, rel) in entries {
-        write(at, &rel.to_le_bytes(), PAGE_READWRITE)?;
-    }
-    let mut call_bytes = vec![0xe8];
-    call_bytes.extend(rel.to_le_bytes());
-    write(call_at, &call_bytes, PAGE_EXECUTE_READWRITE)?;
-    tracing::info!(
-        stubs = stubs.len(),
-        code = used,
-        "pool hooks: the pools' fill, their free lists' links and the special pool's stores are hooked (DARNER_POOL_HOOKS)"
-    );
-    Ok(PoolHooked { stubs, mirror })
-}
-
 /// Bytes of code memory for the stubs.
 #[cfg(windows)]
 const AREA: usize = 4 << 20;
@@ -2737,18 +2569,11 @@ mod stub_tests {
         // SAFETY: the test's code memory.
         unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), slow_at as *mut u8, body.len()) };
         // (The generated sites the generator's harness could run with its setup.)
-        // (And the pool hooks' places.)
-        let pools = pool_users::LINKS
-            .iter()
-            .chain(pool_users::SPECIAL)
-            .copied()
-            .chain(pool_users::CASES.iter().map(|c| c.1));
         let windows = super::tests::title_windows().expect("the title's windows, for this test");
         let mut missing = 0;
         for site in sites()
             .into_iter()
             .filter(|s| !generated(s) || frame_users::TESTED.contains(&s.window))
-            .chain(pools)
         {
             let Some(window) = windows.get(&site.window) else {
                 missing += 1; // (a window the private copy of them does not have)

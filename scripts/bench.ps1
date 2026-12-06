@@ -201,6 +201,9 @@ $timesRe = [regex]'^(?<ts>\S+Z)\s+INFO darner_gpu::framelog: frame times: (?<cou
 $dlssRe = [regex]'^(?<ts>\S+Z)\s+INFO darner_gpu::streamline: DLSS per frame: (?<up>[\d.]+) upscalings by DLSS'
 $fgRe = [regex]('^(?<ts>\S+Z)\s+INFO darner_gpu::streamline: DLSS Frame Generation: (?<on>\d+) presents with it on, ' +
     '(?<off>\d+) off, (?<shown>\d+) frames shown by it')
+$fsrRe = [regex]('^(?<ts>\S+Z)\s+INFO darner_gpu::streamline: FSR (?<version>[34]) frame generation: ' +
+    '(?<on>\d+) presents with it on \((?<hudless>\d+) with the colour without the interface\), ' +
+    '(?<off>\d+) off, (?<failed>\d+) prepare dispatches failed')
 # Smoothness and flicker, about once a second (host/smooth.rs, host/flicker.rs): `name=value` fields,
 # `t` the seconds since the first present, `events` a list of `<t>:<ms or kind>:<p|h or tiles>`.
 $smoothRe = [regex]'^(?<ts>\S+Z)\s+INFO \S+: smoothness: (?<kv>t=.*)$'
@@ -457,6 +460,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $times = New-Object System.Collections.Generic.List[object]
     $dlssLines = New-Object System.Collections.Generic.List[object]
     $fgLines = New-Object System.Collections.Generic.List[object]
+    $fsrLines = New-Object System.Collections.Generic.List[object]
     $smoothLines = New-Object System.Collections.Generic.List[object]
     $flickerLines = New-Object System.Collections.Generic.List[object]
     $first = $null
@@ -501,6 +505,18 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             })
             continue
         }
+        $g = $fsrRe.Match($line)
+        if ($g.Success) {
+            $fsrLines.Add([pscustomobject]@{
+                at      = [datetime]::Parse($g.Groups['ts'].Value, $invariant).ToUniversalTime()
+                version = $g.Groups['version'].Value
+                on      = [long]$g.Groups['on'].Value
+                off     = [long]$g.Groups['off'].Value
+                hudless = [long]$g.Groups['hudless'].Value
+                failed  = [long]$g.Groups['failed'].Value
+            })
+            continue
+        }
         $s = $smoothRe.Match($line)
         if ($s.Success) {
             $smoothLines.Add([pscustomobject]@{
@@ -534,6 +550,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $window = @()
     $dlssWin = @()
     $fgWin = @()
+    $fsrWin = @()
     $smoothWin = @()
     $flickerWin = @()
     $frameTimes = [double[]]@()
@@ -547,6 +564,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $frameTimes = [double[]]@(Get-WindowFrameTimes $times $world.at $from $to $notes)
         $dlssWin = @($dlssLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $fgWin = @($fgLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        $fsrWin = @($fsrLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $smoothWin = @($smoothLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $flickerWin = @($flickerLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $samplesPath = Join-Path $dir 'samples.csv'
@@ -603,11 +621,23 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $p99 = Get-Percentile $frameTimes 0.99
     $p999 = Get-Percentile $frameTimes 0.999
     # What DLSS and frame generation did in the window: upscalings per frame (about 1 with DLSS on) and
-    # the title's presents with frame generation on or off, and the frames it showed.
+    # presents with each backend on or off, and the generated-frame count that DLSS reports.
     $dlssUp = Get-Median ([double[]]@($dlssWin | ForEach-Object { $_.up }))
     $fgOn = ($fgWin | Measure-Object -Property on -Sum).Sum
     $fgOff = ($fgWin | Measure-Object -Property off -Sum).Sum
     $fgShown = ($fgWin | Measure-Object -Property shown -Sum).Sum
+    # Each backend can report off for a present handled by the other. Keep the
+    # counters separate. FSR's line has no count of generated frames shown.
+    $framegen = [ordered]@{ presents_on = $fgOn; presents_off = $fgOff; frames_shown = $fgShown }
+    foreach ($group in ($fsrWin | Group-Object version)) {
+        $framegen['fsr' + $group.Name] = [ordered]@{
+            presents_on = ($group.Group | Measure-Object -Property on -Sum).Sum
+            presents_off = ($group.Group | Measure-Object -Property off -Sum).Sum
+            presents_hudless = ($group.Group | Measure-Object -Property hudless -Sum).Sum
+            prepare_failures = ($group.Group | Measure-Object -Property failed -Sum).Sum
+        }
+    }
+    $fgActive = $fgOn -gt 0 -or $framegen.fsr3.presents_on -gt 0 -or $framegen.fsr4.presents_on -gt 0
     # Pauses, hitches and their variability (smoothness lines), flicker (flicker lines, with -Flicker).
     $smooth = $null
     if ($smoothWin.Count) {
@@ -678,8 +708,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     if ($asked -and $window.Count) {
         if ($asked.dlss -eq 'off' -and $dlssUp -gt 0.5) { $notes.Add('DLSS was asked off but the log shows it upscaling') }
         if ($asked.dlss -ne 'off' -and -not ($dlssUp -gt 0.5)) { $notes.Add('DLSS was asked on but the log shows (almost) no upscalings by it') }
-        if ($asked.frame_generation -match '^[2-6]$' -and -not ($fgOn -gt 0)) { $notes.Add('frame generation was asked on but never presented with it on') }
-        if ($asked.frame_generation -notmatch '^[2-6]$' -and $fgOn -gt 0) { $notes.Add('frame generation was asked off but presented with it on: the fps are rendered frames, the frames shown are more') }
+        if ($asked.frame_generation -match '^[2-6]$' -and -not $fgActive) { $notes.Add('frame generation was asked on but never presented with it on') }
+        if ($asked.frame_generation -notmatch '^[2-6]$' -and $fgActive) { $notes.Add('frame generation was asked off but presented with it on: the fps count rendered frames') }
     }
     $bandRows = foreach ($b in $bands) {
         $in = @($window | Where-Object { $_.draws -ge $b[0] -and $_.draws -lt $b[1] })
@@ -715,7 +745,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         p999_ms         = $p999
         low01_fps       = if ($p999) { [math]::Round(1000 / $p999, 1) } else { $null }
         dlss_upscalings_per_frame = $dlssUp
-        framegen        = [ordered]@{ presents_on = $fgOn; presents_off = $fgOff; frames_shown = $fgShown }
+        framegen        = $framegen
         smoothness      = $smooth
         flicker         = $flicker
         bands           = @($bandRows)
@@ -767,6 +797,15 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         }
     )
     if ($telemetry.Count) { $md.Add('- ' + ($telemetry -join '; ')) }
+    foreach ($version in '3', '4') {
+        $fsr = $framegen["fsr$version"]
+        if ($fsr) {
+            $md.Add("- FSR $version frame generation: " +
+                (Format-Number $fsr.presents_on) + ' presents on, ' + (Format-Number $fsr.presents_off) + ' off, ' +
+                (Format-Number $fsr.presents_hudless) + ' with hudless colour, ' +
+                (Format-Number $fsr.prepare_failures) + ' prepare dispatches failed')
+        }
+    }
     if ($smooth) {
         $md.Add('- smoothness: ' + (Format-Number $smooth.pauses_per_min) + ' pauses (gaps over 150 ms) a minute, ' +
             (Format-Number $smooth.hitches_per_min) + ' hitches (over 50 ms and twice the median) a minute, longest gap ' +

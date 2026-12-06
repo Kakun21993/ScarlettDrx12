@@ -147,13 +147,18 @@ pub(super) unsafe fn send(
             { let _m = crate::marks::copy(&*slot.list, "ours: upload queue"); slot.list.CopyBufferRegion(bounce, 0, source, 0, total); }
             slot.list.Close()?;
             let list = slot.list.cast()?;
+            let _cq = crate::host::compute_queue::to_queue(&q.queue);
             q.queue.ExecuteCommandLists(&[Some(list)]);
+            drop(_cq);
             q.sent += 1;
             // After Execute, failure must never return a live slot to the pool.
             if let Err(e) = q.queue.Signal(&q.fence, q.sent) {
                 fail(format_args!("upload copy queue signal failed ({e})"));
             }
-            if let Err(e) = drawing.Wait(&q.fence, q.sent) {
+            let _cq = crate::host::compute_queue::to_queue(drawing);
+            let waited = drawing.Wait(&q.fence, q.sent);
+            drop(_cq);
+            if let Err(e) = waited {
                 tracing::warn!(error = %e, "upload queue GPU wait failed; waiting on CPU");
                 if let Err(e) = q.fence.SetEventOnCompletion(q.sent, HANDLE::default()) {
                     fail(format_args!("upload copy queue CPU wait failed ({e})"));
@@ -274,7 +279,9 @@ mod tests {
             list.CopyBufferRegion(&back, 0, bounce, 0, 16);
             list.CopyBufferRegion(&back, 16, bounce, (SIZE - 16) as u64, 16);
             list.Close().unwrap();
+            let _cq = crate::host::compute_queue::to_queue(&host.queue());
             host.queue().ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            drop(_cq);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             host.queue().Signal(&fence, 1).unwrap();
             fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
@@ -317,7 +324,9 @@ mod tests {
                 crate::barstat::rb(&list, &[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(&readback, 0, &card, 0, 1024);
                 list.Close().unwrap();
+                let _cq = crate::host::compute_queue::to_queue(&host.queue);
                 host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                drop(_cq);
                 host.queue.Signal(&fence, round).unwrap();
                 fence.SetEventOnCompletion(round, HANDLE::default()).unwrap();
                 let bytes = std::slice::from_raw_parts(result, 1024);

@@ -702,6 +702,13 @@ pub fn run(
         None => images,
     };
     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // DARNER_DSTORAGE_CACHE=1: decoded BCPack results kept in cache\dstorage.
+    if darner_hle::modules::dstorage::cache_on() {
+        match cfg.cache_subdir("dstorage") {
+            Ok(dir) => darner_hle::modules::dstorage::use_cache(std::path::absolute(&dir).unwrap_or(dir)),
+            Err(error) => println!("dstorage cache  off: no folder for it: {error:#}"),
+        }
+    }
     let image = darner_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -819,6 +826,14 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = darner_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    // `DARNER_RECORD_THREADS=6..8` (off by default): more render recording
+    // threads than the title's five (`subrender`, ported from CNF). First of
+    // every code change: it moves tables and re-aims the instructions that
+    // address them, which a hook placed earlier would have displaced.
+    #[cfg(windows)]
+    if execute {
+        crate::subrender::recording_threads(&hash, image.base());
+    }
     // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
     // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
     // or DARNER_PROMPTS is playstation, or a PlayStation pad is connected at
@@ -876,6 +891,97 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { darner_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
     }
+    // `DARNER_STREAM_ARENA=1` (experimental, off by default): the known
+    // build's streaming pager replaced by an arena committed as it is
+    // handed out (`darner_hle::pager`), in place of the title's physical pool.
+    // `DARNER_STREAM_BUDGET_MB=n` (off by default): the title's stream pool
+    // and its category budgets lowered to n MB at the pager's init.
+    #[cfg(windows)]
+    if execute && !darner_hle::pager::wanted() && darner_hle::pager::budget_wanted() > 0 {
+        match build.and_then(|b| b.stream_pager) {
+            None => println!("stream budget  not for this build (DARNER_STREAM_BUDGET_MB)"),
+            Some(p) => {
+                let base = image.base();
+                let asked = darner_hle::pager::budget_wanted();
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe {
+                    darner_hle::pager::lower_budget(base + p.init.rva as usize, p.init.entry, base + p.budget as usize, base + p.categories as usize, asked)
+                } {
+                    Ok(()) => println!("stream budget  the title's stream pool at most {} MB (DARNER_STREAM_BUDGET_MB)", asked >> 20),
+                    Err(e) => println!("stream budget  not placed: {e}"),
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if execute && darner_hle::pager::wanted() {
+        match build.and_then(|b| b.stream_pager) {
+            None => println!("stream arena   not for this build: the title's pager stays (DARNER_STREAM_ARENA=1)"),
+            Some(p) => {
+                let base = image.base();
+                let f = |t: darner_game::TitleFn| (base + t.rva as usize, t.entry);
+                let a = |rva: u32| base + rva as usize;
+                let c = p.readback_calls;
+                let hooks = darner_hle::pager::Hooks {
+                    title: darner_hle::pager::Title {
+                        lock: a(p.lock),
+                        lock_fn: a(p.lock_fn),
+                        unlock_fn: a(p.unlock_fn),
+                        used: a(p.used),
+                        budget: a(p.budget),
+                        starved: a(p.starved),
+                        peak: a(p.peak),
+                    },
+                    init: f(p.init),
+                    alloc_map: f(p.alloc_map),
+                    free_map: f(p.free_map),
+                    span_encode: f(p.span_encode),
+                    readback_dest: f(p.readback_dest),
+                    readback_calls: [
+                        a(c.substitute),
+                        a(c.blocks),
+                        a(c.bits),
+                        a(c.getter),
+                        a(c.set_getter),
+                        a(c.copy_wanted),
+                        a(c.new16),
+                        a(c.plain_size),
+                    ],
+                    prereserved: a(p.prereserved),
+                    prereserved_size: a(p.prereserved_size),
+                    window_a: a(p.window_a),
+                    window_size: a(p.window_size),
+                    window_b: a(p.window_b),
+                };
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe { darner_hle::pager::replace(hooks) } {
+                    Ok(()) => println!("stream arena   the title's pager is replaced: streamed memory committed as handed out (DARNER_STREAM_ARENA=1)"),
+                    Err(e) => println!("stream arena   not placed: {e}"),
+                }
+            }
+        }
+    }
+    // `DARNER_WC_ON_DEMAND=1` (off by default): the title's write-combined
+    // heap only reserved, its pages committed as its allocator hands them
+    // out and given back as it frees them (`darner_hle::wcdemand`).
+    #[cfg(windows)]
+    if execute && darner_hle::wcdemand::wanted() {
+        match build.and_then(|b| b.wc_heap) {
+            None => println!("wc heap        not for this build: committed whole (DARNER_WC_ON_DEMAND=1)"),
+            Some(h) => {
+                let base = image.base();
+                let f = |t: darner_game::TitleFn| (base + t.rva as usize, t.entry);
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe { darner_hle::wcdemand::install(base + h.allocator as usize, f(h.alloc), f(h.free)) } {
+                    Ok(()) => println!("wc heap        committed as the title allocates from it (DARNER_WC_ON_DEMAND=1)"),
+                    Err(e) => println!("wc heap        not hooked, committed whole: {e}"),
+                }
+            }
+        }
+    }
     // No vignette when aiming or moving fast (DARNER_NO_AIM_VIGNETTE=1), no
     // lens flare (DARNER_NO_LENS_FLARE=1).
     #[cfg(windows)]
@@ -921,6 +1027,27 @@ pub fn run(
             Err(why) => {
                 println!("heap hooks: off for this executable: {why}");
                 darner_hle::heap_hooks::refused(&why);
+            }
+        }
+    }
+    // DARNER_TABLEFILL=1 (experimental, off by default): the title's two
+    // descriptor table fills tell which tables a bind has just filled, so a
+    // draw's table entries known up to date are skipped as a group
+    // (`darner-gpu`'s `tablefill`). Another build, or a fill whose bytes
+    // differ: nothing changes.
+    #[cfg(windows)]
+    if execute && darner_hle::tablefill::wanted() {
+        match build.and_then(|b| b.table_fills) {
+            None => println!("table fills    not for this build (DARNER_TABLEFILL)"),
+            Some(fills) => {
+                let base = image.base();
+                let at = |f: darner_game::TitleFn| (base + f.rva as usize, f.entry);
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe { darner_hle::tablefill::install([at(fills[0]), at(fills[1])]) } {
+                    Ok(()) => println!("table fills    hooked: draws skip table entries known up to date (DARNER_TABLEFILL=1)"),
+                    Err(e) => println!("table fills    not placed: {e}"),
+                }
             }
         }
     }
@@ -1021,6 +1148,9 @@ pub fn run(
     };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    // `DARNER_CORES=fast`: the title's main thread beside its others.
+    #[cfg(windows)]
+    darner_hle::modules::placement::bind_main(&main);
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;

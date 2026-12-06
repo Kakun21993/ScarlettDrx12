@@ -666,8 +666,8 @@ plain! {
     TOPOLOGY topology = state::topology, (v: u32);
     STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
     DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
-    COMPUTE_TABLE compute_table = state::compute_table, (slot: u32, handle: u64);
-    GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
+    COMPUTE_TABLE compute_table_put = state::compute_table, (slot: u32, handle: u64);
+    GRAPHICS_TABLE graphics_table_put = state::graphics_table, (slot: u32, handle: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
@@ -695,6 +695,16 @@ plain! {
     BEGIN_QUERY record_begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
     END_QUERY record_end_query = super::end_query, (heap: This, kind: u32, index: u32);
     RESOLVE_QUERIES record_resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+}
+
+/// A table bind, written down with the slot tagged if the title's thread
+/// just filled the table (`crate::tablefill`, `DARNER_TABLEFILL=1`): the bind
+/// runs later on a thread of ours, which has no note of the fill.
+pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+    compute_table_put(this, crate::tablefill::tag(slot, handle), handle);
+}
+pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+    graphics_table_put(this, crate::tablefill::tag(slot, handle), handle);
 }
 
 fn hold_query_objects(this: This, heap: This, kind: u32, buffer: This) {
@@ -852,6 +862,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // `DARNER_ENHANCED_BARRIERS`: the entries read now, while the groups
+    // are live, and recorded in turn (`super::enhanced`).
+    if count > 0 && !groups.is_null() && super::enhanced::on() {
+        // SAFETY: the title's groups, for this call.
+        let entries = unsafe { super::enhanced::pack(count, groups) };
+        front(this).put_with(
+            BARRIER_GROUPS,
+            &[u64::from(entries.len() as u32) | (1u64 << 62)],
+            &[bytes_of(entries.as_ptr(), entries.len())],
+        );
+        return;
+    }
     if count > 0 && crate::host::place::narrow_groups() {
         match super::pack_barrier_groups(count, groups) {
             super::PackedGroups::Skip => {
@@ -1106,7 +1128,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
-                if w[0] & (1u64 << 63) != 0 {
+                if w[0] & (1u64 << 62) != 0 {
+                    let n = (w[0] & 0xFFFF_FFFF) as usize;
+                    let entries: *const super::enhanced::Entry = at_or(w, 1);
+                    // SAFETY: `n` entries written down by `barrier_groups`.
+                    let entries = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(entries, n) } };
+                    super::enhanced::record(list, entries);
+                } else if w[0] & (1u64 << 63) != 0 {
                     super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
                 } else {
                     super::barrier_groups(list, n as u32, std::ptr::null());

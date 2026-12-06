@@ -202,6 +202,8 @@ mod tests {
     /// point, then copies, closes and runs with the device still there.
     #[test]
     fn rest_pipeline_binds_draws_and_runs() {
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else { return };
         let rest = make(&host.device).expect("the rest pipeline");
         let list = host.new_list().unwrap();

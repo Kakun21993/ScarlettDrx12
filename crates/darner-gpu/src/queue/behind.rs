@@ -787,7 +787,7 @@ impl Work for Job {
                 }
                 // Met by a flight in the air: on a queue of its own the
                 // submission would wait for it.
-                if ahead && crate::host::two_queues::on() && !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                if ahead && crate::host::two_queues::tracking() && !hosts().any(|list| crate::host::will_meet(list, wait)) {
                     crate::host::two_queues::value_passed(queue, wait);
                 }
             }

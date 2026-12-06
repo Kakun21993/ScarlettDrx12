@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
+mod allocators;
+#[cfg(windows)]
 mod alias_rt;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod backing;
@@ -25,6 +27,7 @@ mod backing;
 mod barstat;
 mod ambient;
 mod bench;
+pub use bench::flush_frame_csv_on_exit;
 #[cfg(windows)]
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -206,6 +209,9 @@ mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
 pub(crate) mod gpu_owned;
+/// The title's alias pool mapped uncommitted (`DARNER_ALIAS_ON_CARD=1`).
+#[cfg(windows)]
+pub mod alias_pool;
 pub(crate) mod pagemap;
 pub(crate) mod cardledger;
 #[cfg(windows)]
@@ -213,15 +219,6 @@ mod pack;
 #[cfg(windows)]
 mod port;
 
-/// Whether renderer port 1 (`DARNER_PORT_CONSTANTS`) is on, as the GPU side
-/// decides it (unset: on, except on Ampere cards). The runtime's memory side
-/// does not ask this: xmem reads the variable itself and takes unset as off
-/// (`port_on` there records why), so unset the 32-bit heap's pages are not
-/// arranged and the port places nothing.
-#[cfg(windows)]
-pub fn port_constants_on() -> bool {
-    port::on()
-}
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
@@ -319,6 +316,11 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
+mod texdiscard;
+mod memhook;
+#[cfg(windows)]
+pub use texdiscard::{GiveUp as TextureGiveUp, Restore as TextureRestore, texture_discard_on, use_texture_discard};
+#[cfg(windows)]
 mod pagebuf;
 #[cfg(windows)]
 mod hotpages;
@@ -329,6 +331,9 @@ pub mod signature;
 pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
+/// Descriptor tables the title says it filled (`DARNER_TABLEFILL=1`).
+#[cfg(windows)]
+pub mod tablefill;
 /// The PC's card, memory and monitor, and the F1 settings picked from them.
 #[cfg(windows)]
 pub mod rig;
@@ -342,6 +347,8 @@ pub mod upscale_fallback;
 mod sharpen;
 mod stall;
 mod switch;
+#[cfg(windows)]
+mod texheap;
 mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build). Public (hidden) so that
 // `toggled!` and `asked_for!`, which reach `$crate::ab`, work in the crates that use darner-gpu.
@@ -424,6 +431,13 @@ pub fn frame_phase() -> u32 {
 #[cfg(windows)]
 pub fn place_process() {
     cores::place_process();
+}
+
+/// Has `start` run by each of our threads that does a frame's work as it
+/// starts (`DARNER_CORES=fast` binds them beside the title's threads).
+#[cfg(windows)]
+pub fn on_frame_thread(start: fn()) {
+    cores::on_frame_thread(start);
 }
 
 /// For a thread of another crate below the frame's in priority (DirectStorage's): on the

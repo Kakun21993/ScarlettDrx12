@@ -647,7 +647,9 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
         list.Close().ok()?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
         crate::host::before_send(&queue);
+        let _cq = crate::host::compute_queue::to_queue(&queue);
         queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        drop(_cq);
         queue.Signal(&fence, 1).ok()?;
         // (Without an event: this waits.)
         fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
@@ -1274,6 +1276,14 @@ impl RemapQueue {
         }
         let first = self.ranges.partition_point(|(sequence, _)| *sequence <= cursor);
         Some(self.ranges.iter().skip(first).map(|&(_, range)| range).collect())
+    }
+
+    /// Current sequence for a newly created heap, sealing earlier unpublished
+    /// entries so later overlapping writes or compaction cannot bump their
+    /// sequence numbers past this heap's starting cursor.
+    fn cursor(&mut self) -> u64 {
+        self.published = self.latest;
+        self.latest
     }
 }
 
@@ -3692,7 +3702,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
-            remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
+            remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).cursor()),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
         };
@@ -4604,6 +4614,7 @@ impl HostHeap {
             if noneutral::again(was)
                 && mode > 0
                 && class == Class::Texture
+                && (mode != 3 || noneutral::tiny_ok(view))
                 && let Ok(tiny) = noneutral::tiny_view(view, self.at(index))
             {
                 noneutral::COUNTS.again_tiny.fetch_add(1, Ordering::Relaxed);
@@ -4624,6 +4635,21 @@ impl HostHeap {
         let way = if mode == 0 {
             // (As before: the neutral texture, or null where it has none.)
             Way::Neutral
+        } else if mode == 3 {
+            // (b) alone ([`noneutral::tiny_only`]); else what mode 0 shows:
+            // the kept texture where `DARNER_KEEP_SHOWN` keeps it, else the
+            // neutral one.
+            let made = (class == Class::Texture && noneutral::tiny_ok(view))
+                .then(|| noneutral::tiny_view(view, self.at(index)).ok())
+                .flatten();
+            match made {
+                Some(t) => {
+                    tiny = Some(t);
+                    Way::Tiny
+                }
+                None if matches!(before, noneutral::Before::Other { kept: true }) => Way::Kept,
+                None => Way::Neutral,
+            }
         } else if class == Class::Target {
             // Not rendered yet: what an empty target reads.
             zero = noneutral::zero_view(view, self.at(index));
@@ -5587,22 +5613,6 @@ impl HostHeap {
         } else {
             self.buffers.all(|slot| slot % parts == part)
         }
-    }
-
-    /// [`HostHeap::mirror`] for a draw, asked by the heap's buffer-view
-    /// pass. With `DARNER_HEAP_LOOK_QUIET=1` what it finds does not put the
-    /// slot back in the written set, which would have the next pass look at
-    /// it again for nothing (a title write leaves a buffer slot for later,
-    /// and the pass's own look makes it).
-    #[allow(dead_code)]
-    pub(crate) fn mirror_for_pass(&self, index: u32, handle: u64) -> Option<View> {
-        if !crate::asked_for!("DARNER_HEAP_LOOK_QUIET") {
-            return self.mirror(index, handle, true);
-        }
-        FOR_PASS.set(true);
-        let view = self.mirror(index, handle, true);
-        FOR_PASS.set(false);
-        view
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -7097,8 +7107,11 @@ impl HostHeap {
                 // the next look (its stand-in stands meanwhile, not counted
                 // again). The title's null view, a structure with no host
                 // structure, a multisampled view: never made, null.
-                let again = noneutral::on()
-                    && matches!(noneutral::class(&view), noneutral::Class::Texture | noneutral::Class::Target);
+                let again = match noneutral::class(&view) {
+                    noneutral::Class::Texture => noneutral::on() || noneutral::tiny_only(),
+                    noneutral::Class::Target => noneutral::on(),
+                    _ => false,
+                };
                 let before = if again {
                     self.made.set(index, 0);
                     let old = view_at(shown as u32, (shown >> 32) as u32);
@@ -8802,10 +8815,10 @@ fn unmade_why(view: &View) -> noneutral::Unmade {
     }
 }
 
-/// `DARNER_NO_NEUTRAL=2`: a slot that would keep another texture shows the
-/// tiny copy of its own instead ([`noneutral`]).
+/// `DARNER_NO_NEUTRAL=2` or `3`: a slot that would keep another texture
+/// shows the tiny copy of its own instead ([`noneutral`]).
 fn replaces_kept(before: noneutral::Before) -> bool {
-    noneutral::mode() == 2 && matches!(before, noneutral::Before::Other { .. })
+    noneutral::tiny_over_kept() && matches!(before, noneutral::Before::Other { .. })
 }
 
 /// Whether `old` stays in a slot rewritten with `new` until `new`'s upload
@@ -10156,6 +10169,8 @@ mod tests {
     /// copied view by executing a shader rather than reading private bytes.
     #[test]
     fn views_are_made_beside_the_heap_and_copied_in() {
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             eprintln!("no D3D12 host; skipped");
             return;
@@ -11274,6 +11289,43 @@ void main() {
     }
 
     #[test]
+    fn new_heap_cursor_seals_prior_unpublished_ranges_against_coalescing() {
+        let mut history = RemapQueue::new();
+        // Wide pre-heap range recorded before the new heap exists.
+        assert!(!history.record(0x1000_0000, 0x1006_0000, REMAP_LIMIT));
+        let new_cursor = history.cursor();
+
+        // A smaller overlapping write after the heap is created must not bump
+        // the pre-heap range past `new_cursor`.
+        assert!(!history.record(0x1002_0000, 0x1003_0000, REMAP_LIMIT));
+        assert_eq!(
+            history.snapshot(new_cursor),
+            Some(vec![(0x1002_0000, 0x1003_0000)]),
+            "new heap snapshot must not include pre-heap portions"
+        );
+        // An older heap (cursor 0) still observes both entries.
+        assert_eq!(
+            history.snapshot(0),
+            Some(vec![(0x1000_0000, 0x1006_0000), (0x1002_0000, 0x1003_0000)])
+        );
+
+        // Full-queue unpublished compaction must also leave sealed pre-heap
+        // ranges behind `new_cursor`.
+        let mut compact = RemapQueue::new();
+        assert!(!compact.record(0x1000, 0x2000, 4));
+        assert!(!compact.record(0x3000, 0x4000, 4));
+        let compact_cursor = compact.cursor();
+        assert!(!compact.record(0x5000, 0x6000, 4));
+        assert!(!compact.record(0x7000, 0x8000, 4));
+        assert!(!compact.record(0x5800, 0x6800, 4));
+        assert_eq!(
+            compact.snapshot(compact_cursor),
+            Some(vec![(0x5000, 0x6800), (0x7000, 0x8000)]),
+            "compaction must not pull pre-heap ranges past the new heap's cursor"
+        );
+    }
+
+    #[test]
     fn remap_history_repeated_overlapping_and_publish_cycles_never_evict() {
         let mut history = RemapQueue::new();
         let mut cursor_a = 0u64;
@@ -11399,6 +11451,8 @@ void main() {
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
     fn remapped_memory_makes_its_texture_slots_due() {
+        #[cfg(windows)]
+        let _one = crate::watch::one_view_test();
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
