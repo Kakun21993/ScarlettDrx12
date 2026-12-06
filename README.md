@@ -1889,7 +1889,6 @@ For logs and tests:
 | `DARNER_SCRATCH_E2E_CHILD` | set by a test | off (not set) | Not a setting: used internally by one automated test. |
 | `DARNER_SHADER_CENSUS` | a file path | off (not set) | Developer tool: counts what each translated shader contains and appends the counts to that file. |
 | `DARNER_SHADER_ONLY` | shader hashes (16 digits), comma-separated | off (not set) | Developer tool for `darner shader`: looks only at the shaders with these hashes (the ones a log names). |
-| `DARNER_SHADER_SOURCE_HASH` | set by the build | set by the build | Not a setting: a value fixed when the program is built, used to key the shader cache. |
 | `DARNER_SHADER_SWITCHES` | set by the build | set by the build | Not a setting: a list fixed when the program is built of the switches the shader translator reads. |
 | `DARNER_SKIP_PIPELINES` | comma list of shader hashes | off (not set) | Diagnostics builds only: draws with the named shaders are skipped, to find which shader breaks the picture. |
 | `DARNER_SLOT_ORDER_COUNT` | none | not read | Not a setting: only named in a code comment as a counter that was left out when a change was ported. Setting it does nothing. |
