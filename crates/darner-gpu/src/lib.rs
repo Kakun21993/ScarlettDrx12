@@ -490,6 +490,8 @@ pub fn frame_phase() -> u32 {
 #[cfg(windows)]
 pub fn place_process() {
     cores::place_process();
+    // (`DARNER_PROCESS_CORES`: before the title's threads start.)
+    cores::machine::place_process_cores();
 }
 
 /// Has `start` run by each of our threads that does a frame's work as it

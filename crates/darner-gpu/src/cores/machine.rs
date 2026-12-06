@@ -122,6 +122,108 @@ impl Machine {
         }
         cores.get(k % cores.len().max(1)).map(|c| c.logical[0])
     }
+
+    /// The process's default CPU sets under `how`: `None` for [`ProcessCores::Free`], or where a
+    /// set id is not known or there is none.
+    pub(crate) fn process_selection(&self, how: ProcessCores) -> Option<Vec<u32>> {
+        let first = self.performance().map(|c| c.logical[0].set);
+        let ids: Vec<u32> = match how {
+            ProcessCores::Free => return None,
+            ProcessCores::NoSmt => first.chain(self.efficiency().map(|l| l.set)).collect(),
+            ProcessCores::P1Only => first.collect(),
+        };
+        (!ids.is_empty() && ids.iter().all(|&id| id != 0)).then_some(ids)
+    }
+
+    /// For each logical processor, by group then number: whether another logical processor of
+    /// its core is in `allowed` (set ids; `None`: all are).
+    pub(crate) fn siblings_allowed(&self, allowed: Option<&[u32]>) -> Vec<[bool; 64]> {
+        let mut table = vec![[false; 64]; self.kinds.len()];
+        for c in &self.cores {
+            for l in &c.logical {
+                let beside = c.logical.iter().any(|o| o != l && allowed.is_none_or(|a| a.contains(&o.set)));
+                if let Some(at) = table[usize::from(l.group)].get_mut(usize::from(l.number)) {
+                    *at = beside;
+                }
+            }
+        }
+        table
+    }
+}
+
+/// What the process's default CPU sets are (`DARNER_PROCESS_CORES`): threads without a
+/// selection of their own run there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ProcessCores {
+    /// As without the switch: nothing set.
+    Free,
+    /// The first logical processor of each performance core and every efficiency one: no
+    /// second logical processor of a performance core.
+    NoSmt,
+    /// Only the first logical processor of each performance core.
+    P1Only,
+}
+
+fn parse_process(v: Option<&str>) -> Option<ProcessCores> {
+    match v.map(str::trim) {
+        None | Some("") | Some("free") => Some(ProcessCores::Free),
+        Some("nosmt") => Some(ProcessCores::NoSmt),
+        Some("p1only") => Some(ProcessCores::P1Only),
+        Some(_) => None,
+    }
+}
+
+/// `DARNER_PROCESS_CORES`, read once: `free` (the default), `nosmt` or `p1only`; another value
+/// is warned of and means `free`.
+pub(crate) fn process_cores() -> ProcessCores {
+    static HOW: OnceLock<ProcessCores> = OnceLock::new();
+    *HOW.get_or_init(|| {
+        let v = std::env::var("DARNER_PROCESS_CORES").ok();
+        parse_process(v.as_deref()).unwrap_or_else(|| {
+            tracing::warn!("DARNER_PROCESS_CORES={} is none of free, nosmt and p1only; free", v.unwrap_or_default());
+            ProcessCores::Free
+        })
+    })
+}
+
+/// The process's default CPU sets as `DARNER_PROCESS_CORES` says, before the title's threads
+/// start (threads with a selection of their own, as the list threads under `DARNER_LIST_CORES`,
+/// keep it); nothing under `free` (the default), nor where `crate::cores` set them already.
+pub(crate) fn place_process_cores() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
+    let how = process_cores();
+    if how == ProcessCores::Free {
+        return;
+    }
+    if super::PROCESS_SETS.get().is_some() {
+        tracing::warn!(?how, "DARNER_PROCESS_CORES not applied: the process's sets are set already (DARNER_CACHE_CORES or DARNER_SUBMIT_CORE_ALONE)");
+        return;
+    }
+    let Some(m) = machine() else {
+        tracing::warn!(?how, "DARNER_PROCESS_CORES not applied: the machine is not known");
+        return;
+    };
+    let Some(ids) = m.process_selection(how) else {
+        tracing::warn!(?how, "DARNER_PROCESS_CORES not applied: no CPU sets known for the cores");
+        return;
+    };
+    // SAFETY: our own process and a list of the system's own set ids.
+    if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_ptr(), ids.len() as u32) } == 0 {
+        tracing::warn!(?how, error = %std::io::Error::last_os_error(), "DARNER_PROCESS_CORES not applied: the process's sets were refused");
+        return;
+    }
+    let all = m.cores.iter().map(|c| c.logical.len()).sum::<usize>();
+    tracing::info!("the process's threads without a selection of their own run on {} of {all} logical processors (DARNER_PROCESS_CORES={how:?})", ids.len());
+    let _ = super::PROCESS_SETS.set(ids);
+}
+
+/// Whether another logical processor of the calling thread's core is one the process's
+/// threads may run on (its default sets; all where none are set), for the processor `here`
+/// told: by group and number.
+fn sibling_allowed(group: u16, number: u8) -> bool {
+    static TABLE: OnceLock<Vec<[bool; 64]>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| machine().map_or_else(Vec::new, |m| m.siblings_allowed(super::PROCESS_SETS.get().map(Vec::as_slice))));
+    table.get(usize::from(group)).and_then(|g| g.get(usize::from(number))).copied().unwrap_or(false)
 }
 
 /// Where the list threads are asked to run (`DARNER_LIST_CORES`).
@@ -175,16 +277,17 @@ pub(crate) fn machine() -> Option<&'static Machine> {
         .as_ref()
 }
 
-/// The kind of logical processor the calling thread is on now (one `GetCurrentProcessorNumberEx`).
+/// The kind of logical processor the calling thread is on now, and whether another logical
+/// processor of its core is one the process's threads may run on (one `GetCurrentProcessorNumberEx`).
 #[inline]
-pub(crate) fn here() -> usize {
+pub(crate) fn here() -> (usize, bool) {
     use windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER;
     use windows_sys::Win32::System::Threading::GetCurrentProcessorNumberEx;
-    let Some(m) = machine() else { return UNKNOWN };
+    let Some(m) = machine() else { return (UNKNOWN, false) };
     let mut n = PROCESSOR_NUMBER::default();
     // SAFETY: a valid out pointer.
     unsafe { GetCurrentProcessorNumberEx(&mut n) };
-    m.kind(n.Group, n.Number)
+    (m.kind(n.Group, n.Number), sibling_allowed(n.Group, n.Number))
 }
 
 /// The cores: each one's efficiency class and logical processors (`GetLogicalProcessorInformationEx`,
@@ -274,8 +377,9 @@ pub(crate) fn list_threads_line(threads: usize, why: &str) {
         Some(m) => {
             let [p, p_lps, e, e_lps] = m.counts();
             tracing::info!(
-                "list threads: the machine has {p} performance cores ({p_lps} logical processors on them) and {e} efficiency cores ({e_lps} logical processors); {threads} list threads started ({why}); a default from the machine, min(performance cores, 8), would be {}; placement DARNER_LIST_CORES={how:?}",
-                m.default_threads()
+                "list threads: the machine has {p} performance cores ({p_lps} logical processors on them) and {e} efficiency cores ({e_lps} logical processors); {threads} list threads started ({why}); a default from the machine, min(performance cores, 8), would be {}; placement DARNER_LIST_CORES={how:?}, DARNER_PROCESS_CORES={:?}",
+                m.default_threads(),
+                process_cores()
             );
         }
         None => tracing::info!("list threads: the machine's processors are not known; {threads} list threads started ({why}); placement DARNER_LIST_CORES={how:?}"),
@@ -426,6 +530,44 @@ mod tests {
         let [p, p_lps, e, e_lps] = m.counts();
         assert!(p >= 1 && p_lps >= p && e_lps >= e);
         assert!(m.selection(Placement::P).is_some());
-        assert_ne!(here(), UNKNOWN);
+        assert_ne!(here().0, UNKNOWN);
+    }
+
+    #[test]
+    fn cores_of_the_process_without_second_logical_processors() {
+        let two = machine_of(run(0, 0, 0, 2, 1));
+        assert_eq!(two.process_selection(ProcessCores::NoSmt), Some(vec![256, 257]));
+        assert_eq!(two.process_selection(ProcessCores::P1Only), Some(vec![256, 257]));
+        assert_eq!(two.process_selection(ProcessCores::Free), None);
+        assert!(two.siblings_allowed(None)[0][..2].iter().all(|&b| !b));
+
+        let four = machine_of(run(0, 0, 0, 4, 2));
+        let nosmt = four.process_selection(ProcessCores::NoSmt).unwrap();
+        assert_eq!(nosmt, [256, 258, 260, 262]);
+        assert_eq!(four.process_selection(ProcessCores::P1Only).unwrap(), nosmt);
+        assert!(four.siblings_allowed(None)[0][..8].iter().all(|&b| b));
+        assert!(four.siblings_allowed(Some(&nosmt))[0][..8].iter().enumerate().all(|(i, &b)| b == (i % 2 == 1)));
+
+        let mut cores = run(1, 0, 0, 8, 2);
+        cores.extend(run(0, 0, 16, 16, 1));
+        let hybrid = machine_of(cores);
+        let nosmt = hybrid.process_selection(ProcessCores::NoSmt).unwrap();
+        assert_eq!(nosmt, (256..272).step_by(2).chain(272..288).collect::<Vec<_>>());
+        assert_eq!(hybrid.process_selection(ProcessCores::P1Only).unwrap(), (256..272).step_by(2).collect::<Vec<_>>());
+        let beside = hybrid.siblings_allowed(Some(&nosmt));
+        // A first logical processor's sibling is out; a second's (the first) is in; E cores have none.
+        assert_eq!((beside[0][0], beside[0][1], beside[0][16]), (false, true, false));
+
+        let mut cores = run(0, 0, 0, 32, 2);
+        cores.extend(run(0, 1, 0, 16, 2));
+        let groups = machine_of(cores);
+        let p1 = groups.process_selection(ProcessCores::NoSmt).unwrap();
+        assert_eq!((p1.len(), p1[31], p1[32]), (48, 256 + 62, 256 + 64));
+        let beside = groups.siblings_allowed(Some(&p1));
+        assert_eq!((beside[1][0], beside[1][1], beside[1][31]), (false, true, true));
+        assert_eq!(parse_process(Some("nosmt")), Some(ProcessCores::NoSmt));
+        assert_eq!(parse_process(Some("p1only")), Some(ProcessCores::P1Only));
+        assert_eq!(parse_process(None), Some(ProcessCores::Free));
+        assert_eq!(parse_process(Some("p1")), None);
     }
 }

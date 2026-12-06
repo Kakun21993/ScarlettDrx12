@@ -291,6 +291,9 @@ static DRAWS_LINE: AtomicU64 = AtomicU64::new(0);
 /// (`crate::cores::machine::KIND_NAMES`) since the last line of the log.
 static RAN_ON: [AtomicU64; crate::cores::machine::KINDS] = [const { AtomicU64::new(0) }; crate::cores::machine::KINDS];
 static RAN_ON_CYCLES: [AtomicU64; crate::cores::machine::KINDS] = [const { AtomicU64::new(0) }; crate::cores::machine::KINDS];
+/// Streams that began on a logical processor whose core has another one the process's threads
+/// may run on (`DARNER_PROCESS_CORES`), since the last line of the log.
+static RAN_BESIDE: AtomicU64 = AtomicU64::new(0);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -470,7 +473,7 @@ impl Recording {
         let began = std::time::Instant::now();
         let cycles = thread_cycles();
         // (The kind of processor the stream begins on: one processor-number read.)
-        let ran_on = crate::cores::machine::here();
+        let (ran_on, beside) = crate::cores::machine::here();
         let span = crate::timeline::span("translate list chunk");
         // (The per-draw counts of `crate::draw` and `crate::list` are this thread's own
         // until the stream is translated: added up once, not per draw.)
@@ -483,6 +486,7 @@ impl Recording {
         let spent = thread_cycles().wrapping_sub(cycles);
         crate::tally::add(&RAN_ON[ran_on], 1);
         crate::tally::add(&RAN_ON_CYCLES[ran_on], spent);
+        crate::tally::add(&RAN_BESIDE, u64::from(beside));
         drop(tally);
         crate::unshared::span_end();
         span.end();
@@ -699,7 +703,8 @@ fn ran_on_text() -> String {
         .filter(|&k| k != UNKNOWN || streams[k] > 0)
         .map(|k| format!("{} {:.0} %{} ({:.0} %{})", KIND_NAMES[k], share(streams[k], all), if k == 0 { " of streams" } else { "" }, share(cycles[k], all_cycles), if k == 0 { " of processor time" } else { "" }))
         .collect();
-    format!("; ran on: {}", parts.join(", "))
+    let beside = RAN_BESIDE.swap(0, Relaxed);
+    format!("; ran on: {}; sibling allowed to the process {:.0} % of streams", parts.join(", "), share(beside, all))
 }
 
 #[inline]
