@@ -439,6 +439,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 }
 
 mod store;
+mod destinations;
 
 /// `DARNER_DSTORAGE_CACHE=1` (off by default): BCPack requests' decoded
 /// bytes are kept in the cache folder across runs and read back instead of
@@ -1053,6 +1054,7 @@ struct Job {
     request: Request,
     note: Note,
     file: HeldFile,
+    dest: HeldDestination,
     staging: u64,
 }
 
@@ -1610,7 +1612,7 @@ impl Lanes {
             self.refused += 1;
             return None;
         }
-        let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
+        let (seq, Read { request, note, file, dest }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
@@ -1627,6 +1629,7 @@ impl Lanes {
             request,
             note,
             file,
+            dest,
             staging,
         })
     }
@@ -1655,6 +1658,7 @@ impl Lanes {
             seq,
             request,
             file,
+            dest,
             staging,
             ..
         } = job;
@@ -1664,6 +1668,9 @@ impl Lanes {
         // Release the file before publishing completion, signalling the error
         // event, or waking close.
         drop(file);
+        // And the destination, before a status can tell the title the bytes
+        // have landed.
+        drop(dest);
         self.running_since.remove(&(id, seq));
         self.staged -= staging;
         if let Some(lane) = self.lanes.get_mut(&id) {
@@ -1984,15 +1991,18 @@ struct Read {
     request: Request,
     note: Note,
     file: HeldFile,
+    dest: HeldDestination,
 }
 
 impl Read {
     fn new(request: Request, note: Note) -> Self {
         let file = HeldFile::new(&request);
+        let dest = HeldDestination::new(&request);
         Self {
             request,
             note,
             file,
+            dest,
         }
     }
 }
@@ -3025,33 +3035,36 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
     result
 }
 
-/// Plain-address destinations being written now (`[at, at + len)`), for
-/// the stream arena (`crate::pager`), which keeps a released block from
-/// being handed out again while a read still writes it.
-static IN_FLIGHT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// Plain-address destinations of the reads in flight (`[at, at + len)`),
+/// for the stream arena (`crate::pager`), which keeps a released block from
+/// being handed out again while a read still targets it. A read counts from
+/// its enqueue until it has finished or its `Read` is dropped, not only while
+/// bytes are written. A leaf lock: nothing is called while it is held.
+static IN_FLIGHT: std::sync::Mutex<destinations::Destinations> =
+    std::sync::Mutex::new(destinations::Destinations::new());
 
-/// One destination in [`IN_FLIGHT`] while this lives.
-struct InFlight(usize, usize);
+/// One plain-address destination in [`IN_FLIGHT`] while this lives; none for
+/// a request into physical pages.
+struct HeldDestination(Option<(usize, usize)>);
 
-impl InFlight {
-    fn new(at: usize, len: usize) -> InFlight {
-        IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
-        InFlight(at, len)
+impl HeldDestination {
+    fn new(request: &Request) -> Self {
+        let dest = (request.options & PAGE_DESTINATION == 0)
+            .then_some((request.destination as usize, request.destination_size as usize));
+        IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).add(dest);
+        Self(dest)
     }
 }
 
-impl Drop for InFlight {
+impl Drop for HeldDestination {
     fn drop(&mut self) {
-        let mut v = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = v.iter().position(|&x| x == (self.0, self.1)) {
-            v.swap_remove(i);
-        }
+        IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(self.0);
     }
 }
 
-/// Whether a storage read being written now meets `[at, at + len)`.
+/// Whether a storage read in flight meets `[at, at + len)`.
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
-    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, n)| a < at + len && at < a + n)
+    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).meets(at, len)
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -3069,7 +3082,6 @@ fn into_destination(
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
         let writing = darner_gpu::kernel_writing(request.destination as usize, len);
-        let _in_flight = InFlight::new(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -4327,6 +4339,85 @@ mod tests {
         std::fs::remove_file(dir.path().join("data.bin")).unwrap();
         assert_eq!(out, [0; 16]);
         assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+    }
+
+    #[test]
+    fn a_destination_is_in_flight_from_enqueue_until_its_read_has_run_or_is_dropped() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(1, Lane::new(1, 64));
+        l.lanes.insert(2, Lane::new(1, 64));
+        let mut buf = [0u8; 96];
+        let at = buf.as_mut_ptr() as usize;
+        for (lane, from) in [(1, 0), (2, 0), (2, 64)] {
+            let r = request(
+                MEMORY_SOURCE,
+                buf[from..].as_mut_ptr().cast(),
+                32,
+                buf.as_ptr().cast(),
+                0,
+                32,
+            );
+            let lane = l.lanes.get_mut(&lane).unwrap();
+            lane.unsubmitted.push(Command::Read(Read::new(r, Note::default())));
+        }
+        assert!(destination_in_flight(at, 32) && destination_in_flight(at + 64, 32));
+        l.submit(1, false);
+        let job = l.start().unwrap();
+        assert_eq!(job.lane, 1);
+        // Lane 2 is not submitted: dropping its commands drops the reads.
+        l.lanes.get_mut(&2).unwrap().unsubmitted.clear();
+        assert!(!destination_in_flight(at + 64, 32));
+        assert!(!destination_in_flight(at + 32, 64));
+        // Lane 1's running read still holds the first 32 bytes.
+        assert!(destination_in_flight(at, 32) && destination_in_flight(at + 31, 1));
+        l.finish(job, Ok(()));
+        assert!(!destination_in_flight(at, 96));
+    }
+
+    #[test]
+    fn a_queued_destination_is_in_flight_until_the_queue_closes() {
+        let queue = new_queue(0);
+        let mut out = [0u8; 16];
+        let src = [7u8; 16];
+        let at = out.as_mut_ptr() as usize;
+        enqueue(
+            queue,
+            &request(MEMORY_SOURCE, out.as_mut_ptr().cast(), 16, src.as_ptr().cast(), 0, 16),
+        );
+        assert!(destination_in_flight(at, 16));
+        void(queue, 0x40);
+        assert!(!destination_in_flight(at, 16));
+        assert_eq!(out, [0; 16]);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+    }
+
+    #[test]
+    fn a_destination_is_not_in_flight_once_its_status_is_signalled() {
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 16];
+        let src = [7u8; 16];
+        let at = out.as_mut_ptr() as usize;
+        enqueue(
+            queue,
+            &request(MEMORY_SOURCE, out.as_mut_ptr().cast(), 16, src.as_ptr().cast(), 0, 16),
+        );
+        enqueue_status(queue, array, 0);
+        assert!(destination_in_flight(at, 16));
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert!(!destination_in_flight(at, 16));
+        assert_eq!(out, src);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+        assert_eq!(release(array.cast::<Instance<StatusArray>>()), 0);
+    }
+
+    #[test]
+    fn a_page_destination_is_not_indexed() {
+        let mut out = [0u8; 16];
+        let r = request(PAGE_DESTINATION, out.as_mut_ptr().cast(), 16, std::ptr::null(), 0, 16);
+        assert!(HeldDestination::new(&r).0.is_none());
+        let plain = request(0, out.as_mut_ptr().cast(), 16, std::ptr::null(), 0, 16);
+        assert_eq!(HeldDestination::new(&plain).0, Some((out.as_ptr() as usize, 16)));
     }
 
     #[test]
