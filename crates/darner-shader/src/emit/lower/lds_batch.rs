@@ -15,7 +15,7 @@
 //! its guard hold. When that implies the lane's bit of a compare of its thread id `v0`
 //! (as the program received it) with a constant `k` ([`Structured::masks`]), the lane is
 //! thread `k`, which in a group whose first dimension is a multiple of 64 is console lane
-//! `k % 64` of its wave: half `k % 64 / 32`. `CS_WriteRasterClassificationResults`
+//! `k % 64` of its wave: half `k % 64 / 32`. The raster classification's writer
 //! (`b8f3f7979d6bbc50`, 1,024 threads) has thread 0 clear 800 dwords of LDS in 400
 //! `ds_write2_b32` before the group's first `s_barrier`: 400 meetings of console wave 0's two
 //! host waves, one after the other, now one.

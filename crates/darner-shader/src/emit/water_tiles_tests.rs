@@ -1,4 +1,4 @@
-//! The tile split of `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the game,
+//! The tile split of the water's tiled light (the game,
 //! `1aa247ed3653b616`) as a small wave64 program, translated by the production path for a
 //! host of 32-lane waves and run on the card: each lane is a tile; tiles without water leave
 //! at once; the others look for a light in a loop that each lane leaves on its own; then an

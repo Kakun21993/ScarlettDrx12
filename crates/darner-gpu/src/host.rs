@@ -20303,7 +20303,7 @@ impl Meter {
                     sites = darner_shader::emit::defrag_meet_sites(),
                     lds_reads = darner_shader::emit::defrag_lds_sites().0,
                     lds_writes = darner_shader::emit::defrag_lds_sites().1,
-                    "CS_DefragHeap_ComputeRelocations since start"
+                    "the decal heap's defragment relocations (02384a60fda6f2d0) since start"
                 );
             }
             #[cfg(feature = "diagnostics")]
@@ -22286,7 +22286,7 @@ pub fn log_defrag_counters() {
             sites,
             lds_reads,
             lds_writes,
-            "CS_DefragHeap_ComputeRelocations counters, no device to read the waits"
+            "the decal heap's defragment relocations (02384a60fda6f2d0): counters, no device to read the waits"
         );
         return;
     };
@@ -22306,7 +22306,7 @@ pub fn log_defrag_counters() {
         wait_atomics = atomics,
         meetings_per_group = format!("{per_group:.2}"),
         iterations_per_meeting = format!("{per_meet:.2}"),
-        "CS_DefragHeap_ComputeRelocations counters"
+        "the decal heap's defragment relocations (02384a60fda6f2d0): counters"
     );
 }
 

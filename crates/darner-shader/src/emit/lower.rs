@@ -1019,7 +1019,7 @@ fn uav_order_on() -> bool {
 
 /// `DARNER_FILTER_3D=1`: a level-0 sample of a 3D texture with an immediate
 /// sampler that filters linearly and clamps (`image_sample_lz`: the colour
-/// grading's 33^3 and 64^3 tables in PS_CompositeNMB) is done in the shader:
+/// grading's 33^3 and 64^3 tables in the composite) is done in the shader:
 /// the eight texels around the point are read as they are (`textureLoad`)
 /// and weighted by distance, instead of the card's filtered sample.
 /// Off by default: an experiment. In some runs the composite's first table
@@ -1707,7 +1707,7 @@ impl<'a> Lower<'a> {
             {
                 // the flat id rounded down is not a host wave's base on every host (#1243: NVIDIA
                 // fills 2-D groups from 16 x 2 tiles). A group in one dimension whose LDS has no
-                // dword left for the counter (`CS_CollectTriangles_Meshlets` folded: 8,192 of its
+                // dword left for the counter (the meshlet gathering folded: 8,192 of its
                 // own) does without: its host waves hold 32-aligned runs of flat ids. A 2-D one
                 // takes it and is refused past the host's 32 KiB (`run`).
                 ticket = Some(s.lds_dwords);
@@ -1958,7 +1958,7 @@ impl<'a> Lower<'a> {
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
+                // the other half of its dst, a deferred pixel program): evaluated as the pair it
                 // starts. Approximate for those other bits (P0 + i P10 on the console); a
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
@@ -2698,7 +2698,7 @@ impl<'a> Lower<'a> {
         let round_modes = round16::block_entries(p);
         self.pair_safe = !counted;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
-        // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
+        // exchanges' dwords past it must fit (the meshlet gathering uses all 32 KiB).
         if self.s.lds_dwords > HOST_LDS_DWORDS && std::env::var_os("DARNER_WAVE_WHY").is_some() {
             // (the program's own LDS, then what the translation adds past it)
             let own = match &self.x.native.io {
@@ -5084,7 +5084,7 @@ impl<'a> Lower<'a> {
     /// counter, two a meeting, and the wave reads the counter until it reaches the next even
     /// number, at most [`MEETING_POLLS`] times). (The first form counted each of the 64 lanes
     /// in with an atomic and polled with an atomic per lane: 11.9 ms a frame for
-    /// `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code after it is in a new
+    /// the heap defragmentation alone, run 184458.) The code after it is in a new
     /// block ([`Self::cur`]). With console waves meeting on their own, what comes back says
     /// whether the other half was not met because it had left the program: what it wrote
     /// for this meeting is old ([`Self::zero_if_absent`]).
@@ -6440,7 +6440,7 @@ impl<'a> Lower<'a> {
     /// The console runs it only if the first thread's lane still runs there: a group whose
     /// first thread has left (its pixel is not water, say) starts from what the group before
     /// it left in LDS, which on the console is the neighbouring tile's sane values and on a
-    /// PC card is anything. Seen in `water_shading:CS_TransmissionVolumetrics_Tiled`
+    /// PC card is anything. Seen in the water's tiled light
     /// (the game, build 1.0.2.1, capture water3, RTX 4070 SUPER): it keeps the tile's least and
     /// greatest depth in LDS, set to "none yet" by thread (0,0) after the lanes off the water
     /// have left; of 124 tiles whose first pixel was not water 71 wrote nothing (dark slabs
@@ -6735,7 +6735,7 @@ impl<'a> Lower<'a> {
         // So: the dword's place, and whether it is inside (`None`: not asked; the place is then
         // taken as inside, as before 2026-11-27, `DARNER_LDS_BOUNDS=0`). A place outside is
         // given as the last dword inside: reads of it are replaced by 0, writes left out.
-        // Seen in `CS_SortRayTiles` (the cloud pass's sort of its ray tiles, 256 threads a group):
+        // Seen in the cloud pass's ray tile sort (the sort of its ray tiles, 256 threads a group):
         // a counting sort over 256 bins in LDS, the bin a thread clears and reads addressed by
         // its number in the whole dispatch. Of the 32 groups dispatched only the first has
         // entries of its own to sort; the 31 others clear and read at up to 32 KiB behind their
@@ -15135,7 +15135,7 @@ impl<'a> Lower<'a> {
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight, 2026-11-24, run 12).
+        // (a textured pixel program, 2026-11-24, run 12).
         // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
         // past 256 or a compute loop past 4,096 is cut short. (They were
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
@@ -15143,7 +15143,7 @@ impl<'a> Lower<'a> {
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.) A loop whose count the
         // program fixes cannot run away on missing data, so it runs that
-        // count (at most `trips::TRIP_CEILING`): PS_IntegrateEnvBRDF's 256
+        // count (at most `trips::TRIP_CEILING`): the environment BRDF table's 256
         // and 512 samples a texel were cut to 128.
         let own = self.trips.get(&h).copied().unwrap_or(0);
         let limit = match super::loop_limit() {
@@ -15266,7 +15266,7 @@ impl<'a> Lower<'a> {
         // that pair comes through a join that only a loop header's join reads, the zero above
         // said "no lane in the lower half" from the second iteration on: the read took the
         // upper half's first lane, and with no lane there a stale one. A word loop's counter
-        // read so never moved (`ptfx_CS_lightAtlas_Sprite`: every wave of 32 sprites or fewer
+        // read so never moved (the particle light atlas: every wave of 32 sprites or fewer
         // ran to the iteration limit, 60-80 ms of the card each, and its lanes left without
         // their store). So there the joins of lane masks are read too, whatever the switch:
         // a mask has a DXIL form, the ballot of its lanes. (18 of the title's programs come

@@ -48,8 +48,8 @@ pub fn with_postfx_strips<R>(strips: Strips, f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// The vignette's guard (`PS_Composite*` and `PS_LateComposite` share an
-/// inline `ApplyVignette` block behind one constant): `s_buffer_load_dwordx4 s[d:d+3], _, 544` ; `s_waitcnt` ;
+/// The vignette's guard (the composite and the late composite share an
+/// inline vignette block behind one constant): `s_buffer_load_dwordx4 s[d:d+3], _, 544` ; `s_waitcnt` ;
 /// `s_cmp_eq_u32 s[d+3], 0` ; `s_cbranch_scc1 +83`. The branch's byte offset.
 fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
     if native.stage != HwStage::Ps {
@@ -77,7 +77,7 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
 }
 
 /// The PostFX composite's screen overlay (`DARNER_NO_SCREEN_OVERLAY=1`): in
-/// `PS_Composite_97148495`, after the night tint, a whole-screen texture is
+/// the composite `97148495`, after the night tint, a whole-screen texture is
 /// sampled at the pixel's place (its window from the constants at 1168,
 /// 0x490) and blended over the colour by the weight at 1164 (0x48c), whose
 /// dword it loads with the three before it at 1152 (0x480):
@@ -121,7 +121,7 @@ fn find_postfx_overlay_branch(native: &NativeProgram) -> Option<(usize, u32)> {
 /// the timecycle's `postfx_grad_*`: at night its top is multiplied by 0.1
 /// and its bottom by 0.3, with a part the card works out from the picture;
 /// the "dark edges" VI-Patch takes away on the PS5). In
-/// `PS_Composite*_97148495` a colour from top to bottom (constants from
+/// the composites `97148495` a colour from top to bottom (constants from
 /// 0x290, sixteen dwords; lerps on the pixel's height, `v_fmac_f32 g, x,
 /// v5`) and one from left to right (from 0x2d0; lerps on its width, `...,
 /// v4`) are made at the pixel's place, and before the first
@@ -192,7 +192,7 @@ fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]
 /// The local-exposure grid's copy of the screen gradient: the PostFX
 /// composite picks its local exposure out of a bilateral grid by the
 /// brightness of its colour after the gradient, and
-/// `BilateralGrid:CS_ComputeLuminanceBilateralGrid_fd055897` builds that grid
+/// the luminance grid program `fd055897` builds that grid
 /// from the scene multiplied by the same gradient (worked out again from the
 /// same constants and lerped on the pixel's place). With the gradient taken
 /// out of the composite alone the brightness looked up is not the one the
@@ -307,8 +307,8 @@ fn gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
 /// earlier) or, where one side only is wanted, 0. Each such clamp becomes
 /// `v_mov_b32 coc, 0` and two `s_nop` (the same three dwords): everything is
 /// in focus. The branches that skip the sum already give 0. Seen in
-/// `PS_CopyColorAndCoC`, `PS_DownsampleColorAndCoC`, the tile
-/// classifications, the `DOFAware` temporal resolves and some composites.
+/// the colour and CoC copy and downsample, the tile
+/// classifications, the depth-of-field temporal resolves and some composites.
 fn dof_clamps(native: &NativeProgram) -> Vec<(usize, u32)> {
     const MAX: u32 = 0x41b8_0000; // 23.0
     const MIN: u32 = 0xc1b8_0000; // -23.0

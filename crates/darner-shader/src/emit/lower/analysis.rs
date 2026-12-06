@@ -323,7 +323,7 @@ fn current_program() -> String {
     PROGRAM.with_borrow(String::clone)
 }
 
-/// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):
+/// The reflections' programs (the opaque ray pre-pass and the temporal resolves):
 /// in the wave-wide form they wrote garbage colour into every glossy surface (green floors, glitter in
 /// windows, 2026-11-28); left without it, as before that form, reflections are right.
 const WIDE_SKIP_DEFAULT: [&str; 20] = [
@@ -1036,7 +1036,7 @@ pub(in crate::emit) struct LdsOrder {
     /// (`crate::structure::structure_wide_host`, or lane by lane): one that makes fewer rounds
     /// stands at the barrier behind the loop while the others stand at the one inside it, the
     /// host lets them all go on, and the first reads what the others have not written yet.
-    /// Seen in `CS_SortRayTiles` (the cloud pass, 256 threads, the game, build 1.0.2.1; captures
+    /// Seen in the ray tile sort (the cloud pass, 256 threads, the game, build 1.0.2.1; captures
     /// cloud3 and cloud4, RTX 4070 SUPER): its counting and its scattering loop take 15
     /// entries a thread, the last threads none; the host waves of those read the bins' counts
     /// while the others still counted, the places they worked out overlapped, and of the 1,068

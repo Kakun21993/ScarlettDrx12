@@ -794,7 +794,7 @@ fn lanes_past_32_take_the_high_dword_of_a_mask_held_as_a_number() {
 /// A 32-lane console wave. A register holds a lane mask on one path (the lanes below s0)
 /// and a number on the other, and is read as a number after the join, as the trace programs
 /// keep their lanes' masks and their node numbers on one stack
-/// (`deferred_tiled:CS_LaserLightShadowRaytracing`, s46 at 0x104, 0x75c and 0x188). The
+/// (the laser lights' shadow rays, s46 at 0x104, 0x75c and 0x188). The
 /// mask arrives as the ballot of its lanes.
 #[test]
 fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
@@ -825,7 +825,7 @@ fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
 
 /// A 32-lane console wave. `if (t < s0) { ... SCC = (s1 == 7) }` and a branch on SCC after
 /// the join: the skip brings the SCC of `s_and_saveexec` ("some lane is left") along
-/// (`rtdirectionalshadows:CS_RTShadowTrace32HQ_TiledFarOnly`, 0x360-0x39c). On the console
+/// (the directional shadow rays, far tiles only, 0x360-0x39c). On the console
 /// the skip is taken by the wave, so with some lane inside every lane sees the inner test.
 /// A lane that skipped on its own would see "some lane is left" instead: refused per lane,
 /// right with the branch taken wave-wide. Lane 31 stores what it saw.
@@ -958,7 +958,7 @@ fn lowered_with_wave(
 /// edge is taken as the console takes it, by each console wave as a whole, and the two console
 /// waves go round 4 and 8 times: their host waves meet per console wave
 /// ([`lower::with_pair_meetings`]). A group barrier in the loop would wait for the threads of
-/// the console wave that left it (`CS_DefragHeap_ComputeRelocations`, groups of 128, whose
+/// the console wave that left it (the heap defragmentation, groups of 128, whose
 /// console waves walk a heap each its own way).
 #[test]
 fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
@@ -1359,7 +1359,7 @@ fn one_console_wave_divergent_loop_wave_ops_widen_for_one_and_two_block_loops() 
     }
 }
 
-/// `CS_SortRayTiles`-style looped LDS atomics (`ds_add_rtn_u32` and `ds_add_u32`) after an
+/// Ray-tile-sort-style looped LDS atomics (`ds_add_rtn_u32` and `ds_add_u32`) after an
 /// `s_barrier` in a 64-thread Wave64 shader with divergent iteration counts across halves and
 /// lanes that skip the loop completely (`t >= s0`), for both 1-block and 2-block loops: lowers
 /// directly to `wave == 32` without widening, emits fence-only `dx.op.barrier` (`mode == 8`)
@@ -1470,7 +1470,7 @@ fn cs_sort_ray_tiles_divergent_loop_atomics_stay_wave32_with_fence_only() {
                 tickets.dedup();
                 assert_eq!(tickets.len(), s0 as usize, "{label}, two_blocks={two_blocks}, s0={s0}: duplicate tickets");
                 if s0 == 64 {
-                    eprintln!("ran CS_SortRayTiles-style atomic loop (two_blocks={two_blocks}) on {label}");
+                    eprintln!("ran ray-tile-sort-style atomic loop (two_blocks={two_blocks}) on {label}");
                 }
             }
         }

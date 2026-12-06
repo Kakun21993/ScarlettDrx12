@@ -204,11 +204,11 @@ dispatches, faults and what came.
 ## Without rays: the stand-in (`crates/darner-gpu/src/ambient.rs`)
 
 Without structures every ray misses. The title's program that resolves the
-diffuse light of its screen probes (`CS_ScreenProbes_TemporalResolve_*`, list
+diffuse light of its screen probes (list
 184 of a frame) then leaves the sky's light outdoors, nothing indoors, and in
 blocks of tiles what the probes' memory held. `DARNER_AMBIENT=<share>` raises
 it to an estimate right after that program: the title keeps, for its own screen
-traces, the light visible surfaces send out (`CS_CacheScreenSpaceRadiance`,
+traces, the light visible surfaces send out (a radiance cache,
 1280x720, the frame before); its mean in 64x36 cells is gathered at 160x90
 points, each cell weighted by the share of the surroundings it covers, as a
 directional value; each pixel takes it between the points by depth, with its

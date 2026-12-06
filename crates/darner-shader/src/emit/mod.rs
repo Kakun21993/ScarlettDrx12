@@ -563,7 +563,7 @@ pub fn program_loop_limits() -> &'static [(String, u32)] {
     })
 }
 
-/// `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index range
+/// The shadow tiles' ray cost balance (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index range
 /// whose loop ran toward the compute cap (4,096 rounds) on a frame of the boat scene; at 1,024
 /// (4 times what the scene needed: 256 drew the same) an RTX 2080 Ti's replayed frame took
 /// 0.88 ms less, picture unchanged (2026-12-02).
@@ -831,12 +831,12 @@ const NO_WAVE32_LOWERING: &str = "no wave32 lowering for this wave64 program";
 fn known_write_only_kernel(digest: [u8; 16]) -> bool {
     matches!(
         digest,
-              [0x2c, 0xf2, 0x1c, 0x78, 0xc9, 0x05, 0xae, 0xb6, 0xee, 0x3a, 0xe5, 0x6d, 0xed, 0x94, 0xa6, 0xf5] // CS_Classification_Water
-            | [0x49, 0x98, 0xaa, 0xd0, 0x74, 0x54, 0x01, 0x59, 0x85, 0x96, 0x0a, 0x4e, 0x1f, 0x56, 0x67, 0x85] // CS_ProjDecalReduceClassification_Scalarized
-            | [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57] // CS_Tree_BatchCull
-            | [0xfa, 0xf2, 0xf5, 0x39, 0xe1, 0x4d, 0x98, 0x63, 0x1b, 0x0b, 0xd8, 0x4a, 0x99, 0xbd, 0x3b, 0x83] // CS_VarianceFilterAlpha
-            | [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82] // CS_Tree_BatchCull_ImposterOnly
-            | [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9] // CS_CollisionRaytraced
+              [0x2c, 0xf2, 0x1c, 0x78, 0xc9, 0x05, 0xae, 0xb6, 0xee, 0x3a, 0xe5, 0x6d, 0xed, 0x94, 0xa6, 0xf5] // the water classification
+            | [0x49, 0x98, 0xaa, 0xd0, 0x74, 0x54, 0x01, 0x59, 0x85, 0x96, 0x0a, 0x4e, 0x1f, 0x56, 0x67, 0x85] // the decals' classification reduction
+            | [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57] // the tree culling
+            | [0xfa, 0xf2, 0xf5, 0x39, 0xe1, 0x4d, 0x98, 0x63, 0x1b, 0x0b, 0xd8, 0x4a, 0x99, 0xbd, 0x3b, 0x83] // the light probes' variance filter
+            | [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82] // the tree culling, impostors only
+            | [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9] // the ray-traced collision
     )
 }
 
@@ -1061,21 +1061,21 @@ fn emit_strict(
         // Off unless asked for (`DARNER_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
+        // (the particle light atlas, sprites and trails). The 32-lane programs' form below, which
         // has no barrier, stays on.
         let wide_option = std::env::var_os("DARNER_WAVE_WIDE");
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
-        // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
-        // and `_Tiled_LocalLights`, the game, build 1.0.2.1) are of that shape too: groups of 64,
+        // The volumetric light's two tiled programs (the tiled one
+        // and its local-light pass, the game, build 1.0.2.1) are of that shape too: groups of 64,
         // an LDS read and write in one lane-branch region, so no other form translates
         // them on 32-lane hosts and their dispatches were dropped (no volumetric light
         // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
-        // The underwater one (`CS_TransmissionVolumetricsSubmerged`) likewise (29 branches).
-        // The triangle clip's heap defragmentation (`vfx_triangleClip:CS_DefragHeap_
-        // ComputeRelocations`, groups of 128) holds two console waves, which walk the heap
+        // The underwater one likewise (29 branches).
+        // The triangle clip's heap defragmentation (its relocation
+        // pass, groups of 128) holds two console waves, which walk the heap
         // each its own way: their host waves meet per console wave ([`widen`]). (Its
-        // `CS_CollectTriangles_Meshlets`, groups of 1024, does not fit that way: its own LDS
+        // meshlet gathering, groups of 1024, does not fit that way: its own LDS
         // is the host group's whole 32 KiB.)
         let threads = match &native.io {
             crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
@@ -1089,7 +1089,7 @@ fn emit_strict(
             && c.digest == [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             && threads == 64;
         let wide_on = WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
-        // CS_DefragHeap_ComputeRelocations: a group of two console waves. Its
+        // The heap defragmentation: a group of two console waves. Its
         // divergent LDS is read and written in one region, so it only lowers
         // once that region is taken by both halves of a wave. The other wave
         // of the group does not wait (`with_half_meets`). Not the global switch.
@@ -1114,7 +1114,7 @@ fn emit_strict(
         // branches that are outside any divergent (per-lane) loop never puts a
         // barrier inside a divergent loop and keeps both 32-lane halves in
         // lockstep. This prevents critical 64-lane shaders such as
-        // `CS_GenerateShaderBinOffsets` and `CS_IrradianceCache_IntegrateIrradianceSH`
+        // the shader bin offsets and the irradiance cache's SH integration
         // from falling back to `local waves (APPROXIMATE, any mask)`, which
         // breaks cross-half prefix sums, LDS reductions, and lane-63 broadcasts.
         // `DARNER_SAFE_SINGLE_WAVE=0` leaves these to the forms before #1006 (a test while
@@ -1551,10 +1551,10 @@ fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
         [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e],
         [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa],
         [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33],
-        // CS_CollisionRaytraced
+        // The ray-traced collision
         [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9],
-        // The trees' instance culling (`InstanceCulling:CS_Tree_BatchCull`, its
-        // `_ImposterOnly`, `_ValidateInst` and `_ValidateInstInv`; pipeline hashes
+        // The trees' instance culling (the tree culling, its
+        // impostor-only and two validating forms; pipeline hashes
         // 55679a0547649d0b, 89d08e561897d4e5, 7c9a6a83826cdfac, 21f7ad7863620328),
         // of the same shape. Refused, their dispatches were dropped in nearly every
         // ten seconds of world (9, 1, and ~0 a frame; an RTX 5070 Ti, 2026-11-28)
@@ -1565,7 +1565,7 @@ fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
         [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82],
         [0xcc, 0x6a, 0x32, 0x5b, 0xc3, 0x17, 0xec, 0x87, 0x16, 0xde, 0xe7, 0x3f, 0x03, 0xd0, 0x2d, 0xf8],
         [0xa2, 0xa8, 0x3b, 0x0c, 0x51, 0x01, 0xd1, 0xfe, 0x9e, 0xd2, 0x14, 0xd3, 0x3f, 0xb6, 0x76, 0xff],
-        // `CS_IrradianceCache_IntegrateIrradianceSH_cb05754f` (`#0a5d4f9047b3dce4`,
+        // The irradiance cache's SH integration (`#0a5d4f9047b3dce4`,
         // groups of 64) performs a 5-stage LDS tree reduction across all 64 lanes
         // followed by a bounded (<= 6 iterations) SH ringing-suppression loop
         // (`002b68..002c98`) where `exec == -1` and every lane evaluates the exact
@@ -1634,11 +1634,11 @@ fn widens_exec(native: &NativeProgram) -> bool {
 }
 
 /// For finding which folded program does what: `DARNER_WAVE_FOLDED_ONLY=<text>,<text>...`
-/// folds only containers holding one of the texts (a program name, `CS_ShadowRender`...),
+/// folds only containers holding one of the texts (a part of a program name...),
 /// `DARNER_WAVE_FOLDED_SKIP=<text>,...` none that hold one. Unset, the skip list is
 /// [`UNFOLDED_BY_DEFAULT`]; set empty (`DARNER_WAVE_FOLDED_SKIP=`), nothing is skipped.
 ///
-/// The particle light atlas programs (`ptfx_CS_lightAtlas_Sprite` and `_Trail`, game
+/// The particle light atlas programs (sprites and trails, game
 /// build 1.0.2.1) are clustered-lighting loops: the wave takes the min and max of its
 /// lanes' light-grid cells, ORs its lanes' light masks one 32-light word at a time and
 /// walks the set bits (`s_ff1`), each lane taking only the lights of its own mask. Every
@@ -1648,21 +1648,21 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// 64-lane union with both halves' work in every step: 13 to 124 ms a frame of card time
 /// indoors on an RTX 5070, where many lights meet many particles.
 ///
-/// The tiled shadow programs (`CS_ShadowRenderTiled*`) and the hair shadow masks
-/// (`CS_GenerateShadowMasks_HairOnly`) cost less unfolded on a 32-lane host: the
-/// `CS_ShadowRenderTiled` family -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
+/// The tiled shadow programs and the hair shadow masks
+/// cost less unfolded on a 32-lane host: the
+/// tiled shadow programs -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
 /// boat scene, picture unchanged (2026-12-02).
 const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas", "CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"];
 
-/// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
-/// and the submerged ones, the title, 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
+/// The water's tiled light (the tiled pass, its local-light pass
+/// and the submerged ones, the title, 1.0.2.1). The local-light pass holds 156 console VGPRs, past
 /// the cap that folds before the wave-wide branches, and in the wave-wide form it leaves whole
 /// tiles of open water dark (#739). Folded it has no dark tiles: the boat mission played through
 /// that way on an RTX 4080 on 2026-11-29, with its doubles translated (`v_fma_f64` and the rest).
 const FOLDED_FIRST_BY_DEFAULT: &[&str] = &["TransmissionVolumetrics"];
 
-/// The tiled shadow programs (`CS_ShadowRenderTiledCascades`, `...CascadesAlpha` and
-/// `...Misc`, groups of 256): folded by default, at twice the work per host lane.
+/// The tiled shadow programs (the cascades, the cascades with alpha and
+/// the others, groups of 256): folded by default, at twice the work per host lane.
 const PAIR_FIRST_BY_DEFAULT: &[&str] = &["CS_ShadowRenderTiled"];
 
 /// Programs given the pair form (wave-wide branches, each console wave's two host waves
@@ -1701,7 +1701,7 @@ fn env_texts(name: &str) -> Option<Vec<String>> {
         .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect())
 }
 
-/// Whether a part of `c` holds one of `texts` (a program name, `CS_ShadowRender`...).
+/// Whether a part of `c` holds one of `texts` (a part of a program name...).
 fn container_holds(c: &Container, texts: &[String]) -> bool {
     texts.iter().any(|t| {
         let t = t.as_bytes();
@@ -1797,7 +1797,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     };
     // A lane that an EXEC branch takes elsewhere per lane (`v_cmpx`, then `s_cbranch_execz` to
     // the end) is gone for the rest of the host's program; a console wave that sets EXEC to
-    // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, `CS_HairTileClassify`)
+    // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, the hair tile classifier)
     // runs it on and reads it (`v_readlane_b32 s4, v2, 0`): such a program takes its EXEC
     // branches wave-wide. So does one whose lanes would decide them on conditions over both
     // halves' compares too large to follow.
@@ -1997,13 +1997,13 @@ fn loops_wave(native: &NativeProgram) -> bool {
 /// and stopped at waves of 64: [`emit_once`] went on to its approximate forms, and the
 /// program was refused ("no wave32 lowering for this wave64 program") unless it also
 /// translates with no loop branches taken together ([`emit`]'s second try).
-/// `02384a60fda6f2d0` (`CS_DefragHeap_ComputeRelocations`) did not (main at 8fc2254).
+/// `02384a60fda6f2d0` (the heap defragmentation) did not (main at 8fc2254).
 ///
 /// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
 /// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
 /// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
 /// exchange between the halves of a console wave behind the loop saw a part of the wave.
-/// Seen in `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the game, build 1.0.2.1, capture
+/// Seen in the water light's tile split (the game, build 1.0.2.1, capture
 /// water2): the tiles with local lights never counted themselves in (the lanes without one
 /// arrived later and wrote "no lane" over their ballot), their list stayed empty and those
 /// tiles of the water kept no light: dark rectangles beside lit objects.
@@ -2584,7 +2584,7 @@ mod tests {
             assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
         }
         assert_eq!(parse_program_loop_limits(None), []);
-        // The default names CS_ShadowTileBalanceRTCost at 1,024.
+        // The default names the shadow tiles' ray cost balance at 1,024.
         assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), [("7b2c3c1db2298f44".to_owned(), 1024)]);
     }
     use super::container::SigElement;

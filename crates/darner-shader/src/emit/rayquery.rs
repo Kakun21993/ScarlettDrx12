@@ -248,7 +248,7 @@ pub(super) enum AttrKind {
     /// Synthetic triangle vertex (`0` = origin, `1`/`2` = Duff orthonormal
     /// basis vectors `(t1, t2)` whose cross product faces `-ObjectRayDir * ff`)
     /// for shaders that fetch BLAS triangle vertices solely to compute a
-    /// geometric normal (e.g. `CS_RaytraceVBuffer_*` screen-space normal test).
+    /// geometric normal (e.g. the ray-traced visibility buffer's screen-space normal test).
     SynthTriVertex(u8),
 }
 
@@ -2765,7 +2765,7 @@ fn extract_cull_opacity_from_bfi60(
         }
     } else {
         // Check if `opacity_op` comes from `v_cndmask_b32(inst_op, v_and_b32(12, v_lshlrev_b32(2, dyn_flags)), _)`
-        // (dynamic `RayFlags` passed to `TraceRayInline`, e.g. `CS_RTShadowTrace32HQ`!).
+        // (dynamic `RayFlags` passed to `TraceRayInline`, e.g. the directional shadow rays!).
         if let Some(ov) = read_op(packed_inst, &opacity_op)
             && let Some(&cm_site) = ir.def_inst.get(&ov)
             && ir.inst(cm_site).name() == "v_cndmask_b32"
@@ -2825,7 +2825,7 @@ fn extract_cull_opacity_from_bfi60(
         ray_flag::NONE
     } else {
         // Check for dynamic cull dir `v_max_i32(-1, v_bfe_i32(dyn_flags, 4, 2))`
-        // (e.g. `CS_RTDistantLODLightShadow`)!
+        // (e.g. the distant lights' shadows)!
         let mut dyn_cull_flags = None;
         for op in [&cv.src[0], &cv.src[1]] {
             if let Some(mv) = read_op(cull_inst, op)
@@ -3142,7 +3142,7 @@ fn find_triangle_hit_info(
     // 7d. If NO non-opaque callback (`nonop_idx.is_none()`):
     //     Detect `RAY_FLAG_CULL_NON_OPAQUE` / `CULL_OPAQUE` (when `tri_block` is
     //     pre-filtered by `v_and_or_b32(..., tri_dw12, 1, ...) == 1` as in
-    //     `CS_ComputeClosestDepth`), and trace which header PHIs are updated!
+    //     the closest-depth program), and trace which header PHIs are updated!
     if nonop_idx.is_none() {
         let mut cull_non_opaque = false;
         let mut cull_opaque = false;
@@ -3544,7 +3544,7 @@ fn find_triangle_hit_info(
 
     // Collect implicit old-dst VGPR reads on guarded instructions inside the callback
     // whose definitions lie in `loop_blocks \ cb_inst_sites` (e.g. `v_mov_b32 v50, v28`
-    // right before `v_cmpx_ne_u32 exec, 1, v51` in `CS_ScreenProbes`!).
+    // right before `v_cmpx_ne_u32 exec, 1, v51` in the screen probes!).
     let mut dead_old_dsts = Vec::new();
     let mut seen_old = HashSet::new();
     for &site in &cb_inst_sites {
@@ -5938,7 +5938,7 @@ fn classify_tri_vertex_loads(
 
     // `v0` is the vertex subtracted from both `v1` and `v2` (`sub_src1_count >= 2`).
     let Some(v0_idx) = (0..3).max_by_key(|&i| sub_src1_count[i]).filter(|&i| sub_src1_count[i] >= 2) else {
-        // Fallback matching `CS_RaytraceVBuffer` standard emit order `(v1, v0, v2)`.
+        // Fallback matching the ray-traced visibility buffer's emit order `(v1, v0, v2)`.
         return [1, 0, 2];
     };
     let others: Vec<usize> = (0..3).filter(|&i| i != v0_idx).collect();
@@ -6523,7 +6523,7 @@ fn is_prim_id_subtri_offset(ir: &IrIndex<'_>, v: Value) -> bool {
 /// Checks if `blas_base_val` explicitly flows into the address of any
 /// `global_load_*` inside `allowed_blocks` that is NOT already in
 /// `handled_loads` (e.g. vertex position or quantization scale fetch in
-/// `CS_RaytraceVBuffer`).
+/// the ray-traced visibility buffer).
 fn blas_base_has_unhandled_load(
     ir: &IrIndex<'_>,
     start: Value,
