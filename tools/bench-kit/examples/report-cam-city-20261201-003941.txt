@@ -1,0 +1,273 @@
+bench report: cam-city-20261201-003941.csv
+  17123 rows
+  note: columns present but empty (reserved or unsampled), skipped: pipe_waits_without_pipeline, pipe_wait_ms
+
+=== segment 1 (fast) ===
+  duration 69.15 s, 801 frames, fps 11.58 overall / 12.13 median / 8.67 slowest tenth
+  frame time ms: median 82.41  p95 127.08  p99 173.16  worst 328.98  | over 50 ms 98.1%  over 100 ms 21.7%
+  where the time went (ms; share of median / p95 frame; share of all frame time):
+    column                     median      p95    %med    %p95  %total
+    worked_ms                  75.529  113.486    91.7    89.3    90.4
+    prep_ms                    71.379  108.304    86.6    85.2    84.9
+    title_in_present_ms        54.009   95.133    65.5    74.9    67.5
+    card_idle_ms               52.953   99.950    64.3    78.7    65.8
+    card_idle_behind_ms        50.434   87.324    61.2    68.7    60.3
+    card_lists_ms              25.571   46.399    31.0    36.5    29.9
+    tex_pass_ms                28.538   42.734    34.6    33.6    28.9
+    copies_ms                  23.354   43.503    28.3    34.2    28.8
+    copyback_ms                 7.379   13.698     9.0    10.8     9.0
+    pipe_made_ms                0.000   11.465     0.0     9.0     7.1
+    submit_before_prep_ms       1.154   18.346     1.4    14.4     4.9
+    waited_card_ms              0.000   10.980     0.0     8.6     2.1
+    settle_ms                   0.000   10.980     0.0     8.6     2.1
+    tex_refresh_ms              1.087    6.344     1.3     5.0     2.1
+    card_sync_ms                1.582    3.340     1.9     2.6     1.9
+    present_call_ms             0.330    0.481     0.4     0.4     0.4
+    idle_let_go_ms              0.000    1.584     0.0     1.2     0.3
+    card_check_ms               0.242    0.471     0.3     0.4     0.3
+    card_idle_open_ms           0.000    0.000     0.0     0.0     0.0
+    pipe_loaded_ms              0.000    0.000     0.0     0.0     0.0
+  textures (gauges time-weighted average / peak):
+    slots in queue            tex_queue               avg   19388.8  peak    24669
+    due, not shown            tex_due                 avg    1299.8  peak     6349
+      of which layer-late     tex_due_layer_late      avg     916.0  peak     5530
+      of which title-late     tex_due_title_late      avg      29.5  peak      413
+    held for card room        tex_held_now            avg     463.5  peak     2282
+    title memory missing      tex_queue_title_mem     avg     550.5  peak     1780
+    uploaded in part          tex_partial             avg      19.1  peak       27
+    oldest due (pace frames)  tex_oldest_due_frames   avg     161.6  peak     4007
+    uploaded 84.1 MB/s, 1992.8 textures/s
+    texture pass ms: median 28.538  p95 42.734  total 19989.8
+  pipelines and draws (total, per frame, max in one frame):
+    pipe_made                           96.0       0.120         5.0
+    pipe_loaded                          3.0       0.004         2.0
+    compile_put_off                      0.0       0.000         0.0
+    draws                          4531223.0    5656.958     12857.0
+    dropped                         353307.0     441.082      4255.0
+  memory MB (first / last / peak / min):
+    vram_used_mb               11721.6   12230.0   12282.8   11721.6
+    vram_budget_mb             14863.0   15030.5   15088.5   14665.5
+    shared_used_mb              3205.6    5422.4    6202.0    3135.9
+    shared_budget_mb           15899.0   15899.0   15899.0   15899.0
+    host_tex_copies_mb          3701.9    4646.4    4796.1    3701.9
+    title_copies_mb             5119.5    7292.7    8154.0    5119.5
+    staging_mb                    76.6      90.3     148.2      57.1
+    proc_private_mb            27798.0   31140.7   31178.1   27798.0
+    proc_ws_mb                 18241.3   18930.2   20695.9   18084.5
+    sys_avail_phys_mb           2392.6    1723.2    2651.2     432.7
+    sys_commit_left_mb          8818.0    5984.2    8818.0    5698.5
+    sys_commit_limit_mb        78600.4   78600.4   78600.4   78600.4
+
+=== segment 2 (slow) ===
+  duration 91.46 s, 1178 frames, fps 12.88 overall / 13.35 median / 10.15 slowest tenth
+  frame time ms: median 74.89  p95 111.14  p99 148.72  worst 307.12  | over 50 ms 97.4%  over 100 ms 9.5%
+  where the time went (ms; share of median / p95 frame; share of all frame time):
+    column                     median      p95    %med    %p95  %total
+    worked_ms                  70.132  101.697    93.6    91.5    93.0
+    prep_ms                    65.552   97.113    87.5    87.4    87.1
+    title_in_present_ms        49.561   82.642    66.2    74.4    68.2
+    card_idle_ms               42.891   75.947    57.3    68.3    57.7
+    card_idle_behind_ms        42.059   72.947    56.2    65.6    56.2
+    card_lists_ms              28.048   53.747    37.5    48.4    37.3
+    copies_ms                  20.030   32.157    26.7    28.9    27.2
+    tex_pass_ms                15.552   36.205    20.8    32.6    23.7
+    copyback_ms                 7.656   15.472    10.2    13.9    11.0
+    submit_before_prep_ms       1.333   32.900     1.8    29.6     7.6
+    pipe_made_ms                0.000    0.000     0.0     0.0     2.8
+    waited_card_ms              0.000   16.740     0.0    15.1     2.4
+    settle_ms                   0.000   16.348     0.0    14.7     2.4
+    card_sync_ms                1.476    2.796     2.0     2.5     1.9
+    tex_refresh_ms              0.925    5.477     1.2     4.9     1.9
+    present_call_ms             0.323    0.465     0.4     0.4     0.5
+    idle_let_go_ms              0.000    1.378     0.0     1.2     0.4
+    card_check_ms               0.250    0.468     0.3     0.4     0.3
+    card_idle_open_ms           0.000    0.000     0.0     0.0     0.0
+  textures (gauges time-weighted average / peak):
+    slots in queue            tex_queue               avg   10150.4  peak    19038
+    due, not shown            tex_due                 avg     392.2  peak     5142
+      of which layer-late     tex_due_layer_late      avg     263.7  peak     4353
+      of which title-late     tex_due_title_late      avg       2.6  peak       79
+    held for card room        tex_held_now            avg     180.8  peak      486
+    title memory missing      tex_queue_title_mem     avg     100.7  peak      179
+    uploaded in part          tex_partial             avg      26.0  peak       27
+    oldest due (pace frames)  tex_oldest_due_frames   avg     519.7  peak     5231
+    uploaded 83.8 MB/s, 1187.4 textures/s
+    texture pass ms: median 15.552  p95 36.205  total 21694.7
+  pipelines and draws (total, per frame, max in one frame):
+    pipe_made                           28.0       0.024         4.0
+    pipe_loaded                          0.0       0.000         0.0
+    compile_put_off                      0.0       0.000         0.0
+    draws                          7068304.0    6000.258     13994.0
+    dropped                         345441.0     293.244      3426.0
+  memory MB (first / last / peak / min):
+    vram_used_mb               12376.0   12668.6   12672.3   12376.0
+    vram_budget_mb             14924.1   14660.8   15112.5   14645.7
+    shared_used_mb              5813.8    5955.5    6188.5    5542.5
+    shared_budget_mb           15899.0   15899.0   15899.0   15899.0
+    host_tex_copies_mb          4665.4    4381.3    4700.8    4270.1
+    title_copies_mb             7428.2    7684.0    7952.5    7286.3
+    staging_mb                    77.0      80.1     140.8      62.9
+    proc_private_mb            31835.7   31866.4   31898.2   31263.7
+    proc_ws_mb                 19719.2   17488.8   19719.2   16811.6
+    sys_avail_phys_mb           1010.6    1678.3    3043.9     522.2
+    sys_commit_left_mb          5206.9    5139.0    6039.5    5139.0
+    sys_commit_limit_mb        78600.4   78600.4   78600.4   78600.4
+
+=== segment 0 (other (holds, links, climbs)) ===
+  duration 22.31 s, 318 frames, fps 14.25 overall / 16.41 median / 8.74 slowest tenth
+  frame time ms: median 60.94  p95 142.40  p99 218.00  worst 357.73  | over 50 ms 60.1%  over 100 ms 17.6%
+  where the time went (ms; share of median / p95 frame; share of all frame time):
+    column                     median      p95    %med    %p95  %total
+    worked_ms                  55.290  139.165    90.7    97.7    90.7
+    prep_ms                    52.088  123.266    85.5    86.6    84.6
+    title_in_present_ms        39.738  115.955    65.2    81.4    70.6
+    card_idle_ms               33.176  109.149    54.4    76.6    63.0
+    card_idle_behind_ms        32.003  108.500    52.5    76.2    58.8
+    card_lists_ms              19.818   47.970    32.5    33.7    32.2
+    copies_ms                  16.038   45.731    26.3    32.1    28.5
+    tex_pass_ms                14.049   38.301    23.1    26.9    28.0
+    copyback_ms                 5.429   11.174     8.9     7.8     8.6
+    submit_before_prep_ms       0.887   17.650     1.5    12.4     7.1
+    tex_refresh_ms              1.017    6.571     1.7     4.6     2.7
+    card_sync_ms                1.244    3.140     2.0     2.2     2.0
+    waited_card_ms              0.000    6.375     0.0     4.5     1.8
+    settle_ms                   0.000    6.155     0.0     4.3     1.8
+    pipe_made_ms                0.000    0.000     0.0     0.0     0.7
+    present_call_ms             0.325    0.459     0.5     0.3     0.5
+    card_check_ms               0.206    0.431     0.3     0.3     0.3
+    idle_let_go_ms              0.000    1.626     0.0     1.1     0.3
+    card_idle_open_ms           0.000    0.000     0.0     0.0     0.0
+  textures (gauges time-weighted average / peak):
+    slots in queue            tex_queue               avg   12020.7  peak    18499
+    due, not shown            tex_due                 avg    2898.6  peak     8463
+      of which layer-late     tex_due_layer_late      avg    2473.5  peak     7164
+      of which title-late     tex_due_title_late      avg      14.5  peak      222
+    held for card room        tex_held_now            avg     296.0  peak     1589
+    title memory missing      tex_queue_title_mem     avg     184.5  peak      572
+    uploaded in part          tex_partial             avg      12.2  peak       27
+    oldest due (pace frames)  tex_oldest_due_frames   avg     431.8  peak     5328
+    uploaded 94.8 MB/s, 2184.3 textures/s
+    texture pass ms: median 14.049  p95 38.301  total 6257.1
+  pipelines and draws (total, per frame, max in one frame):
+    pipe_made                           10.0       0.031         5.0
+    pipe_loaded                          0.0       0.000         0.0
+    compile_put_off                      0.0       0.000         0.0
+    draws                          1106551.0    3479.720     13572.0
+    dropped                          96939.0     304.840      4837.0
+  memory MB (first / last / peak / min):
+    vram_used_mb               11632.6   12669.8   12672.5   11209.5
+    vram_budget_mb             14808.8   14809.7   15030.5   14660.8
+    shared_used_mb              2504.0    5766.1    6077.6    2159.6
+    shared_budget_mb           15899.0   15899.0   15899.0   15899.0
+    host_tex_copies_mb          3877.9    4431.8    5045.0    3384.3
+    title_copies_mb             4571.7    7603.4    7685.6    4116.1
+    staging_mb                    84.3      63.0     161.9      63.0
+    proc_private_mb            26717.4   31808.1   31914.9   26104.6
+    proc_ws_mb                 19052.4   16807.4   19406.6   16807.4
+    sys_avail_phys_mb           2447.8    1596.7    3036.4     674.3
+    sys_commit_left_mb         10409.9    6099.5   10990.4    5063.4
+    sys_commit_limit_mb        78600.4   78600.4   78600.4   78600.4
+
+=== all tagged rows (segments 1, 2, 0) ===
+  duration 182.92 s, 2297 frames, fps 12.56 overall / 13.07 median / 9.30 slowest tenth
+  frame time ms: median 76.51  p95 122.70  p99 173.18  worst 357.73  | over 50 ms 92.5%  over 100 ms 14.9%
+  where the time went (ms; share of median / p95 frame; share of all frame time):
+    column                     median      p95    %med    %p95  %total
+    worked_ms                  71.132  111.332    93.0    90.7    91.7
+    prep_ms                    66.652  105.192    87.1    85.7    85.9
+    title_in_present_ms        50.614   90.614    66.2    73.9    68.3
+    card_idle_ms               46.169   91.683    60.3    74.7    61.4
+    card_idle_behind_ms        44.409   84.389    58.0    68.8    58.1
+    card_lists_ms              26.738   50.906    34.9    41.5    33.9
+    copies_ms                  20.425   38.923    26.7    31.7    28.0
+    tex_pass_ms                17.358   40.209    22.7    32.8    26.2
+    copyback_ms                 7.355   14.517     9.6    11.8     9.9
+    submit_before_prep_ms       1.223   28.970     1.6    23.6     6.5
+    pipe_made_ms                0.000    0.000     0.0     0.0     4.2
+    waited_card_ms              0.000   15.271     0.0    12.4     2.2
+    settle_ms                   0.000   14.863     0.0    12.1     2.2
+    tex_refresh_ms              0.984    6.039     1.3     4.9     2.1
+    card_sync_ms                1.486    3.083     1.9     2.5     1.9
+    present_call_ms             0.326    0.467     0.4     0.4     0.4
+    idle_let_go_ms              0.000    1.488     0.0     1.2     0.3
+    card_check_ms               0.241    0.468     0.3     0.4     0.3
+    card_idle_open_ms           0.000    0.000     0.0     0.0     0.0
+    pipe_loaded_ms              0.000    0.000     0.0     0.0     0.0
+  textures (gauges time-weighted average / peak):
+    slots in queue            tex_queue               avg   13870.9  peak    24669
+    due, not shown            tex_due                 avg    1041.0  peak     8463
+      of which layer-late     tex_due_layer_late      avg     779.8  peak     7164
+      of which title-late     tex_due_title_late      avg      14.2  peak      413
+    held for card room        tex_held_now            avg     301.7  peak     2282
+    title memory missing      tex_queue_title_mem     avg     281.0  peak     1780
+    uploaded in part          tex_partial             avg      21.7  peak       27
+    oldest due (pace frames)  tex_oldest_due_frames   avg     373.6  peak     5328
+    uploaded 85.3 MB/s, 1613.5 textures/s
+    texture pass ms: median 17.358  p95 40.209  total 47941.6
+  pipelines and draws (total, per frame, max in one frame):
+    pipe_made                          134.0       0.058         5.0
+    pipe_loaded                          3.0       0.001         2.0
+    compile_put_off                      0.0       0.000         0.0
+    draws                         12706078.0    5531.597     13994.0
+    dropped                         795687.0     346.403      4837.0
+  memory MB (first / last / peak / min):
+    vram_used_mb               11632.6   12669.8   12672.5   11209.5
+    vram_budget_mb             14808.8   14809.7   15112.5   14645.7
+    shared_used_mb              2504.0    5766.1    6202.0    2159.6
+    shared_budget_mb           15899.0   15899.0   15899.0   15899.0
+    host_tex_copies_mb          3877.9    4431.8    5045.0    3384.3
+    title_copies_mb             4571.7    7603.4    8154.0    4116.1
+    staging_mb                    84.3      63.0     161.9      57.1
+    proc_private_mb            26717.4   31808.1   31914.9   26104.6
+    proc_ws_mb                 19052.4   16807.4   20695.9   16807.4
+    sys_avail_phys_mb           2447.8    1596.7    3043.9     432.7
+    sys_commit_left_mb         10409.9    6099.5   10990.4    5063.4
+    sys_commit_limit_mb        78600.4   78600.4   78600.4   78600.4
+
+=== untagged (menus, loading, before the first tag) === 14826 frames, 42.94 s, fps median 789.89; left out of the tables above
+
+=== whole file === 17123 frames, 225.86 s, fps median 689.18 (--full for its blocks)
+
+=== 15 worst frames ===
+      t(s)   present segment       position x,y,z                    frame ms  largest time columns
+     50.94     14968 0             -690.0,300.0,10.1                   357.73  card_idle_ms=332.02  worked_ms=194.62  prep_ms=187.12
+     52.06     14975 0             -690.0,300.0,10.1                   349.88  card_idle_ms=317.75  worked_ms=156.38  prep_ms=149.29
+     94.34     15432 1             -716.4,-468.4,11.0                  328.98  worked_ms=325.62  card_idle_ms=302.30  card_idle_behind_ms=301.81
+    137.74     15952 2             -529.6,-186.3,18.5                  307.12  card_idle_ms=284.06  card_lists_ms=102.00  title_in_present_ms=94.34
+     49.74     14961 0             -690.0,300.0,10.1                   259.59  card_idle_ms=229.33  worked_ms=176.20  prep_ms=167.42
+     49.07     14957 0             -690.0,300.0,10.1                   220.03  card_idle_ms=189.89  worked_ms=159.96  card_idle_behind_ms=156.06
+    110.48     15636 1             -448.0,-469.9,10.3                  208.76  card_idle_ms=176.92  card_lists_ms=72.36  worked_ms=66.92
+     50.38     14965 0             -690.0,300.0,10.1                   208.06  worked_ms=204.72  prep_ms=201.41  card_idle_behind_ms=175.00
+     89.17     15377 1             -697.7,-369.5,10.0                  199.77  card_idle_ms=168.10  card_lists_ms=82.17  worked_ms=55.50
+    125.17     15816 0             -447.1,-188.1,9.9                   199.68  worked_ms=171.24  submit_before_prep_ms=167.51  card_idle_ms=165.48
+     92.94     15420 1             -712.0,-443.6,10.7                  199.40  card_idle_ms=177.02  worked_ms=123.12  card_idle_behind_ms=108.35
+     51.45     14972 0             -690.0,300.0,10.1                   192.86  worked_ms=190.62  card_idle_ms=171.70  card_idle_behind_ms=170.94
+    215.61     16967 2             -644.8,-495.4,10.5                  188.57  worked_ms=185.00  card_idle_ms=143.11  card_idle_behind_ms=142.77
+     49.38     14959 0             -690.0,300.0,10.1                   185.91  worked_ms=183.93  prep_ms=171.60  card_idle_ms=165.24
+    133.16     15903 2             -507.3,-188.3,12.6                  183.56  card_idle_ms=160.10  title_in_present_ms=111.14  waited_card_ms=99.85
+
+=== hot spots: 50 m steps along the tagged route (1899.0 m, 38 steps) ===
+  10 steps with the worst 95th-percentile frame time (steps with 3+ frames)
+     step     from-to m   seg  frames   p95 ms    worst  late peak  late avg  position x,y,z
+       15    750-800        1      21   165.11   328.98       5550    3308.7  -713.1,-466.0,11.0
+       14    700-750        1      28   161.29   199.40       2047     733.4  -706.8,-419.0,10.4
+       12    600-650        1      27   157.79   178.08       1110     488.8  -688.1,-321.8,9.7
+       22   1100-1150       1      32   156.89   208.76       1789     263.5  -443.4,-446.4,10.0
+        2    100-150        1      24   156.19   162.05       1789     613.4  -669.7,178.3,11.1
+        0      0-50         0     209   145.21   357.73       7164    1387.4  -689.3,296.9,10.1
+        1     50-100        1      26   139.27   182.41       2515     833.1  -673.7,226.0,10.9
+        6    300-350        1      27   138.65   147.17       2424    1215.1  -666.0,-22.7,10.6
+       28   1400-1450       0      73   135.04   180.44       6591    3047.4  -483.3,-188.2,10.0
+       13    650-700        1      31   134.97   199.77       1824     356.9  -697.9,-371.0,10.0
+  10 steps with the highest texture-late gauge (layer-late + title-late, peak)
+     step     from-to m   seg  frames   p95 ms    worst  late peak  late avg  position x,y,z
+        0      0-50         0     209   145.21   357.73       7164    1387.4  -689.3,296.9,10.1
+       28   1400-1450       0      73   135.04   180.44       6591    3047.4  -483.3,-188.2,10.0
+       15    750-800        1      21   165.11   328.98       5550    3308.7  -713.1,-466.0,11.0
+       10    500-550        1      30   134.71   172.89       3440    1174.9  -674.7,-221.5,10.7
+       27   1350-1400       1      28   121.71   199.68       3328    1917.1  -440.6,-200.6,9.9
+       11    550-600        1      25   123.86   137.05       3302    2018.4  -680.6,-273.0,10.1
+       16    800-850        1      29   123.25   141.09       3150     749.4  -677.6,-485.2,11.0
+        5    250-300        1      26   117.75   119.22       2901    2282.9  -666.0,25.7,10.6
+        4    200-250        1      23   131.41   165.61       2561    1869.5  -666.3,76.3,10.7
+        1     50-100        1      26   139.27   182.41       2515     833.1  -673.7,226.0,10.9

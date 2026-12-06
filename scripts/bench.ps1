@@ -5,6 +5,12 @@ the launcher's own settings), drives the menus into the world and summarises
 frame times, so runs on different machines or with different switches can be
 compared.
 
+Frame rates for an issue or a pull request (benchmarks, A/B results) come
+from the bench kit instead: tools\bench-kit (its README.md has the one
+command). It flies the same route from your own save on every run and
+records every frame. This script stays for menu walks, first-boot saves,
+flicker detection and summary.json.
+
 .DESCRIPTION
 Each run gets a folder of its own (default: <cache_dir's parent>\bench\<time>-<label>)
 holding the log, frames captured every -CaptureEvery seconds, the load

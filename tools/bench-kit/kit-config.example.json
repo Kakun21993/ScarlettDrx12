@@ -1,0 +1,17 @@
+{
+  "GameExe": "X:\\path\\to\\the-title.exe",
+  "LayerDir": "X:\\path\\to\\Darner",
+  "CacheDir": "X:\\path\\to\\darner-bench-cache",
+  "Python": "",
+  "StreamlineDir": "",
+  "LiveSavesDir": "",
+  "LogsDir": "",
+  "ResultsDir": "results",
+  "SaveBackupDir": "save-backups",
+  "Res": "1440",
+  "Dlss": "quality",
+  "FrameGen": 0,
+  "LayerSettings": [],
+  "AltLayerDir": "",
+  "AltCacheDir": ""
+}
