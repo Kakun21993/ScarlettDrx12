@@ -1024,10 +1024,10 @@ pub(crate) fn casting_support() -> (bool, bool) {
 pub(crate) fn alias_share() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("DARNER_ALIAS_SHARE").unwrap_or_else(|_| "1".to_owned());
-        let on = match asked.as_str() {
-            "force" => true,
-            "1" => {
+        let asked = std::env::var("DARNER_ALIAS_SHARE").ok();
+        let on = match share_asked(asked.as_deref()) {
+            ShareAsked::Force => true,
+            ShareAsked::WhereAllowed => {
                 let build = windows_build();
                 let held = !on_wine() && build.is_some_and(|b| b < SHARE_FROM_BUILD);
                 if held {
@@ -1044,10 +1044,32 @@ pub(crate) fn alias_share() -> bool {
                 }
                 !held && !unmapped
             }
-            _ => false,
+            ShareAsked::Off => false,
         };
         on && casting_support().1
     })
+}
+
+/// What `DARNER_ALIAS_SHARE` asks for.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShareAsked {
+    /// Any value but `1` and `force`.
+    Off,
+    /// Unset (the default) or `1`: on where the Windows build and the card's memory allow.
+    WhereAllowed,
+    /// `force`: on whatever the machine.
+    Force,
+}
+
+/// `DARNER_ALIAS_SHARE` as text (`None`: unset).
+#[cfg(windows)]
+fn share_asked(v: Option<&str>) -> ShareAsked {
+    match v.unwrap_or("1") {
+        "force" => ShareAsked::Force,
+        "1" => ShareAsked::WhereAllowed,
+        _ => ShareAsked::Off,
+    }
 }
 
 /// The first Windows build [`alias_share`] runs on (24H2).
@@ -11927,11 +11949,14 @@ mod alias_share_tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_set_to_one() {
-        // (Read once for the process: only the default can be checked here.)
-        if std::env::var_os("DARNER_ALIAS_SHARE").is_none() {
-            assert!(!alias_share());
-        }
+    fn the_switch_is_on_where_allowed_unless_set_otherwise() {
+        // (Whether the machine allows it is read once for the process from Windows and the
+        // card: only what the text asks for is checked here.)
+        assert_eq!(share_asked(None), ShareAsked::WhereAllowed);
+        assert_eq!(share_asked(Some("1")), ShareAsked::WhereAllowed);
+        assert_eq!(share_asked(Some("force")), ShareAsked::Force);
+        assert_eq!(share_asked(Some("0")), ShareAsked::Off);
+        assert_eq!(share_asked(Some("")), ShareAsked::Off);
     }
 
     #[test]
