@@ -543,9 +543,9 @@ static CARD_WRITTEN: AtomicU64 = AtomicU64::new(0);
 /// The looks since the last line, and those over the target.
 static CARD_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// One look at the card's figures, and the line when it is due. Two threads call [`refresh`] (the
-/// sweep's and the submission's): the time of the line is taken with a compare-exchange
-/// ([`take_line`]), so a line is not written twice, and the looks are taken whole into it.
+/// One look at the card's figures, and the line when it is due. [`refresh`] calls it on the
+/// submitting thread (and on the sweep's own, with `DARNER_SWEEP_OFF_THREAD=1`): the line's time
+/// is taken with a compare-exchange ([`take_line`]), so it is written once, with the looks whole.
 fn card_look() {
     // (Never makes the device: a look is no reason to.)
     let Some(host) = crate::host::host_made() else { return };
@@ -1135,8 +1135,8 @@ mod tests {
         let written = AtomicU64::new(0);
         assert!(!take_line(&written, 0, 29_999, false));
         assert_eq!(written.load(Ordering::Relaxed), 0);
-        // Two looks (the sweep's thread and the submission's) read 0 and are due at once: the
-        // first takes the line, the second finds the time taken and writes none.
+        // Two looks (with DARNER_SWEEP_OFF_THREAD=1, the sweep's thread and the submitting one)
+        // read 0 and are due at once: the first takes the line, the second finds it taken.
         assert!(take_line(&written, 0, 30_000, false));
         assert_eq!(written.load(Ordering::Relaxed), 30_000);
         assert!(!take_line(&written, 0, 30_000, false));
