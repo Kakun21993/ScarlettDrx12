@@ -534,6 +534,7 @@ fn record_clamp(
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
     let wait = wait && waits;
+    let _m = crate::marks::event_n(l, "clamp pass, records", u64::from(records));
     let uavs: [&ID3D12Resource; 3] = match count {
         Some((buf, _)) => [src, buf, budget_buf],
         None => [src, budget_buf, budget_buf],

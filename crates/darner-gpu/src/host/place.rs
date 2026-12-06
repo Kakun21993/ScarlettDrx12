@@ -417,6 +417,7 @@ pub(super) fn forwarded(forwards: &[Forward], n: usize, i: usize) -> bool {
 /// An open list.
 unsafe fn wait_for_all(host: &Host, list: &HostList) {
     let enhanced = enhanced_barriers(host);
+    let _m = crate::marks::event(&list.list, "placed: wait for all (global)");
     // SAFETY: the caller's.
     unsafe {
         if enhanced && let Some(list7) = list.list7() {
@@ -544,6 +545,7 @@ impl HostList {
             None => return false,
         };
         let at = to.offset(dst as u64);
+        let _m = crate::marks::event_n(&self.list, "placed copy, bytes", len as u64);
         // What the title's CPU wrote around and under it so far goes first.
         let naming = crate::winused::naming(crate::winused::Namer::Copy);
         to.refresh(self, dst as u64, len as u64);
@@ -771,6 +773,7 @@ impl HostList {
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
+        let _m = crate::marks::event_n(&self.list, "placed constants, bytes", len as u64);
         // SAFETY: `self.list` is open; `cbv_buf` is kept alive in `Deferred`
         // until reset, `from` is a live host copy covering `[src, end)`, and
         // `at..at + len` fits in `cbv_buf`.
@@ -805,6 +808,7 @@ impl HostList {
         let host = host()?;
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
+        let _m = crate::marks::event_n(&self.list, "placed source, bytes", len as u64);
         let naming = crate::winused::naming(crate::winused::Namer::Copy);
         from.refresh(self, src as u64, len as u64);
         drop(naming);
@@ -887,6 +891,7 @@ impl HostList {
                 .iter()
                 .map(|(b, _)| transition(b, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON))
                 .collect();
+            let _m = crate::marks::event_n(&self.list, "close: placed constants to common", barriers.len() as u64);
             // SAFETY: an open list and live buffers this recording left in
             // `GENERIC_READ` (every placed constant ends with that move).
             unsafe { crate::barstat::rb(&self.list, &barriers) };

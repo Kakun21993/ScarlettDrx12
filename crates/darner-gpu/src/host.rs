@@ -3087,6 +3087,11 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the title's draws and dispatches
     /// recorded since the pipeline of `pipeline_meter` was bound.
     pipeline_cmds: AtomicU32,
+    /// What the list is, for the event around its content (`crate::marks`).
+    mark_kind: crate::marks::ListKind,
+    /// With `DARNER_MARKS=1`: 0 no event open around the list's content, 1
+    /// one is, 2 and its first pipeline is marked in it.
+    marked: std::sync::atomic::AtomicU8,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -9560,11 +9565,16 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_of(crate::marks::ListKind::Other)
+    }
+
+    /// [`Host::new_list`], named `kind` in captures with `DARNER_MARKS=1`.
+    pub(crate) fn new_list_of(&self, kind: crate::marks::ListKind) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list(true);
+        let list = self.make_list(true, kind);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -9612,17 +9622,17 @@ impl Host {
     /// the one that submits. Without the switch: [`Host::new_list`].
     pub(crate) fn new_list_closed(&self) -> windows::core::Result<HostList> {
         if !crate::allocators::on() {
-            return self.new_list();
+            return self.new_list_of(crate::marks::ListKind::Title);
         }
-        let list = self.make_list(false);
+        let list = self.make_list(false, crate::marks::ListKind::Title);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         list
     }
 
     /// `open`: the list is open for recording (with shared allocators, on
     /// this thread's); otherwise, with shared allocators, closed and on no
-    /// allocator.
-    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
+    /// allocator. `kind` names it in captures (`crate::marks`).
+    fn make_list(&self, open: bool, kind: crate::marks::ListKind) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
             let (allocator, lease, list) = if crate::allocators::on() {
@@ -9678,6 +9688,7 @@ impl Host {
             } else {
                 u32::MAX
             };
+            let marked = u8::from((lease.is_some() || allocator.is_some()) && crate::marks::begin_list(&list, kind));
             Ok(HostList {
                 allocator: Mutex::new(allocator),
                 lease: Mutex::new(lease),
@@ -9724,6 +9735,8 @@ impl Host {
                 metered: AtomicU32::new(u32::MAX),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 pipeline_cmds: AtomicU32::new(0),
+                mark_kind: kind,
+                marked: std::sync::atomic::AtomicU8::new(marked),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -10107,6 +10120,7 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let list_mark = crate::marks::list(list, crate::marks::ListKind::Sync);
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
@@ -10271,6 +10285,7 @@ impl Host {
                         }
                     }
                     crate::cardmeter::end(list, timed);
+                    drop(list_mark);
                     list.Close()?;
                     if let Some(own) = &own {
                         own.copied();
@@ -10441,6 +10456,7 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let whole = crate::marks::list(list, crate::marks::ListKind::Compare);
                     let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Check);
                     // What the submission's shaders wrote to the compared copies,
                     // plus the compare's hash and result buffers, first.
@@ -10581,6 +10597,7 @@ impl Host {
                         }
                     }
                     crate::cardmeter::end(list, timed);
+                    drop(whole);
                     list.Close()?;
                     list.cast()
                 })()
@@ -13871,6 +13888,7 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        self.mark_closing();
         // SAFETY: our list.
         let closed = unsafe { self.list.Close() };
         let closed = match closed {
@@ -13913,6 +13931,37 @@ impl HostList {
         drop(lease);
         self.meter
             .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+        self.mark_opened();
+    }
+
+    /// With `DARNER_MARKS=1`: the list is open, and the event around its
+    /// content begins here unless one is open in it already (one left open
+    /// keeps the event its reset began).
+    fn mark_opened(&self) {
+        if crate::marks::frame()
+            && self.marked.load(Ordering::Relaxed) == 0
+            && crate::marks::begin_list(&self.list, self.mark_kind)
+        {
+            self.marked.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// With `DARNER_MARKS=1`: the event around the list's content ends here,
+    /// just before the list closes.
+    fn mark_closing(&self) {
+        if crate::marks::frame() && self.marked.swap(0, Ordering::Relaxed) != 0 {
+            crate::marks::end_list(&self.list);
+        }
+    }
+
+    /// With `DARNER_MARKS=1`: the first pipeline the list binds, as a marker
+    /// inside the event around its content.
+    fn mark_first_pipeline(&self, name: &str) {
+        if crate::marks::frame()
+            && self.marked.compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            crate::marks::marker(&self.list, &format!("first pipeline {name}"));
+        }
     }
 
     /// With `crate::allocators`: a list from the idle pool that is recorded
@@ -14058,6 +14107,8 @@ impl HostList {
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // (Shared allocators: one waiting for its open is closed already.)
         if !self.waits_for_open() {
+            // (Its event, if any, goes with the reset too.)
+            self.marked.store(0, Ordering::Relaxed);
             // SAFETY: our list, open; what went into it goes with the reset.
             let _ = unsafe { self.list.Close() };
             self.lease_closed();
@@ -14245,9 +14296,12 @@ impl HostList {
                     drop(self.lease.lock().unwrap_or_else(|e| e.into_inner()).take());
                     self.meter.store(u32::MAX, Ordering::Relaxed);
                 }
-            } else if self.meter.load(Ordering::Relaxed) == u32::MAX {
-                self.meter
-                    .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+            } else {
+                if self.meter.load(Ordering::Relaxed) == u32::MAX {
+                    self.meter
+                        .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+                }
+                self.mark_opened();
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -14283,6 +14337,7 @@ impl HostList {
             self.meter
                 .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
         }
+        self.mark_opened();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -14738,6 +14793,11 @@ impl HostList {
             })
             .collect();
         drop(twins);
+        let _m = if written.is_empty() {
+            None
+        } else {
+            Some(crate::marks::event_n(&self.list, "twins to depth", written.len() as u64))
+        };
         for (depth, twin, copy) in &written {
             if *copy {
                 self.twin_copy(depth, twin, false);
@@ -14797,6 +14857,11 @@ impl HostList {
     fn textures_back(&self) {
         const COPY_SOURCE: u32 = 0x800;
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
+        let _m = if wanted.is_empty() {
+            None
+        } else {
+            Some(crate::marks::event_n(&self.list, "textures back", wanted.len() as u64))
+        };
         for target in wanted {
             // After deduplication, skip copies the CPU tiler cannot land.
             if !target.fresh() || !target.can_land() {
@@ -15084,8 +15149,10 @@ impl HostList {
         let fresh = !shared && allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
         // SAFETY (the closure's): the list is open; the textures are live.
         let body = |list: &ID3D12GraphicsCommandList| unsafe {
+                let whole = crate::marks::list(list, crate::marks::ListKind::Prelude);
                 let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Prelude));
                 if let Some((ring, copies)) = &plan.card {
+                    let _m = crate::marks::event(list, "prelude: card copies");
                     card_copy::record(list, ring, copies, plan.card_wait);
                 }
                 if !plan.aliasing.is_empty() {
@@ -15098,15 +15165,21 @@ impl HostList {
                     // (In the copy destination state, 0x400, after `to_copy`.)
                     crate::alias_rt::record_activation(list, &depth.texture, depth.flags(), 0x400, true, false);
                 }
-                for (depth, twin, colour) in &plan.syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
+                if !plan.syncs.is_empty() {
+                    let _m = crate::marks::event_n(list, "prelude: twin copies", plan.syncs.len() as u64);
+                    for (depth, twin, colour) in &plan.syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
                 }
-                // Buffers only: detile before any prelude texture copy reads them.
-                for (upload, _) in &plan.uploads {
-                    upload.staging().record_detile(list, plan.submission);
-                }
-                for (upload, _) in &plan.uploads {
-                    upload.record(list);
+                if !plan.uploads.is_empty() {
+                    let _m = crate::marks::event_n(list, "prelude: texture uploads", plan.uploads.len() as u64);
+                    // Buffers only: detile before any prelude texture copy reads them.
+                    for (upload, _) in &plan.uploads {
+                        upload.staging().record_detile(list, plan.submission);
+                    }
+                    for (upload, _) in &plan.uploads {
+                        upload.record(list);
+                    }
                 }
                 if !plan.barriers.is_empty() {
                     crate::barstat::rb(list, &plan.barriers);
@@ -15119,6 +15192,7 @@ impl HostList {
                     staging.record_detile(list, plan.submission);
                 }
                 crate::cardmeter::end(list, timed);
+                drop(whole);
                 list.Close()
         };
         // SAFETY (the closure's): the prelude is not executing (every
@@ -15322,6 +15396,7 @@ impl HostList {
         // Every binding, the list's first of this pipeline or not: a pass
         // that goes back to a pipeline it bound before is timed as that one.
         self.meter_pipeline(name);
+        self.mark_first_pipeline(name);
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {
@@ -15796,6 +15871,7 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
+        let _m = crate::marks::event(&self.list, "card budget zeroed");
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -15826,6 +15902,7 @@ impl HostList {
             return;
         };
         let (mapped, offset) = budget.place();
+        let _m = crate::marks::event(&self.list, "close: card budget out");
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -15933,6 +16010,7 @@ impl HostList {
             .iter()
             .map(|(b, _)| transition(b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON))
             .collect();
+        let _m = crate::marks::event_n(&self.list, "close: between buffers to common", barriers.len() as u64);
         // SAFETY: an open list and live buffers this recording left in
         // `COPY_SOURCE`.
         unsafe { self.list.ResourceBarrier(&barriers) };
@@ -15952,6 +16030,7 @@ impl HostList {
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
             .collect();
         if !barriers.is_empty() {
+            let _m = crate::marks::event_n(&self.list, "close: clamp batches to common", barriers.len() as u64);
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
             unsafe { crate::barstat::rb(&self.list, &barriers) };
@@ -15977,6 +16056,7 @@ impl HostList {
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             D3D12_RESOURCE_STATE_COMMON,
         );
+        let _m = crate::marks::event(&self.list, "indirect scratch to common");
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
         unsafe { crate::barstat::rb(&self.list, &[barrier]) };
@@ -19445,6 +19525,7 @@ mod present_aside {
             }
             c.allocator.Reset()?;
             c.list.Reset(&c.allocator, None)?;
+            let whole = crate::marks::list(&c.list, crate::marks::ListKind::Present);
             let back: ID3D12Resource = chain.GetBuffer(chain.GetCurrentBackBufferIndex())?;
             c.list.ResourceBarrier(&[
                 super::transition(&c.from, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -19456,6 +19537,7 @@ mod present_aside {
                 super::transition(&c.from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
                 super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
             ]);
+            drop(whole);
             c.list.Close()?;
             let _cq = crate::host::compute_queue::to_queue(&c.queue);
             c.queue.ExecuteCommandLists(&[Some(c.list.cast::<ID3D12CommandList>()?)]);
@@ -21215,7 +21297,7 @@ impl Host {
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
-                    let list = self.new_list().ok()?;
+                    let list = self.new_list_of(crate::marks::ListKind::Present).ok()?;
                     list.close();
                     p.ahead.push((list, 0));
                     Some(p.ahead.len() - 1)
@@ -21733,7 +21815,7 @@ impl Host {
             } };
             no_alt_enter(&swap_chain, hwnd);
             crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
-            let copy = self.new_list()?;
+            let copy = self.new_list_of(crate::marks::ListKind::Present)?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");

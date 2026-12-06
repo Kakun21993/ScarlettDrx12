@@ -3005,17 +3005,22 @@ impl Host {
             let first_uav = (level == 0).then_some(later_uav.as_slice());
             let (reads_pool, writes_pool) = if pool_used { pool_touched(&reads, &writes) } else { (false, false) };
             let pool = PoolSteps { all: level == 0 && (pool_used || twin_read), alias_before: pool_dirty && (reads_pool || writes_pool) };
+            let _m = crate::marks::event_n(&own.list.list, "card steps: level, copies", (reads.len() + writes.len()) as u64);
             record(first_uav, &own.list.list, &own.between, &reads, &writes, pool);
             pool_dirty = (pool_dirty && !pool.alias_before) || writes_pool;
         }
         // The submission's lists read what was written into the pool through the other buffers
         // placed over it.
         if pool_dirty {
+            let _m = crate::marks::event(&own.list.list, "card steps: pool written, wait");
             pool_done(&own.list.list);
         }
         // [`three`]'s, behind stage 2's (whose steps ahead of them that read a destination read
         // it before), card copy to card copy.
-        record3(&own.list.list, &direct);
+        if !direct.is_empty() {
+            let _m = crate::marks::event_n(&own.list.list, "card steps: direct copies", direct.len() as u64);
+            record3(&own.list.list, &direct);
+        }
         // What the fills read, read back ([`late`]): each place once, and
         // where its bytes are in the buffer between.
         let mut sent: Vec<(usize, usize, u64)> = Vec::new();
@@ -3184,7 +3189,7 @@ impl Host {
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         crate::cardledger::retag(&between, crate::cardledger::Kind::Scratch);
-        let list = self.new_list().ok()?;
+        let list = self.new_list_of(crate::marks::ListKind::CardSteps).ok()?;
         let back = if late::on() { self.read_back_buffer(BETWEEN) } else { None };
         Some(Own { list, between, back })
     }

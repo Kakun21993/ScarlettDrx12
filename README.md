@@ -1875,6 +1875,7 @@ For logs and tests:
 | `DARNER_KEYS_UNTIL` | world | to the end of the list (not set) | With world, DARNER_KEYS presses nothing from the first frame of the game world on: keys that only pass the start screens (the fullrelease build's profile run uses it). |
 | `DARNER_KNOWN_SHADERS` | a file path | not set | A saved shader cache that a developer test reads. |
 | `DARNER_LAND_LEAVE` | a file path | off (not set) | A file listing game memory ranges whose GPU writes are never copied back, made from a DARNER_LAND_READS census. A wrong list shows old data in the game. |
+| `DARNER_MARKS` | 1 = on | off (not set) | Experimental, for GPU traces (Nsight Graphics, PIX): named events around each command list by kind and number in the frame (its first pipeline as a marker inside), around the program's own passes, copies and list-end work, and a marker before each barrier that stands for one of the game's waits. Records nothing else. |
 | `DARNER_MEMBENCH_STRICT` | 0, 1 (1 = on) | off (not set) | For the memory benchmark test only: fails the test if memory that should be let go under pressure stays held. |
 | `DARNER_MENU` | none | not a setting | Not a setting: the beginning of the DARNER_MENU_... names the F1 menu saves its own choices under. |
 | `DARNER_MENU_OPEN` | 0, 1 (1 = on) | off (not set) | Opens the F1 menu as soon as the game starts. For tests and screenshots of the menu. |

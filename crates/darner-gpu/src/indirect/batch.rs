@@ -322,6 +322,7 @@ pub(super) fn record(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
+    let _m = crate::marks::event(l, "clamp pass (batched)");
     let mut uavs: [&ID3D12Resource; SOURCES + 1] = [budget_buf; SOURCES + 1];
     let n = source_bufs.len().min(SOURCES);
     uavs[..n].copy_from_slice(&source_bufs[..n]);

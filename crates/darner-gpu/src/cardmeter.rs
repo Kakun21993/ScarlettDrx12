@@ -417,6 +417,7 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     let pair = m.next;
     m.next = (m.next + 1) % pairs();
     m.pending.push_back((pair, kind, std::time::Instant::now(), crate::queue::presented()));
+    let _m = crate::marks::event(list, "card meter: begin");
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
     Span(pair)
@@ -432,6 +433,7 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
     let Some(Some(m)) = meter.as_ref() else {
         return;
     };
+    let _m = crate::marks::event(list, "card meter: end");
     // SAFETY: an open list, our heap and our read-back buffer, the pair's
     // own sixteen bytes of it.
     unsafe {

@@ -885,7 +885,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         closed: AtomicBool::new(false),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list_of(crate::marks::ListKind::Title) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -1317,6 +1317,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     slice.len(),
                 )
             };
+            crate::marks::marker_with(&list.list, || {
+                let global = slice.iter().any(|h| h.kind == 2 && h.first.is_null());
+                crate::marks::wait_text(if on_buffers { "barrier on a buffer" } else { "barrier" }, slice.len(), global)
+            });
             // SAFETY: an open list and live resources.
             unsafe { crate::barstat::rb(&list.list, host) };
         };
@@ -1399,6 +1403,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                             pBufferBarriers: enhanced_bufs.as_ptr(),
                         },
                     }];
+                    crate::marks::marker_with(&list.list, || {
+                        crate::marks::wait_text("barrier on a buffer, narrowed", enhanced_bufs.len(), false)
+                    });
                     // SAFETY: open list; buffer resources are kept alive on `list` and in `enhanced_bufs`.
                     unsafe { list7.Barrier(&group) };
                     true
@@ -2944,6 +2951,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             if wait_needed(this) && !wait_shared(list) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                crate::marks::marker_with(&list.list, || crate::marks::wait_text("pipeline sync", 1, true));
                 // SAFETY: an open list.
                 unsafe { crate::barstat::rb(&list.list, &[barrier]) };
             }
@@ -4258,6 +4266,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, narrowed", 1, true));
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
         return;
@@ -4286,6 +4295,9 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                 },
             });
         }
+        crate::marks::marker_with(&list.list, || {
+            crate::marks::wait_text("barrier group, narrowed, enhanced", g.globals.len() + g.buffers.len(), false)
+        });
         // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
         unsafe { list7.Barrier(&g.groups) };
         emitted_enhanced = true;
@@ -4294,6 +4306,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         crate::host::place::NARROW_STATS[3].fetch_add(1, Relaxed);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, narrowed", 1, true));
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
         return;
@@ -4303,6 +4316,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         let host = unsafe {
             std::slice::from_raw_parts(g.uavs.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), g.uavs.len())
         };
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, narrowed", g.uavs.len(), false));
         // SAFETY: open list and live resources.
         unsafe { list.list.ResourceBarrier(host) };
     }
@@ -4386,6 +4400,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             if wait_needed(this) && !wait_shared(list) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group", 1, true));
                 // SAFETY: an open list.
                 unsafe { crate::barstat::rb(&list.list, &[barrier]) };
             }

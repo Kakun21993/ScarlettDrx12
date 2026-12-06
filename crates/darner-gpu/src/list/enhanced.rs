@@ -407,6 +407,7 @@ pub(crate) fn record(this: This, entries: &[Entry]) {
         }
     }
     if !moves.is_empty() {
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, texture moves", moves.len(), false));
         // SAFETY: an open list; the textures are held by the list's states.
         unsafe { crate::barstat::rb(&list.list, &moves) };
     }
@@ -432,12 +433,14 @@ pub(crate) fn record(this: This, entries: &[Entry]) {
             NumBarriers: host.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: host.as_ptr() },
         }];
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, enhanced global", host.len(), false));
         // SAFETY: an open list; global barriers name no resource.
         unsafe { list7.Barrier(&group) };
     } else {
         STATS[5].fetch_add(1, Relaxed);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<super::Barrier, D3D12_RESOURCE_BARRIER>(super::UAV_BARRIER) };
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, enhanced", 1, true));
         // SAFETY: an open list.
         unsafe { crate::barstat::rb(&list.list, &[barrier]) };
     }
