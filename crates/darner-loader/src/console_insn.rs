@@ -21,7 +21,9 @@
 //! first two bytes; a thread that faults at a place being rewritten is sent
 //! back to run it again (see [`put`]). What is not rewritten is done on the
 //! thread's saved registers, and what this module leaves (it returns 0) the
-//! crash reporter's own fallback does.
+//! crash reporter's own fallback does. A rewritten `clzero` loop zeroes with
+//! plain stores in code of ours, so a line that is not there faults in that
+//! code, not at the title's `clzero`, and the crash report names our block.
 //!
 //! The instructions' effects are from the CPU makers' manuals: AMD64
 //! Architecture Programmer's Manual (APM) vol. 3 (24594 rev. 3.39) and
@@ -36,7 +38,7 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, VirtualAlloc,
     VirtualProtect, VirtualQuery,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessorNumber};
+use windows_sys::Win32::System::Threading::{FlushProcessWriteBuffers, GetCurrentProcess, GetCurrentProcessorNumber};
 
 #[path = "console_insn_decode.rs"]
 mod decode;
@@ -90,13 +92,30 @@ const NOT_OURS: i32 = 0;
 /// dispatched: its instruction's bytes were just fetched.
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let at = ctx.Rip as usize;
+    // A fault while this thread rewrites (a Rust abort is a `ud2`) is not ours, and must not wait
+    // for the lock the thread holds.
+    if REWRITING.get() {
+        return NOT_OURS;
+    }
     let mut code = [0; CODE];
     // SAFETY: the instruction's own page was just fetched; `code_at` reads past it only when committed.
-    let n = unsafe { code_at(at, &mut code) };
+    let mut n = unsafe { code_at(at, &mut code) };
     // Checked after the read: `put` lists a place before it writes a byte there, so a read that
     // met any of its writes (old bytes and new mixed) is caught here, not decoded.
-    if patched().sites.contains(&at) {
-        return CONTINUE;
+    {
+        let mut p = patched();
+        if let Some(k) = p.sites.iter().position(|s| s.0 == at) {
+            // No rewrite runs while the lock is held: the place holds what `put` wrote, unless
+            // the title's code there has changed since. Then it is forgotten and read afresh.
+            // SAFETY: as above.
+            n = unsafe { code_at(at, &mut code) };
+            let wrote = &p.sites[k].1;
+            let m = n.min(wrote.len());
+            if code[..m] == wrote[..m] {
+                return CONTINUE;
+            }
+            p.sites.swap_remove(k);
+        }
     }
     let Some((what, len)) = decode(&code[..n]) else {
         return NOT_OURS;
@@ -205,17 +224,16 @@ unsafe fn clzero_loop(ctx: &mut CONTEXT, end_reg: u8) -> bool {
 /// APM vol. 3, RDPRU (p. 308): ecx 0 reads MPERF, 1 APERF, to edx:eax, and
 /// any unsupported ecx returns zero. Both count cycles, at the nominal and at
 /// the actual frequency; the time-stamp counter stands in for both, as for a
-/// core that never changes frequency. Its flags table clears OF, SF, ZF, AF
-/// and PF and modifies CF without saying how: CF here says whether the
-/// register was one there is, as RDRAND's does.
+/// core that never changes frequency. The flags are left as they are: the
+/// manual's flags table clears OF, SF, ZF, AF and PF and modifies CF without
+/// saying how, and a Zen 3 measured in user mode changed none (the crash
+/// reporter's fallback, `crash.rs`, which does the same).
 fn rdpru(ctx: &mut CONTEXT) {
-    const CLEARED: u32 = 1 << 11 | 1 << 7 | 1 << 6 | 1 << 4 | 1 << 2; // OF SF ZF AF PF
     let known = ctx.Rcx as u32 <= 1;
     // SAFETY: reads the time-stamp counter.
     let value = if known { unsafe { std::arch::x86_64::_rdtsc() } } else { 0 };
     ctx.Rax = value & 0xffff_ffff;
     ctx.Rdx = value >> 32;
-    ctx.EFlags = ctx.EFlags & !(CLEARED | 1) | u32::from(known);
 }
 
 /// The thread's saved xmm registers.
@@ -349,11 +367,28 @@ fn rewrites(what: ConsoleOnly) -> bool {
     }
 }
 
-/// The places rewritten, and the block their code goes in.
+/// The places rewritten (with the bytes written there), and the block their
+/// code goes in.
 struct Patches {
-    sites: Vec<usize>,
+    sites: Vec<(usize, Vec<u8>)>,
     block: usize,
     used: usize,
+}
+
+impl Patches {
+    fn has(&self, at: usize) -> bool {
+        self.sites.iter().any(|s| s.0 == at)
+    }
+
+    /// Whether code for `at` needs a fresh block.
+    fn full_for(&self, at: usize) -> bool {
+        self.block == 0 || self.used + MAX_STUB > STUBS_LEN || jump(at, self.block + self.used).is_none()
+    }
+}
+
+thread_local! {
+    /// Set while this thread is in [`rewrite`].
+    static REWRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [`Patches`], locked. Title threads take it from the exception path.
@@ -372,16 +407,30 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
     // A loop's `clzero; add rax, 0x40` only (7 bytes): its `cmp` and `jb` stay where they are,
     // so code that enters the loop at its condition still finds them.
     let len = if matches!(what, ConsoleOnly::ClzeroLoop { .. }) { 7 } else { len };
+    struct Rewriting;
+    impl Drop for Rewriting {
+        fn drop(&mut self) {
+            REWRITING.set(false);
+        }
+    }
+    REWRITING.set(true);
+    let _rewriting = Rewriting;
+    let in_place = matches!(what, ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx);
+    // A new block is looked for without the lock, which every fault takes: the search can
+    // take thousands of tries. A block not needed after all is left unused.
+    // (Its own statement: a guard in a statement lives to the statement's end.)
+    let needs_block = !in_place && patched().full_for(at);
+    let fresh = needs_block.then(|| near(at)).flatten();
     let mut p = patched();
-    if p.sites.contains(&at) {
+    if p.has(at) {
         return true;
     }
     let new = match what {
         // SDM vol. 2B, PAUSE: F3 90. The third byte a nop (90).
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => vec![0xf3, 0x90, 0x90],
         _ => {
-            if p.block == 0 || p.used + MAX_STUB > STUBS_LEN || jump(at, p.block + p.used).is_none() {
-                let Some(block) = near(at) else {
+            if p.full_for(at) {
+                let Some(block) = fresh else {
                     return false;
                 };
                 (p.block, p.used) = (block, 0);
@@ -418,7 +467,7 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
 /// # Safety
 /// `at` is code of `new.len()` bytes, one instruction or a run of them
 /// nothing else jumps into.
-unsafe fn put(sites: &mut Vec<usize>, at: usize, new: &[u8]) -> bool {
+unsafe fn put(sites: &mut Vec<(usize, Vec<u8>)>, at: usize, new: &[u8]) -> bool {
     if new.len() < 2 || at % 64 == 63 {
         return false;
     }
@@ -427,14 +476,18 @@ unsafe fn put(sites: &mut Vec<usize>, at: usize, new: &[u8]) -> bool {
     if unsafe { VirtualProtect(at as *const _, new.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
         return false;
     }
-    sites.push(at);
+    sites.push((at, new.to_vec()));
     // SAFETY: writable now (above); the caller's code. Volatile: other threads read it.
+    // FlushProcessWriteBuffers between the steps is our own hardening: every other processor
+    // has seen the guard before the tail changes, and the tail before the head.
     unsafe {
         store2(at, [0x0f, 0x0b]);
+        FlushProcessWriteBuffers();
         for (i, &b) in new.iter().enumerate().skip(2) {
             ((at + i) as *mut u8).write_volatile(b);
         }
         FlushInstructionCache(GetCurrentProcess(), at as *const _, new.len());
+        FlushProcessWriteBuffers();
         store2(at, [new[0], new[1]]);
         VirtualProtect(at as *const _, new.len(), old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), at as *const _, new.len());
@@ -649,11 +702,11 @@ mod tests {
         // SAFETY: registers only.
         assert!(unsafe { run(&mut ctx, ConsoleOnly::Rdpru, 3) });
         assert!(ctx.Rax | ctx.Rdx != 0 && ctx.Rax >> 32 == 0 && ctx.Rdx >> 32 == 0);
-        assert_eq!(ctx.EFlags & 0x8d5, 1); // CF set, OF SF ZF AF PF clear
+        assert_eq!(ctx.EFlags, 0); // flags untouched
         (ctx.Rcx, ctx.Rax, ctx.Rdx, ctx.EFlags) = (2, 7, 7, 0x8d5 | 0x200);
         // SAFETY: registers only.
         assert!(unsafe { run(&mut ctx, ConsoleOnly::Rdpru, 3) });
-        assert_eq!((ctx.Rax, ctx.Rdx, ctx.Rip, ctx.EFlags), (0, 0, 6, 0x200));
+        assert_eq!((ctx.Rax, ctx.Rdx, ctx.Rip, ctx.EFlags), (0, 0, 6, 0x8d5 | 0x200));
     }
 
     #[test]
@@ -722,7 +775,7 @@ mod tests {
         // SAFETY: our block, with room past the code.
         let (what, len) = decode(unsafe { std::slice::from_raw_parts(at as *const u8, CODE) }).unwrap();
         assert!(rewrite(at, what, len));
-        assert!(patched().sites.contains(&at));
+        assert!(patched().has(at));
         what
     }
 
@@ -839,8 +892,39 @@ mod tests {
             // SAFETY: our code memory; nothing is written for either.
             assert_eq!(unsafe { emulate(&mut ctx) }, NOT_OURS);
             assert_eq!(ctx.Rip, at as u64);
-            assert!(!patched().sites.contains(&at));
+            assert!(!patched().has(at));
         }
+    }
+
+    /// A rewritten place whose code the title has changed since is forgotten and decoded afresh,
+    /// not sent back to run forever.
+    #[test]
+    fn a_rewritten_place_that_changed_is_read_afresh() {
+        let at = place(&[0x0f, 0x01, 0xfa]);
+        let mut ctx = context();
+        ctx.Rip = at as u64;
+        // SAFETY: our code memory, rewritten in place by default.
+        assert_eq!(unsafe { emulate(&mut ctx) }, CONTINUE);
+        // The title's code changes: a `ud2` of its own where the `pause` was.
+        // SAFETY: our block.
+        unsafe { *(at as *mut [u8; 3]) = [0x0f, 0x0b, 0x90] };
+        // SAFETY: as above.
+        assert_eq!(unsafe { emulate(&mut ctx) }, NOT_OURS);
+        assert!(!patched().has(at));
+    }
+
+    /// A fault on a thread that is rewriting (a Rust abort while it holds the lock) is not ours.
+    #[test]
+    fn a_fault_while_rewriting_does_not_wait_for_the_lock() {
+        let at = place(&[0x0f, 0x01, 0xfd]);
+        let mut ctx = context();
+        ctx.Rip = at as u64;
+        let _held = patched();
+        REWRITING.set(true);
+        // SAFETY: our code memory; returns before the lock.
+        let r = unsafe { emulate(&mut ctx) };
+        REWRITING.set(false);
+        assert_eq!(r, NOT_OURS);
     }
 
     #[test]

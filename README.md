@@ -2510,11 +2510,11 @@ A tree of other people's work with a little on top; the history is kept.
     (`crates/darner-shader/src/gfx10/opcodes.rs`, `crates/darner-formats/src/texture.rs`).
   - **Xbox2Windows** (MIT): BC2 format constants
     (`crates/darner-formats/src/bcpack_bc2_tables.rs`).
-  - **XCL** (github.com/ivall/xcl, GPL-2.0-only): no longer used. The decoder and
-    emulation of console-only CPU instructions (`crates/darner-loader/src/console_insn.rs`,
-    `console_insn_decode.rs`) came from it and are now written from the CPU makers'
-    manuals (AMD64 Architecture Programmer's Manual vol. 3 and 4, Intel SDM vol. 2),
-    without XCL's code.
+  - **XCL** (github.com/ivall/xcl, GPL-2.0-only), credited in the files that use it. The
+    decoder and emulation of console-only CPU instructions
+    (`crates/darner-loader/src/console_insn.rs`, `console_insn_decode.rs`) no longer come
+    from XCL: they are written from the CPU makers' manuals (AMD64 Architecture
+    Programmer's Manual vol. 3 and 4, Intel SDM vol. 2).
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
   from a folder you supply.
 - Much of this fork's code was written with
