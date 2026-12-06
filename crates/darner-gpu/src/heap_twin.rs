@@ -13,6 +13,8 @@
 //! pool, the per-frame arenas and the constant heaps, which shaders read and
 //! write through one view of all of it) get a twin of the same size in the
 //! card's memory the CPU maps (a GPU upload heap), at the same offsets.
+//! The card ledger counts this heap once as mapped card memory, regardless
+//! of the number of buffers placed in it.
 //! Title buffers and windows there are placed in the twin
 //! (`crate::port::place_in`): the card reads and writes the twin, the CPU's
 //! side stays the title's own memory, and draws ask for no refresh of it.
@@ -44,8 +46,6 @@
 //!    then if not), and the driver offers GPU upload heaps (a resizable BAR).
 //!    Without either the heap is still private memory, and its copies are
 //!    made as for any other memory.
-//! 6. The twin's 174 MB of the card's memory are not counted by the card
-//!    budget (`crate::cardledger`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
@@ -209,13 +209,15 @@ fn make(start: usize, end: usize) -> Result<(), String> {
         mapped: data as usize,
         buffer,
         gpu,
-        heap,
+        heap: heap.clone(),
         used: (0..chunks).map(|_| AtomicBool::new(false)).collect(),
         after: Mutex::new(vec![0; chunks]),
     };
     if TWIN.set(twin).is_err() {
         return Err("a twin is made already".into());
     }
+    // All buffers placed in the twin share this allocation.
+    crate::cardledger::heap(&heap, crate::cardledger::Kind::OtherMapped);
     RANGE[0].store(start as u64, SeqCst);
     RANGE[1].store(end as u64, SeqCst);
     ahead();
