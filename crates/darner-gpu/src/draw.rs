@@ -438,6 +438,7 @@ fn ref_line(frames: f64) {
         REF_PAGE_SUMS[0].swap(0, Ordering::Relaxed) as f64 / n,
         REF_PAGE_SUMS[1].swap(0, Ordering::Relaxed) as f64 / n
     );
+    crate::viewpages::line();
 }
 
 /// A root argument as the title set it.
@@ -5753,6 +5754,8 @@ impl State {
         // after `tells`, so what came of them is told first.
         let mut slot_claims = (frame_pass && crate::texture::claim::on())
             .then(|| crate::texture::claim::RunClaims::new(&crate::texture::claim::CLAIMS, std::ptr::from_ref(host) as usize));
+        // `DARNER_REF_STATS`: the pages of the title's view heap the pass takes slots of (`crate::viewpages`).
+        let page_census = ref_stats() && heap.handle(crate::viewpages::SLOTS - 1).is_some();
         for pos in 0..due.len() {
             let cached_claim = if claim_cache.front().is_some_and(|&(p, _)| p == pos) {
                 claim_cache.pop_front().map(|(_, c)| c)
@@ -5781,6 +5784,9 @@ impl State {
                 continue;
             }
             outcome(slot_outcome::TAKEN);
+            if page_census {
+                crate::viewpages::note(crate::viewpages::PASS, crate::queue::presented(), index, 1);
+            }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -7601,6 +7607,27 @@ impl State {
                     }
                     s.push_back((crate::queue::presented(), first));
                 }
+            }
+            // The pages the table spans in the title's view heap, through
+            // the last entry declared or picked (`tables_inner`'s `n`), and
+            // the slots picked by index (`crate::viewpages`).
+            if let Some(heap) = self.heap_of(table)
+                && !heap.samplers()
+                && heap.handle(crate::viewpages::SLOTS - 1).is_some()
+                && let Some(first) = heap.index(table)
+            {
+                let frame = crate::queue::presented();
+                let mut most = group.max_dword / 8;
+                for index in &group.indexed {
+                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                    let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                    // (A pick past the heap: `tables_inner` makes no table of it.)
+                    if first.checked_add(k).is_some_and(|slot| slot < crate::viewpages::SLOTS) {
+                        most = most.max(k);
+                        crate::viewpages::note(crate::viewpages::PICKS, frame, first + k, 1);
+                    }
+                }
+                crate::viewpages::note(crate::viewpages::TABLES, frame, first, most + 1);
             }
             let (mut all_twin, mut all16) = (true, true);
             let (mut constants, mut others) = (RecordHash::default(), RecordHash::default());

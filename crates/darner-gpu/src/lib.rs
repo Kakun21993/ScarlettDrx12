@@ -402,6 +402,9 @@ mod switch;
 mod tally;
 #[cfg(windows)]
 mod texheap;
+/// Pages of the title's view heap tables and picks touch (`DARNER_REF_STATS=1`).
+#[cfg(windows)]
+mod viewpages;
 mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build). Public (hidden) so that
 // `toggled!` and `asked_for!`, which reach `$crate::ab`, work in the crates that use darner-gpu.
