@@ -7,12 +7,13 @@
 //! exception here, and the crash reporter's vectored handler passes it to
 //! [`emulate`] first. On the i7-14700K, the known build's start logs
 //! `ClzeroLoop { end_reg: 10 }`, `Monitorx`, `Mwaitx` and `Insertq { dst: 0,
-//! src: 1, reg: false, len: 16, idx: 16 }`, the last some 2,000 times a second.
+//! src: 1, reg: false, len: 16, idx: 16 }`; the emulation counter in the
+//! same logs climbs by about 2,000 a second (4,194,304 in 35 minutes).
 //!
 //! An exception costs about a microsecond, so the hot places are rewritten
 //! the first time they run, from the exception path on whichever title
-//! thread got there: a `clzero` loop becomes a jump to a loop of plain stores
-//! (`DARNER_PATCH_CLZERO`, on unless 0), `monitorx`/`mwaitx` become `pause`
+//! thread got there: a `clzero` loop's `clzero; add` becomes a jump to plain
+//! stores and back (`DARNER_PATCH_CLZERO`, on unless 0), `monitorx`/`mwaitx` become `pause`
 //! (`DARNER_PATCH_WAITS`, on unless 0), and the immediate forms of
 //! `extrq`/`insertq` a jump to plain integer code (`DARNER_PATCH_SSE4A=1`,
 //! off). Other threads may be running the bytes being changed, so a place is
@@ -89,20 +90,21 @@ const NOT_OURS: i32 = 0;
 /// dispatched: its instruction's bytes were just fetched.
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let at = ctx.Rip as usize;
-    // Checked before the bytes are read: a place being rewritten holds half of each.
-    if patched().sites.contains(&at) {
-        return CONTINUE;
-    }
     let mut code = [0; CODE];
     // SAFETY: the instruction's own page was just fetched; `code_at` reads past it only when committed.
     let n = unsafe { code_at(at, &mut code) };
-    let (what, len) = match decode(&code[..n]) {
-        // Rewritten since the check above, or the title's own.
-        None | Some((ConsoleOnly::Ud2, _)) => {
-            return if patched().sites.contains(&at) { CONTINUE } else { NOT_OURS };
-        }
-        Some(found) => found,
+    // Checked after the read: `put` lists a place before it writes a byte there, so a read that
+    // met any of its writes (old bytes and new mixed) is caught here, not decoded.
+    if patched().sites.contains(&at) {
+        return CONTINUE;
+    }
+    let Some((what, len)) = decode(&code[..n]) else {
+        return NOT_OURS;
     };
+    if what == ConsoleOnly::Ud2 {
+        // The title's own: ours are all listed.
+        return NOT_OURS;
+    }
     count(at, what);
     if rewrites(what) && rewrite(at, what, len) {
         return CONTINUE;
@@ -367,6 +369,9 @@ const MAX_STUB: usize = 128;
 /// waits, to `pause; nop`) or as a jump to code of ours. True once the
 /// place runs the new code (or another thread rewrote it first).
 fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
+    // A loop's `clzero; add rax, 0x40` only (7 bytes): its `cmp` and `jb` stay where they are,
+    // so code that enters the loop at its condition still finds them.
+    let len = if matches!(what, ConsoleOnly::ClzeroLoop { .. }) { 7 } else { len };
     let mut p = patched();
     if p.sites.contains(&at) {
         return true;
@@ -457,7 +462,7 @@ unsafe fn store2(at: usize, bytes: [u8; 2]) {
 /// to `back`; `None` for what has none, or out of reach.
 fn stub(what: ConsoleOnly, to: usize, back: usize) -> Option<Vec<u8>> {
     let mut c = match what {
-        ConsoleOnly::ClzeroLoop { end_reg } => clzero_stub(end_reg),
+        ConsoleOnly::ClzeroLoop { .. } => clzero_stub(),
         ConsoleOnly::Insertq { dst, src, reg: false, len, idx } => insertq_stub(dst, src, len, idx)?,
         ConsoleOnly::Extrq { dst, src: None, len, idx } => extrq_stub(dst, len, idx)?,
         _ => return None,
@@ -467,18 +472,15 @@ fn stub(what: ConsoleOnly, to: usize, back: usize) -> Option<Vec<u8>> {
     Some(c)
 }
 
-/// The `clzero` loop with plain stores: eight `mov qword [line+8k], 0` a
-/// pass, then the loop's own `add rax, 0x40; cmp rax, end; jb`, which leave
-/// rax and the flags as the original's.
-fn clzero_stub(end: u8) -> Vec<u8> {
+/// A loop's `clzero; add rax, 0x40` with plain stores: eight `mov qword
+/// [line+8k], 0`, then the loop's own `add`, before the jump back to its
+/// `cmp`.
+fn clzero_stub() -> Vec<u8> {
     let mut c = vec![0x50, 0x48, 0x83, 0xe0, 0xc0]; // push rax; and rax, -64
     for k in 0..8 {
         c.extend([0x48, 0xc7, 0x40, k * 8, 0, 0, 0, 0]); // mov qword [rax+8k], 0
     }
     c.extend([0x58, 0x48, 0x83, 0xc0, 0x40]); // pop rax; add rax, 0x40
-    c.extend([0x48 | (end & 8) >> 1, 0x39, 0xc0 | (end & 7) << 3]); // cmp rax, end
-    let top = -(c.len() as i8 + 2);
-    c.extend([0x72, top as u8]); // jb top
     c
 }
 
@@ -741,6 +743,30 @@ mod tests {
         }
         assert!(lines.0[..128].iter().all(|&b| b == 0) && lines.0[128..].iter().all(|&b| b == 0xff));
         assert_eq!(rax, base + 128);
+        // SAFETY: our block; the `cmp` and `jb` were left in place.
+        assert_eq!(unsafe { *((at + 7) as *const [u8; 5]) }, [0x4c, 0x39, 0xd0, 0x72, 0xf4]);
+    }
+
+    /// A loop entered at its condition (`jmp cond; top: clzero; add; cond: cmp; jb top`) still
+    /// works once rewritten: nothing when rax starts at the end, every line below it otherwise.
+    #[test]
+    fn a_rewritten_clzero_loop_entered_at_its_compare() {
+        // jmp +7 (EB 07) to the cmp, then the loop.
+        let start = place(&[0xeb, 0x07, 0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4]);
+        rewritten(start + 2);
+        #[repr(align(64))]
+        struct Lines([u8; 256]);
+        let mut lines = Lines([0xff; 256]);
+        let base = lines.0.as_mut_ptr() as u64;
+        for (end, zeroed) in [(base, 0), (base + 192, 192)] {
+            let rax: u64;
+            // SAFETY: the rewritten loop and its `ret`, zeroing our lines.
+            unsafe {
+                std::arch::asm!("call {f}", f = in(reg) start, inout("rax") base => rax, in("r10") end, clobber_abi("C"));
+            }
+            assert!(lines.0[..zeroed].iter().all(|&b| b == 0) && lines.0[zeroed..].iter().all(|&b| b == 0xff));
+            assert_eq!(rax, end);
+        }
     }
 
     /// Runs `at` (an SSE4a instruction on xmm0 and xmm1, and `ret`) with
