@@ -73,7 +73,10 @@ record, the script was stopped, the samples or the route ran out) is
 partial: the summary says why and what it measured, and the script exits 1.
 -Seconds with -Soak measures that long instead and is never called a
 two-hour soak. (The roadmap's goal: private bytes and commit under 0.1 GB,
-102.4 MiB, an hour.)
+102.4 MiB, an hour.) A new build or graphics driver makes `play` preload the
+shaders before the game starts, which can take longer than -BootTimeout's
+900 s (a soak smoke test on 2026-12-06 stopped there); the examples below
+give it three hours.
 
 Until the world starts (a 5-second frame line with 500 draws or more) the
 script looks at a captured frame every two seconds and presses what that
@@ -100,8 +103,8 @@ or pass -Build.
 
 .EXAMPLE
 # The same walk over and over for two hours, and how fast memory grows; a 10-minute try first.
-.\scripts\bench.ps1 -Label soak-try -Soak -Seconds 600 -Dlss off -RayTracing on -CaptureEvery 0 -Route '5-10:W,10-12:L,12-18:W'
-.\scripts\bench.ps1 -Label soak -Soak -Dlss off -RayTracing on -CaptureEvery 0 -Route '5-10:W,10-12:L,12-18:W'
+.\scripts\bench.ps1 -Label soak-try -Soak -Seconds 600 -BootTimeout 10800 -Dlss off -RayTracing on -CaptureEvery 0 -Route '5-10:W,10-12:L,12-18:W'
+.\scripts\bench.ps1 -Label soak -Soak -BootTimeout 10800 -Dlss off -RayTracing on -CaptureEvery 0 -Route '5-10:W,10-12:L,12-18:W'
 
 .EXAMPLE
 # No saves yet: make one, then measure from it.
