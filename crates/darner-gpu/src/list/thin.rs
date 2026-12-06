@@ -585,19 +585,30 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// The number of list threads and why, read once: for [`start`] and for the process's
+/// placement (`DARNER_PROCESS_CORES=reserve`, before the threads start), so the two agree.
+pub(crate) fn threads() -> (usize, &'static str) {
+    static THREADS: std::sync::OnceLock<(usize, String)> = std::sync::OnceLock::new();
+    let (threads, why) = THREADS.get_or_init(|| {
+        // Cap default workers at half the logical processors (2..=8) so 8-vCPU
+        // machines are not oversubscribed while 16+-vCPU rigs keep 8 workers.
+        let logical = std::thread::available_parallelism().map(|n| n.get());
+        let default_threads = logical.as_ref().map(|n| (n / 2).clamp(2, 8)).unwrap_or(4);
+        let asked: Option<usize> = std::env::var("DARNER_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok());
+        let threads = asked.unwrap_or(default_threads).clamp(1, 32);
+        let why = match (asked, logical) {
+            (Some(n), _) => format!("DARNER_THIN_THREADS={n}"),
+            (None, Ok(n)) => format!("default: half of {n} logical processors, 2..=8"),
+            (None, Err(_)) => "default: 4, the logical processors not known".to_owned(),
+        };
+        (threads, why)
+    });
+    (*threads, why)
+}
+
 fn start() {
-    // Cap default workers at half the logical processors (2..=8) so 8-vCPU
-    // machines are not oversubscribed while 16+-vCPU rigs keep 8 workers.
-    let logical = std::thread::available_parallelism().map(|n| n.get());
-    let default_threads = logical.as_ref().map(|n| (n / 2).clamp(2, 8)).unwrap_or(4);
-    let asked: Option<usize> = std::env::var("DARNER_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok());
-    let threads = asked.unwrap_or(default_threads).clamp(1, 32);
-    let why = match (asked, logical) {
-        (Some(n), _) => format!("DARNER_THIN_THREADS={n}"),
-        (None, Ok(n)) => format!("default: half of {n} logical processors, 2..=8"),
-        (None, Err(_)) => "default: 4, the logical processors not known".to_owned(),
-    };
-    crate::cores::machine::list_threads_line(threads, &why);
+    let (threads, why) = threads();
+    crate::cores::machine::list_threads_line(threads, why);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("darner-list");

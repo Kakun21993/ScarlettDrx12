@@ -128,11 +128,44 @@ impl Machine {
     pub(crate) fn process_selection(&self, how: ProcessCores) -> Option<Vec<u32>> {
         let first = self.performance().map(|c| c.logical[0].set);
         let ids: Vec<u32> = match how {
-            ProcessCores::Free => return None,
+            ProcessCores::Free | ProcessCores::Reserve => return None,
             ProcessCores::NoSmt => first.chain(self.efficiency().map(|l| l.set)).collect(),
             ProcessCores::P1Only => first.collect(),
         };
         (!ids.is_empty() && ids.iter().all(|&id| id != 0)).then_some(ids)
+    }
+
+    /// How many performance cores [`ProcessCores::Reserve`] keeps for `threads` list threads:
+    /// `asked` (`DARNER_RESERVE_CORES`) up to all but one; else none on a machine of one class
+    /// or with fewer than 4 performance cores, and otherwise as many as there are threads, with
+    /// `max(2, performance cores / 4)` left to the rest of the process.
+    pub(crate) fn reserved_count(&self, threads: usize, asked: Option<usize>) -> usize {
+        let [p, _, e, _] = self.counts();
+        match asked {
+            Some(n) => n.min(p.saturating_sub(1)),
+            None if e == 0 || p < 4 => 0,
+            None => threads.min(p - (p / 4).max(2)),
+        }
+    }
+
+    /// The `count` performance cores reserved for the list threads: the last ones, less the
+    /// core whose logical processor has set id `avoid` (the submitting thread's own), in the
+    /// machine's order; and the process's default sets, every logical processor but theirs.
+    /// `None` for no core, or where a set id is not known.
+    pub(crate) fn reserve(&self, count: usize, avoid: Option<u32>) -> Option<Reserved> {
+        let mut cores: Vec<&Core> =
+            self.performance().filter(|c| avoid.is_none_or(|a| c.logical.iter().all(|l| l.set != a))).collect();
+        let cores = cores.split_off(cores.len().saturating_sub(count));
+        let firsts: Vec<Logical> = cores.iter().map(|c| c.logical[0]).collect();
+        let process: Vec<u32> = self
+            .cores
+            .iter()
+            .filter(|c| !cores.iter().any(|r| std::ptr::eq(*r, *c)))
+            .flat_map(|c| &c.logical)
+            .map(|l| l.set)
+            .collect();
+        let known = self.cores.iter().flat_map(|c| &c.logical).all(|l| l.set != 0);
+        (!firsts.is_empty() && !process.is_empty() && known).then_some(Reserved { firsts, process })
     }
 
     /// For each logical processor, by group then number: whether another logical processor of
@@ -162,6 +195,19 @@ pub(crate) enum ProcessCores {
     NoSmt,
     /// Only the first logical processor of each performance core.
     P1Only,
+    /// Whole performance cores reserved for the list threads ([`Machine::reserved_count`],
+    /// [`Machine::reserve`]): list thread `k` on the first logical processor of reserved core
+    /// `k`, its sibling left idle; every other thread of the process on the other cores.
+    Reserve,
+}
+
+/// The cores [`ProcessCores::Reserve`] keeps for the list threads.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Reserved {
+    /// The first logical processor of each reserved core, in the machine's order: list thread `k` takes the `k`-th.
+    pub(crate) firsts: Vec<Logical>,
+    /// The process's default sets: every logical processor but those of the reserved cores.
+    pub(crate) process: Vec<u32>,
 }
 
 fn parse_process(v: Option<&str>) -> Option<ProcessCores> {
@@ -169,21 +215,44 @@ fn parse_process(v: Option<&str>) -> Option<ProcessCores> {
         None | Some("") | Some("free") => Some(ProcessCores::Free),
         Some("nosmt") => Some(ProcessCores::NoSmt),
         Some("p1only") => Some(ProcessCores::P1Only),
+        Some("reserve") => Some(ProcessCores::Reserve),
         Some(_) => None,
     }
 }
 
-/// `DARNER_PROCESS_CORES`, read once: `free` (the default), `nosmt` or `p1only`; another value
-/// is warned of and means `free`.
+/// `DARNER_PROCESS_CORES`, read once: `free` (the default), `nosmt`, `p1only` or `reserve`;
+/// another value is warned of and means `free`.
 pub(crate) fn process_cores() -> ProcessCores {
     static HOW: OnceLock<ProcessCores> = OnceLock::new();
     *HOW.get_or_init(|| {
         let v = std::env::var("DARNER_PROCESS_CORES").ok();
         parse_process(v.as_deref()).unwrap_or_else(|| {
-            tracing::warn!("DARNER_PROCESS_CORES={} is none of free, nosmt and p1only; free", v.unwrap_or_default());
+            tracing::warn!("DARNER_PROCESS_CORES={} is none of free, nosmt, p1only and reserve; free", v.unwrap_or_default());
             ProcessCores::Free
         })
     })
+}
+
+/// The first logical processor of each core reserved for the list threads, once
+/// [`place_process_cores`] applied `DARNER_PROCESS_CORES=reserve`.
+static RESERVED: OnceLock<Vec<Logical>> = OnceLock::new();
+
+/// The cores to reserve on `m` (`DARNER_PROCESS_CORES=reserve`), or `None` (said why) to run as `free`.
+fn reserve_on(m: &Machine) -> Option<Reserved> {
+    let (threads, _) = crate::list::thin::threads();
+    let asked = std::env::var("DARNER_RESERVE_CORES").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let count = m.reserved_count(threads, asked);
+    if count == 0 {
+        let [p, _, e, _] = m.counts();
+        tracing::info!("no performance core reserved for the {threads} list threads ({p} performance cores, {e} efficiency cores, DARNER_RESERVE_CORES={asked:?}): as free (DARNER_PROCESS_CORES=reserve)");
+        return None;
+    }
+    let submit = super::SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
+    let reserved = m.reserve(count, (submit != 0).then_some(submit));
+    if reserved.is_none() {
+        tracing::warn!("DARNER_PROCESS_CORES=reserve not applied: no CPU sets known for the cores; as free");
+    }
+    reserved
 }
 
 /// The process's default CPU sets as `DARNER_PROCESS_CORES` says, before the title's threads
@@ -203,9 +272,15 @@ pub(crate) fn place_process_cores() {
         tracing::warn!(?how, "DARNER_PROCESS_CORES not applied: the machine is not known");
         return;
     };
-    let Some(ids) = m.process_selection(how) else {
-        tracing::warn!(?how, "DARNER_PROCESS_CORES not applied: no CPU sets known for the cores");
-        return;
+    let (ids, firsts) = if how == ProcessCores::Reserve {
+        let Some(r) = reserve_on(m) else { return };
+        (r.process, r.firsts)
+    } else {
+        let Some(ids) = m.process_selection(how) else {
+            tracing::warn!(?how, "DARNER_PROCESS_CORES not applied: no CPU sets known for the cores");
+            return;
+        };
+        (ids, Vec::new())
     };
     // SAFETY: our own process and a list of the system's own set ids.
     if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_ptr(), ids.len() as u32) } == 0 {
@@ -213,8 +288,40 @@ pub(crate) fn place_process_cores() {
         return;
     }
     let all = m.cores.iter().map(|c| c.logical.len()).sum::<usize>();
-    tracing::info!("the process's threads without a selection of their own run on {} of {all} logical processors (DARNER_PROCESS_CORES={how:?})", ids.len());
+    if firsts.is_empty() {
+        tracing::info!("the process's threads without a selection of their own run on {} of {all} logical processors (DARNER_PROCESS_CORES={how:?})", ids.len());
+    } else {
+        let at: Vec<String> =
+            firsts.iter().map(|l| if l.group == 0 { l.number.to_string() } else { format!("{}:{}", l.group, l.number) }).collect();
+        tracing::info!(
+            "performance cores at logical processors {} reserved for {} list threads, a logical processor each with its sibling left idle; the process's other threads run on {} of {all} logical processors (DARNER_PROCESS_CORES=reserve)",
+            at.join(", "),
+            firsts.len(),
+            ids.len()
+        );
+        if placement() != Placement::Free {
+            tracing::info!("DARNER_LIST_CORES={:?} ignored for the list threads: DARNER_PROCESS_CORES=reserve places them", placement());
+        }
+    }
     let _ = super::PROCESS_SETS.set(ids);
+    if !firsts.is_empty() {
+        let _ = RESERVED.set(firsts);
+        super::LISTS_RESERVED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Under `DARNER_PROCESS_CORES=reserve`: list thread `k` on the first logical processor of
+/// reserved core `k`; the threads past the reserved cores keep the process's sets.
+fn place_on_reserved(k: usize, firsts: &[Logical]) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    let Some(l) = firsts.get(k) else { return };
+    let ids = [l.set];
+    // SAFETY: our own thread and a system set id.
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } == 0 {
+        tracing::warn!(k, error = %std::io::Error::last_os_error(), "list thread not placed on its reserved core (DARNER_PROCESS_CORES=reserve)");
+        return;
+    }
+    tracing::debug!(k, group = l.group, number = l.number, "list thread placed on its reserved core (DARNER_PROCESS_CORES=reserve)");
 }
 
 /// Whether another logical processor of the calling thread's core is one the process's
@@ -396,11 +503,15 @@ fn give_up(why: &str) {
 }
 
 /// Asks the system to run the calling list thread, number `k`, as `DARNER_LIST_CORES` says;
-/// nothing under `free` (the default).
+/// nothing under `free` (the default). Where cores are reserved for the list threads
+/// (`DARNER_PROCESS_CORES=reserve`) on its own instead, whatever `DARNER_LIST_CORES` says.
 pub(crate) fn place_list_thread(k: usize) {
     use windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER;
     use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadGroupAffinity, SetThreadIdealProcessorEx, SetThreadSelectedCpuSets};
+    if let Some(firsts) = RESERVED.get() {
+        return place_on_reserved(k, firsts);
+    }
     let how = placement();
     if how == Placement::Free || GAVE_UP.load(Relaxed) {
         return;
@@ -569,5 +680,59 @@ mod tests {
         assert_eq!(parse_process(Some("p1only")), Some(ProcessCores::P1Only));
         assert_eq!(parse_process(None), Some(ProcessCores::Free));
         assert_eq!(parse_process(Some("p1")), None);
+    }
+
+    #[test]
+    fn cores_reserved_for_the_list_threads() {
+        assert_eq!(parse_process(Some("reserve")), Some(ProcessCores::Reserve));
+        let mut cores = run(1, 0, 0, 8, 2);
+        cores.extend(run(0, 0, 16, 16, 1));
+        let hybrid = machine_of(cores);
+        assert_eq!(hybrid.process_selection(ProcessCores::Reserve), None);
+        // 8 list threads: 2 performance cores kept for the rest, the last six reserved.
+        assert_eq!(hybrid.reserved_count(8, None), 6);
+        let r = hybrid.reserve(6, None).unwrap();
+        assert_eq!(r.firsts.iter().map(|l| l.number).collect::<Vec<_>>(), [4, 6, 8, 10, 12, 14]);
+        assert_eq!(r.firsts.iter().map(|l| l.set).collect::<Vec<_>>(), (260..272).step_by(2).collect::<Vec<_>>());
+        assert_eq!(r.process, (256..260).chain(272..288).collect::<Vec<_>>());
+        // Threads 6 and 7 have no reserved core: they stay in the process's sets.
+        assert!(r.firsts.get(6).is_none() && r.firsts.get(7).is_none());
+        // A list thread on a reserved core has no sibling the process may run on; the kept cores' do.
+        let beside = hybrid.siblings_allowed(Some(&r.process));
+        assert_eq!((beside[0][4], beside[0][5], beside[0][0], beside[0][3], beside[0][16]), (false, false, true, true, false));
+        // Fewer threads, and the override up to all but one core.
+        assert_eq!(hybrid.reserved_count(4, None), 4);
+        assert_eq!(hybrid.reserved_count(8, Some(7)), 7);
+        assert_eq!(hybrid.reserved_count(8, Some(20)), 7);
+        assert_eq!(hybrid.reserved_count(8, Some(0)), 0);
+        let all_but_one = hybrid.reserve(7, None).unwrap();
+        assert_eq!((all_but_one.firsts[0].number, all_but_one.process.len()), (2, 2 + 16));
+        // The submitting thread's own core (here the last, by its second logical processor) is skipped.
+        let r = hybrid.reserve(6, Some(256 + 15)).unwrap();
+        assert_eq!(r.firsts.iter().map(|l| l.number).collect::<Vec<_>>(), [2, 4, 6, 8, 10, 12]);
+        assert!(r.process.contains(&(256 + 14)) && r.process.contains(&(256 + 15)) && !r.process.contains(&258));
+        assert_eq!(hybrid.reserve(0, None), None);
+
+        // No efficiency cores, or a small machine: none without the override.
+        let four = machine_of(run(0, 0, 0, 4, 2));
+        assert_eq!(four.reserved_count(8, None), 0);
+        assert_eq!(four.reserved_count(8, Some(2)), 2);
+        let two = machine_of(run(0, 0, 0, 2, 1));
+        assert_eq!(two.reserved_count(8, None), 0);
+        assert_eq!(two.reserved_count(8, Some(5)), 1);
+        let mut cores = run(1, 0, 0, 2, 2);
+        cores.extend(run(0, 0, 4, 8, 1));
+        assert_eq!(machine_of(cores).reserved_count(8, None), 0);
+        // 6 performance and 8 efficiency cores: 2 kept, 4 reserved.
+        let mut cores = run(1, 0, 0, 6, 2);
+        cores.extend(run(0, 0, 12, 8, 1));
+        let six = machine_of(cores);
+        assert_eq!(six.reserved_count(8, None), 4);
+        let r = six.reserve(4, None).unwrap();
+        assert_eq!((r.firsts[0].number, r.process.len()), (4, 4 + 8));
+        // A set id not known: nothing reserved.
+        let mut cores = run(1, 0, 0, 4, 2);
+        cores.extend(run(0, 0, 8, 4, 1));
+        assert_eq!(Machine::new(cores, &[(0, 0, 256)]).reserve(2, None), None);
     }
 }
