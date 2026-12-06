@@ -96,9 +96,21 @@ impl Machine {
         [self.performance().count(), self.performance().map(|c| c.logical.len()).sum(), e, self.efficiency().count()]
     }
 
-    /// The number of list threads a default from the machine would be: `min(performance cores, 8)`, at least 1.
-    pub(crate) fn default_threads(&self) -> usize {
-        self.performance().count().clamp(1, 8)
+    /// The cores of which the process may use a logical processor: those in `allowed` (a
+    /// group and its affinity mask; `None`: all). The idea of sizing pools by the cores inside
+    /// the process's mask and by their kind is Gimzzy-Larp 2.0.0's (`larp-gpu/src/cpus.rs`,
+    /// GPL-3.0-or-later); the rule ([`Usable::units`]) is ours.
+    pub(crate) fn usable(&self, allowed: Option<(u16, usize)>) -> Usable {
+        let ok = |l: &Logical| allowed.is_none_or(|(g, mask)| l.group == g && mask >> l.number & 1 != 0);
+        let mut usable = Usable { p: 0, e: 0 };
+        for c in self.cores.iter().filter(|c| c.logical.iter().any(ok)) {
+            if c.class == self.best {
+                usable.p += 1;
+            } else {
+                usable.e += 1;
+            }
+        }
+        usable
     }
 
     /// The CPU sets a list thread is given under `how`: `None` for [`Placement::Free`], or where
@@ -181,6 +193,81 @@ impl Machine {
             }
         }
         table
+    }
+}
+
+/// The cores the process may use ([`Machine::usable`]): performance cores with a usable
+/// logical processor, and usable efficiency cores (on a machine of one class every core is a
+/// performance core).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Usable {
+    pub(crate) p: usize,
+    pub(crate) e: usize,
+}
+
+impl Usable {
+    /// Work units: `p + e / 4`, four efficiency cores counted as one performance core.
+    pub(crate) fn units(self) -> usize {
+        self.p + self.e / 4
+    }
+
+    /// A pool's default count: the work units within the pool's `bounds`.
+    pub(crate) fn threads(self, bounds: std::ops::RangeInclusive<usize>) -> usize {
+        self.units().clamp(*bounds.start(), *bounds.end())
+    }
+
+    /// The game's recording threads a rule from the machine would run: 8 from 8 work units,
+    /// 6 from 6, else `None` (the game's own count). Only logged: `DARNER_RECORDING_THREADS` decides.
+    pub(crate) fn recording(self) -> Option<usize> {
+        match self.units() {
+            8.. => Some(8),
+            6.. => Some(6),
+            _ => None,
+        }
+    }
+}
+
+/// The process's affinity mask at start and its group, or `None` where it allows every
+/// logical processor or is not told.
+fn affinity() -> Option<(u16, usize)> {
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, GetThreadGroupAffinity};
+    let (mut ours, mut all) = (0usize, 0usize);
+    // SAFETY: this process's own masks into locals.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } == 0 || ours == 0 || ours == all {
+        return None;
+    }
+    let mut group = GROUP_AFFINITY::default();
+    // SAFETY: our own thread and a valid out pointer; the mask names the thread's group.
+    let told = unsafe { GetThreadGroupAffinity(GetCurrentThread(), &mut group) } != 0;
+    Some((if told { group.Group } else { 0 }, ours))
+}
+
+/// The cores this process may use, read once at the first call; `None` where the machine is not known.
+pub(crate) fn usable() -> Option<Usable> {
+    static USABLE: OnceLock<Option<Usable>> = OnceLock::new();
+    *USABLE.get_or_init(|| machine().map(|m| m.usable(affinity())))
+}
+
+/// A pool's default count within `bounds`, and why: from the machine's work units, or, where
+/// the machine is not known, `fallback()` (today's rule from `available_parallelism`).
+pub(crate) fn pool_default(bounds: std::ops::RangeInclusive<usize>, fallback: impl FnOnce() -> (usize, String)) -> (usize, String) {
+    match usable() {
+        Some(u) => (
+            u.threads(bounds.clone()),
+            format!(
+                "from the machine: {} performance cores + {} efficiency cores usable, {} work units, {}..={}",
+                u.p,
+                u.e,
+                u.units(),
+                bounds.start(),
+                bounds.end()
+            ),
+        ),
+        None => {
+            let (n, why) = fallback();
+            (n, format!("the machine not known: {why}"))
+        }
     }
 }
 
@@ -477,17 +564,23 @@ fn sets() -> Option<Vec<(u16, u8, u32)>> {
 }
 
 /// The startup line: the machine as read (counts only), the list threads started and why,
-/// what a default from the machine would be, and the placement.
+/// and the placement; and once, what a rule from the machine would give the game's recording threads.
 pub(crate) fn list_threads_line(threads: usize, why: &str) {
     let how = placement();
     match machine() {
         Some(m) => {
             let [p, p_lps, e, e_lps] = m.counts();
             tracing::info!(
-                "list threads: the machine has {p} performance cores ({p_lps} logical processors on them) and {e} efficiency cores ({e_lps} logical processors); {threads} list threads started ({why}); a default from the machine, min(performance cores, 8), would be {}; placement DARNER_LIST_CORES={how:?}, DARNER_PROCESS_CORES={:?}",
-                m.default_threads(),
+                "list threads: the machine has {p} performance cores ({p_lps} logical processors on them) and {e} efficiency cores ({e_lps} logical processors); {threads} list threads started ({why}); placement DARNER_LIST_CORES={how:?}, DARNER_PROCESS_CORES={:?}",
                 process_cores()
             );
+            if let Some(u) = usable() {
+                let rule = u.recording().map_or_else(|| "the game's own count".to_owned(), |n| n.to_string());
+                tracing::info!(
+                    "recording threads: a rule from the machine (8 from 8 work units, 6 from 6, else the game's own) would give {rule} ({} work units); not applied, DARNER_RECORDING_THREADS decides",
+                    u.units()
+                );
+            }
         }
         None => tracing::info!("list threads: the machine's processors are not known; {threads} list threads started ({why}); placement DARNER_LIST_CORES={how:?}"),
     }
@@ -570,7 +663,7 @@ mod tests {
         assert_eq!(m.selection(Placement::P), Some(vec![256, 257]));
         assert_eq!(m.selection(Placement::P1), Some(vec![256, 257]));
         assert_eq!(m.selection(Placement::Free), None);
-        assert_eq!(m.default_threads(), 2);
+        assert_eq!(m.usable(None).units(), 2);
         assert_eq!(m.ideal(3, Some(0)).map(|l| l.number), Some(1));
     }
 
@@ -582,7 +675,7 @@ mod tests {
         assert_eq!(m.selection(Placement::P).map(|s| s.len()), Some(8));
         assert_eq!(m.selection(Placement::P1), Some(vec![256, 258, 260, 262]));
         assert_eq!(m.selection(Placement::Spread), m.selection(Placement::P));
-        assert_eq!(m.default_threads(), 4);
+        assert_eq!(m.usable(None).units(), 4);
         let spread: Vec<u8> = (0..6).filter_map(|k| m.ideal(k, Some(0))).map(|l| l.number).collect();
         assert_eq!(spread, [0, 2, 4, 6, 0, 2]);
     }
@@ -598,7 +691,7 @@ mod tests {
         assert_eq!(p, (256..272).collect::<Vec<_>>());
         assert_eq!(m.selection(Placement::P1).unwrap(), (256..272).step_by(2).collect::<Vec<_>>());
         assert_eq!(m.efficiency().count(), 16);
-        assert_eq!(m.default_threads(), 8);
+        assert_eq!(m.usable(None).units(), 12);
         assert_eq!(m.ideal(9, Some(0)).map(|l| l.number), Some(2));
         // A set id not known: no selection (the policy then gives up).
         let mut cores = run(1, 0, 0, 2, 2);
@@ -618,7 +711,7 @@ mod tests {
         assert_eq!(m.selection(Placement::P).map(|s| s.len()), Some(96));
         let p1 = m.selection(Placement::P1).unwrap();
         assert_eq!((p1.len(), p1[32]), (48, 256 + 64));
-        assert_eq!(m.default_threads(), 8);
+        assert_eq!(m.usable(None), Usable { p: 48, e: 0 });
         // Spread stays in the thread's own group; with none known, across all.
         assert_eq!(m.ideal(17, Some(1)), Some(Logical { group: 1, number: 2, set: 256 + 66 }));
         assert_eq!(m.ideal(33, Some(0)).map(|l| (l.group, l.number)), Some((0, 2)));
@@ -734,5 +827,52 @@ mod tests {
         let mut cores = run(1, 0, 0, 4, 2);
         cores.extend(run(0, 0, 8, 4, 1));
         assert_eq!(Machine::new(cores, &[(0, 0, 256)]).reserve(2, None), None);
+    }
+
+    /// `p` performance cores (`smt` logical processors each), then `e` efficiency cores of one.
+    fn hybrid(p: u8, smt: u8, e: u8) -> Machine {
+        let mut cores = run(1, 0, 0, p, smt);
+        cores.extend(run(0, 0, p * smt, e, 1));
+        machine_of(cores)
+    }
+
+    /// Work units, then the list, wide and landing threads' defaults, and the recording threads a rule would give.
+    fn counts_of(u: Usable) -> (usize, usize, usize, usize, Option<usize>) {
+        use crate::{land, list::thin, shadow};
+        (u.units(), u.threads(thin::DEFAULT_THREADS), u.threads(shadow::WIDE_DEFAULT), u.threads(land::DEFAULT_THREADS), u.recording())
+    }
+
+    #[test]
+    fn cores_usable_and_the_pools_sized_by_them() {
+        // One class: every core a performance core, its logical processors not counted.
+        let one = |cores, smt| machine_of(run(0, 0, 0, cores, smt)).usable(None);
+        assert_eq!(one(2, 1), Usable { p: 2, e: 0 });
+        assert_eq!(counts_of(one(2, 1)), (2, 2, 2, 2, None));
+        assert_eq!(counts_of(one(2, 2)), (2, 2, 2, 2, None));
+        assert_eq!(counts_of(one(4, 2)), (4, 4, 4, 4, None));
+        assert_eq!(counts_of(one(6, 2)), (6, 6, 6, 4, Some(6)));
+        assert_eq!(counts_of(one(8, 2)), (8, 8, 8, 4, Some(8)));
+        // Hybrid: four efficiency cores count as one performance core.
+        assert_eq!(hybrid(8, 2, 16).usable(None), Usable { p: 8, e: 16 });
+        assert_eq!(counts_of(hybrid(8, 2, 16).usable(None)), (12, 8, 8, 4, Some(8)));
+        assert_eq!(counts_of(hybrid(2, 2, 8).usable(None)), (4, 4, 4, 4, None));
+        assert_eq!(counts_of(hybrid(4, 2, 8).usable(None)), (6, 6, 6, 4, Some(6)));
+        assert_eq!(counts_of(hybrid(6, 2, 8).usable(None)), (8, 8, 8, 4, Some(8)));
+        assert_eq!(counts_of(hybrid(8, 2, 8).usable(None)), (10, 8, 8, 4, Some(8)));
+        assert_eq!(counts_of(hybrid(2, 2, 3).usable(None)), (2, 2, 2, 2, None));
+        // An affinity mask of the first 4 performance cores (logical processors 0 to 7), no efficiency core.
+        let m = hybrid(8, 2, 16);
+        assert_eq!(m.usable(Some((0, 0xff))), Usable { p: 4, e: 0 });
+        assert_eq!(counts_of(m.usable(Some((0, 0xff)))), (4, 4, 4, 4, None));
+        // One logical processor of a core is enough for the core; another group's mask allows none here.
+        assert_eq!(m.usable(Some((0, 0b1 | 1 << 3 | 1 << 16 | 1 << 31))), Usable { p: 2, e: 2 });
+        assert_eq!(m.usable(Some((1, usize::MAX))), Usable { p: 0, e: 0 });
+        assert_eq!(counts_of(Usable { p: 0, e: 0 }), (0, 2, 2, 1, None));
+        // Across processor groups: the mask names one.
+        let mut cores = run(0, 0, 0, 32, 2);
+        cores.extend(run(0, 1, 0, 16, 2));
+        let groups = machine_of(cores);
+        assert_eq!(groups.usable(Some((1, 0xffff_ffff))), Usable { p: 16, e: 0 });
+        assert_eq!(groups.usable(Some((0, 0xf))), Usable { p: 2, e: 0 });
     }
 }

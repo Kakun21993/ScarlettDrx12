@@ -47,12 +47,25 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// How many threads land, the relay's own counted (`DARNER_LAND_THREADS`).
+/// The bounds of the default count of [`threads`].
+pub(crate) const DEFAULT_THREADS: std::ops::RangeInclusive<usize> = 1..=4;
+
+/// How many threads land, the relay's own counted (`DARNER_LAND_THREADS`, 1 to 16): by default
+/// the machine's work units (`crate::cores::machine::Usable::units`), 1 to 4; where the
+/// machine is not known, a quarter of the logical processors, 1 to 4.
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
-        let asked = std::env::var("DARNER_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        let asked: Option<usize> = std::env::var("DARNER_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
+        if let Some(n) = asked {
+            return n.clamp(1, 16);
+        }
+        let (n, why) = crate::cores::machine::pool_default(DEFAULT_THREADS, || match std::thread::available_parallelism() {
+            Ok(l) => ((l.get() / 4).clamp(1, 4), format!("a quarter of {l} logical processors, 1..=4")),
+            Err(_) => (2, "2, the logical processors not known".to_owned()),
+        });
+        tracing::info!(n, "threads that land (default {why})");
+        n
     })
 }
 
