@@ -1033,6 +1033,7 @@ mod tests {
             )
         } as usize;
         assert_ne!(at, 0);
+        crate::watch::title_memory_freed(at, 0);
 
         // Clear initial write-watch bits, then dirty three distinct pages.
         let (before_now, _) = crate::watch::writes(at, at + 6 * page, false).expect("watched");
@@ -1089,6 +1090,7 @@ mod tests {
         }
 
         crate::watch::ask_once_end();
+        crate::watch::title_memory_freed(at, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
@@ -1112,6 +1114,7 @@ mod tests {
             )
         } as usize;
         assert_ne!(at, 0);
+        crate::watch::title_memory_freed(at, 0);
 
         let (before_now, _) = crate::watch::writes(at, at + 6 * page, false).expect("watched");
         let pipe = WatchPipe::new();
@@ -1152,6 +1155,7 @@ mod tests {
         assert!(verified, "ask_once_delta must preserve earlier ahead spans and merge delta");
 
         crate::watch::ask_once_end();
+        crate::watch::title_memory_freed(at, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
@@ -1175,6 +1179,7 @@ mod tests {
             )
         } as usize;
         assert_ne!(at, 0);
+        crate::watch::title_memory_freed(at, 0);
 
         let pipe = WatchPipe::new();
 
@@ -1260,6 +1265,7 @@ mod tests {
         assert!(crate::watch::written_asking(at / page + 1).is_some_and(|w| w > before4));
 
         crate::watch::ask_once_end();
+        crate::watch::title_memory_freed(at, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
@@ -1292,6 +1298,8 @@ mod tests {
             )
         } as usize;
         assert!(buf_at != 0 && heap_at != 0);
+        crate::watch::title_memory_freed(buf_at, 0);
+        crate::watch::title_memory_freed(heap_at, 0);
 
         let tracked = Arc::new(crate::watch::track(heap_at, 4 * page, false).expect("tracked heap"));
         // Drain initial creation-time dirty pages on `tracked`.
@@ -1344,6 +1352,8 @@ mod tests {
         let total_heap_ranges = heap_thread.join().unwrap();
         assert!(total_heap_ranges >= 8);
 
+        crate::watch::title_memory_freed(heap_at, 0);
+        crate::watch::title_memory_freed(buf_at, 0);
         // SAFETY: our allocations.
         unsafe {
             VirtualFree(heap_at as *mut _, 0, MEM_RELEASE);

@@ -35,3 +35,31 @@ Describe 'DLSS and frame generation in the benchmark Markdown summary' {
         (($lines -match '^- (DLSS upscalings|frame generation:)') -join "`n") | Should Be $expected
     }
 }
+
+
+Describe 'FSR frame generation in benchmark summaries' {
+    It 'counts each FSR backend inside the window without adding generated frames to DLSS' {
+        $log = @(
+            '2026-01-01T00:00:00Z  INFO darner_gpu::host: 10.0 fps, 100.0 ms/frame (1.0 preparing: copies 1.0 ms 1.0 MB, textures 1.0 ms 1.0 MB; 1.0 on the GPU; 1.0 copying back 1.0 MB), 500 draws/frame, dropped 0 draws or dispatches (0 being made)'
+            '2026-01-01T00:00:03Z  INFO darner_gpu::streamline: DLSS Frame Generation: 0 presents with it on, 30 off, 0 frames shown by it'
+            '2026-01-01T00:00:03Z  INFO darner_gpu::streamline: FSR 3 frame generation: 25 presents with it on (21 with the colour without the interface), 5 off, 2 prepare dispatches failed'
+            '2026-01-01T00:00:04Z  INFO darner_gpu::streamline: FSR 4 frame generation: 19 presents with it on (17 with the colour without the interface), 6 off, 3 prepare dispatches failed'
+            '2026-01-01T00:00:05Z  INFO darner_gpu::streamline: FSR 3 frame generation: 99 presents with it on (99 with the colour without the interface), 0 off, 0 prepare dispatches failed'
+        )
+        Set-Content -LiteralPath (Join-Path $TestDrive 'darner.log') -Value $log
+        Set-Content -LiteralPath (Join-Path $TestDrive 'summary.json') -Value '{"label":"fsr","config":{"frame_generation":"2","dlss":"off"}}'
+        & $bench -From $TestDrive -Warmup 2 -Seconds 2 6>$null
+
+        $summary = Get-Content -LiteralPath (Join-Path $TestDrive 'summary.json') -Raw | ConvertFrom-Json
+        $summary.framegen.presents_off | Should Be 30
+        $summary.framegen.frames_shown | Should Be 0
+        $summary.framegen.fsr3.presents_on | Should Be 25
+        $summary.framegen.fsr3.presents_hudless | Should Be 21
+        $summary.framegen.fsr4.presents_on | Should Be 19
+        $summary.framegen.fsr4.prepare_failures | Should Be 3
+        ($summary.notes -match 'never presented with it on').Count | Should Be 0
+        $markdown = Get-Content -LiteralPath (Join-Path $TestDrive 'summary.md') -Raw
+        $markdown | Should Match 'FSR 3 frame generation: 25 presents on, 5 off'
+        $markdown | Should Match 'FSR 4 frame generation: 19 presents on, 6 off'
+    }
+}

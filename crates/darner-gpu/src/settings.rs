@@ -94,12 +94,6 @@ pub fn file_in(home: &Path) -> PathBuf {
     home.join(FILE_NAME)
 }
 
-/// The file F1 saves to in this process (`DARNER_MENU_FILE`, else in `DARNER_HOME`, else in
-/// `%LOCALAPPDATA%\darner`).
-pub fn default_file() -> Option<PathBuf> {
-    crate::host::settings_file()
-}
-
 /// The `DARNER_` lines of a settings file's text, in order, as `darner play` reads them.
 pub fn parse(text: &str) -> Vec<(String, String)> {
     text.lines()

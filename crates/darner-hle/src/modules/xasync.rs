@@ -125,6 +125,9 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
+                // (It runs the title's callbacks: `DARNER_CORES` binds it.)
+                #[cfg(windows)]
+                super::placement::title_thread();
                 loop {
                     match worker.take(1000, || false) {
                         Some(task) => task.run(false),
@@ -262,7 +265,12 @@ impl Pool {
 
     fn start(&'static self, state: &mut PoolState) {
         state.workers += 1;
-        std::thread::spawn(move || self.work());
+        std::thread::spawn(move || {
+            // (It runs the title's callbacks: `DARNER_CORES` binds it.)
+            #[cfg(windows)]
+            super::placement::title_thread();
+            self.work()
+        });
     }
 
     /// Asks the timer to check for a stall, unless a check is already due.
@@ -1488,6 +1496,9 @@ pub fn pending_with(
                 let work = state.lock().unwrap_or_else(|e| e.into_inner()).0.take();
                 let block = data.block as usize;
                 std::thread::spawn(move || {
+                    // (Its completion can run the title's callback here.)
+                    #[cfg(windows)]
+                    super::placement::title_thread();
                     let result = work.map_or(Err(E_ABORT), |work| work());
                     let (hr, len) = match &result {
                         Ok(bytes) => (S_OK, bytes.len()),

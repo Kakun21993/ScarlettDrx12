@@ -480,6 +480,7 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
 /// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
 pub(crate) fn keep_list_worker(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    frame_thread();
     select_fast_cores(what, 3);
     let env = std::env::var("DARNER_LIST_PRIORITY").ok();
     let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
@@ -502,8 +503,25 @@ fn helper_priority() -> Option<i32> {
     })
 }
 
+/// What another crate has each frame thread do as it asks for its cores
+/// (`DARNER_CORES=fast`: bind it beside the title's threads); none unless set.
+static FRAME_THREAD: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Has `start` run by each of our threads that does a frame's work, as it
+/// asks for its cores ([`keep_on_fast_cores`] and the like, [`keep_list_worker`]).
+pub(crate) fn on_frame_thread(start: fn()) {
+    let _ = FRAME_THREAD.set(start);
+}
+
+fn frame_thread() {
+    if let Some(start) = FRAME_THREAD.get() {
+        start();
+    }
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    frame_thread();
     if let Some(priority) = helper_priority() {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;

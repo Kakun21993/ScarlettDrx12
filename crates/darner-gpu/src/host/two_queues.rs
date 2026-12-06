@@ -277,6 +277,13 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether the waits passed for memory values a flight writes are noted
+/// ([`value_passed`]): for the plan, and for the second queue
+/// (`super::compute_queue`).
+pub(crate) fn tracking() -> bool {
+    on() || super::compute_queue::on()
+}
+
 thread_local! {
     /// The title queue whose submission this thread sends now: its list
     /// type, and the submission a wait it passed relies on ([`for_title`]).
@@ -292,6 +299,12 @@ pub(crate) fn for_title<R>(kind: Option<u32>, after: u64, send: impl FnOnce() ->
     sent
 }
 
+/// The title queue whose submission this thread sends: its list type, and
+/// the submission a wait it passed relies on ([`for_title`]).
+pub(crate) fn title() -> Option<(u32, u64)> {
+    TITLE.get()
+}
+
 /// The list type of the title queue whose submission this thread sends.
 pub(crate) fn title_kind() -> Option<u32> {
     TITLE.get().map(|t| t.0)
@@ -304,7 +317,7 @@ static AFTER: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 /// Queue `queue` passed `wait`: if a flight in the air meets it, its next
 /// submission comes behind that flight.
 pub(crate) fn value_passed(queue: usize, wait: &crate::list::ValueWait) {
-    if !on() {
+    if !tracking() {
         return;
     }
     let Some(by) = super::late_met_by(wait) else {
@@ -320,7 +333,7 @@ pub(crate) fn value_passed(queue: usize, wait: &crate::list::ValueWait) {
 /// What queue `queue`'s next submission comes behind ([`value_passed`]; 0:
 /// nothing), taken.
 pub(crate) fn take_after(queue: usize) -> u64 {
-    if !on() {
+    if !tracking() {
         return 0;
     }
     let mut after = AFTER.lock().unwrap_or_else(|e| e.into_inner());

@@ -1025,6 +1025,8 @@ pub(crate) struct State {
     /// write the list records, and at more). The copies are held by
     /// `root_srv_slots`, so a key is not another copy's.
     root_tails: std::collections::HashMap<usize, (u64, u64)>,
+    /// The versions of the tables the title filled (`DARNER_TABLEFILL`).
+    tablefill: crate::tablefill::ListTables,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -1223,12 +1225,6 @@ pub(crate) fn dropped_all() -> u64 {
 /// reads as shaders that cannot be converted yet (CodeFloe #250: 3,124 shown with RT off and no
 /// shader failing).
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
-
-/// See [`SKIPPED`].
-#[allow(dead_code)]
-pub(crate) fn skipped_all() -> u64 {
-    SKIPPED.load(Ordering::Relaxed)
-}
 
 /// Counts a draw or dispatch of `pipeline` that did not run: [`SKIPPED`] when that was on
 /// purpose, else [`DROPPED`].
@@ -3032,6 +3028,9 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        if crate::tablefill::active() {
+            self.tablefill.reset();
+        }
     }
 
     /// Clears guest and cached host bindings within a recording, retaining
@@ -3166,6 +3165,14 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        // (`DARNER_TABLEFILL`: the slot may carry the tag of a fill.)
+        let slot = if crate::tablefill::active() {
+            let (slot, filled) = crate::tablefill::untag(slot, handle);
+            self.tablefill.bound(compute, slot, handle, filled);
+            slot
+        } else {
+            slot
+        };
         let changed = set(self.roots(compute), slot, Root::Table(handle));
         self.rebound(OTHERS, changed);
     }
@@ -5268,6 +5275,7 @@ impl State {
             crate::pool::park_card_room(room, memory);
             crate::pool::park_report(frame, memory);
         }
+        crate::resource::quality::set_room(room);
         crate::resource::quality::report(frame);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
@@ -7524,7 +7532,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);
-        {
+        if crate::tablefill::active() && table_same() {
+            self.direct_described(list, plan, compute, &fresh);
+        } else {
             let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
@@ -8791,6 +8801,16 @@ impl State {
             why("mesh draws are switched off (DARNER_MESH_TEST=skip)");
             return false;
         }
+        // `DARNER_INDIRECT_DIRECT` (`crate::indirect::direct`): the record
+        // is executed where it is, in its host copy, with no clamp pass.
+        let direct_mode = crate::indirect::direct::mode();
+        let direct = crate::indirect::direct::runs_direct(
+            direct_mode,
+            kind,
+            p.stages.first().map(|stage| stage.shader.hash.as_str()),
+            args.offset(arguments),
+            counter.as_ref().map(|(s, at)| s.offset(*at)),
+        );
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             let _naming = crate::winused::naming(crate::winused::Namer::Vertex);
@@ -8809,6 +8829,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            && !direct
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -8827,7 +8848,21 @@ impl State {
             .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
         // The scratch buffer, the record's offset there, the step to the
         // next record there, and whether a clamp pass was recorded for it.
-        let (bounded, at, step, clamped) = match batch.or(hit) {
+        let direct_record = direct.then(|| {
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
+            // Mode 2: the clamp's wait, without the clamp. What is held
+            // back runs before it, and it ends the run.
+            let waited = crate::indirect::direct::waits(direct_mode) && self.wait_needed(list);
+            if waited {
+                unsettle_indirect(list);
+                crate::indirect::direct::wait(list, &args.buffer, counter.as_ref().map(|(s, _)| &s.buffer));
+            }
+            (args.buffer.clone(), offset, stride, waited)
+        });
+        let (bounded, at, step, clamped) = match direct_record.or(batch).or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
@@ -10490,6 +10525,7 @@ mod tests {
         use windows::core::Interface;
 
         type Release = extern "system" fn(This) -> u32;
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -10762,6 +10798,7 @@ mod tests {
     #[test]
     fn clear_state_switches_compute_pipeline_without_losing_recorded_work() {
         use crate::object::{HRESULT, IUNKNOWN, S_OK, This, slot};
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -11284,7 +11321,9 @@ float4 ps() : SV_Target { return float4(0, 1, 0, 1); }
             list.Close().unwrap();
 
             let cmd: ID3D12CommandList = list.cast().unwrap();
+            let _cq = crate::host::compute_queue::to_queue(&queue);
             queue.ExecuteCommandLists(&[Some(cmd)]);
+            drop(_cq);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let event = CreateEventW(None, false, false, None).unwrap();
             queue.Signal(&fence, 1).unwrap();
@@ -11682,6 +11721,7 @@ mod root_cbv_tests {
     ///   the shared `shadow::find(_, 0)` loose window with exact bytes.
     #[test]
     fn root_cbv_scratch_small_registered_and_aligned_loose_read_exact_bytes() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU
         };

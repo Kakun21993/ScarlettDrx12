@@ -1380,12 +1380,6 @@ fn load(path: &Path) -> Result<Sl, String> {
     })
 }
 
-/// Whether the title's FidelityFX calls are to be served (DLSS or frame
-/// generation is on): `darner_hle` then puts its own in front of them.
-pub fn fsr4_requested() -> bool {
-    fsr::ml_requested()
-}
-
 /// Prepares the AMD presentation path after the host FidelityFX upscaler
 /// has been validated on the selected device.
 pub fn enable_host_fsr4(dir: &Path) -> bool {

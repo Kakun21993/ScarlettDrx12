@@ -998,6 +998,7 @@ mod tests {
         use super::*;
         use windows::Win32::Foundation::RECT;
 
+        let _one = crate::watch::one_view_test();
         let host = crate::host::host().expect("D3D12 device");
         let list = host.new_list().unwrap();
         let format = DXGI_FORMAT_R16G16B16A16_SNORM;

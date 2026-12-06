@@ -589,7 +589,9 @@ mod tests {
             unsafe {
                 self.list.Close().unwrap();
                 let run: ID3D12CommandList = windows::core::Interface::cast(&self.list).unwrap();
+                let _cq = crate::host::compute_queue::to_queue(&self.queue);
                 self.queue.ExecuteCommandLists(&[Some(run)]);
+                drop(_cq);
                 self.queue.Signal(&self.fence, self.submitted).unwrap();
                 self.fence.SetEventOnCompletion(self.submitted, self.event).unwrap();
                 assert_eq!(WaitForSingleObject(self.event, 60_000), WAIT_OBJECT_0, "the software adapter did not finish");

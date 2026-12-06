@@ -2132,6 +2132,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_present_keeps_another_queues_wait_for_one_frame() {
+        let _one = crate::watch::one_view_test();
         let null = std::ptr::null();
         let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
         let compute = QueueDesc { kind: 2, ..desc };
@@ -2310,6 +2311,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_line_in_hand_outlives_its_queue_and_is_retired() {
+        let _one = crate::watch::one_view_test();
         let q = new_queue();
         lock(&queue(q).held.commands).push(Held::Run(vec![], vec![]));
         register(q);
@@ -2333,6 +2335,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_retired_line_is_not_run() {
+        let _one = crate::watch::one_view_test();
         let q = new_queue();
         let gate = new_fence();
         wait(q, gate, 1);
@@ -2358,6 +2361,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_queued_wait_or_signal_keeps_its_fence() {
+        let _one = crate::watch::one_view_test();
         let (q, gate, signalled) = (new_queue(), new_fence(), new_fence());
         assert_eq!(refs(gate), 1);
         assert_eq!(wait(q, gate, 1), S_OK);

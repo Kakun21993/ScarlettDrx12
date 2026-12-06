@@ -201,9 +201,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // Only with the decoded-result store on (`DARNER_DSTORAGE_CACHE=1`).
+    let id = store::global().and_then(|_| store::FileId::of(&kept, &file));
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone() };
+    let file = File { files, path, name: kept.clone(), id };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -419,6 +421,36 @@ struct File {
     name: String,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
+    /// What the decoded-result store knows it by (`None`: the store is off,
+    /// or the file's size and time could not be read; nothing of it is
+    /// stored or served).
+    id: Option<store::FileId>,
+}
+
+/// The decoded-result store's name for a request's file (none for a memory
+/// source).
+fn file_id(request: &Request) -> Option<&store::FileId> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.id.as_ref()
+}
+
+mod store;
+
+/// `DARNER_DSTORAGE_CACHE=1` (off by default): BCPack requests' decoded
+/// bytes are kept in the cache folder across runs and read back instead of
+/// decoded again ([`store`]).
+pub fn cache_on() -> bool {
+    store::enabled()
+}
+
+/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
+/// across runs. Called once at start, only with [`cache_on`].
+pub fn use_cache(dir: std::path::PathBuf) {
+    store::open(dir);
 }
 
 /// The path of the file `request` reads from; empty for a request whose
@@ -2480,6 +2512,32 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // The decoded-result store (`DARNER_DSTORAGE_CACHE=1`; `None` when off):
+    // a BCPack request from a file it holds, checked, is written from there
+    // through the same destination path as a decode.
+    let wanted = store::global().and_then(|store| store.wanted(request, file_id(request)));
+    if let Some(wanted) = &wanted
+        && let Some(stored) = wanted.get()
+    {
+        landed();
+        let bytes = stored.bytes();
+        if store::check() {
+            let decoded = tables.and_then(|tables| decode_for_check(request, bc, tables));
+            wanted.checked(request, bytes, decoded.as_deref());
+        }
+        into_destination(request, size, |out| {
+            out.copy_from_slice(&bytes[..out.len()]);
+            Ok(out.len())
+        })
+        .map_err(|hr| fail(hr, "writing a stored result"))?;
+        tracing::trace!(
+            options = format_args!("{options:#x}"),
+            offset = request.offset,
+            size,
+            "dstorage: request done from the cache"
+        );
+        return Ok(());
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
     // The console's order: zlib first, then BCPack.
@@ -2491,12 +2549,23 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     } else {
         source
     };
+    let mut kept = None;
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            bcpack::decode(bc, &source, out, tables).map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+            if let Some(wanted) = &wanted
+                && kept.is_none()
+            {
+                kept = wanted.keep(out);
+            }
+            Ok(out.len())
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
+    // Only a request whose decode and destination both went through.
+    if let (Some(wanted), Some(kept)) = (wanted, kept) {
+        wanted.put(kept);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -2504,6 +2573,96 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// A BCPack request decoded as without the store, into a buffer of its own
+/// (`DARNER_DSTORAGE_CACHE_CHECK`); `None` if any stage fails.
+fn decode_for_check(request: &Request, bc: u8, tables: &Tables) -> Option<Vec<u8>> {
+    let source = read_source(request).ok()?;
+    let mut packed;
+    let source: &[u8] = if request.options & ZLIB != 0 {
+        packed = vec![0; request.intermediate_size as usize];
+        let n = inflate(&source, &mut packed).ok()?;
+        &packed[..n]
+    } else {
+        &source
+    };
+    let mut out = vec![0; request.destination_size as usize];
+    bcpack::decode(bc, source, &mut out, tables).ok()?;
+    Some(out)
+}
+
+/// A request into physical pages kept to be run again
+/// (`DARNER_TEX_DISCARD`, `xmem::texgive`): pages whose bytes it wrote may
+/// be given up, and are made again by running it into a buffer of ours.
+/// Holds its file open.
+pub(crate) struct Replay {
+    request: Request,
+    _file: HeldFile,
+}
+
+// SAFETY: the request's pointers are a file object we hold a reference to
+// and the title's destination list and name, which `decode` does not use.
+unsafe impl Send for Replay {}
+// SAFETY: as above; `decode` only reads.
+unsafe impl Sync for Replay {}
+
+impl Replay {
+    /// `request`, if it reads a file into physical pages with only what
+    /// [`execute`] knows how to do.
+    fn of(request: &Request) -> Option<Replay> {
+        let options = request.options;
+        if options & MEMORY_SOURCE != 0
+            || options & PAGE_DESTINATION == 0
+            || options & !(ZLIB | BCPACK | PAGE_DESTINATION) != 0
+            || request.source.is_null()
+        {
+            return None;
+        }
+        Some(Replay { request: *request, _file: HeldFile::new(request) })
+    }
+
+    /// The bytes it puts in its destination ([`execute`]).
+    pub(crate) fn len(&self) -> usize {
+        let r = &self.request;
+        if r.options & (ZLIB | BCPACK) == 0 { r.source_size as usize } else { r.destination_size as usize }
+    }
+
+    /// Its destination's bytes made again into `out` ([`Replay::len`]
+    /// bytes), as [`execute`] makes them; false if that failed.
+    pub(crate) fn decode(&self, out: &mut [u8]) -> bool {
+        let r = &self.request;
+        let options = r.options;
+        if out.len() < self.len() {
+            return false;
+        }
+        let out = &mut out[..self.len()];
+        if options & (ZLIB | BCPACK) == 0 {
+            return read_into(r, out).is_ok();
+        }
+        let bc = ((options & BCPACK) >> 1) as u8;
+        let tables = if bc != 0 {
+            match bcpack_tables() {
+                Ok(tables) => Some(tables),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
+        let Ok(source) = read_source(r) else { return false };
+        let source = if bc != 0 && options & ZLIB != 0 {
+            let mut packed = Scratch::zeroed(r.intermediate_size as usize);
+            let Ok(n) = inflate(&source, &mut packed) else { return false };
+            packed.truncate(n);
+            Held::Scratch(packed)
+        } else {
+            source
+        };
+        match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables).is_ok(),
+            None => inflate(&source, out).is_ok(),
+        }
+    }
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -2866,6 +3025,35 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
     result
 }
 
+/// Plain-address destinations being written now (`[at, at + len)`), for
+/// the stream arena (`crate::pager`), which keeps a released block from
+/// being handed out again while a read still writes it.
+static IN_FLIGHT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// One destination in [`IN_FLIGHT`] while this lives.
+struct InFlight(usize, usize);
+
+impl InFlight {
+    fn new(at: usize, len: usize) -> InFlight {
+        IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
+        InFlight(at, len)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut v = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = v.iter().position(|&x| x == (self.0, self.1)) {
+            v.swap_remove(i);
+        }
+    }
+}
+
+/// Whether a storage read being written now meets `[at, at + len)`.
+pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, n)| a < at + len && at < a + n)
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -2892,6 +3080,7 @@ fn into_destination(
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
         let writing = darner_gpu::kernel_writing(request.destination as usize, len);
+        let _in_flight = InFlight::new(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -4327,6 +4516,38 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// With the decoded-result store on, a zlib+BCPack request decoded once
+    /// is served from the store the next time, with the same bytes. (The
+    /// store is the process's: files other tests open after this one may be
+    /// served from it too, with their own decoded bytes.)
+    #[test]
+    fn a_decoded_request_is_served_from_the_cache_the_second_time() {
+        with_test_tables();
+        let cache = tempfile::tempdir().unwrap().keep();
+        use_cache(cache.join("dstorage"));
+        let store = store::global().unwrap();
+        store.ready_for_test();
+        let packed = compress_zlib(&BC4_STREAM);
+        let (_dir, file) = file_with(&packed);
+        let mut out = [0u8; 16];
+        let mut r = request(ZLIB | 4 << 1, out.as_mut_ptr().cast(), 16, file, 0, packed.len());
+        r.intermediate_size = BC4_STREAM.len() as u32;
+        let (hits, entries) = store.counts_for_test();
+        assert_eq!(execute(&r, || ()), Ok(()));
+        assert_eq!(out, bc4_blocks());
+        let began = std::time::Instant::now();
+        while store.counts_for_test().1 == entries {
+            assert!(began.elapsed() < Duration::from_secs(10), "never stored");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        out = [0; 16];
+        let mut landed = false;
+        assert_eq!(execute(&r, || landed = true), Ok(()));
+        assert!(landed);
+        assert_eq!(out, bc4_blocks());
+        assert!(store.counts_for_test().0 > hits);
     }
 
     /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,

@@ -63,7 +63,8 @@ use windows::core::Interface;
 
 use super::View;
 
-/// `DARNER_NO_NEUTRAL`: 0 off (the default), 1 or 2 ([`self`]).
+/// `DARNER_NO_NEUTRAL`: 0 off (the default), 1 or 2 ([`self`]), or 3
+/// ([`tiny_only`]).
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| parse_mode(std::env::var("DARNER_NO_NEUTRAL").ok().as_deref()))
@@ -73,12 +74,52 @@ fn parse_mode(v: Option<&str>) -> u8 {
     match v.map(str::trim) {
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") => 3,
         _ => 0,
     }
 }
 
+/// Modes 1 and 2: every stand-in path of [`self`] ((a), (b), (c), (z)).
 pub(crate) fn on() -> bool {
-    mode() > 0
+    matches!(mode(), 1 | 2)
+}
+
+/// `DARNER_NO_NEUTRAL=3`: only (b), and only for a sampled 2D texture's
+/// slot once the start is behind ([`tiny_ok`]): where the slot would show
+/// another texture (`DARNER_KEEP_SHOWN=2`) or the neutral one, it shows the
+/// tiny copy of its own texture; where none can be made, what mode 0 shows.
+/// No upload ahead (a), no zero copies, no null views: mode 2 lost the
+/// device 3.6 s after the start (0x887A0001, v2026.12.01.02), and this keeps
+/// every slot of the first seconds as mode 0 had it (green and purple trees,
+/// black road tiles and square smoke while textures stream, 2026-12-05).
+pub(crate) fn tiny_only() -> bool {
+    mode() == 3
+}
+
+/// Mode 2 or 3: a slot that would keep another texture shows its own tiny
+/// copy instead.
+pub(crate) fn tiny_over_kept() -> bool {
+    matches!(mode(), 2 | 3)
+}
+
+/// The frame from which [`tiny_only`] makes tiny copies
+/// (`DARNER_NO_NEUTRAL_FROM`, default 900: past the start and its first
+/// menus).
+fn tiny_from() -> u64 {
+    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        std::env::var("DARNER_NO_NEUTRAL_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(900)
+    })
+}
+
+/// Whether [`tiny_only`] may make `view`'s tiny copy now: a 2D (or 2D
+/// array) view, at or after [`tiny_from`].
+pub(crate) fn tiny_ok(view: &View) -> bool {
+    tiny_ok_at(view_words(view).ok().map(|(_, w)| w[1]), crate::frame::current(), tiny_from())
+}
+
+fn tiny_ok_at(dimension: Option<u32>, frame: u64, from: u64) -> bool {
+    frame >= from && matches!(dimension, Some(TEXTURE2D | TEXTURE2D_ARRAY))
 }
 
 /// What a texture slot shows while its texture is not ready.
@@ -1265,7 +1306,24 @@ mod tests {
         assert_eq!(parse_mode(Some("0")), 0);
         assert_eq!(parse_mode(Some("1")), 1);
         assert_eq!(parse_mode(Some(" 2 ")), 2);
+        assert_eq!(parse_mode(Some("3")), 3);
+        assert_eq!(parse_mode(Some("4")), 0);
         assert_eq!(parse_mode(Some("yes")), 0);
+    }
+
+    #[test]
+    fn tiny_only_makes_2d_copies_after_the_start() {
+        // A 2D or 2D array view past the start: its tiny copy.
+        assert!(tiny_ok_at(Some(TEXTURE2D), 900, 900));
+        assert!(tiny_ok_at(Some(TEXTURE2D_ARRAY), 5000, 900));
+        // In the first frames (where mode 2 lost the device): mode 0's way.
+        assert!(!tiny_ok_at(Some(TEXTURE2D), 899, 900));
+        assert!(!tiny_ok_at(Some(TEXTURE2D), 0, 900));
+        // Cubes, volumes, multisampled, unknown views: never.
+        assert!(!tiny_ok_at(Some(TEXTURE2DMS), 5000, 900));
+        assert!(!tiny_ok_at(Some(TEXTURECUBE), 5000, 900));
+        assert!(!tiny_ok_at(Some(TEXTURE3D), 5000, 900));
+        assert!(!tiny_ok_at(None, 5000, 900));
     }
 
     fn facts(ready: bool, upload: bool, before: Before) -> Facts {

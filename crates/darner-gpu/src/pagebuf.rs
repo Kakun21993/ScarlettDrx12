@@ -1242,6 +1242,7 @@ impl Paged {
         // SAFETY: a live reserved buffer; every range is NULL (no heap), one a
         // region, as many tiles as the region.
         unsafe {
+            let _cq = crate::host::compute_queue::to_queue(&queue);
             queue.UpdateTileMappings(
                 buffer,
                 coordinates.len() as u32,
@@ -1254,6 +1255,7 @@ impl Paged {
                 Some(counts.as_ptr()),
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
+            drop(_cq);
         }
         STATS[6].fetch_add(1, Ordering::Relaxed);
         STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1293,6 +1295,7 @@ impl Paged {
             // regions' tiles and the ranges' tiles both add up to `total`,
             // and the arrays live through the call.
             unsafe {
+                let _cq = crate::host::compute_queue::to_queue(&queue);
                 queue.UpdateTileMappings(
                     buffer,
                     coordinates.len() as u32,
@@ -1305,6 +1308,7 @@ impl Paged {
                     Some(counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
+                drop(_cq);
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1642,6 +1646,7 @@ impl Paged {
             // tiles, so the heap stays); regions and ranges are the same runs, so their tiles add
             // up alike, and the arrays live through the call.
             unsafe {
+                let _cq = crate::host::compute_queue::to_queue(&queue);
                 queue.UpdateTileMappings(
                     buffer,
                     coordinates.len() as u32,
@@ -1654,6 +1659,7 @@ impl Paged {
                     Some(counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
+                drop(_cq);
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -2555,6 +2561,7 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
                 let region = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
                 // SAFETY: as in `Paged::map`.
                 unsafe {
+                    let _cq = crate::host::compute_queue::to_queue(&host.queue());
                     host.queue().UpdateTileMappings(
                         &buffer,
                         1,
@@ -2567,6 +2574,7 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
                         Some(&runs[0].tiles),
                         D3D12_TILE_MAPPING_FLAG_NONE,
                     );
+                    drop(_cq);
                 }
                 let mut state = paged.state.lock().unwrap();
                 set_bit(&mut state.mapped, tile);
@@ -3196,7 +3204,9 @@ void main(uint3 id : SV_DispatchThreadID) {
             let region = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
             // SAFETY: a live reserved buffer and heap; one tile each side.
             unsafe {
+                let _cq = crate::host::compute_queue::to_queue(&host.queue());
                 host.queue().UpdateTileMappings(buffer, 1, Some(&raw const at), Some(&raw const region), heap, 1, Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&raw const in_heap), Some(&1), D3D12_TILE_MAPPING_FLAG_NONE);
+                drop(_cq);
             }
         }
     }

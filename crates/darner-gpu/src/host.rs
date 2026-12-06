@@ -451,7 +451,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 });
             }
             let Some(a) = aside.as_mut() else { return Ok(()) };
+            let _cq = crate::host::compute_queue::to_queue(&a.queue);
             a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+            drop(_cq);
             a.value += 1;
             a.queue.Signal(&a.fence, a.value)?;
             if a.fence.GetCompletedValue() < a.value {
@@ -2342,6 +2344,8 @@ fn create() -> anyhow::Result<Host> {
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
         require_direct_heaps(&device);
+        // Before anything is made with it (`DARNER_MEM_OWNERS`).
+        crate::memhook::install(&device);
         // Before anything is made with it (`DARNER_RECORD`).
         #[cfg(any(feature = "diagnostics", feature = "record"))]
         crate::replay::record::from_env(&device);
@@ -2439,6 +2443,9 @@ fn create() -> anyhow::Result<Host> {
         // The dedicated COPY queue for lazy readback, when the switch is on
         // (`DARNER_GPU_OWNED=1`); nothing at all when it is not.
         crate::gpu_owned::init(&device, &fence);
+        // The second direct queue for the title's compute queues
+        // (`DARNER_COMPUTE_QUEUE=1`; nothing at all without it).
+        compute_queue::init(&device, &queue);
         let event = CreateEventW(None, false, false, None).context("CreateEventW")?;
         let rtvs: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -2950,7 +2957,17 @@ pub(crate) struct HostList {
     /// Its command allocator and when it was made ([`now_ms`]): with
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
-    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
+    /// None with `DARNER_SHARED_ALLOCATORS=1` (`crate::allocators`): the
+    /// list records on its thread's shared allocator, under `lease`.
+    allocator: Mutex<Option<(ID3D12CommandAllocator, u64)>>,
+    /// With `crate::allocators`: the shared allocator the list was last
+    /// opened on, held until its recording has run (its reset at landing
+    /// gives it back). None: closed and not opened since that reset (its
+    /// old commands still in it), opened by [`HostList::open_shared`].
+    lease: Mutex<Option<crate::allocators::Lease>>,
+    /// With `crate::allocators`: the shared allocators its preludes were
+    /// recorded on since its reset, held until they have run.
+    prelude_leases: Mutex<Vec<crate::allocators::Lease>>,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, asked once when it was
     /// made: the narrow barriers and the placed copies use it on every
@@ -6005,8 +6022,46 @@ fn trimmed_room(len: usize, room: usize) -> Option<usize> {
     (room > 4 * keep).then_some(2 * keep)
 }
 
+/// Whether a list's tables keep their room over its reset up to
+/// [`KEEP_BYTES`] each, whatever they held (`DARNER_LIST_REUSE=1`, CNF's
+/// `Reuse`); one past it is let go and starts empty. Off: [`trimmed_room`]
+/// as before.
+fn list_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_LIST_REUSE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("host list tables keep up to 256 KiB of room each over a reset (DARNER_LIST_REUSE)");
+        }
+        on
+    })
+}
+
+/// With [`list_reuse`]: the most bytes of room one table keeps over the
+/// list's reset. A list's reset gave back what each recording grew (in
+/// CNF's profile heap allocation was 6% of the recording threads'
+/// samples); the bound keeps one large recording from holding its memory
+/// on a host list that later records little (host lists move between the
+/// title's lists through `crate::list`'s idle ones), and bounds what
+/// clearing a map costs (it walks the map's whole room).
+const KEEP_BYTES: usize = 256 << 10;
+
+/// With [`list_reuse`]: whether room for `capacity` entries of `size` bytes
+/// is past [`KEEP_BYTES`].
+fn past_keep(capacity: usize, size: usize) -> bool {
+    capacity.saturating_mul(size) > KEEP_BYTES
+}
+
 impl<T> Trim for Vec<T> {
     fn trim(&mut self) {
+        if list_reuse() {
+            let past = past_keep(self.capacity(), std::mem::size_of::<T>());
+            self.clear();
+            if past {
+                *self = Vec::new();
+            }
+            return;
+        }
         let room = trimmed_room(self.len(), self.capacity());
         self.clear();
         if let Some(room) = room {
@@ -6017,6 +6072,14 @@ impl<T> Trim for Vec<T> {
 
 impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher> Trim for std::collections::HashSet<T, S> {
     fn trim(&mut self) {
+        if list_reuse() {
+            let past = past_keep(self.capacity(), std::mem::size_of::<T>());
+            self.clear();
+            if past {
+                self.shrink_to(0);
+            }
+            return;
+        }
         let room = trimmed_room(self.len(), self.capacity());
         self.clear();
         if let Some(room) = room {
@@ -6027,6 +6090,14 @@ impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher> Trim for std::collectio
 
 impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> Trim for std::collections::HashMap<K, V, S> {
     fn trim(&mut self) {
+        if list_reuse() {
+            let past = past_keep(self.capacity(), std::mem::size_of::<(K, V)>());
+            self.clear();
+            if past {
+                self.shrink_to(0);
+            }
+            return;
+        }
         let room = trimmed_room(self.len(), self.capacity());
         self.clear();
         if let Some(room) = room {
@@ -8155,6 +8226,16 @@ fn land() {
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
         line.landed.drain(..n).collect()
     };
+    // `DARNER_SHARED_ALLOCATORS=1`: reset on a thread of their own
+    // (`crate::allocators::hand_landed`), off this one.
+    let landed = if crate::allocators::on() {
+        match crate::allocators::hand_landed(landed) {
+            Ok(()) => return,
+            Err(back) => back,
+        }
+    } else {
+        landed
+    };
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
     }
@@ -8559,7 +8640,10 @@ mod beside {
         }
         drop(jobs);
         // SAFETY: our fence and queue.
-        if let Err(e) = unsafe { queue.Wait(&beside.fence, value) } {
+        let _cq = crate::host::compute_queue::to_queue(queue);
+        let waited = unsafe { queue.Wait(&beside.fence, value) };
+        drop(_cq);
+        if let Err(e) = waited {
             fail(format_args!("a submission could not wait for its fills made beside ({e})"));
         }
     }
@@ -8965,6 +9049,7 @@ fn late_line(frames: f64) {
         );
     }
     place::log_narrow(frames);
+    crate::list::enhanced::log(frames);
     card_steps::log(frames);
     crate::barstat::log(frames);
     crate::port::log(frames);
@@ -9008,7 +9093,7 @@ pub use hdr::hdr_display_info;
 pub(crate) use hdr::{hdr_active, paper_white, set_plane_color_space};
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
-pub(crate) use menu::{followed as followed_link, merged_settings, presets as menu_presets, rows as menu_rows, settings_file, write_whole};
+pub(crate) use menu::{followed as followed_link, merged_settings, presets as menu_presets, rows as menu_rows, write_whole};
 mod pace;
 mod low_commit;
 mod panel;
@@ -9054,9 +9139,11 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod two_queues;
+pub(crate) mod compute_queue;
 pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
+mod heapfeed;
 pub(crate) mod watch_pipe;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -9066,6 +9153,14 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 #[cfg(test)]
 mod late_tests {
     use super::{continues, helper_handles_landing, join_ranges, touches};
+
+    #[test]
+    fn list_reuse_keeps_room_up_to_256_kib() {
+        assert!(!super::past_keep(0, 64));
+        assert!(!super::past_keep(4096, 64));
+        assert!(super::past_keep(4097, 64));
+        assert!(super::past_keep(usize::MAX, 2));
+    }
 
     #[test]
     fn helper_handles_landing_requires_relay_and_live_helper_unless_split() {
@@ -9463,7 +9558,7 @@ impl Host {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list(true);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -9505,18 +9600,44 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    /// A new list, closed and on no allocator, for the title's lists
+    /// (`crate::list`'s fresh ones): with `DARNER_SHARED_ALLOCATORS=1` it is
+    /// opened on the shared allocator of the thread that resets it, not of
+    /// the one that submits. Without the switch: [`Host::new_list`].
+    pub(crate) fn new_list_closed(&self) -> windows::core::Result<HostList> {
+        if !crate::allocators::on() {
+            return self.new_list();
+        }
+        let list = self.make_list(false);
+        LISTS[0].fetch_add(1, Ordering::Relaxed);
+        list
+    }
+
+    /// `open`: the list is open for recording (with shared allocators, on
+    /// this thread's); otherwise, with shared allocators, closed and on no
+    /// allocator.
+    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let (allocator, lease, list) = if crate::allocators::on() {
+                if open {
+                    let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+                    (None, Some(lease), list)
+                } else {
+                    (None, None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+                }
+            } else {
+                let allocator: ID3D12CommandAllocator = self
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                (Some((allocator, now_ms())), None, list)
+            };
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
                 *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, now_ms()));
@@ -9544,10 +9665,17 @@ impl Host {
                     ),
                 );
             }
-            // The list is open and empty: its run is timed from here.
-            let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
+            // The list is open and empty: its run is timed from here (one
+            // made closed is timed from when it is opened).
+            let meter = if lease.is_some() || allocator.is_some() {
+                crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw()
+            } else {
+                u32::MAX
+            };
             Ok(HostList {
-                allocator: Mutex::new((allocator, now_ms())),
+                allocator: Mutex::new(allocator),
+                lease: Mutex::new(lease),
+                prelude_leases: Mutex::default(),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
                 deferred: Mutex::default(),
@@ -9948,6 +10076,9 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut upload_slot = None;
+        // `DARNER_HEAP_FEED`: the sends' runs on a copy queue of their own,
+        // sent right before the sync list ([`heapfeed`]).
+        let mut fed_run: Option<heapfeed::Run> = None;
         // Whether this plan is counted out yet (`take_card_jobs`).
         let mut out_counted = false;
         let mut fallback_uploads = Vec::new();
@@ -9980,9 +10111,20 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
+                        // `DARNER_HEAP_FEED`: straight into the copies on the
+                        // copy queue; not while the upload check looks at the
+                        // sends, nor where tiles are mapped for this send (the
+                        // mappings go to the drawing queue with the sync list).
+                        if heapfeed::on() {
+                            if looks.is_none() && pages.is_empty() {
+                                fed_run = heapfeed::prepare(self, own.fed_copies(&dirty));
+                            } else {
+                                heapfeed::stayed();
+                            }
+                        }
                         // Only the private snapshot is immutable for the entire
                         // asynchronous transfer. Keep shared staging on DIRECT.
-                        if upq::on() && looks.is_none() {
+                        if fed_run.is_none() && upq::on() && looks.is_none() {
                             let (source, used) = own.source();
                             if upq::wants(used) {
                                 upload_slot = upq::send(self, &self.queue, source, used);
@@ -9992,7 +10134,7 @@ impl Host {
                             }
                         }
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
-                            upload_slot.as_ref().and_then(upq::Slot::bounce), |shadow| had(shadow));
+                            upload_slot.as_ref().and_then(upq::Slot::bounce), |shadow| had(shadow), fed_run.is_some());
                     }
                     for (dirty_at, (shadow, ranges)) in dirty.iter().enumerate() {
                         let Some((staging, before, _)) = shadow.card_sides() else {
@@ -10147,7 +10289,13 @@ impl Host {
                     for (shadow, plan) in &pages {
                         shadow.pages_map(&self.queue, &self.device, plan);
                     }
+                    let _cq = crate::host::compute_queue::to_queue(&self.queue);
+                    // (The long runs are in the memory: `own.copied()` above.)
+                    if let Some(run) = fed_run.take() {
+                        run.send(&self.queue);
+                    }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    drop(_cq);
                     Ok(())
                 })()
             };
@@ -10963,7 +11111,9 @@ impl Host {
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
                     before_send(queue);
+                    let _cq = crate::host::compute_queue::to_queue(&queue);
                     queue.ExecuteCommandLists(&lists);
+                    drop(_cq);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
@@ -10976,7 +11126,9 @@ impl Host {
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 before_send(&self.queue);
+                let _cq = crate::host::compute_queue::to_queue(&self.queue);
                 self.queue.ExecuteCommandLists(&lists);
+                drop(_cq);
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -11380,7 +11532,9 @@ impl Host {
                     }
                     list.Close()?;
                     before_send(&self.queue);
+                    let _cq = crate::host::compute_queue::to_queue(&self.queue);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    drop(_cq);
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
@@ -11482,7 +11636,9 @@ impl Host {
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
+            let _cq = crate::host::compute_queue::to_queue(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
+            drop(_cq);
             // Execution has already been submitted. Returning an error here
             // would let the caller release resources without a completion
             // marker. Use the host's fatal GPU path; do not unwind teardown.
@@ -11709,6 +11865,7 @@ impl Host {
         fill_preludes(&mut h.lists, std::mem::take(&mut h.preludes));
         stage.next("sending: copies in the card's memory");
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        let carded = card.is_some();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
         }
@@ -11785,14 +11942,23 @@ impl Host {
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
-            let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
-                // Every send through this queue runs the pre-send work first, the split ones too (#190).
-                before_send(&self.queue);
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
-                from = to;
+            if let Some(ask) = h.compute.as_mut() {
+                // (`DARNER_COMPUTE_QUEUE=1`: on the queue it decides; the
+                // compare recorded here keeps it on the direct queue.)
+                if carded {
+                    ask.kept |= compute_queue::KEPT_CARD;
+                }
+                compute_queue::send(&self.queue, &self.fence, h.fence, &h.lists, &cuts, Some(ask))
+            } else {
+                let mut from = 0;
+                for to in cuts.into_iter().chain([h.lists.len()]) {
+                    // Every send through this queue runs the pre-send work first, the split ones too (#190).
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                    from = to;
+                }
+                self.queue.Signal(&self.fence, h.fence)
             }
-            self.queue.Signal(&self.fence, h.fence)
         };
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
@@ -12661,6 +12827,26 @@ impl Host {
                 crate::cardmeter::mark_compute(runs.iter().map(|run| run.metered.load(Ordering::Relaxed)));
             }
         }
+        // `DARNER_COMPUTE_QUEUE=1`: what decides the queue its lists run on.
+        let compute_ask = (late && compute_queue::on()).then(|| {
+            let mut kept = 0;
+            if own.is_some() {
+                kept |= compute_queue::KEPT_STEPS;
+            }
+            if card.is_some() || take.is_some() {
+                kept |= compute_queue::KEPT_CARD;
+            }
+            if !put_beside.is_empty() {
+                kept |= compute_queue::KEPT_BESIDE;
+            }
+            if !batch.gpu_owned.is_empty() {
+                kept |= compute_queue::KEPT_OWNED;
+            }
+            if hoisted_any {
+                kept |= compute_queue::KEPT_UPLOADS;
+            }
+            compute_queue::Ask::new(two_queues::title(), kept, runs)
+        });
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -12809,8 +12995,10 @@ impl Host {
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
                 && let Some((fence, value)) = card_steps::put_off::send(&self.device, &self.fence, *submitted - 1, fills)
             {
+                let _cq = compute_queue::to_queue(&self.queue);
                 // SAFETY: a live fence its thread always signals.
                 let _ = unsafe { self.queue.Wait(&fence, value) };
+                drop(_cq);
             }
             if !put_beside.is_empty() {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
@@ -12820,13 +13008,18 @@ impl Host {
                 // Before the first list runs: the blocks are no-access, and
                 // the fence value they wait for is `*submitted`.
                 let _gpu_owned = crate::gpu_owned::arm(&batch.gpu_owned, *submitted);
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                if compute_ask.is_some() {
+                    // (`DARNER_COMPUTE_QUEUE=1`: on the queue it decides.)
+                    compute_queue::send(&self.queue, &self.fence, *submitted, &lists, &cuts, compute_ask.as_ref())
+                } else {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        before_send(&self.queue);
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
                 }
-                self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -12884,7 +13077,9 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 before_send(&self.queue);
+                let _cq = crate::host::compute_queue::to_queue(&self.queue);
                 self.queue.ExecuteCommandLists(group);
+                drop(_cq);
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
@@ -13609,6 +13804,45 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.lease_closed();
+    }
+
+    /// With `crate::allocators`: the list is closed, its shared allocator
+    /// may take another list (its lease stays until the list has run).
+    fn lease_closed(&self) {
+        if let Some(lease) = self.lease.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            lease.closed();
+        }
+    }
+
+    /// With `crate::allocators`: opens the closed list on this thread's
+    /// shared allocator; the lease it held before (its recording has run)
+    /// is given back. Its run is timed from here.
+    fn open_shared(&self) {
+        let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        drop(lease.take());
+        match crate::allocators::open(crate::allocators::DIRECT, &self.list) {
+            Ok(opened) => *lease = Some(opened),
+            Err(e) => fail(format_args!("{}", reset_error("list", &e))),
+        }
+        drop(lease);
+        self.meter
+            .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+    }
+
+    /// With `crate::allocators`: a list from the idle pool that is recorded
+    /// into at once (not after the title's reset) is opened here, on this
+    /// thread's allocator. Without the switch, or open already: nothing.
+    pub(crate) fn open_for_recording(&self) {
+        if self.waits_for_open() {
+            self.open_shared();
+        }
+    }
+
+    /// With `crate::allocators`: whether the list is closed and was not
+    /// opened since its reset at landing ([`HostList::reset_landed`]).
+    fn waits_for_open(&self) -> bool {
+        crate::allocators::on() && self.lease.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 
     /// A list D3D12 refused to close (one invalid command in it: 0x80070057,
@@ -13627,9 +13861,15 @@ impl HostList {
             return false;
         }
         let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(on) = allocator.as_ref().map(|a| &a.0).or_else(|| lease.as_ref().map(|l| l.allocator())) else {
+            return false;
+        };
         // SAFETY: the list was never submitted since it was last reset, and
-        // its allocator is the one it was recorded with.
-        let empty = unsafe { self.list.Reset(&allocator.0, None).and_then(|()| self.list.Close()) };
+        // its allocator is the one it was recorded with (a shared one: no
+        // other list records on it while this one's lease says recording).
+        let empty = unsafe { self.list.Reset(on, None).and_then(|()| self.list.Close()) };
+        drop(lease);
         drop(allocator);
         if let Err(again) = empty {
             tracing::error!(error = %again, "a host command list that did not close could not be closed empty either");
@@ -13681,7 +13921,11 @@ impl HostList {
     /// (allocator and list) after the reset that made it ready for reuse.
     pub(crate) fn leave_open(&self) {
         if !fresh_open() {
-            self.close();
+            // (One waiting for its open with shared allocators is closed
+            // already; the title's reset opens it.)
+            if !self.waits_for_open() {
+                self.close();
+            }
             return;
         }
         // (The marks first: a reset that sees the list left open sees them.)
@@ -13695,6 +13939,18 @@ impl HostList {
     /// ([`HostList::leave_open`]), as it is when the title submits its list
     /// again without a reset.
     pub(crate) fn close_if_left_open(&self) {
+        if self.waits_for_open() {
+            // Shared allocators: closed since its reset at landing, its old
+            // commands still in it and their allocator given back. Opened
+            // and closed empty, so that it runs nothing (and holds a lease
+            // while it runs); its reset then is a full one.
+            self.left_open[0].store(0, Ordering::Release);
+            self.left_open[1].store(0, Ordering::Relaxed);
+            FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
+            self.open_shared();
+            self.close();
+            return;
+        }
         if self.left_open[0].load(Ordering::Acquire) != 0 {
             FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
             self.close();
@@ -13715,8 +13971,12 @@ impl HostList {
             return true;
         }
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: our list, open; what went into it goes with the reset.
-        let _ = unsafe { self.list.Close() };
+        // (Shared allocators: one waiting for its open is closed already.)
+        if !self.waits_for_open() {
+            // SAFETY: our list, open; what went into it goes with the reset.
+            let _ = unsafe { self.list.Close() };
+            self.lease_closed();
+        }
         false
     }
 
@@ -13739,6 +13999,7 @@ impl HostList {
     /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]). Only
     /// after the list's last submission finished.
     pub(crate) fn give_prelude(&self) {
+        self.drop_prelude_leases();
         if !prelude_pool() {
             return;
         }
@@ -13753,6 +14014,13 @@ impl HostList {
             drop(prelude);
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    /// With `crate::allocators`: its preludes have run (it is reset, or its
+    /// prelude given back): their shared allocators may be reset.
+    fn drop_prelude_leases(&self) {
+        let leases = std::mem::take(&mut *self.prelude_leases.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(leases);
     }
 
     /// Returns this list's read-back buffers straight to the pool. Call only
@@ -13777,6 +14045,20 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.reset_with(true);
+    }
+
+    /// [`HostList::reset`] of a list whose submission has landed, for the
+    /// idle pool (`crate::list::recycle`). With `DARNER_SHARED_ALLOCATORS=1`
+    /// it is left closed and gives its allocator back: the thread that
+    /// resets it next for recording opens it on its own. Without: as
+    /// [`HostList::reset`].
+    pub(crate) fn reset_landed(&self) {
+        self.reset_with(!crate::allocators::on());
+    }
+
+    /// `open`: the list is open for recording when it returns.
+    fn reset_with(&self, open: bool) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -13863,6 +14145,29 @@ impl HostList {
         }
         // Nor runs its prelude: the next submission to need one takes it.
         self.give_prelude();
+        if crate::allocators::on() {
+            // Shared allocators (`crate::allocators`): no allocator of its
+            // own to reset; the list is opened on this thread's, or left
+            // closed for the thread that records into it next.
+            let waiting = self.waits_for_open();
+            if left_open {
+                FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
+            }
+            if waiting || !left_open {
+                if open {
+                    self.open_shared();
+                } else {
+                    drop(self.lease.lock().unwrap_or_else(|e| e.into_inner()).take());
+                    self.meter.store(u32::MAX, Ordering::Relaxed);
+                }
+            } else if self.meter.load(Ordering::Relaxed) == u32::MAX {
+                self.meter
+                    .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+            return;
+        }
         // Open and empty since it was made or last reset: the allocator holds
         // nothing, the list nothing recorded (`HostList::leave_open`).
         if left_open {
@@ -13872,7 +14177,9 @@ impl HostList {
             // here, where it holds nothing that runs; memory stack by
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            let (allocator, made) = &mut *allocator;
+            let Some((allocator, made)) = allocator.as_mut() else {
+                fail(format_args!("a host command list has no allocator"));
+            };
             let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
@@ -14686,13 +14993,12 @@ impl HostList {
         // (`DARNER_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
         // before the prelude records again; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-        // SAFETY (the closure's): the prelude is not executing (every
-        // submission is waited for); the textures are live. A fresh
-        // allocator is new and empty.
-        let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
-            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
-                list.Reset(allocator, None)?;
+        // (`DARNER_SHARED_ALLOCATORS=1`: its own allocator is not used; the
+        // prelude records on this thread's shared one, `crate::allocators`.)
+        let shared = crate::allocators::on();
+        let fresh = !shared && allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+        // SAFETY (the closure's): the list is open; the textures are live.
+        let body = |list: &ID3D12GraphicsCommandList| unsafe {
                 let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Own(crate::cardmeter::Own::Prelude));
                 if let Some((ring, copies)) = &plan.card {
                     card_copy::record(list, ring, copies, plan.card_wait);
@@ -14729,9 +15035,29 @@ impl HostList {
                 }
                 crate::cardmeter::end(list, timed);
                 list.Close()
+        };
+        // SAFETY (the closure's): the prelude is not executing (every
+        // submission is waited for). A fresh allocator is new and empty.
+        let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
+                list.Reset(allocator, None)?;
+                body(list)
             })
         };
-        let mut recorded = record(allocator, list, fresh);
+        // Shared: opened on `lease`'s allocator, which it holds until the
+        // prelude has run (its list's reset, or the prelude given back).
+        let record_shared = |lease: windows::core::Result<crate::allocators::Lease>, list: &ID3D12GraphicsCommandList| {
+            let lease = lease?;
+            let recorded = body(list);
+            lease.closed();
+            self.prelude_leases.lock().unwrap_or_else(|e| e.into_inner()).push(lease);
+            recorded
+        };
+        let mut recorded = if shared {
+            record_shared(crate::allocators::open(crate::allocators::DIRECT, list), list)
+        } else {
+            record(allocator, list, fresh)
+        };
         // Out of video memory (the PC's memory shared with the card at the
         // system's budget, as on an 8 GB card with 16 GB of RAM): the spares
         // no list holds are freed and the prelude is recorded once more, on
@@ -14746,10 +15072,26 @@ impl HostList {
             for staging in &plan.detiles {
                 staging.unrecord_detile(plan.submission);
             }
+            if shared {
+                recorded = record_shared(crate::allocators::open_alone(crate::allocators::DIRECT, list), list);
+                let times = PRELUDE_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
+                if times.is_power_of_two() {
+                    tracing::warn!(
+                        freed_mb = freed >> 20,
+                        times,
+                        ok = recorded.is_ok(),
+                        "a host state prelude refused for want of memory (0x8007000E) was recorded again on a new allocator once the spares were freed"
+                    );
+                }
+            }
             // SAFETY: plain object creation.
-            let again: windows::core::Result<ID3D12CommandAllocator> = host()
-                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
-                .and_then(|h| unsafe { h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) });
+            let again: windows::core::Result<ID3D12CommandAllocator> = if shared {
+                Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+            } else {
+                host()
+                    .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+                    .and_then(|h| unsafe { h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) })
+            };
             if let Ok(again) = again {
                 retire(std::mem::replace(allocator, again));
                 *made = now_ms();
@@ -14881,10 +15223,9 @@ impl HostList {
         }
     }
 
-    /// With `crate::cardmeter::pipelines`: one of the title's draws or
-    /// dispatches is recorded with the pipeline bound last.
+    /// Counts a draw or dispatch while a pipeline timestamp pair is open.
     pub(crate) fn metered_command(&self) {
-        if crate::cardmeter::pipelines() {
+        if self.pipeline_meter.load(Ordering::Relaxed) != u32::MAX {
             self.pipeline_cmds.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -19017,7 +19358,9 @@ mod present_aside {
                 super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
             ]);
             c.list.Close()?;
+            let _cq = crate::host::compute_queue::to_queue(&c.queue);
             c.queue.ExecuteCommandLists(&[Some(c.list.cast::<ID3D12CommandList>()?)]);
+            drop(_cq);
         }
         Ok(())
     }
@@ -19957,6 +20300,7 @@ impl Meter {
         );
         crate::indirect::merge::line(frames);
         upq::line(frames);
+        heapfeed::line(frames);
         crate::shadow::exact_line(frames);
         crate::shadow::class_line(frames);
         crate::descriptor::sync_line(frames);
@@ -19975,6 +20319,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
+        crate::allocators::line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -21519,6 +21864,7 @@ mod packed_present_tests {
     /// quadrant is checked, values above one included.
     #[test]
     fn packed_float_single_planes_are_presented() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             eprintln!("skipping packed-float present: no D3D12 device");
             return;
@@ -22497,7 +22843,9 @@ impl Host {
             )]);
             { let _m = crate::marks::copy(&*list, "ours: defrag counter"); list.CopyBufferRegion(&counter.readback, 0, &counter.gpu, 0, 16); }
             list.Close().ok()?;
+            let _cq = crate::host::compute_queue::to_queue(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
+            drop(_cq);
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             self.queue.Signal(&fence, 1).ok()?;
             if fence.GetCompletedValue() < 1 {
@@ -22934,6 +23282,9 @@ mod refresh_tests {
             }
         };
         assert_ne!(at, 0);
+        if !view {
+            crate::watch::title_memory_allocated(at, len);
+        }
         at
     }
 
@@ -24482,6 +24833,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         use crate::pack::{BEFORE, LEAST};
         use windows::Win32::Graphics::Direct3D12::*;
 
+        let _one = crate::watch::one_view_test();
         let Some((_, adapter, _)) = darner_shader::emit::host::hardware_adapter() else {
             return;
         };
@@ -24583,6 +24935,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::core::Interface;
 
+        let _one = crate::watch::one_view_test();
         let Some(host) = super::host() else {
             return;
         };

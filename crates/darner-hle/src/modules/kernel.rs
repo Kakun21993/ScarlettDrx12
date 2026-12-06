@@ -1222,7 +1222,7 @@ fn remap_mask(mask: usize, order: &[u8]) -> usize {
     out
 }
 
-/// [`title_affinity`].
+/// [`title_affinity`], or `DARNER_CORES` where it is set (`placement`).
 #[cfg(windows)]
 pub extern "system" fn SetThreadGroupAffinity(
     thread: *mut c_void,
@@ -1232,6 +1232,10 @@ pub extern "system" fn SetThreadGroupAffinity(
     use windows_sys::Win32::System::Threading::{
         GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
     };
+    // `DARNER_CORES` set: its placement instead of `DARNER_TITLE_AFFINITY`.
+    if let Some(done) = super::placement::set_thread_group_affinity(thread, affinity, previous) {
+        return done;
+    }
     let mode = title_affinity();
     if affinity.is_null() || mode == TitleAffinity::Keep {
         // SAFETY: the title's arguments, as given.

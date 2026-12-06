@@ -4044,6 +4044,7 @@ mod tests {
     /// the buffers are usable in the lists that follow in the same call.
     #[test]
     fn the_card_copies_what_is_recorded() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             return; // no host GPU
         };
@@ -4465,6 +4466,7 @@ void main() {
     /// `SetComputeRootConstantBufferView` on the host GPU.
     #[test]
     fn shared_scratch_root_constants_plan_and_record_on_gpu() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             return;
         };
@@ -4800,6 +4802,7 @@ void main() {
 
     #[test]
     fn scoped_uav_barriers_sync_multilevel_uav_writes_on_gpu() {
+        let _one = crate::watch::one_view_test();
         let Some(host) = host() else {
             return;
         };
@@ -4883,8 +4886,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             let w_cl: ID3D12CommandList = writer.list.cast().unwrap();
             let o_cl: ID3D12CommandList = own.list.list.cast().unwrap();
+            let _cq = crate::host::compute_queue::to_queue(&host.queue);
             host.queue.ExecuteCommandLists(&[Some(w_cl)]);
+            drop(_cq);
+            let _cq = crate::host::compute_queue::to_queue(&host.queue);
             host.queue.ExecuteCommandLists(&[Some(o_cl)]);
+            drop(_cq);
         }
         let drain = host.new_list().unwrap();
         drain.close();

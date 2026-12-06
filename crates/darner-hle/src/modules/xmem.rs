@@ -122,6 +122,12 @@ fn classify_gpu_protection(asked: u32) -> GpuProtection {
     }
 }
 
+/// [`note_gpu_protection`] for the write-combined heap's pages given back
+/// (`crate::wcdemand`): they stay the reservation's.
+pub(crate) fn note_heap_protection(at: usize, size: usize, asked: u32) {
+    note_gpu_protection(at, size, asked);
+}
+
 fn note_gpu_protection(at: usize, size: usize, asked: u32) {
     let Some((at, size)) = page_aligned_range(at, size) else {
         return;
@@ -545,6 +551,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let asked_kind = kind;
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
@@ -612,6 +619,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     let asked_kind = kind;
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    if on_demand {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -1540,6 +1550,8 @@ impl Drop for Section {
 /// uncommitted, zeros when committed). Only pagefile sections with a window
 /// (not Wine's file-backed ones) are kept; at most the limit's bytes, the
 /// oldest let go first, none older than [`kept::MOST_AGE`].
+pub(crate) mod texgive;
+
 mod kept {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2027,6 +2039,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         darner_gpu::title_memory_section_committed(section.handle as usize);
     }
     darner_gpu::procmem::section_made(size as u64);
+    texgive::register();
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
@@ -2086,6 +2099,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
             tracing::info!(section, pages, "xmem physical pages freed");
         }
     }
+    texgive::freed(&gone);
     drop(gone);
     1
 }
@@ -3909,7 +3923,9 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         );
         return false;
     }
-    if !slice.section.commit_shown(slice.index, base, len) {
+    // A view of the alias pool stays uncommitted (`DARNER_ALIAS_ON_CARD`):
+    // an access commits its page (`darner_gpu::alias_pool::fault`).
+    if !darner_gpu::alias_pool::leave_uncommitted(base, len) && !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;

@@ -1700,7 +1700,7 @@ For logs and tests:
 | `DARNER_CARD_ACCOUNTING` | 1 = on | off (not set) | When the card first runs out of room for textures, and every 5 seconds after, logs which waiting texture slots have what on the card. |
 | `DARNER_CARD_BREAKDOWN` | any value = on | off (not set) | Adds a breakdown of the card's memory by kind to the once-a-second memory log line. |
 | `DARNER_CARD_METER` | 0 = off | on (not set) | Times each list of work on the card (two timestamps a list) and adds the card's time by kind of work to the frame-rate log line. On in every build. |
-| `DARNER_CARD_METER_PIPELINES` | 1 = on | off (not set) | Also times the card's work shader by shader inside the game's lists. |
+| `DARNER_CARD_METER_PIPELINES` | 1 = all, 16-digit hash = one shader | off (not set) | Times work by pipeline inside the game's lists. Use a shader hash from the log to limit queries to pipelines carrying that shader. |
 | `DARNER_CARD_SPANS` | 1 = on | off (not set) | Measures, with the card's own timestamps, how long the card works on each submission, for the log. |
 | `DARNER_CENSUS_INLINE` | 1 = on | off (not set) | The texture census for the log is taken in one go while holding the textures' lock, as before, instead of in small pieces on its own thread. Only in diagnostics builds, not in the release darner.exe. |
 | `DARNER_CENSUS_S` | a number of seconds; 0 = never | 60 seconds | How often the texture census for the log is taken. Only in diagnostics builds, not in the release darner.exe. |
@@ -1907,7 +1907,6 @@ For logs and tests:
 | `DARNER_SCRATCH_E2E_CHILD` | set by a test | off (not set) | Not a setting: used internally by one automated test. |
 | `DARNER_SHADER_CENSUS` | a file path | off (not set) | Developer tool: counts what each translated shader contains and appends the counts to that file. |
 | `DARNER_SHADER_ONLY` | shader hashes (16 digits), comma-separated | off (not set) | Developer tool for `darner shader`: looks only at the shaders with these hashes (the ones a log names). |
-| `DARNER_SHADER_SOURCE_HASH` | set by the build | set by the build | Not a setting: a value fixed when the program is built, used to key the shader cache. |
 | `DARNER_SHADER_SWITCHES` | set by the build | set by the build | Not a setting: a list fixed when the program is built of the switches the shader translator reads. |
 | `DARNER_SKIP_PIPELINES` | comma list of shader hashes | off (not set) | Diagnostics builds only: draws with the named shaders are skipped, to find which shader breaks the picture. |
 | `DARNER_SLOT_ORDER_COUNT` | none | not read | Not a setting: only named in a code comment as a counter that was left out when a change was ported. Setting it does nothing. |
@@ -2348,8 +2347,7 @@ On 2026-11-26 this fork moved onto
 (`02fc18a`, GPL-3.0-or-later). On the same PC it ran the same rooms at close to
 twice the frame rate of what this fork had, at a higher resolution, so its
 tree is now this one's, with its history kept, and this fork's own additions
-are on top. What foxhound is and how it got there is in its own README, kept as
-[docs/README-nvidia.md](docs/README-nvidia.md); its measurements are in
+are on top. Its measurements are in
 [docs/findings.md](docs/findings.md).
 
 What foxhound brings:
@@ -2476,8 +2474,6 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 ## How it works, and the findings
 
-- [docs/README-nvidia.md](docs/README-nvidia.md): foxhound's own README
-  (set-up by hand, warming up, its switches).
 - [docs/troubleshooting.md](docs/troubleshooting.md): common errors and what
   to do about them.
 - [docs/architecture.md](docs/architecture.md): the layer's parts.

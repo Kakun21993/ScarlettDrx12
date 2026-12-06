@@ -2239,7 +2239,12 @@ pub(crate) fn want_level(this: This, first: u32) {
     }
     // (A copy cut for `DARNER_TEXTURE_QUALITY` begins a level or two after
     // the one its views ask for: [`quality::target`].)
-    if host.base == 0 || host.base <= quality::target(r, base_level(&r.desc, first)) {
+    // With room on the card a cut whose view now asks for more is lifted
+    // ([`quality::lift`]): the copy is made again with the levels asked for.
+    let asked = base_level(&r.desc, first);
+    if host.base == 0
+        || (host.base <= quality::target(r, asked) && !quality::lift(r, host.base, asked))
+    {
         return;
     }
     // One the host GPU wrote holds what title memory does not: made again
@@ -7067,18 +7072,6 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
-/// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
-#[cfg(windows)]
-#[allow(dead_code)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
-}
-
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`).
 #[cfg(windows)]
@@ -7271,6 +7264,9 @@ fn try_host_texture(
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
+    // Placed in a heap of `crate::texheap`: the heap is resident, the
+    // texture is no allocation of its own to make resident or count.
+    let mut in_texheap = false;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
@@ -7316,6 +7312,21 @@ fn try_host_texture(
         match castable {
             Some(Ok(())) => Ok(()),
             Some(Err(e)) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => Err(e),
+            None if crate::texheap::on()
+                && desc.flags & UNORDERED == 0
+                && let Some(t) = crate::texheap::texture(
+                    host,
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                ) =>
+            {
+                // `DARNER_TEXHEAP=1`: a piece of a heap that stays
+                // (`crate::texheap`), not a committed texture of its own.
+                texture = Some(t);
+                in_texheap = true;
+                Ok(())
+            }
             refused => {
                 if let Some(Err(e)) = refused {
                     tracing::warn!(error = %e, desc = ?d, "no castable host texture: made as before (DARNER_ALIAS_SHARE)");
@@ -7343,7 +7354,7 @@ fn try_host_texture(
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
         return Err(TextureAllocError::D3d(e));
     }
-    if !reserved
+    if !reserved && !in_texheap
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident_soon(&host.device, t, true)
     {
@@ -7351,7 +7362,7 @@ fn try_host_texture(
         return Err(TextureAllocError::D3d(e));
     }
     if let Some(t) = &texture {
-        if !reserved && crate::cardledger::counting() {
+        if !reserved && !in_texheap && crate::cardledger::counting() {
             // (A reserved texture has no memory of its own: its tiles are
             // counted with the heaps they come from.)
             let kind = if d.flags & DEPTH != 0 {
@@ -7368,7 +7379,7 @@ fn try_host_texture(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
-        if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+        if !reserved && !in_texheap && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
             crate::host::hot(&host.device, t);
         }
     }
@@ -9588,6 +9599,7 @@ mod tests {
     #[test]
     fn buffer_data_reaches_the_host_texture() {
         use windows::Win32::Graphics::Direct3D12::*;
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -9817,6 +9829,7 @@ mod tests {
     fn a_depth_texture_and_its_twin_copy_into_each_other() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -9986,6 +9999,7 @@ mod tests {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -10190,6 +10204,7 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
         use windows::core::s;
+        let _one = crate::watch::one_view_test();
         let host = crate::host::host()?;
         let null = std::ptr::null();
         const DEPTH_WRITE: u32 = 0x10;
@@ -11421,6 +11436,7 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn a_texture_asked_for_without_memory_is_not_cut_from_a_block() {
         use windows::Win32::Graphics::Direct3D12::*;
+        let _one = crate::watch::one_view_test();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
