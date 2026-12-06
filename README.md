@@ -1484,7 +1484,7 @@ For logs and tests:
 
 </details>
 
-<details><summary><b>Window, display and frame pacing</b> (28 settings)</summary>
+<details><summary><b>Window, display and frame pacing</b> (27 settings)</summary>
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
@@ -1513,7 +1513,6 @@ For logs and tests:
 | `DARNER_FOLD_FORCE_MS` | a number of ms; 0 = off | off (not set) | *Advanced.* A frame stuck this long behind work that is not ready (a driver building shaders for 20-49 s with an empty cache) is shown without it, so the game's 30-second watchdog does not end the game. That frame lacks the skipped draws. | Not measured. |
 | `DARNER_FRAME_INTERVAL_DRAWS` | a number of draws (e.g. 500) | off (not set) | *Advanced.* With a frame interval set (DARNER_FRAME_INTERVAL_MS or the FRAME RATE CAP), it applies only to frames of that many draws or more; other frames (intro animation, videos) keep the game's 30 fps pacing. 500 stopped repeated frames in the opening animation and videos. | Not measured. |
 | `DARNER_FRAME_INTERVAL_US` | microseconds, 1000 to 1000000 | 1000 (no cap) in darner.exe; otherwise the game's own 33333 (30 fps) | *Advanced.* The time between frames, which caps the frame rate (16667 = 60 fps, 1000 = no cap); the game is told the matching rate. darner.exe sets it from the F1 FRAME RATE CAP row. Also in F1: PICTURE > FRAME RATE CAP. | A cap never raises fps; one the PC always reaches keeps pacing even and the card cooler. |
-| `DARNER_OUTPUT_MODE` | 1 = on | off (not set) | *Advanced.* The picture is made at the output's size (`DARNER_NATIVE_OUTPUT` when native 1440p sets one, else `DARNER_DISPLAY_MODE`), not the game's scene's, and each of the game's layers is stretched to it. With the game's interface on a layer of its own (Series S) at a larger size than its scene, the interface is no longer drawn down to the scene's size. Left as before while frame generation is on. | One more full-screen draw at the output's size where the scene was copied; back buffers at the output's size. Not measured. |
 | `DARNER_PRESENT_ASIDE` | 0, 1 (1 = on) | off (not set) | *Advanced.* Hands the call that shows each frame to a thread of its own. The NVIDIA driver holds that call until the card finishes the frame. | No gain measured: the driver keeps its lock while it waits. |
 | `DARNER_PRESENT_QUEUE` | 0, 1 (1 = on) | off (not set) | *Advanced.* The window's frames are shown from a GPU queue of their own: each frame is drawn into a stand-in, then copied and shown by a separate thread, so the drawing thread does not wait for the driver's present. Also turns on DARNER_PRESENT_ASIDE. | Not measured. |
 | `DARNER_SUBMIT_FRAMES` | a number (0, 1, ...) | 1 | *Advanced.* How many frames may still be queued when the game presents one. 1: the previous frame is sent, this one may not be yet; 0: both are. | Not measured. |

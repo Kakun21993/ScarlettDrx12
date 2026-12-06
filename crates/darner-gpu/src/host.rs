@@ -20413,12 +20413,9 @@ impl Host {
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
         let scene_size = (desc.Width as u32, desc.Height);
-        // SAFETY: a live overlay resource.
-        let over_size = overlay.map(|(over, _)| unsafe { over.GetDesc() }).map(|d| (d.Width as u32, d.Height));
-        planes_seen(scene_size, over_size);
-        // `DARNER_OUTPUT_MODE=1`: the output's size, not the scene plane's (`compose::output_mode`).
-        let framegen = crate::streamline::framegen_asked() || crate::streamline::fsr::live_swap_chain();
-        let (width, height) = crate::compose::output_mode::for_planes(scene_size, over_size, framegen);
+        // The scene plane's size, or the output's with `DARNER_OUTPUT_MODE=1` (`compose::output_mode`;
+        // with the switch off it returns `scene_size` and reads nothing else).
+        let (width, height) = crate::compose::output_mode::size(scene_size, overlay.map(|(over, _)| over));
         let mut placement = placement;
         let mut overlay_centered = false;
         let over = overlay.and_then(|(over, over_state)| {
@@ -22466,18 +22463,6 @@ fn root_with_direct_heaps(device: &ID3D12Device) -> bool {
         let Some(blob) = blob else { return false };
         let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         device.CreateRootSignature::<ID3D12RootSignature>(0, bytes).is_ok()
-    }
-}
-
-/// Logs the sizes of a present's planes (the scene's, the interface's if there is
-/// one) each time they change: which output `DARNER_OUTPUT_MODE` changes anything for.
-fn planes_seen(scene: (u32, u32), overlay: Option<(u32, u32)>) {
-    static LAST: Mutex<Option<((u32, u32), Option<(u32, u32)>)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != Some((scene, overlay)) {
-        *last = Some((scene, overlay));
-        drop(last);
-        tracing::info!(?scene, ?overlay, "present: the planes' sizes (scene, interface)");
     }
 }
 

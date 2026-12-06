@@ -20,6 +20,8 @@
 //! Frame Generation and FSR 3 take the scene plane as their interface-free picture, and
 //! a back buffer of another size than that picture was not tried.
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
 type Size = (u32, u32);
 
 /// Whether `DARNER_OUTPUT_MODE=1` asks for the output's size (read once).
@@ -46,13 +48,32 @@ pub(crate) fn give_up() {
     }
 }
 
-/// The size of the picture shown for a present whose scene plane is `scene` and whose
-/// interface plane, if any, is `overlay`. `framegen`: frame generation is asked for.
-pub(crate) fn for_planes(scene: Size, overlay: Option<Size>, framegen: bool) -> Size {
-    if !on() || framegen || GIVEN_UP.load(std::sync::atomic::Ordering::Relaxed) {
+/// The swap chain's size for a present whose scene plane is `scene` and whose
+/// interface plane, if any, is `overlay`. With the switch off this returns `scene`
+/// and reads nothing else: no plane description, no lock, no frame-generation query.
+pub(crate) fn size(scene: Size, overlay: Option<&ID3D12Resource>) -> Size {
+    if !on() || GIVEN_UP.load(std::sync::atomic::Ordering::Relaxed) {
+        return scene;
+    }
+    // SAFETY: a live overlay resource.
+    let overlay = overlay.map(|over| unsafe { over.GetDesc() }).map(|d| (d.Width as u32, d.Height));
+    planes_seen(scene, overlay);
+    if crate::streamline::framegen_asked() || crate::streamline::fsr::live_swap_chain() {
         return scene;
     }
     resolve(selected(), scene, overlay)
+}
+
+/// Logs the planes' sizes (the scene's, the interface's if there is one) each time
+/// they change, with the switch on: which presents it changes anything for.
+fn planes_seen(scene: Size, overlay: Option<Size>) {
+    static LAST: std::sync::Mutex<Option<(Size, Option<Size>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != Some((scene, overlay)) {
+        *last = Some((scene, overlay));
+        drop(last);
+        tracing::info!(?scene, ?overlay, "DARNER_OUTPUT_MODE: the planes' sizes (scene, interface)");
+    }
 }
 
 /// The output the title was given at launch, if known.
