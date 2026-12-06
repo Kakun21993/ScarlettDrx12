@@ -956,8 +956,19 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                 }
             } else {
                 $why.Add('no samples of the load in the window')
+                # How far a run got that ended before its window: the log's last line (2026-12-06: two device losses 15 s in).
+                for ($i = $logLines.Count - 1; $i -ge 0; $i--) {
+                    if (($logLines[$i] -replace "$([char]27)\[[0-9;]*m", '') -match '^(\S+Z)\s') {
+                        $logEnd = [datetime]::Parse($Matches[1], $invariant).ToUniversalTime()
+                        if ($logEnd -lt $from) {
+                            $measured = 0
+                            $why.Insert(0, "the run ended $([math]::Round(($logEnd - $world.at).TotalSeconds, 1)) s after the world's first frame, before the window opened at $Warmup s")
+                        }
+                        break
+                    }
+                }
             }
-            if ($short) { $why.Add('the frame lines end early (see the first note)') }
+            if ($short) { $why.Add("the frame lines end early ($($window.Count) in the window, about $(Format-Number ($Seconds / 5.5)) expected)") }
             if ($route -and $worldSince) {
                 $route.s_at_window_start = [math]::Round(($from - $worldSince).TotalSeconds, 1)
                 $end = $worldSince.AddSeconds([double]$route.covers_s)
@@ -967,7 +978,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             }
         }
         if ("$($facts.exit)" -ne 'stopped by the script') { $why.Add("the run ended early (exit: $($facts.exit))") }
-        if ($crashes) { $why.Add("$crashes crash records") }
+        if ($crashes) { $why.Add("$crashes crash record" + $(if ($crashes -ne 1) { 's' })) }
         $soak = [ordered]@{
             status             = $(if ($why.Count) { 'partial' } else { 'complete' })
             two_hours          = -not $why.Count -and $Seconds -ge 7200
