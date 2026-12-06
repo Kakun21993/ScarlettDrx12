@@ -55,8 +55,9 @@ pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
 }
 
 /// A fresh block of [`STUBS_LEN`] bytes, readable, writable and executable,
-/// within 1 GiB of `at`: a `jmp rel32` reaches it from anything within
-/// 1 GiB of `at` (a title image) and back. Leaked, since title code jumps
+/// within 1 GiB and 64 KiB of `at`: a `jmp rel32` or `call rel32` reaches
+/// between it and anything less than 1 GiB minus 64 KiB from `at` (a title
+/// image around `at`). Leaked, since title code jumps
 /// into it for the life of the process. `None` if no room is free.
 pub(crate) fn near(at: usize) -> Option<usize> {
     const REACH: usize = 1 << 30;
@@ -142,16 +143,16 @@ unsafe fn run(ctx: &mut CONTEXT, what: ConsoleOnly, len: usize) -> bool {
         // SAFETY: by the caller.
         ConsoleOnly::ClzeroLoop { end_reg } => return unsafe { clzero_loop(ctx, end_reg) },
         ConsoleOnly::Rdpru => rdpru(ctx),
-        // APM vol. 3, MONITORX: arms a monitor for MWAITX, and changes nothing else.
+        // APM vol. 3, MONITORX (p. 238): arms the monitor MWAITX waits on; no register or flag changes.
         ConsoleOnly::Monitorx => {}
-        // APM vol. 3, MWAITX: a hint; the wait may end at any time, for any reason.
+        // APM vol. 3, MWAITX (p. 268): "the same effect on architectural state as the NOP"; the wait only yields.
         ConsoleOnly::Mwaitx => std::thread::yield_now(),
-        // SDM vol. 2, RDPID: IA32_TSC_AUX, zero-extended. Windows keeps the processor's number there.
+        // SDM vol. 2B 4-548 and APM vol. 3 p. 307, RDPID: IA32_TSC_AUX, whose meaning is the operating system's; on Windows taken as the processor's number.
         // SAFETY: no arguments, no state.
         ConsoleOnly::Rdpid(reg) => *gpr(ctx, reg) = u64::from(unsafe { GetCurrentProcessorNumber() }),
         ConsoleOnly::Extrq { dst, src, len, idx } => {
             let x = xmm(ctx);
-            // APM vol. 4, EXTRQ: the register form's length is in bits 5:0 of the source, its index in 13:8.
+            // APM vol. 4, EXTRQ (pp. 172-173): the register form's length is in bits 5:0 of the source, its index in 13:8.
             let (len, idx) = src.map_or((len, idx), |s| (x[usize::from(s)].Low as u8, (x[usize::from(s)].Low >> 8) as u8));
             let d = &mut x[usize::from(dst)];
             d.Low = extrq(d.Low, len, idx);
@@ -159,9 +160,9 @@ unsafe fn run(ctx: &mut CONTEXT, what: ConsoleOnly, len: usize) -> bool {
         ConsoleOnly::Insertq { dst, src, reg, len, idx } => {
             let x = xmm(ctx);
             let source = x[usize::from(src)];
-            // APM vol. 4, INSERTQ: the register form's length is in bits 77:72 of the source, its index in 69:64.
+            // APM vol. 4, INSERTQ (pp. 195-196): the register form's length is in bits 69:64 of the source, its index in 77:72.
             let high = source.High as u64;
-            let (len, idx) = if reg { ((high >> 8) as u8, high as u8) } else { (len, idx) };
+            let (len, idx) = if reg { (high as u8, (high >> 8) as u8) } else { (len, idx) };
             let d = &mut x[usize::from(dst)];
             d.Low = insertq(d.Low, source.Low, len, idx);
         }
@@ -172,8 +173,8 @@ unsafe fn run(ctx: &mut CONTEXT, what: ConsoleOnly, len: usize) -> bool {
 
 /// A [`ConsoleOnly::ClzeroLoop`] in one go, leaving registers and flags as
 /// its last pass would: zero the line at rax, step rax a line, again while
-/// it is below `end_reg` (APM vol. 3, CLZERO: the 64-byte line that holds
-/// the address, whatever its low bits). False if a line is not committed
+/// it is below `end_reg` (APM vol. 3, CLZERO, p. 156: the line that holds
+/// the address, whatever its low bits; 64 bytes on Zen 2). False if a line is not committed
 /// memory, with the loop stopped before it: the crash reporter then runs
 /// into the fault the console would have.
 ///
@@ -199,16 +200,20 @@ unsafe fn clzero_loop(ctx: &mut CONTEXT, end_reg: u8) -> bool {
     true
 }
 
-/// APM vol. 3, RDPRU: ecx 0 reads MPERF, 1 APERF, to edx:eax. Both count
-/// cycles, at the nominal and at the actual frequency; the time-stamp counter
-/// stands in for both, as for a core that never changes frequency. Another
-/// ecx reads 0. Flags as the manual says.
+/// APM vol. 3, RDPRU (p. 308): ecx 0 reads MPERF, 1 APERF, to edx:eax, and
+/// any unsupported ecx returns zero. Both count cycles, at the nominal and at
+/// the actual frequency; the time-stamp counter stands in for both, as for a
+/// core that never changes frequency. Its flags table clears OF, SF, ZF, AF
+/// and PF and modifies CF without saying how: CF here says whether the
+/// register was one there is, as RDRAND's does.
 fn rdpru(ctx: &mut CONTEXT) {
+    const CLEARED: u32 = 1 << 11 | 1 << 7 | 1 << 6 | 1 << 4 | 1 << 2; // OF SF ZF AF PF
     let known = ctx.Rcx as u32 <= 1;
     // SAFETY: reads the time-stamp counter.
     let value = if known { unsafe { std::arch::x86_64::_rdtsc() } } else { 0 };
     ctx.Rax = value & 0xffff_ffff;
     ctx.Rdx = value >> 32;
+    ctx.EFlags = ctx.EFlags & !(CLEARED | 1) | u32::from(known);
 }
 
 /// The thread's saved xmm registers.
@@ -367,7 +372,7 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
         return true;
     }
     let new = match what {
-        // SDM vol. 2, PAUSE: F3 90. The third byte a nop.
+        // SDM vol. 2B, PAUSE: F3 90. The third byte a nop (90).
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => vec![0xf3, 0x90, 0x90],
         _ => {
             if p.block == 0 || p.used + MAX_STUB > STUBS_LEN || jump(at, p.block + p.used).is_none() {
@@ -400,10 +405,10 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
 /// then its own first two bytes, each pair one store. A thread fetching it
 /// meanwhile runs the old instruction (and faults), or `ud2` (and faults), or
 /// the new one, and [`emulate`] sends the faulting ones back to `at`, which
-/// is in `sites` from the start. (Cross-modifying code this way is our
-/// choice; the two-byte stores are single, the manuals' atomic accesses,
-/// when they stay inside a cache line, so a place whose first two bytes
-/// straddle one is left as it is.) False if nothing was written.
+/// is in `sites` from the start. (This way of changing code other threads
+/// run is our own design. Each two-byte store is one `mov`, and a place
+/// whose first two bytes straddle a cache line is left as it is, so that
+/// the store never splits.) False if nothing was written.
 ///
 /// # Safety
 /// `at` is code of `new.len()` bytes, one instruction or a run of them
@@ -555,6 +560,20 @@ mod tests {
         assert_eq!(jump(usize::MAX - 4, 0), None);
     }
 
+    /// The farthest blocks `near` tries, 1 GiB either side of `at`'s granule: both ends of the
+    /// block reach `at` and are reached from it, with 1 GiB to spare.
+    #[test]
+    fn a_block_at_the_far_edge_reaches_both_ways() {
+        let at = 0x7ff6_1234_5678usize;
+        let home = at & !(STUBS_LEN - 1);
+        for block in [home - (1 << 30), home + (1 << 30)] {
+            for end in [block, block + STUBS_LEN - 5] {
+                assert!(jump(at, end).is_some() && jump(end, at).is_some(), "{end:#x}");
+                assert!(end.abs_diff(at) < (1 << 30) + STUBS_LEN);
+            }
+        }
+    }
+
     #[test]
     fn near_gives_fresh_writable_blocks_within_reach() {
         let here = near_gives_fresh_writable_blocks_within_reach as fn() as usize;
@@ -628,10 +647,11 @@ mod tests {
         // SAFETY: registers only.
         assert!(unsafe { run(&mut ctx, ConsoleOnly::Rdpru, 3) });
         assert!(ctx.Rax | ctx.Rdx != 0 && ctx.Rax >> 32 == 0 && ctx.Rdx >> 32 == 0);
-        (ctx.Rcx, ctx.Rax, ctx.Rdx) = (2, 7, 7);
+        assert_eq!(ctx.EFlags & 0x8d5, 1); // CF set, OF SF ZF AF PF clear
+        (ctx.Rcx, ctx.Rax, ctx.Rdx, ctx.EFlags) = (2, 7, 7, 0x8d5 | 0x200);
         // SAFETY: registers only.
         assert!(unsafe { run(&mut ctx, ConsoleOnly::Rdpru, 3) });
-        assert_eq!((ctx.Rax, ctx.Rdx, ctx.Rip), (0, 0, 6));
+        assert_eq!((ctx.Rax, ctx.Rdx, ctx.Rip, ctx.EFlags), (0, 0, 6, 0x200));
     }
 
     #[test]
@@ -678,7 +698,7 @@ mod tests {
         assert!(unsafe { run(&mut ctx, what, 6) });
         assert_eq!((xmm(&mut ctx)[0].Low, xmm(&mut ctx)[0].High), (0xffff_ffff_1234_ffff, 5));
         xmm(&mut ctx)[12].Low = 0;
-        xmm(&mut ctx)[1] = M128A { Low: 0xab, High: 8 << 8 | 4 }; // length 8, index 4
+        xmm(&mut ctx)[1] = M128A { Low: 0xab, High: 4 << 8 | 8 }; // index 4 (bits 77:72), length 8 (69:64)
         // SAFETY: registers only.
         assert!(unsafe { run(&mut ctx, ConsoleOnly::Insertq { dst: 12, src: 1, reg: true, len: 0, idx: 0 }, 5) });
         assert_eq!(xmm(&mut ctx)[12].Low, 0xab0);
@@ -780,6 +800,21 @@ mod tests {
         assert_eq!(unsafe { emulate(&mut ctx) }, CONTINUE);
         // SAFETY: `pause; nop; ret`.
         unsafe { std::mem::transmute::<usize, extern "C" fn()>(at)() };
+    }
+
+    /// Plain `clwb` and `clzero` stay the crash reporter's: its fallback does whole write-back
+    /// and zeroing loops in one exception, which this module's decoding cannot see.
+    #[test]
+    fn plain_clwb_and_clzero_go_to_the_crash_reporters_loops() {
+        for code in [&[0x66, 0x0f, 0xae, 0x30][..], &[0x0f, 0x01, 0xfc]] {
+            let at = place(code);
+            let mut ctx = context();
+            ctx.Rip = at as u64;
+            // SAFETY: our code memory; nothing is written for either.
+            assert_eq!(unsafe { emulate(&mut ctx) }, NOT_OURS);
+            assert_eq!(ctx.Rip, at as u64);
+            assert!(!patched().sites.contains(&at));
+        }
     }
 
     #[test]

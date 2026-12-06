@@ -2,9 +2,12 @@
 //! the bytes at the faulting instruction pointer.
 //!
 //! Written from the CPU makers' manuals: AMD64 Architecture Programmer's
-//! Manual (APM) vol. 3 (24594 rev. 3.39) for CLZERO, RDPRU, MONITORX,
-//! MWAITX and RDPID; APM vol. 4 (26568 rev. 3.27) for EXTRQ and INSERTQ;
-//! Intel SDM vol. 2 (325383-093) for CLWB, RDPID and UD2. Only the forms a
+//! Manual (APM) vol. 3 (24594 rev. 3.39) for CLZERO (p. 156), MONITORX
+//! (p. 238), MWAITX (p. 268), RDPID (p. 307) and RDPRU (p. 308); APM vol. 4
+//! (26568 rev. 3.27) for EXTRQ (pp. 172-173) and INSERTQ (pp. 195-196);
+//! Intel SDM vol. 2 (325383-093) for CLWB (2A 3-154), RDPID (2B 4-548), UD2
+//! (2B 4-737), and ModRM, SIB and REX (2A 2.1.5, 2.2.1, tables 2-2, 2-3).
+//! Only the forms a
 //! title's 64-bit code uses are taken: register operands where the manual
 //! allows only those, no segment or address-size prefix.
 
@@ -47,7 +50,7 @@ pub enum ConsoleOnly {
 pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
     use ConsoleOnly::*;
     match code {
-        // APM vol. 3: CLZERO 0F 01 FC, MONITORX 0F 01 FA, MWAITX 0F 01 FB, RDPRU 0F 01 FD.
+        // APM vol. 3 opcode lines: CLZERO 0F 01 FC, MONITORX 0F 01 FA, MWAITX 0F 01 FB, RDPRU 0F 01 FD.
         [0x0f, 0x01, 0xfc, rest @ ..] => Some(match clzero_loop(rest) {
             Some(end_reg) => (ClzeroLoop { end_reg }, 3 + LOOP_TAIL),
             None => (Clzero, 3),
@@ -66,9 +69,9 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
 const LOOP_TAIL: usize = 9;
 
 /// `end_reg` if `rest` (the bytes after a `clzero`) is the rest of a
-/// `clzero` loop: `add rax, 0x40` (`48 83 /0 ib`), `cmp rax, end_reg`
-/// (`REX.W 39 /r` with rax in r/m, or `REX.W 3B /r` with rax in reg, both
-/// register forms), `jb` back to the `clzero` (`72 cb`, -12).
+/// `clzero` loop: `add rax, 0x40` (SDM 2A 3-14: `48 83 /0 ib`), `cmp rax, end_reg`
+/// (SDM 2A 3-161: `REX.W 39 /r` with rax in r/m, or `REX.W 3B /r` with rax in reg, both
+/// register forms), `jb` back to the `clzero` (SDM 2A 3-499: `72 cb`, -12).
 fn clzero_loop(rest: &[u8]) -> Option<u8> {
     let &[0x48, 0x83, 0xc0, 0x40, rex @ 0x48..=0x4f, op, modrm, 0x72, 0xf4, ..] = rest else {
         return None;
