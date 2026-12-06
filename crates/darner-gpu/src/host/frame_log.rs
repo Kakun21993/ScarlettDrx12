@@ -256,6 +256,9 @@ fn sample(bench: &Bench, host_row: u64, present: u64) -> Row {
     r.set(C::UploadRefused, u64::from(crate::residency::upload_refused()));
     r.set(C::IdleLetGoRuns, get(&crate::resource::SWEPT_US[0]));
     r.set(C::IdleLetGoMs, get(&crate::resource::SWEPT_US[1]));
+    if crate::list::thin::wanted() {
+        r.set(C::ListCpuMs, crate::list::thin::cpu_us());
+    }
     r
 }
 

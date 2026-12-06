@@ -230,7 +230,12 @@ impl Keep {
     }
 
     fn count(&self, what: usize) {
-        self.counts[what].fetch_add(1, Relaxed);
+        // (The process's own keep counts per thread while a list is translated.)
+        if std::ptr::eq(self, &*KEEP) {
+            crate::tally::add(&KEEP.counts[what], 1);
+        } else {
+            self.counts[what].fetch_add(1, Relaxed);
+        }
     }
 
     /// The table at `table` of `key` with `records` is bound at `frame`: kept and held once

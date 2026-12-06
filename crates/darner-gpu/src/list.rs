@@ -3342,8 +3342,8 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::tally::add(&DRAWS, 1);
+    crate::tally::add(&DRAWS_EVER, 1);
 }
 
 /// Every draw recorded since the start (the warm-up start watches it).
@@ -3472,7 +3472,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::tally::add(&DISPATCHES, 1);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {

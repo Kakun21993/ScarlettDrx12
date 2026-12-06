@@ -381,7 +381,7 @@ static REF_SAMPLES: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
 
 fn note_ref(kind: usize, address: u64, len: u64, own_table: bool) {
     let twin = crate::heap_twin::contains(address, len.max(1));
-    REFS[kind * 4 + usize::from(own_table) * 2 + usize::from(!twin)].fetch_add(1, Ordering::Relaxed);
+    crate::tally::add(&REFS[kind * 4 + usize::from(own_table) * 2 + usize::from(!twin)], 1);
 }
 
 /// For [`table_line`]: [`REFS`] and [`REF_GROUPS`] per frame.
@@ -529,8 +529,6 @@ thread_local! {
     /// Table entries the lists recorded on this thread brought up to date
     /// (`DARNER_TABLE_VISITED`, [`Visited`]).
     static VISITED: std::cell::RefCell<Visited> = const { std::cell::RefCell::new(Visited::new()) };
-    /// Entries found visited on this thread not yet added to [`VISITED_HITS`].
-    static VISITED_NOT_COUNTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Entries found visited ([`table_visited`]) since the last [`table_line`].
@@ -4767,11 +4765,11 @@ impl State {
         };
         let (buffer, gpu, len) = match found {
             Some((buffer, gpu, len, how)) => {
-                TABLE_CBV_ROOTS[how].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&TABLE_CBV_ROOTS[how], 1);
                 (buffer, gpu, len)
             }
             None => {
-                TABLE_CBV_ROOTS[TABLE_CBV_ZEROS].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&TABLE_CBV_ROOTS[TABLE_CBV_ZEROS], 1);
                 let Some((buffer, gpu)) = table_cbv_zeros() else {
                     once!("no buffer of zeros for a table's constant buffer read as a root view: the draw is dropped");
                     return false;
@@ -6835,7 +6833,7 @@ impl State {
             self.bar.dispatch(access, false);
         }
         self.buffers_written();
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::tally::add(&DISPATCHED, 1);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
@@ -7632,7 +7630,7 @@ impl State {
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    crate::tally::add(&DRAWN, 1);
                     true
                 }
                 Err(_) => false,
@@ -7774,13 +7772,7 @@ impl State {
             if depth {
                 TESTED_DEPTH.set((now.tested, true));
             }
-            let n = VISITED_NOT_COUNTED.get() + 1;
-            if n >= 1024 {
-                VISITED_HITS.fetch_add(u64::from(n), Ordering::Relaxed);
-                VISITED_NOT_COUNTED.set(0);
-            } else {
-                VISITED_NOT_COUNTED.set(n);
-            }
+            crate::tally::add(&VISITED_HITS, 1);
             return;
         }
         // The same entry brought up to date in this list for the same
@@ -7898,11 +7890,11 @@ impl State {
             };
             let own = bit(fresh, group.slot);
             if crate::heap_twin::contains(table, 32) {
-                REF_GROUPS[4].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&REF_GROUPS[4], 1);
             }
             if let Some(first) = self.heap_of(table).and_then(|heap| heap.index(table)) {
                 let chunk = (first >> 16) as usize;
-                REF_CHUNKS[chunk.min(REF_CHUNKS.len() - 1)].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&REF_CHUNKS[chunk.min(REF_CHUNKS.len() - 1)], 1);
                 note_ref_page(first, group.max_dword / 8 + 1);
                 // Every 500th table start past chunk 5, in order, with the frame.
                 static EVERY: AtomicU64 = AtomicU64::new(0);
@@ -7932,7 +7924,7 @@ impl State {
                         Some(_) => kind + 1,
                         None => 4,
                     };
-                    ENTRY_RECORDS[at].fetch_add(1, Ordering::Relaxed);
+                    crate::tally::add(&ENTRY_RECORDS[at], 1);
                 }
                 if u.kind == ResourceType::Cbv {
                     constants.add(record);
@@ -7945,10 +7937,10 @@ impl State {
                         let twin = crate::heap_twin::contains(address, len.max(1));
                         note_ref(REF_TABLE_CBV, address, len, own);
                         if twin {
-                            REF_GROUPS[if address.is_multiple_of(256) { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
-                            REF_GROUPS[7].fetch_add(len, Ordering::Relaxed);
+                            crate::tally::add(&REF_GROUPS[if address.is_multiple_of(256) { 5 } else { 6 }], 1);
+                            crate::tally::add(&REF_GROUPS[7], len);
                         } else {
-                            REF_GROUPS[8].fetch_add(len, Ordering::Relaxed);
+                            crate::tally::add(&REF_GROUPS[8], len);
                         }
                         all_twin &= twin;
                         all16 &= address.is_multiple_of(16);
@@ -7971,15 +7963,15 @@ impl State {
                 }
             }
             if bit(cbv_own, group.slot) {
-                REF_GROUPS[0].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&REF_GROUPS[0], 1);
                 if all_twin {
-                    REF_GROUPS[2].fetch_add(1, Ordering::Relaxed);
+                    crate::tally::add(&REF_GROUPS[2], 1);
                     if all16 {
-                        REF_GROUPS[3].fetch_add(1, Ordering::Relaxed);
+                        crate::tally::add(&REF_GROUPS[3], 1);
                     }
                 }
             } else if own {
-                REF_GROUPS[1].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&REF_GROUPS[1], 1);
             }
             let class = if bit(cbv_own, group.slot) { 0 } else if own { 1 } else { 2 };
             let version = if crate::tablefill::active() { self.tablefill.version(compute, group.slot) } else { 0 };
@@ -7990,9 +7982,9 @@ impl State {
                 ^ (std::ptr::from_ref(plan) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 ^ u64::from(group.slot).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
             let (seen, fill) = records_between(self.table_records.insert(key, now), now);
-            TABLE_RECORDS[class * 4 + seen as usize].fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&TABLE_RECORDS[class * 4 + seen as usize], 1);
             if let Some(fill) = fill {
-                TABLE_RECORDS[fill as usize].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&TABLE_RECORDS[fill as usize], 1);
             }
         }
     }
@@ -8131,8 +8123,8 @@ impl State {
         let mut keepable = [0u64; 4];
         self.table_lists_gpu = 0;
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
-        TABLES[0].fetch_add(plan.groups.len() as u64, Ordering::Relaxed);
-        TABLES[2].fetch_add(plan.direct.len() as u64, Ordering::Relaxed);
+        crate::tally::add(&TABLES[0], plan.groups.len() as u64);
+        crate::tally::add(&TABLES[2], plan.direct.len() as u64);
         for group in &plan.groups {
             let slot = group.slot;
             // (A table whose constant buffers all read in the graphics heap's
@@ -8162,7 +8154,7 @@ impl State {
                 keepable[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
             if needs_snapshot {
-                TABLES[1].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&TABLES[1], 1);
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                 if cbvs_fresh {
                     cbv_own[usize::from(slot / 64)] |= 1u64 << (slot % 64);
@@ -8320,7 +8312,7 @@ impl State {
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once && let Some(depth) = known.find_ready(list.epoch(), &reader) {
-                    TABLES[3].fetch_add(1, Ordering::Relaxed);
+                    crate::tally::add(&TABLES[3], 1);
                     if depth {
                         TESTED_DEPTH.set((reader.tested_depth, true));
                     }
@@ -8331,8 +8323,8 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                TABLES[4].fetch_add(1, Ordering::Relaxed);
-                TABLES[10].fetch_add(entries.len() as u64, Ordering::Relaxed);
+                crate::tally::add(&TABLES[4], 1);
+                crate::tally::add(&TABLES[10], entries.len() as u64);
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
@@ -8463,9 +8455,9 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            TABLES[5].fetch_add(1, Ordering::Relaxed);
-            TABLES[6].fetch_add(u64::from(n), Ordering::Relaxed);
-            TABLES[9].fetch_add(u64::from(n > 64), Ordering::Relaxed);
+            crate::tally::add(&TABLES[5], 1);
+            crate::tally::add(&TABLES[6], u64::from(n));
+            crate::tally::add(&TABLES[9], u64::from(n > 64));
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             // A constant view's bytes are this list's (copied at its
             // submission), so a table holding one is not shared.
@@ -8557,7 +8549,7 @@ impl State {
                         )
                     })
                 {
-                    TABLES[7].fetch_add(1, Ordering::Relaxed);
+                    crate::tally::add(&TABLES[7], 1);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::ListedHits, 1);
                     let kind = used
@@ -8614,7 +8606,7 @@ impl State {
                     }
                     continue;
                 }
-                TABLES[8].fetch_add(1, Ordering::Relaxed);
+                crate::tally::add(&TABLES[8], 1);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
@@ -8819,8 +8811,8 @@ impl State {
                     readable(list, u.kind, &view);
                 }
             }
-            LISTED[3].fetch_add(1, Ordering::Relaxed);
-            LISTED[4].fetch_add(slots.len() as u64, Ordering::Relaxed);
+            crate::tally::add(&LISTED[3], 1);
+            crate::tally::add(&LISTED[4], slots.len() as u64);
         }
         if own > 0 {
             let first = host.dynamic(own).or_else(|| unparked_room(heap_key, host, own)).or_else(|| {
@@ -8837,9 +8829,9 @@ impl State {
                 entries[k as usize] = index;
             }
         }
-        LISTED[0].fetch_add(1, Ordering::Relaxed);
-        LISTED[1].fetch_add(u64::from(n), Ordering::Relaxed);
-        LISTED[2].fetch_add(u64::from(own), Ordering::Relaxed);
+        crate::tally::add(&LISTED[0], 1);
+        crate::tally::add(&LISTED[1], u64::from(n));
+        crate::tally::add(&LISTED[2], u64::from(own));
         Some(entries)
     }
 
@@ -8979,7 +8971,7 @@ impl State {
             }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&DRAWN, 1);
         }
         if !ran {
             list.taint_queries();
@@ -9186,7 +9178,7 @@ impl State {
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&DRAWN, 1);
         }
         if !ran {
             list.taint_queries();
@@ -9829,9 +9821,9 @@ impl State {
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&DISPATCHED, 1);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&DRAWN, 1);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.after", &mut mark);
@@ -10215,8 +10207,9 @@ const TABLE_CBV_ZEROS_LEN: u64 = 1 << 16;
 
 /// `DARNER_TABLE_CBV_ROOT`: where the card reads `size` bytes of constants at title `address`
 /// for a shader whose loads reach `reach` bytes from it (all of which lie in what is given):
-/// the buffer (`None` only from a shared fill, never with `need_buffer`), the host address,
-/// the bytes there, and how ([`TABLE_CBV_ROOTS`]). In order: in the graphics heap's twin;
+/// the buffer (`None` only from a shared fill or the twin without `need_buffer`, never with
+/// `need_buffer`), the host address, the bytes there, and how ([`TABLE_CBV_ROOTS`]). In
+/// order: in the graphics heap's twin (which lives as long as the process: nothing kept);
 /// in title memory in place where a table's would be (`crate::port_cbv::in_place_on`, as
 /// [`constant_at`]); else a copy at the list's submission, as a table's (zeros past `size`).
 fn constants_for_root(
@@ -10230,8 +10223,12 @@ fn constants_for_root(
         return None;
     }
     let need = u64::from(size.max(reach));
-    if let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, need) {
-        return Some((Some(buffer), gpu, need, TABLE_CBV_TWIN));
+    if need_buffer || !crate::heap_twin::no_clone() {
+        if let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, need) {
+            return Some((Some(buffer), gpu, need, TABLE_CBV_TWIN));
+        }
+    } else if let Some(gpu) = crate::heap_twin::constants_gpu(address, need) {
+        return Some((None, gpu, need, TABLE_CBV_TWIN));
     }
     if crate::port_cbv::in_place_on()
         && let Some(shadow) = crate::shadow::find(address, need).filter(|s| s.in_place())
@@ -10370,7 +10367,7 @@ impl SharedTables {
             let Some(&(n, users, key)) = self.held.get(&(at, id, first)) else {
                 continue;
             };
-            KEPT[1].fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&KEPT[1], 1);
             if self.made.get(&((at, key), id)) == Some(&first) {
                 self.made.remove(&((at, key), id));
             }
@@ -10432,7 +10429,7 @@ impl SharedTables {
         self.this_frame(frame);
         let first = *self.made.get(&(key, id))?;
         if keep_tables() {
-            KEPT[0].fetch_add(1, Ordering::Relaxed);
+            crate::tally::add(&KEPT[0], 1);
         }
         self.used(key.0, id, first)
     }
@@ -10594,7 +10591,7 @@ fn constant_direct(view: &View) -> bool {
         return false;
     };
     let bytes = u64::from(size).next_multiple_of(256).max(256);
-    address.is_multiple_of(256) && crate::heap_twin::constants_at(address, bytes).is_some_and(|(_, gpu)| gpu.is_multiple_of(256))
+    address.is_multiple_of(256) && crate::heap_twin::constants_gpu(address, bytes).is_some_and(|gpu| gpu.is_multiple_of(256))
 }
 
 /// HARMFUL, do not turn on (run rc-raw, 2026-12-04: materials read the wrong constants;

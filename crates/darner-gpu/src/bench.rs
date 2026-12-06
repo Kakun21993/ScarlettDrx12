@@ -149,6 +149,7 @@
 //! | alloc_failed | count, Δ | phase 2, empty | (reserved) |
 //! | idle_let_go_runs, idle_let_go_ms | count, ms, Δ | runs of the idle let-go of host texture copies and their time (part of the sweep, not all of it; slot eviction after it not included) | `resource::SWEPT_US[0]`, `[1]` |
 //! | events_lost | count, Δ | phase 2, empty | (reserved) |
+//! | list_cpu_ms | ms, Δ | the time the threads that translate lists (`DARNER_THIN`) ran on a processor while translating, all threads summed (the thread's cycles, `QueryThreadCycleTime`, in time-stamp counter ticks turned into time); empty without `DARNER_THIN` | `list::thin::cpu_us()` |
 
 // The row is built by the host's frame meter, which other platforms lack.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -322,6 +323,7 @@ columns! {
     IdleLetGoRuns "idle_let_go_runs" Int D,
     IdleLetGoMs "idle_let_go_ms" Us D,
     EventsLost "events_lost" Int D,
+    ListCpuMs "list_cpu_ms" Us D,
 }
 
 /// Columns in the header now and written empty until the record's second
@@ -805,7 +807,7 @@ mod tests {
              host_tex_copies_mb,title_copies_mb,staging_mb,proc_private_mb,proc_ws_mb,\
              sys_avail_phys_mb,sys_commit_left_mb,sys_commit_limit_mb,host_pressured,\
              upload_refused,alloc_failed,\
-             idle_let_go_runs,idle_let_go_ms,events_lost"
+             idle_let_go_runs,idle_let_go_ms,events_lost,list_cpu_ms"
         );
         // Every column is in the module's table, by name.
         let docs = include_str!("bench.rs");
@@ -818,7 +820,8 @@ mod tests {
         // The enum and the list agree.
         assert_eq!(COLUMNS[C::EventsLost as usize].0, "events_lost");
         assert_eq!(COLUMNS[C::TagSeq as usize].0, "tag_seq");
-        assert_eq!(COLUMNS.len(), C::EventsLost as usize + 1);
+        assert_eq!(COLUMNS[C::ListCpuMs as usize].0, "list_cpu_ms");
+        assert_eq!(COLUMNS.len(), C::ListCpuMs as usize + 1);
     }
 
     #[test]

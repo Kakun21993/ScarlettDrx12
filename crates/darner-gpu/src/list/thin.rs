@@ -281,6 +281,69 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// call ([`in_order`]) and the microseconds the title waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// The translating threads' processor cycles in [`Recording::translate_on`] since the
+/// start (never emptied: the benchmark record takes differences), and at the last line
+/// of the log, with the draws and dispatches run then.
+static CYCLES: AtomicU64 = AtomicU64::new(0);
+static CYCLES_LINE: AtomicU64 = AtomicU64::new(0);
+static DRAWS_LINE: AtomicU64 = AtomicU64::new(0);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut core::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+/// This thread's processor cycles so far: the kernel's sum of the time-stamp counter's
+/// ticks while the thread ran (`QueryThreadCycleTime`; one kernel call).
+fn thread_cycles() -> u64 {
+    tsc_hz_start();
+    let mut c = 0u64;
+    // SAFETY: our own thread's pseudo handle and a valid out pointer.
+    unsafe { QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut c) };
+    c
+}
+
+#[cfg(target_arch = "x86_64")]
+fn tsc() -> u64 {
+    // SAFETY: the time-stamp counter is there on every x86-64 processor.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn tsc() -> u64 {
+    0
+}
+
+fn tsc_hz_start() -> (u64, std::time::Instant) {
+    static START: OnceLock<(u64, std::time::Instant)> = OnceLock::new();
+    *START.get_or_init(|| (tsc(), std::time::Instant::now()))
+}
+
+/// The time-stamp counter's ticks a second, measured against the clock since the first
+/// translation; fixed once two seconds have passed, so that [`cpu_us`] only grows.
+fn tsc_hz() -> f64 {
+    static FIXED: OnceLock<f64> = OnceLock::new();
+    if let Some(&hz) = FIXED.get() {
+        return hz;
+    }
+    let (t0, at) = tsc_hz_start();
+    let secs = at.elapsed().as_secs_f64();
+    let hz = tsc().wrapping_sub(t0) as f64 / secs.max(1e-9);
+    if secs >= 2.0 {
+        let _ = FIXED.set(hz);
+    }
+    hz
+}
+
+/// Microseconds the translating threads ran on a processor in [`Recording::translate_on`]
+/// since the start (the benchmark record's `list_cpu_ms`).
+pub(crate) fn cpu_us() -> u64 {
+    let cycles = CYCLES.load(Relaxed);
+    if cycles == 0 {
+        return 0;
+    }
+    (cycles as f64 / tsc_hz() * 1e6) as u64
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -401,13 +464,19 @@ impl Recording {
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
+        let cycles = thread_cycles();
         let span = crate::timeline::span("translate list chunk");
+        // (The per-draw counts of `crate::draw` and `crate::list` are this thread's own
+        // until the stream is translated: added up once, not per draw.)
+        let tally = crate::tally::gather();
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
+        drop(tally);
         span.end();
         let us = began.elapsed().as_micros() as u64;
+        CYCLES.fetch_add(thread_cycles().wrapping_sub(cycles), Relaxed);
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(us, Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -568,8 +637,14 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    // On a processor, against the elapsed time above; per draw or dispatch run.
+    let cycles = CYCLES.load(Relaxed);
+    let cpu_ms = cycles.wrapping_sub(CYCLES_LINE.swap(cycles, Relaxed)) as f64 / tsc_hz() * 1e3 / frames;
+    let draws_now = crate::draw::drawn() + crate::draw::dispatched();
+    let draws = draws_now.wrapping_sub(DRAWS_LINE.swap(draws_now, Relaxed)) as f64 / frames;
+    let per_draw = |ms: f64| if draws > 0.0 { ms * 1e3 / draws } else { 0.0 };
     tracing::info!(
-        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}",
+        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}; on a processor {:.1} ms ({:.0}% of the elapsed); per draw or dispatch ({:.0}) {:.1} us elapsed, {:.1} us on a processor",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -579,7 +654,12 @@ pub(crate) fn line(frames: f64) {
         s[4] * frames,
         s[5] / 1000.0,
         in_order(),
-        REPEATS.swap(0, Relaxed) as f64 / frames
+        REPEATS.swap(0, Relaxed) as f64 / frames,
+        cpu_ms,
+        if s[1] > 0.0 { cpu_ms * 1e3 / s[1] * 100.0 } else { 0.0 },
+        draws,
+        per_draw(s[1] / 1000.0),
+        per_draw(cpu_ms)
     );
     #[cfg(feature = "diagnostics")]
     if repeat::on() {

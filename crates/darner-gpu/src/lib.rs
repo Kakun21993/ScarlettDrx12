@@ -399,6 +399,8 @@ pub mod upscale_fallback;
 mod sharpen;
 mod stall;
 mod switch;
+/// Per-thread counts added up once per translated list (`crate::list::thin`).
+mod tally;
 #[cfg(windows)]
 mod texheap;
 mod hot;
