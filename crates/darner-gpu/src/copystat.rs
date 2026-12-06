@@ -220,18 +220,10 @@ pub(crate) enum C {
     FillListCalls,
     FillListCold,
     FillRestNs,
-    /// Dynamic slots made from a list's views (`make_listed`) or showing a
-    /// constant buffer in place (`constant_raw_at`), on the `desc tables:`
-    /// line: those that took a reference of their own to what they show;
-    /// those that did not, their list holding it (`DARNER_SLOT_REFS_ONCE=1`);
-    /// and the references those lists took (`descriptor::host::SlotRefs`).
-    SlotRefsTaken,
-    SlotRefsLeft,
-    SlotRefsHeld,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
-const _: () = assert!((C::SlotRefsHeld as usize) < COUNTERS);
+const _: () = assert!((C::FillRestNs as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -359,16 +351,11 @@ struct FillSplit {
     list_ns: u64,
     list_calls: u64,
     list_cold: u64,
-    /// [`slot_refs`]: [`C::SlotRefsTaken`], [`C::SlotRefsLeft`],
-    /// [`C::SlotRefsHeld`].
-    slot_taken: u64,
-    slot_left: u64,
-    slot_held: u64,
 }
 
 thread_local!(static FILL: std::cell::Cell<FillSplit> = const { std::cell::Cell::new(FillSplit {
     on: false, create_ns: 0, create_calls: 0, copy_ns: 0, copy_calls: 0, copy_descs: 0,
-    list_ns: 0, list_calls: 0, list_cold: 0, slot_taken: 0, slot_left: 0, slot_held: 0,
+    list_ns: 0, list_calls: 0, list_cold: 0,
 }) });
 
 fn fill_with(f: impl FnOnce(&mut FillSplit)) {
@@ -410,28 +397,6 @@ pub(crate) fn fill_end(fill_ns: u64) {
     add(C::FillListCalls, done.list_calls);
     add(C::FillListCold, done.list_cold);
     add(C::FillRestNs, fill_ns.saturating_sub(done.create_ns + done.copy_ns + done.list_ns));
-    for (c, n) in [(C::SlotRefsTaken, done.slot_taken), (C::SlotRefsLeft, done.slot_left), (C::SlotRefsHeld, done.slot_held)] {
-        if n != 0 {
-            add(c, n);
-        }
-    }
-}
-
-/// Inside a fill: dynamic slots made from a list's views or showing a
-/// constant buffer in place that took a reference of their own (`taken`),
-/// that left it to their list (`left`, `DARNER_SLOT_REFS_ONCE=1`), and the
-/// references that list took (`held`). Kept in the thread like the fill's
-/// split and added once per fill by [`fill_end`]: an atomic for each slot
-/// was the very cost of the references counted.
-#[inline]
-pub(crate) fn slot_refs(taken: u64, left: u64, held: u64) {
-    fill_with(|v| {
-        if v.on {
-            v.slot_taken += taken;
-            v.slot_left += left;
-            v.slot_held += held;
-        }
-    });
 }
 
 /// Runs `f`, a `Create*View`/`CreateSampler` call (or a few), and, inside a
@@ -2137,9 +2102,7 @@ fn desc_tables_line(c: &[f64], timed: bool) -> String {
         return format!(
             "desc tables: per frame {:.0} tables() calls; {:.0} records hashed; {:.0} slots filled; \
              fresh_tables {:.0} hits {:.0} misses; {:.0} views created, {:.0} slots from make_listed; \
-             {:.0} root tables; references of slots from make_listed and in-place constants: {:.0} taken \
-             by the slots, {:.0} left to their lists, {:.0} taken by lists (DARNER_SLOT_REFS_ONCE); \
-             not timed (DARNER_CALL_STATS=1 times them)",
+             {:.0} root tables; not timed (DARNER_CALL_STATS=1 times them)",
             g(C::TablesCalls),
             g(C::HashRecords),
             g(C::FillSlots),
@@ -2148,17 +2111,13 @@ fn desc_tables_line(c: &[f64], timed: bool) -> String {
             g(C::CreateViews),
             g(C::ListedHits),
             g(C::RootTables),
-            g(C::SlotRefsTaken),
-            g(C::SlotRefsLeft),
-            g(C::SlotRefsHeld),
         );
     }
     format!(
         "desc tables: per frame {:.0} tables() calls {:.2} ms ({:.1}% of {:.1} ms list calls); \
          hash {:.2} ms for {:.0} records; dynamic() {:.2} ms; fill {:.2} ms for {:.0} slots; \
          fresh_tables {:.0} hits {:.0} misses; {:.0} views created, {:.0} slots from make_listed; \
-         {:.0} root tables; references of slots from make_listed and in-place constants: {:.0} taken \
-         by the slots, {:.0} left to their lists, {:.0} taken by lists (DARNER_SLOT_REFS_ONCE)",
+         {:.0} root tables",
         g(C::TablesCalls),
         ms(C::TablesNs),
         percent(g(C::TablesNs), g(C::RecordNs)),
@@ -2173,9 +2132,6 @@ fn desc_tables_line(c: &[f64], timed: bool) -> String {
         g(C::CreateViews),
         g(C::ListedHits),
         g(C::RootTables),
-        g(C::SlotRefsTaken),
-        g(C::SlotRefsLeft),
-        g(C::SlotRefsHeld),
     )
 }
 
