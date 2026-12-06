@@ -44,7 +44,13 @@ enum Rule {
 }
 
 /// Paths explicitly exempted, with the checks they waive and a reason. Keep this empty if at all possible.
+/// An entry ending in `/` covers every file under that folder.
 const EXCEPTIONS: &[(&str, &[Rule], &str)] = &[
+    (
+        "reference/larp/",
+        &[Rule::Type, Rule::Size, Rule::Encoded, Rule::HexLiterals],
+        "larp v1.1.0 kept as a read-only reference for the roadmap, its decompiled replacement shaders included (owner's decision, 2026-12-06; docs/asset-policy.md). Never built or run; binary files are still refused",
+    ),
     (
         "crates/darner-formats/src/bcpack-tables.bin",
         &[Rule::Type, Rule::Binary],
@@ -193,7 +199,7 @@ fn check(path: &str, content: &[u8]) -> Vec<String> {
 fn unwaived(path: &str, content: &[u8]) -> Vec<String> {
     let waived = EXCEPTIONS
         .iter()
-        .find(|(p, _, _)| *p == path)
+        .find(|(p, _, _)| *p == path || (p.ends_with('/') && path.starts_with(p)))
         .map_or(&[][..], |(_, rules, _)| *rules);
     checks(path, content)
         .into_iter()
@@ -402,6 +408,14 @@ mod tests {
         let refused = super::unwaived(users, blob.as_bytes());
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused[0].contains("hex/base64 run"), "{refused:?}");
+    }
+
+    #[test]
+    fn a_folder_exception_covers_only_its_folder() {
+        let big = b"a\n".repeat(super::MAX_FILE_SIZE);
+        assert!(super::unwaived("reference/larp/shaders/x.hlsl", &big).is_empty());
+        assert!(!super::unwaived("reference/larpx/x.hlsl", &big).is_empty());
+        assert!(!super::unwaived("reference/larp/x.dds", b"DDS \x7c\0\0\0").is_empty());
     }
 
     #[test]
