@@ -287,6 +287,10 @@ static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static CYCLES: AtomicU64 = AtomicU64::new(0);
 static CYCLES_LINE: AtomicU64 = AtomicU64::new(0);
 static DRAWS_LINE: AtomicU64 = AtomicU64::new(0);
+/// Streams, and processor cycles in them, by the kind of processor each began on
+/// (`crate::cores::machine::KIND_NAMES`) since the last line of the log.
+static RAN_ON: [AtomicU64; crate::cores::machine::KINDS] = [const { AtomicU64::new(0) }; crate::cores::machine::KINDS];
+static RAN_ON_CYCLES: [AtomicU64; crate::cores::machine::KINDS] = [const { AtomicU64::new(0) }; crate::cores::machine::KINDS];
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -465,6 +469,8 @@ impl Recording {
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
         let cycles = thread_cycles();
+        // (The kind of processor the stream begins on: one processor-number read.)
+        let ran_on = crate::cores::machine::here();
         let span = crate::timeline::span("translate list chunk");
         // (The per-draw counts of `crate::draw` and `crate::list` are this thread's own
         // until the stream is translated: added up once, not per draw.)
@@ -473,10 +479,14 @@ impl Recording {
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
+        // (Read before the tally is added up, so the kind's counts are this thread's own too.)
+        let spent = thread_cycles().wrapping_sub(cycles);
+        crate::tally::add(&RAN_ON[ran_on], 1);
+        crate::tally::add(&RAN_ON_CYCLES[ran_on], spent);
         drop(tally);
         span.end();
         let us = began.elapsed().as_micros() as u64;
-        CYCLES.fetch_add(thread_cycles().wrapping_sub(cycles), Relaxed);
+        CYCLES.fetch_add(spent, Relaxed);
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(us, Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -573,17 +583,20 @@ fn back_list(kind: u32) -> This {
 fn start() {
     // Cap default workers at half the logical processors (2..=8) so 8-vCPU
     // machines are not oversubscribed while 16+-vCPU rigs keep 8 workers.
-    let default_threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 8))
-        .unwrap_or(4);
-    let threads = std::env::var("DARNER_THIN_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default_threads)
-        .clamp(1, 32);
+    let logical = std::thread::available_parallelism().map(|n| n.get());
+    let default_threads = logical.as_ref().map(|n| (n / 2).clamp(2, 8)).unwrap_or(4);
+    let asked: Option<usize> = std::env::var("DARNER_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok());
+    let threads = asked.unwrap_or(default_threads).clamp(1, 32);
+    let why = match (asked, logical) {
+        (Some(n), _) => format!("DARNER_THIN_THREADS={n}"),
+        (None, Ok(n)) => format!("default: half of {n} logical processors, 2..=8"),
+        (None, Err(_)) => "default: 4, the logical processors not known".to_owned(),
+    };
+    crate::cores::machine::list_threads_line(threads, &why);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("darner-list");
+            crate::cores::machine::place_list_thread(i);
             crate::queue::no_drain_here();
             loop {
                 let recording = {
@@ -643,8 +656,9 @@ pub(crate) fn line(frames: f64) {
     let draws_now = crate::draw::drawn() + crate::draw::dispatched();
     let draws = draws_now.wrapping_sub(DRAWS_LINE.swap(draws_now, Relaxed)) as f64 / frames;
     let per_draw = |ms: f64| if draws > 0.0 { ms * 1e3 / draws } else { 0.0 };
+    let ran_on = ran_on_text();
     tracing::info!(
-        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}; on a processor {:.1} ms ({:.0}% of the elapsed); per draw or dispatch ({:.0}) {:.1} us elapsed, {:.1} us on a processor",
+        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}; on a processor {:.1} ms ({:.0}% of the elapsed); per draw or dispatch ({:.0}) {:.1} us elapsed, {:.1} us on a processor{ran_on}",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -665,6 +679,25 @@ pub(crate) fn line(frames: f64) {
     if repeat::on() {
         repeat::line(frames);
     }
+}
+
+/// `; ran on: P first 61 % of streams (58 % of processor time), ...` since the last line,
+/// by the kind of processor each stream began on (unknown only where there were any); empty
+/// without streams.
+fn ran_on_text() -> String {
+    use crate::cores::machine::{KIND_NAMES, UNKNOWN};
+    let streams: Vec<u64> = RAN_ON.iter().map(|n| n.swap(0, Relaxed)).collect();
+    let cycles: Vec<u64> = RAN_ON_CYCLES.iter().map(|n| n.swap(0, Relaxed)).collect();
+    let (all, all_cycles) = (streams.iter().sum::<u64>(), cycles.iter().sum::<u64>());
+    if all == 0 {
+        return String::new();
+    }
+    let share = |n: u64, of: u64| if of > 0 { n as f64 * 100.0 / of as f64 } else { 0.0 };
+    let parts: Vec<String> = (0..KIND_NAMES.len())
+        .filter(|&k| k != UNKNOWN || streams[k] > 0)
+        .map(|k| format!("{} {:.0} %{} ({:.0} %{})", KIND_NAMES[k], share(streams[k], all), if k == 0 { " of streams" } else { "" }, share(cycles[k], all_cycles), if k == 0 { " of processor time" } else { "" }))
+        .collect();
+    format!("; ran on: {}", parts.join(", "))
 }
 
 #[inline]
