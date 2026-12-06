@@ -10182,10 +10182,19 @@ impl Shadow {
     /// [`Shadow::ranged_lockfree`] as the two slots of `ranged` say it and
     /// as the memo's slot of the range says it.
     fn ranged_lockfree_parts(&self, from: usize, to: usize) -> (u64, u64) {
+        // (A writer is a few stores long, but one the system took off its processor
+        // mid-write stays odd for a whole time slice: after some spins the reader gives
+        // its processor up instead of burning the slice. What is read is the same.)
+        let mut spins = 0u32;
         loop {
             let s1 = self.ranged_seq.load(Ordering::Acquire);
             if s1 & 1 != 0 {
-                std::hint::spin_loop();
+                spins += 1;
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
                 continue;
             }
             let found = self.ranged_parts(from, to);
