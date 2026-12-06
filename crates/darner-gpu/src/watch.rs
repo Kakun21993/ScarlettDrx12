@@ -6400,6 +6400,9 @@ pub(crate) fn install() {
             None => EXCEPTION_CONTINUE_SEARCH,
         }
     }
+    // Switches `on_write` may be first to read, read here: a first read writes a log line (`crate::switch`).
+    let _ = (unlocked(), fault_asks(), open_one_view(), crate::titlewrite::stores_on());
+    let _ = (crate::gpu_owned::lazy_back::on(), crate::host::watch_pipe::on()); // (through `soft().fault`)
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
