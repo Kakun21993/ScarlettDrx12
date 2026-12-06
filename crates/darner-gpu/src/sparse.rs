@@ -177,6 +177,11 @@ static WHOLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Per [`Class`], since the last report: chunks given a heap's piece with the registry's lock
+/// let go ([`Sparse::span`]), and of those, chunks another thread had given memory meanwhile
+/// (the piece went back).
+static UNLOCKED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+static LOST: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
@@ -265,25 +270,37 @@ impl Sparse {
         let end = (at + len.max(1)).min(self.width);
         let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
         let host = crate::host::host()?;
-        let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
-        let entry = buffers.get_mut(&self.id)?;
-        for c in first..=last {
-            if let Some(k) = entry.chunks.get_mut(&c) {
-                k.users += 1;
-                k.idle_at = None;
-                continue;
-            }
-            match tiles(&host.device, self.chunk) {
-                Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
-                    to_map.insert((self.id, c));
-                    HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
+        // Chunks with memory count a user more now; those without get their pieces with the
+        // registry's lock let go: taking a piece may make a heap (`CreateHeap`, milliseconds,
+        // far longer when the PC is short of RAM), and every submission's `send` and every
+        // span and release of every thread wait on this lock. (After larp's pull request #615
+        // as carried by DelusionFix, GPL-3.0-or-later.)
+        let (present, missing) = {
+            let mut r = registry();
+            let entry = r.buffers.get_mut(&self.id)?;
+            let (mut present, mut missing) = (Vec::new(), Vec::new());
+            for c in first..=last {
+                if let Some(k) = entry.chunks.get_mut(&c) {
+                    k.users += 1;
+                    k.idle_at = None;
+                    present.push(c);
+                } else {
+                    missing.push(c);
                 }
+            }
+            (present, missing)
+        };
+        if missing.is_empty() {
+            return Some(Span { sparse: self.clone(), first, last });
+        }
+        let mut taken: Vec<(u32, Tiles)> = Vec::with_capacity(missing.len());
+        for &c in &missing {
+            match tiles(&host.device, self.chunk) {
+                Some(t) => taken.push((c, t)),
                 None => {
-                    if c > first {
-                        release(&mut r, self.id, first, c - 1);
-                    }
+                    // (The pieces taken go back with no lock of ours held.)
+                    drop(taken);
+                    release_chunks(&mut registry(), self.id, present);
                     REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
@@ -293,9 +310,31 @@ impl Sparse {
                 }
             }
         }
-        if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
+        UNLOCKED[self.class as usize].fetch_add(taken.len() as u64, Ordering::Relaxed);
+        // A chunk another thread gave memory meanwhile keeps that memory: the piece taken for it
+        // here goes back after the lock.
+        let mut spare: Vec<Tiles> = Vec::new();
+        {
+            let mut r = registry();
+            let Registry { buffers, to_map, .. } = &mut *r;
+            let entry = buffers.get_mut(&self.id)?;
+            for (c, tiles) in taken {
+                if let Some(k) = entry.chunks.get_mut(&c) {
+                    k.users += 1;
+                    k.idle_at = None;
+                    spare.push(tiles);
+                } else {
+                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    to_map.insert((self.id, c));
+                    HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
+                }
+            }
+            if !to_map.is_empty() {
+                PENDING.store(true, Ordering::Release);
+            }
         }
+        LOST[self.class as usize].fetch_add(spare.len() as u64, Ordering::Relaxed);
+        drop(spare);
         Some(Span { sparse: self.clone(), first, last })
     }
 }
@@ -347,10 +386,15 @@ impl Drop for Span {
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
 /// stands idle from now.
 fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
+    release_chunks(r, id, first..=last);
+}
+
+/// [`release`] of the chunks `chunks` of buffer `id`.
+fn release_chunks(r: &mut Registry, id: u64, chunks: impl IntoIterator<Item = u32>) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
-    for c in first..=last {
+    for c in chunks {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
         if k.users > 0 {
@@ -673,6 +717,10 @@ pub(crate) struct Counts {
     /// Since the last report: chunks mapped, unmapped.
     pub(crate) maps: u64,
     pub(crate) unmaps: u64,
+    /// Since the last report: chunks given memory with the lock let go, and those of them
+    /// another thread had given memory first (the piece taken went back).
+    pub(crate) unlocked: u64,
+    pub(crate) lost: u64,
 }
 
 /// [`Counts`] of `class` (the report takes those since the last).
@@ -690,6 +738,8 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+        unlocked: UNLOCKED[i].swap(0, Ordering::Relaxed),
+        lost: LOST[i].swap(0, Ordering::Relaxed),
     }
 }
 
