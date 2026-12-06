@@ -463,6 +463,8 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 mod store;
 
+mod destinations;
+
 /// `DARNER_DSTORAGE_CACHE=1` (off by default): BCPack requests' decoded
 /// bytes are kept in the cache folder across runs and read back instead of
 /// decoded again ([`store`]).
@@ -1076,6 +1078,7 @@ struct Job {
     request: Request,
     note: Note,
     file: HeldFile,
+    destined: Destined,
     staging: u64,
 }
 
@@ -1608,6 +1611,9 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                destinations = DESTINED_NOW.load(Ordering::Relaxed),
+                destinations_most = DESTINED_MOST.load(Ordering::Relaxed),
+                destinations_stray = DESTINED_STRAY.load(Ordering::Relaxed),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -1645,7 +1651,7 @@ impl Lanes {
             self.refused += 1;
             return None;
         }
-        let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
+        let (seq, Read { request, note, file, destined }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
@@ -1662,6 +1668,7 @@ impl Lanes {
             request,
             note,
             file,
+            destined,
             staging,
         })
     }
@@ -1690,15 +1697,18 @@ impl Lanes {
             seq,
             request,
             file,
+            destined,
             staging,
             ..
         } = job;
         let error = result
             .err()
             .map(|hr| (hr, Box::new(ErrorRecord::of(&request, hr))));
-        // Release the file before publishing completion, signalling the error
-        // event, or waking close.
+        // Release the file, and the destination's entry (landed or failed),
+        // before publishing completion, signalling the error event, or waking
+        // close.
         drop(file);
+        drop(destined);
         self.running_since.remove(&(id, seq));
         self.staged -= staging;
         if let Some(lane) = self.lanes.get_mut(&id) {
@@ -2014,20 +2024,24 @@ impl Drop for HeldFile {
 }
 
 /// An enqueued request, and what the trace knows of it. Owns a reference to
-/// its file until the read finishes or is dropped.
+/// its file, and its destination's entry in [`DESTINATIONS`], until the read
+/// finishes or is dropped.
 struct Read {
     request: Request,
     note: Note,
     file: HeldFile,
+    destined: Destined,
 }
 
 impl Read {
     fn new(request: Request, note: Note) -> Self {
         let file = HeldFile::new(&request);
+        let destined = Destined::new(&request);
         Self {
             request,
             note,
             file,
+            destined,
         }
     }
 }
@@ -3109,9 +3123,57 @@ impl Drop for InFlight {
     }
 }
 
-/// Whether a storage read being written now meets `[at, at + len)`.
+/// Address destinations of every read from enqueue until it has landed or
+/// is dropped ([`destinations`]); a leaf lock, taken under the scheduler's
+/// and under the stream arena's.
+static DESTINATIONS: Mutex<destinations::Destinations> = Mutex::new(destinations::Destinations::new());
+/// [`DESTINATIONS`]' ranges now, the most at once, and removals of a range
+/// not indexed, for the periodic line.
+static DESTINED_NOW: AtomicU64 = AtomicU64::new(0);
+static DESTINED_MOST: AtomicU64 = AtomicU64::new(0);
+static DESTINED_STRAY: AtomicU64 = AtomicU64::new(0);
+
+fn destinations() -> MutexGuard<'static, destinations::Destinations> {
+    DESTINATIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A read's address destination in [`DESTINATIONS`] while this lives: it
+/// goes with the read from the queue to the worker and drops when the read
+/// finishes or is dropped, whatever the way out. `None` for physical-page
+/// and null destinations.
+struct Destined(Option<(usize, u32)>);
+
+impl Destined {
+    fn new(request: &Request) -> Destined {
+        if request.options & PAGE_DESTINATION != 0 || request.destination.is_null() {
+            return Destined(None);
+        }
+        let (at, len) = (request.destination as usize, request.destination_size);
+        let mut index = destinations();
+        index.add(at, len);
+        DESTINED_NOW.store(index.entries, Ordering::Relaxed);
+        DESTINED_MOST.store(index.most, Ordering::Relaxed);
+        Destined(Some((at, len)))
+    }
+}
+
+impl Drop for Destined {
+    fn drop(&mut self) {
+        let Some((at, len)) = self.0 else {
+            return;
+        };
+        let mut index = destinations();
+        index.remove(at, len);
+        DESTINED_NOW.store(index.entries, Ordering::Relaxed);
+        DESTINED_STRAY.store(index.stray, Ordering::Relaxed);
+    }
+}
+
+/// Whether a storage read being written now, or enqueued and not yet
+/// landed, meets `[at, at + len)`.
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
     IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, n)| a < at + len && at < a + n)
+        || destinations().writes_into(at, len)
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -3715,6 +3777,10 @@ mod tests {
         enqueue_status(queue, array, 1);
         void(queue, 0x30);
         assert_eq!(wait(array, 1), END_OF_FILE);
+        // Failed requests leave the index of destinations too.
+        for at in [past_end, bad_stream] {
+            assert!(!destination_in_flight(at as usize, 16));
+        }
         assert!(signaled(event));
         let (count, record) = retrieve(queue);
         assert_eq!(count, 2);
@@ -4466,9 +4532,14 @@ mod tests {
         enqueue_status(queue, array, 0);
         // The queue has auto-submit disabled, so both queued reads retain the file.
         assert_eq!(release(file.cast::<Instance<File>>()), 2);
+        // Queued, not running: their destinations are known to be written.
+        let at = buffers.as_ptr() as usize;
+        assert!(destination_in_flight(at, 16) && destination_in_flight(at + 16, 16));
+        assert!(!destination_in_flight(at + 32, 16), "touching the second read is not meeting it");
 
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
+        assert!(!destination_in_flight(at, 32), "landed reads leave the index");
         std::fs::remove_file(dir.path().join("data.bin")).unwrap();
         assert_eq!(buffers[0], contents[..16]);
         assert_eq!(buffers[1], contents[16..32]);
@@ -4486,8 +4557,10 @@ mod tests {
             &request(0, out.as_mut_ptr().cast(), out.len(), file, 0, out.len()),
         );
         assert_eq!(release(file.cast::<Instance<File>>()), 1);
+        assert!(destination_in_flight(out.as_ptr() as usize, 16));
 
         void(queue, 0x40);
+        assert!(!destination_in_flight(out.as_ptr() as usize, 16), "dropped reads leave the index");
         std::fs::remove_file(dir.path().join("data.bin")).unwrap();
         assert_eq!(out, [0; 16]);
         assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
