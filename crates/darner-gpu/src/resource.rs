@@ -278,6 +278,12 @@ pub(crate) struct ResourceDesc {
 
 #[cfg(windows)]
 impl ResourceDesc {
+    /// For logs (`crate::stagetimes::standwait`): dimension, width, height,
+    /// depth or array size, levels, format.
+    pub(crate) fn shape(&self) -> (u32, u64, u32, u16, u16, u32) {
+        (self.dimension, self.width, self.height, self.depth_or_array_size, self.mip_levels, self.format)
+    }
+
     /// The texture of this one's levels from `base` on.
     fn levels_from(&self, base: u32) -> ResourceDesc {
         let mut d = *self;

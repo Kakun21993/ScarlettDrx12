@@ -8322,6 +8322,11 @@ impl State {
                         // `DARNER_NO_NEUTRAL` makes it now that its upload
                         // is in this list, or shows its tiny copy.
                         if !made && crate::descriptor::host::is_texture_view(&view) {
+                            // (`DARNER_STREAM_STAGES`: a read of it is one of the title's slot.)
+                            let _reading = crate::stagetimes::standwait::reading(
+                                std::ptr::from_ref(host) as usize,
+                                title_first.map(|title| title + k),
+                            );
                             host.table_slot_unmade(index, &view, kind.is_some());
                         }
                         // The title's slot is a table's: out of the queue

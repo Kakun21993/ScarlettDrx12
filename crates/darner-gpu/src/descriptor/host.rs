@@ -4778,7 +4778,7 @@ impl HostHeap {
             Site::NewLater => Began::ListsBefore,
             Site::Table => return,
         };
-        standwait::written(std::ptr::from_ref(self) as usize, index, key, began);
+        standwait::written(std::ptr::from_ref(self) as usize, index, key, began, || standwait::what_of(view));
     }
 
     /// `DARNER_STREAM_STAGES`: title slot `index` is made from the record

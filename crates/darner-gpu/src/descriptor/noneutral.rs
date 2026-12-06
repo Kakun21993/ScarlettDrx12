@@ -407,9 +407,21 @@ static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new
 /// shows the neutral texture; `read`: a table slot the draw declares.
 pub(crate) fn count(site: Site, class: Class, way: Way, index: Option<u32>, read: bool) {
     START.get_or_init(std::time::Instant::now);
-    // (`DARNER_STREAM_STAGES`: a draw read a stand-in.)
-    if read && (way == Way::Neutral || class == Class::Texture && !matches!(way, Way::Ready | Way::Upload)) {
-        crate::stagetimes::standwait::drew();
+    // (`DARNER_STREAM_STAGES`: a draw read a stand-in, by what it showed.)
+    if read && crate::stagetimes::on() {
+        use crate::stagetimes::standwait as s;
+        let shown = match (class, way) {
+            (Class::Texture, Way::Neutral) => Some(s::SHOWN_NEUTRAL),
+            (Class::Texture, Way::Tiny) => Some(s::SHOWN_TINY),
+            (Class::Texture, Way::Zero) => Some(s::SHOWN_ZERO),
+            (Class::Texture, Way::Null) => Some(s::SHOWN_NULL),
+            (Class::Texture, _) => None,
+            (_, Way::Neutral | Way::Tiny | Way::Zero | Way::Null) => Some(s::SHOWN_NOT_TEXTURE),
+            _ => None,
+        };
+        if let Some(shown) = shown {
+            s::drew(shown);
+        }
     }
     let s = site as usize;
     let c = &COUNTS;

@@ -20,8 +20,21 @@
 //! applies), with the newest streaming write over its memory
 //! ([`super::newest_mark`]) to tell bytes streamed after the slot's write.
 //!
-//! Every 5 s, after the stage line, two lines: `stand-ins
-//! (DARNER_STREAM_STAGES)` and `stand-in waits by cause`.
+//! Every 5 s, after the stage line, three lines: `stand-ins
+//! (DARNER_STREAM_STAGES)`, `stand-in waits by cause` and `stand-ins still
+//! waiting`.
+//!
+//! The third is for the slots no route makes (first route passes at 1440p:
+//! the waits that end are short, a median of 12-29 ms, but 500-1,200 slots
+//! wait at any moment and the oldest for the whole run, while draws read a
+//! stand-in about 500 times a second whatever the pass's budget): their
+//! ages, and of those waiting over 10 s what is known of them (the site, the
+//! pass's last word on them, a stream mark over their memory before or after
+//! the write or none, the view's kind as written, [`What`]) and how many a
+//! draw read in the period. A draw's read is tied to a noted slot where a
+//! draw's table copies the title's slot ([`reading`], the table lies inside
+//! the host's copy of the heap); reads of slots shaders pick by index are not
+//! seen. Up to [`EXAMPLES`] of the oldest read ones are named.
 //!
 //! Cost with the switch off: the switch test. With it on: a slot noted takes
 //! one of 16 locks (by its index) at its write, at what the pass saw of it
@@ -88,6 +101,65 @@ pub(crate) const SAME: u16 = 32;
 pub(crate) const HANDED: u16 = 64;
 /// Host memory pressure (`residency::pressured`) at its write or a look.
 const PRESSURE: u16 = 128;
+
+/// The pass's last word on a slot ([`Wait::last`]): 0 never seen, else the
+/// place of the [`saw`] bit plus one.
+const LASTS: usize = 8;
+const LAST_NAMES: [&str; LASTS] = [
+    "never seen",
+    "memory not mapped",
+    "partly mapped with nothing more",
+    "held for room",
+    "staging refused",
+    "out of time or bytes",
+    "bytes there already",
+    "upload listed",
+];
+
+fn last_of(what: u16) -> u8 {
+    let what = what & !PRESSURE;
+    if what == 0 { 0 } else { (15 - what.leading_zeros() as u8).min(LASTS as u8 - 2) + 1 }
+}
+
+/// What the view was as written: placed memory or a texture object, with a
+/// host copy or not; other (none of these).
+pub(crate) const KIND_OTHER: u8 = 0;
+pub(crate) const KIND_PLACED: u8 = 1;
+pub(crate) const KIND_PLACED_COPY: u8 = 2;
+pub(crate) const KIND_OBJECT: u8 = 3;
+pub(crate) const KIND_OBJECT_COPY: u8 = 4;
+const KINDS: usize = 5;
+const KIND_NAMES: [&str; KINDS] = ["other", "placed without host copy", "placed with one", "object without host copy", "object with one"];
+
+/// The view of a noted slot, as written ([`what_of`]): its kind, the memory
+/// it reads (for the marks), the texture's bytes and shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct What {
+    pub(crate) kind: u8,
+    pub(crate) memory: Option<(u64, u64)>,
+    pub(crate) bytes: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u32,
+    pub(crate) depth: u16,
+    pub(crate) levels: u16,
+    pub(crate) dimension: u32,
+    pub(crate) format: u32,
+}
+
+/// What a draw's read of a stand-in showed ([`drew`]): of a texture slot
+/// the neutral texture, a tiny copy, a zero copy, null; or a view that is no
+/// texture to sample (the title's null view, a target, ...), any stand-in.
+pub(crate) const SHOWN_NEUTRAL: usize = 0;
+pub(crate) const SHOWN_TINY: usize = 1;
+pub(crate) const SHOWN_ZERO: usize = 2;
+pub(crate) const SHOWN_NULL: usize = 3;
+pub(crate) const SHOWN_NOT_TEXTURE: usize = 4;
+const SHOWN: usize = 5;
+
+/// Examples of the oldest waiting slots a draw read, a line at most.
+const EXAMPLES: usize = 6;
+/// Waiting longer than this (ms) is stuck for the third line.
+const STUCK_MS: u32 = 10_000;
 
 /// How a slot came to be made ([`ready`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,7 +250,8 @@ fn cause_of(began: Began, saw: u16, streamed: bool) -> Cause {
     }
 }
 
-/// A slot noted: its record, when (ms), when its upload was handed off.
+/// A slot noted: its record, when (ms), when its upload was handed off,
+/// the pass's last word ([`last_of`]), draws' reads this period, its view.
 #[derive(Clone, Copy, Debug)]
 struct Wait {
     key: u64,
@@ -186,6 +259,17 @@ struct Wait {
     handed: Option<u32>,
     began: Began,
     saw: u16,
+    last: u8,
+    reads: u32,
+    what: What,
+}
+
+impl Wait {
+    fn new(key: u64, at: u32, began: Began, saw: u16, what: What) -> Wait {
+        // (Shown after its upload: the pass listed it.)
+        let last = if began == Began::Upload { last_of(HANDED) } else { 0 };
+        Wait { key, at, handed: None, began, saw, last, reads: 0, what }
+    }
 }
 
 /// A wait that ended: its cause, ms, the part to the hand-off and after it.
@@ -197,8 +281,9 @@ struct Done {
     pressure: bool,
 }
 
-/// Slots noted at most ([`SHARDS`] of a sixteenth each).
-const MOST_WAITING: usize = 1 << 18;
+/// Slots noted at most ([`SHARDS`] of a sixteenth each; about 100 bytes a
+/// slot).
+const MOST_WAITING: usize = 1 << 16;
 /// Ended waits kept a period at most (each shard a sixteenth).
 const MOST_DONE: usize = 1 << 18;
 /// A slot noted this long (ms) is let go.
@@ -226,8 +311,10 @@ struct Book {
     routes: [AtomicU64; ROUTES],
     /// Made ready from a later record than the one noted.
     other_record: AtomicU64,
-    /// Table slots a draw reads that showed a stand-in.
-    drew: AtomicU64,
+    /// Table slots a draw reads that showed a stand-in, by what ([`drew`]).
+    drew: [AtomicU64; SHOWN],
+    /// Of them, the reads tied to a noted title slot ([`reading`]).
+    tied: AtomicU64,
 }
 
 fn place(heap: usize, index: u32) -> usize {
@@ -246,7 +333,8 @@ impl Book {
             given_up: AtomicU64::new(0),
             routes: [const { AtomicU64::new(0) }; ROUTES],
             other_record: AtomicU64::new(0),
-            drew: AtomicU64::new(0),
+            drew: [const { AtomicU64::new(0) }; SHOWN],
+            tied: AtomicU64::new(0),
         }
     }
 
@@ -259,7 +347,9 @@ impl Book {
         self.hints[place].load(Relaxed) != 0
     }
 
-    fn written(&self, heap: usize, index: u32, key: u64, began: Began, now: u32, pressure: bool) {
+    /// `what`: the view as written, asked only of a slot noted anew.
+    #[allow(clippy::too_many_arguments)]
+    fn written(&self, heap: usize, index: u32, key: u64, began: Began, now: u32, pressure: bool, what: impl FnOnce() -> What) {
         self.written[began.site()].fetch_add(1, Relaxed);
         let p = place(heap, index);
         let pressure = if pressure { PRESSURE } else { 0 };
@@ -271,12 +361,13 @@ impl Book {
                 w.saw |= pressure;
                 if began == Began::Upload {
                     w.saw |= HANDED;
+                    w.last = last_of(HANDED);
                     w.handed.get_or_insert(now);
                 }
                 return;
             }
             self.overwritten.fetch_add(1, Relaxed);
-            *w = Wait { key, at: now, handed: None, began, saw: pressure };
+            *w = Wait::new(key, now, began, pressure, what());
             return;
         }
         if shard.waiting.len() >= MOST_WAITING / SHARDS {
@@ -290,8 +381,21 @@ impl Book {
             }
             self.dropped.fetch_add(cut as u64 + 1, Relaxed);
         }
-        shard.waiting.insert((heap, index), Wait { key, at: now, handed: None, began, saw: pressure });
+        shard.waiting.insert((heap, index), Wait::new(key, now, began, pressure, what()));
         self.hints[p].fetch_add(1, Relaxed);
+    }
+
+    /// A draw read title slot `index` (through its table) while it showed a
+    /// stand-in.
+    fn read(&self, heap: usize, index: u32) {
+        let p = place(heap, index);
+        if !self.maybe(p) {
+            return;
+        }
+        if let Some(w) = self.shard(p).waiting.get_mut(&(heap, index)) {
+            w.reads = w.reads.saturating_add(1);
+            self.tied.fetch_add(1, Relaxed);
+        }
     }
 
     fn saw(&self, heap: usize, index: u32, what: u16, now: u32, pressure: bool) {
@@ -301,6 +405,7 @@ impl Book {
         }
         if let Some(w) = self.shard(p).waiting.get_mut(&(heap, index)) {
             w.saw |= what | if pressure { PRESSURE } else { 0 };
+            w.last = last_of(what);
             if what & HANDED != 0 {
                 w.handed.get_or_insert(now);
             }
@@ -351,11 +456,16 @@ impl Book {
         }
     }
 
-    /// The period's figures; slots noted for [`GIVE_UP_MS`] are let go.
-    fn take(&self, now: u32) -> Report {
+    /// The period's figures; slots noted for [`GIVE_UP_MS`] are let go, the
+    /// draws' reads of the others start again. `mark`: the newest streaming
+    /// write over memory (address, bytes), ms, asked of the stuck slots
+    /// after the locks are let go.
+    fn take(&self, now: u32, mark: impl Fn(u64, u64) -> Option<u32>) -> Report {
         let mut done = Vec::new();
         let mut lost = 0;
         let (mut waiting, mut oldest) = (0u64, 0u32);
+        let mut stuck = Stuck::default();
+        let mut held: Vec<(u32, Wait)> = Vec::new();
         for shard in self.shards.iter() {
             let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
             done.append(&mut shard.done);
@@ -370,8 +480,40 @@ impl Book {
             });
             self.given_up.fetch_add((before - shard.waiting.len()) as u64, Relaxed);
             waiting += shard.waiting.len() as u64;
-            oldest = shard.waiting.values().map(|w| now.saturating_sub(w.at)).fold(oldest, u32::max);
+            for (&(_, index), w) in shard.waiting.iter_mut() {
+                let age = now.saturating_sub(w.at);
+                oldest = oldest.max(age);
+                stuck.ages[age_bucket(age)] += 1;
+                stuck.read_any += u64::from(w.reads > 0);
+                if age >= STUCK_MS {
+                    held.push((index, *w));
+                }
+                w.reads = 0;
+            }
         }
+        for &(index, w) in &held {
+            let age = now.saturating_sub(w.at);
+            stuck.n += 1;
+            stuck.sites[w.began.site()] += 1;
+            stuck.lasts[usize::from(w.last)] += 1;
+            let marked = match w.what.memory {
+                Some((at, len)) => match mark(at, len) {
+                    Some(ms) if ms > w.at => MARK_AFTER,
+                    Some(_) => MARK_BEFORE,
+                    None => MARK_NONE,
+                },
+                None => MARK_UNKNOWN,
+            };
+            stuck.marks[marked] += 1;
+            stuck.kinds[usize::from(w.what.kind).min(KINDS - 1)] += 1;
+            if w.reads > 0 {
+                stuck.read += 1;
+                stuck.reads += u64::from(w.reads);
+                stuck.examples.push(Example { index, age, began: w.began, last: w.last, mark: marked, what: w.what, reads: w.reads });
+            }
+        }
+        stuck.examples.sort_unstable_by_key(|e| std::cmp::Reverse((e.age, e.index)));
+        stuck.examples.truncate(EXAMPLES);
         let take = |a: &AtomicU64| a.swap(0, Relaxed);
         let count = done.len() as u64 + lost;
         let mut all: Vec<u32> = done.iter().map(|d| d.wait).collect();
@@ -394,17 +536,67 @@ impl Book {
             overwritten: take(&self.overwritten),
             dropped: take(&self.dropped),
             given_up: take(&self.given_up),
-            drew: take(&self.drew),
+            drew: self.drew.each_ref().map(take),
+            tied: take(&self.tied),
             by_cause,
             to_hand: spread(to_hand.len() as u64, &mut to_hand, 0),
             after_hand: spread(after_hand.len() as u64, &mut after_hand, 0),
             pressured: done.iter().filter(|d| d.pressure).count() as u64,
+            stuck,
         }
     }
 }
 
+/// The age histogram's place: under 1 s, 1-10 s, 10-60 s, over 60 s.
+fn age_bucket(ms: u32) -> usize {
+    match ms {
+        0..1_000 => 0,
+        1_000..10_000 => 1,
+        10_000..60_000 => 2,
+        _ => 3,
+    }
+}
+
+/// A stuck slot's memory and the stream marks ([`Stuck::marks`]): the
+/// newest mark before its write, after it, none on record, memory not known.
+const MARK_BEFORE: usize = 0;
+const MARK_AFTER: usize = 1;
+const MARK_NONE: usize = 2;
+const MARK_UNKNOWN: usize = 3;
+const MARK_NAMES: [&str; 4] = ["before the write", "after it", "none", "memory not known"];
+
+/// A stuck slot a draw read ([`Stuck::examples`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Example {
+    index: u32,
+    age: u32,
+    began: Began,
+    last: u8,
+    mark: usize,
+    what: What,
+    reads: u32,
+}
+
+/// The slots still waiting ([`Book::take`]): all by age; of those waiting
+/// [`STUCK_MS`] and more, by site, the pass's last word, stream mark and
+/// kind, how many a draw read and how often, examples.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Stuck {
+    ages: [u64; 4],
+    /// Waiting slots of any age a draw read this period.
+    read_any: u64,
+    n: u64,
+    sites: [u64; SITES],
+    lasts: [u64; LASTS],
+    marks: [u64; 4],
+    kinds: [u64; KINDS],
+    read: u64,
+    reads: u64,
+    examples: Vec<Example>,
+}
+
 /// A period's figures ([`Book::take`]); waits in ms.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Report {
     written: [u64; SITES],
     ready: Spread,
@@ -415,18 +607,20 @@ struct Report {
     overwritten: u64,
     dropped: u64,
     given_up: u64,
-    drew: u64,
+    drew: [u64; SHOWN],
+    tied: u64,
     by_cause: [Spread; CAUSES],
     to_hand: Spread,
     after_hand: Spread,
     pressured: u64,
+    stuck: Stuck,
 }
 
 impl Report {
-    /// The two lines; `secs` the period, `marked` title slots a shader
+    /// The three lines; `secs` the period, `marked` title slots a shader
     /// marked since they showed the neutral texture (`noneutral`, asked
     /// every 600 frames), `pressure` whether host memory pressure is on now.
-    fn lines(&self, secs: f64, marked: u64, pressure: bool) -> (String, String) {
+    fn lines(&self, secs: f64, marked: u64, pressure: bool) -> [String; 3] {
         use std::fmt::Write as _;
         let w = &self.written;
         let r = &self.ready;
@@ -434,7 +628,8 @@ impl Report {
             "stand-ins (DARNER_STREAM_STAGES): last {secs:.1} s; texture slots written with a stand-in {} ({:?} by site: later, at once, shown after, new later); \
              made ready {}, waited median {} ms, p90 {}, longest {}; {:?} by route (texture pass, host copy made, draw, title write, after upload, bake), \
              {} from a later record; still waiting {}, the oldest {:.1} s; overwritten or emptied before ready {}, let go at the cap {}, given up after {} s {}; \
-             draws that read a stand-in {} ({:.1} a second; title slots marked by a shader since: {}); host memory pressure {}",
+             draws that read a stand-in {} ({:.1} a second; {:?} by what it showed: neutral, tiny, zero, null, not a texture to sample; \
+             {} of them of a noted title slot; title slots marked by a shader since: {}); host memory pressure {}",
             w.iter().sum::<u64>(),
             w,
             r.n,
@@ -449,8 +644,10 @@ impl Report {
             self.dropped,
             GIVE_UP_MS / 1000,
             self.given_up,
+            self.drew.iter().sum::<u64>(),
+            self.drew.iter().sum::<u64>() as f64 / secs.max(1e-3),
             self.drew,
-            self.drew as f64 / secs.max(1e-3),
+            self.tied,
             marked,
             if pressure { "on" } else { "off" },
         );
@@ -463,9 +660,56 @@ impl Report {
             " of the waits with an upload handed off {}, to the hand-off median {} ms (p90 {}), from it median {} ms (p90 {}); with host memory pressure during the wait {}",
             self.to_hand.n, self.to_hand.p50, self.to_hand.p90, self.after_hand.p50, self.after_hand.p90, self.pressured
         );
-        (first, second)
+        let s = &self.stuck;
+        let mut third = format!(
+            "stand-ins still waiting (DARNER_STREAM_STAGES): {} slots, {:?} by age (under 1 s, 1-10 s, 10-60 s, over 60 s), {} read by a draw this period; \
+             of the {} waiting over {} s: {:?} by site (later, at once, shown after, new later); {:?} by the texture pass's last word ({}); \
+             {:?} by the newest stream mark over their memory ({}); {:?} by kind as written ({}); {} read by a draw this period, {} reads; oldest read:",
+            self.waiting,
+            s.ages,
+            s.read_any,
+            s.n,
+            STUCK_MS / 1000,
+            s.sites,
+            s.lasts,
+            LAST_NAMES.join(", "),
+            s.marks,
+            MARK_NAMES.join(", "),
+            s.kinds,
+            KIND_NAMES.join(", "),
+            s.read,
+            s.reads,
+        );
+        if s.examples.is_empty() {
+            third.push_str(" none");
+        }
+        for (n, e) in s.examples.iter().enumerate() {
+            let w = &e.what;
+            let _ = write!(
+                third,
+                "{} slot {} age {:.1} s, {}, pass: {}, mark: {}, {}, {:.2} MB {}x{}x{} levels {} dimension {} format {}, {} reads",
+                if n == 0 { "" } else { ";" },
+                e.index,
+                f64::from(e.age) / 1e3,
+                SITE_NAMES[e.began.site()],
+                LAST_NAMES[usize::from(e.last).min(LASTS - 1)],
+                MARK_NAMES[e.mark],
+                KIND_NAMES[usize::from(w.kind).min(KINDS - 1)],
+                w.bytes as f64 / 1e6,
+                w.width,
+                w.height,
+                w.depth,
+                w.levels,
+                w.dimension,
+                w.format,
+                e.reads,
+            );
+        }
+        [first, second, third]
     }
 }
+
+const SITE_NAMES: [&str; SITES] = ["later", "at once", "shown after", "new later"];
 
 static BOOK: OnceLock<Book> = OnceLock::new();
 
@@ -485,10 +729,11 @@ fn pressured() -> bool {
 }
 
 /// Title slot `index` of host heap `heap` was written with the record `key`
-/// whose texture is not ready (a stand-in shows).
-pub(crate) fn written(heap: usize, index: u32, key: u64, began: Began) {
+/// whose texture is not ready (a stand-in shows); `what` its view
+/// ([`what_of`]), asked only of a slot noted anew.
+pub(crate) fn written(heap: usize, index: u32, key: u64, began: Began, what: impl FnOnce() -> What) {
     if super::on() {
-        book().written(heap, index, key, began, super::now_ms(), pressured());
+        book().written(heap, index, key, began, super::now_ms(), pressured(), what);
     }
 }
 
@@ -522,14 +767,37 @@ pub(crate) fn gone(heap: usize, index: u32) {
     }
 }
 
-/// A draw read a table slot that showed a stand-in.
-pub(crate) fn drew() {
-    if super::on() {
-        book().drew.fetch_add(1, Relaxed);
+/// A draw read a table slot that showed a stand-in, `shown` ([`SHOWN_NEUTRAL`]
+/// ...); tied to the title slot this thread is [`reading`], if noted.
+pub(crate) fn drew(shown: usize) {
+    if !super::on() {
+        return;
+    }
+    let book = book();
+    book.drew[shown.min(SHOWN - 1)].fetch_add(1, Relaxed);
+    if let Some((heap, index)) = READING.get() {
+        book.read(heap, index);
+    }
+}
+
+/// While it lives, a draw's table slot this thread makes copies title slot
+/// `index` of host heap `heap` ([`drew`]); `None` with the switch off or
+/// no title slot.
+pub(crate) struct Reading(Option<(usize, u32)>);
+
+pub(crate) fn reading(heap: usize, index: Option<u32>) -> Option<Reading> {
+    (super::on() && index.is_some()).then(|| Reading(READING.replace(index.map(|i| (heap, i)))))
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.set(self.0);
     }
 }
 
 thread_local! {
+    /// The title slot a draw's table slot copies ([`reading`]).
+    static READING: std::cell::Cell<Option<(usize, u32)>> = const { std::cell::Cell::new(None) };
     /// This thread makes the slots that waited for a host copy
     /// (`descriptor::make_waiting`): [`Route::HostCopy`].
     static HOST_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -577,12 +845,58 @@ pub(crate) fn view_memory(view: &crate::descriptor::View) -> Option<(u64, u64)> 
     }
 }
 
-/// Every 5 s, after the stage line: the two lines.
+/// The view a noted slot was written with: its kind (and whether its
+/// texture had a host copy then), memory, bytes and shape. Under the slot's
+/// lock, as `unmade_why` (which takes the placed textures' lock too).
+#[cfg(windows)]
+pub(crate) fn what_of(view: &crate::descriptor::View) -> What {
+    use crate::descriptor::View;
+    use crate::object::This;
+    let copy = |t: This| crate::resource::made_copy(t).is_some();
+    match view {
+        View::Placed(false, r, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let made = (address != 0).then(|| crate::resource::texture_at_made(address, r)).flatten();
+            What {
+                kind: if made.is_some_and(copy) { KIND_PLACED_COPY } else { KIND_PLACED },
+                memory: view_memory(view),
+                bytes: crate::resource::placed_bytes(r).unwrap_or(0),
+                // (The description's words: dimension, width, height,
+                // depth and levels, format.)
+                width: u64::from(r[4]) | u64::from(r[5]) << 32,
+                height: r[6],
+                depth: r[7] as u16,
+                levels: (r[7] >> 16) as u16,
+                dimension: r[0],
+                format: r[8],
+            }
+        }
+        View::Shader(r, _) if *r != 0 => {
+            let this = *r as This;
+            let (dimension, width, height, depth, levels, format) =
+                crate::resource::texture_memory(this).map_or((0, 0, 0, 0, 0, 0), |(_, d)| d.shape());
+            What {
+                kind: if copy(this) { KIND_OBJECT_COPY } else { KIND_OBJECT },
+                memory: view_memory(view),
+                bytes: crate::resource::texture_bytes(this).unwrap_or(0),
+                width,
+                height,
+                depth,
+                levels,
+                dimension,
+                format,
+            }
+        }
+        _ => What { kind: KIND_OTHER, ..What::default() },
+    }
+}
+
+/// Every 5 s, after the stage line: the three lines.
 pub(super) fn line(secs: f64) {
     let Some(book) = BOOK.get() else {
         return;
     };
-    let report = book.take(super::now_ms());
+    let report = book.take(super::now_ms(), super::newest_mark);
     #[cfg(windows)]
     let marked = {
         static LAST: AtomicU64 = AtomicU64::new(0);
@@ -591,9 +905,9 @@ pub(super) fn line(secs: f64) {
     };
     #[cfg(not(windows))]
     let marked = 0;
-    let (first, second) = report.lines(secs, marked, pressured());
-    tracing::info!("{first}");
-    tracing::info!("{second}");
+    for line in report.lines(secs, marked, pressured()) {
+        tracing::info!("{line}");
+    }
 }
 
 #[cfg(test)]
@@ -602,35 +916,112 @@ mod tests {
 
     const HEAP: usize = 0x1000;
 
+    impl Book {
+        /// [`Book::written`] of a view not known.
+        fn note(&self, heap: usize, index: u32, key: u64, began: Began, now: u32, pressure: bool) {
+            self.written(heap, index, key, began, now, pressure, What::default);
+        }
+
+        /// [`Book::take`] with no stream marks.
+        fn taken(&self, now: u32) -> Report {
+            self.take(now, |_, _| None)
+        }
+    }
+
+    #[test]
+    fn the_ages_fall_in_their_places() {
+        assert_eq!([0, 999, 1_000, 9_999, 10_000, 59_999, 60_000, u32::MAX].map(age_bucket), [0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!([0, UNMAPPED, PARTLY, NO_ROOM, STAGING, BUDGET, SAME, HANDED, HANDED | PRESSURE].map(last_of), [0, 1, 2, 3, 4, 5, 6, 7, 7]);
+    }
+
+    #[test]
+    fn the_slots_still_waiting_are_told_apart() {
+        let book = Book::new();
+        let what = |kind, memory| What { kind, memory, bytes: 4 << 20, width: 1024, height: 1024, depth: 1, levels: 11, dimension: 3, format: 71 };
+        // Stuck: placed, the pass found its memory not mapped, read twice, a
+        // stream mark after its write.
+        book.written(HEAP, 1, 1, Began::Placed, 0, false, || what(KIND_PLACED, Some((0x10_0000, 4 << 20))));
+        book.saw(HEAP, 1, UNMAPPED, 100, false);
+        book.read(HEAP, 1);
+        book.read(HEAP, 1);
+        // Stuck, older, a texture object, never seen by the pass, a mark
+        // before its write, not read.
+        book.written(HEAP, 2, 2, Began::NoCopy, 0, false, || what(KIND_OBJECT, Some((0x20_0000, 4 << 20))));
+        // Stuck, shown after its upload, memory not known, read once.
+        book.written(HEAP, 3, 3, Began::Upload, 5_000, false, || what(KIND_PLACED_COPY, None));
+        book.read(HEAP, 3);
+        // Young: 1-10 s, read.
+        book.written(HEAP, 4, 4, Began::Placed, 15_000, false, || what(KIND_PLACED, None));
+        book.read(HEAP, 4);
+        // A read of a slot not noted: not tied.
+        book.read(HEAP, 5);
+        let r = book.take(20_000, |at, _| Some(if at == 0x10_0000 { 50 } else { 0 }));
+        let s = &r.stuck;
+        assert_eq!(r.waiting, 4);
+        assert_eq!(s.ages, [0, 1, 3, 0]);
+        assert_eq!(s.read_any, 3);
+        assert_eq!(s.n, 3);
+        assert_eq!(s.sites, [2, 0, 1, 0]);
+        assert_eq!(s.lasts, [1, 1, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(s.marks, [1, 1, 0, 1]);
+        assert_eq!(s.kinds, [0, 1, 1, 1, 0]);
+        assert_eq!((s.read, s.reads), (2, 3));
+        assert_eq!(r.tied, 4);
+        // The oldest read first.
+        let named: Vec<(u32, u32, u32)> = s.examples.iter().map(|e| (e.index, e.age, e.reads)).collect();
+        assert_eq!(named, [(1, 20_000, 2), (3, 15_000, 1)]);
+        assert_eq!(s.examples[0].mark, MARK_AFTER);
+        // The reads start again each period.
+        let r = book.taken(21_000);
+        assert_eq!((r.stuck.read_any, r.stuck.read, r.stuck.examples.len()), (0, 0, 0));
+        assert_eq!(r.stuck.n, 3);
+    }
+
+    #[test]
+    fn the_examples_are_bounded() {
+        let book = Book::new();
+        for index in 0..20 {
+            book.note(HEAP, index, 1, Began::Placed, index, false);
+            book.read(HEAP, index);
+        }
+        let r = book.taken(30_000);
+        assert_eq!(r.stuck.read, 20);
+        assert_eq!(r.stuck.examples.iter().map(|e| e.index).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+        let lines = r.lines(5.0, 0, false);
+        let third = &lines[2];
+        assert_eq!(third.matches(" slot ").count(), EXAMPLES, "{third}");
+        assert!(third.contains("oldest read: slot 0 age 30.0 s, later, pass: never seen, mark: memory not known, other, 0.00 MB 0x0x0 levels 0 dimension 0 format 0, 1 reads; slot 1 "), "{third}");
+    }
+
     #[test]
     fn a_slot_made_ready_later_gives_its_wait_and_cause() {
         let book = Book::new();
-        book.written(HEAP, 7, 0xaa, Began::Placed, 1000, false);
+        book.note(HEAP, 7, 0xaa, Began::Placed, 1000, false);
         book.saw(HEAP, 7, NO_ROOM, 1100, false);
         // Another slot that is not noted: nothing.
         book.ready(HEAP, 8, 0xbb, Route::Pass, 1200, false, || panic!("not asked of a slot not noted"));
         book.ready(HEAP, 7, 0xaa, Route::Pass, 1400, false, || None);
-        let r = book.take(1500);
+        let r = book.taken(1500);
         assert_eq!(r.written, [1, 0, 0, 0]);
         assert_eq!(r.ready, Spread { n: 1, p50: 400, p90: 400, most: 400 });
         assert_eq!(r.by_cause[Cause::NoRoom as usize].n, 1);
         assert_eq!(r.routes, [1, 0, 0, 0, 0, 0]);
         assert_eq!((r.waiting, r.overwritten, r.other_record), (0, 0, 0));
         // Taken once.
-        assert_eq!(book.take(1600).ready.n, 0);
+        assert_eq!(book.taken(1600).ready.n, 0);
         assert!(book.hints.iter().all(|h| h.load(Relaxed) == 0));
     }
 
     #[test]
     fn a_stream_write_after_the_slot_write_comes_first() {
         let book = Book::new();
-        book.written(HEAP, 1, 1, Began::Placed, 1000, false);
+        book.note(HEAP, 1, 1, Began::Placed, 1000, false);
         book.saw(HEAP, 1, NO_ROOM, 1100, false);
         book.ready(HEAP, 1, 1, Route::Pass, 1300, false, || Some(1200));
         // A mark from before the write is not.
-        book.written(HEAP, 2, 2, Began::NoCopy, 1000, false);
+        book.note(HEAP, 2, 2, Began::NoCopy, 1000, false);
         book.ready(HEAP, 2, 2, Route::HostCopy, 1050, false, || Some(900));
-        let r = book.take(2000);
+        let r = book.taken(2000);
         assert_eq!(r.by_cause[Cause::Streamed as usize].n, 1);
         assert_eq!(r.by_cause[Cause::NoCopy as usize], Spread { n: 1, p50: 50, p90: 50, most: 50 });
     }
@@ -638,11 +1029,11 @@ mod tests {
     #[test]
     fn the_upload_splits_the_wait_at_its_hand_off() {
         let book = Book::new();
-        book.written(HEAP, 3, 9, Began::Placed, 1000, false);
+        book.note(HEAP, 3, 9, Began::Placed, 1000, false);
         // Shown after its upload: the same record, the wait goes on.
-        book.written(HEAP, 3, 9, Began::Upload, 1300, true);
+        book.note(HEAP, 3, 9, Began::Upload, 1300, true);
         book.ready(HEAP, 3, 9, Route::Flip, 1350, false, || None);
-        let r = book.take(1400);
+        let r = book.taken(1400);
         assert_eq!(r.written, [1, 0, 1, 0]);
         assert_eq!(r.by_cause[Cause::Upload as usize], Spread { n: 1, p50: 350, p90: 350, most: 350 });
         assert_eq!((r.to_hand.p50, r.after_hand.p50), (300, 50));
@@ -652,15 +1043,15 @@ mod tests {
     #[test]
     fn a_slot_overwritten_before_ready_starts_again() {
         let book = Book::new();
-        book.written(HEAP, 4, 1, Began::Refused, 1000, false);
-        book.written(HEAP, 4, 2, Began::Placed, 1500, false);
+        book.note(HEAP, 4, 1, Began::Refused, 1000, false);
+        book.note(HEAP, 4, 2, Began::Placed, 1500, false);
         book.ready(HEAP, 4, 2, Route::Draw, 1600, false, || None);
-        book.written(HEAP, 5, 3, Began::Placed, 1000, false);
+        book.note(HEAP, 5, 3, Began::Placed, 1000, false);
         book.gone(HEAP, 5);
         // Made from a later record than the one noted: counted ready.
-        book.written(HEAP, 6, 4, Began::ListsBefore, 1000, false);
+        book.note(HEAP, 6, 4, Began::ListsBefore, 1000, false);
         book.ready(HEAP, 6, 5, Route::Title, 1010, false, || None);
-        let r = book.take(2000);
+        let r = book.taken(2000);
         assert_eq!(r.overwritten, 2);
         assert_eq!(r.other_record, 1);
         assert_eq!(r.ready.n, 2);
@@ -676,16 +1067,16 @@ mod tests {
         // Slots of one shard: more than it holds.
         let mut indices = (0..u32::MAX).filter(|&i| place(HEAP, i).is_multiple_of(SHARDS));
         for (n, index) in indices.by_ref().take(per_shard + 1).enumerate() {
-            book.written(HEAP, index, 1, Began::Placed, n as u32, false);
+            book.note(HEAP, index, 1, Began::Placed, n as u32, false);
         }
-        let r = book.take(per_shard as u32 + 1);
+        let r = book.taken(per_shard as u32 + 1);
         assert!(r.dropped >= (per_shard / 8) as u64, "{r:?}");
         assert_eq!(r.waiting + r.dropped, per_shard as u64 + 1);
         assert_eq!(r.oldest_ms as u64, per_shard as u64 + 1 - r.dropped);
         let hinted: u64 = book.hints.iter().map(|h| u64::from(h.load(Relaxed))).sum();
         assert_eq!(hinted, r.waiting);
         // All given up after their time.
-        let r = book.take(GIVE_UP_MS + per_shard as u32 + 1);
+        let r = book.taken(GIVE_UP_MS + per_shard as u32 + 1);
         assert_eq!((r.waiting, r.given_up), (0, hinted));
         assert!(book.hints.iter().all(|h| h.load(Relaxed) == 0));
     }
@@ -704,14 +1095,23 @@ mod tests {
     #[test]
     fn the_lines_name_every_cause() {
         let book = Book::new();
-        book.written(HEAP, 1, 1, Began::Placed, 0, false);
-        book.drew.fetch_add(10, Relaxed);
-        let (first, second) = book.take(2000).lines(5.0, 3, true);
+        book.note(HEAP, 1, 1, Began::Placed, 0, false);
+        book.drew[SHOWN_NEUTRAL].fetch_add(6, Relaxed);
+        book.drew[SHOWN_NOT_TEXTURE].fetch_add(4, Relaxed);
+        let [first, second, third] = book.taken(2000).lines(5.0, 3, true);
         assert!(first.starts_with("stand-ins (DARNER_STREAM_STAGES): last 5.0 s; texture slots written with a stand-in 1 ([1, 0, 0, 0]"), "{first}");
         assert!(first.contains("still waiting 1, the oldest 2.0 s"), "{first}");
-        assert!(first.contains("draws that read a stand-in 10 (2.0 a second; title slots marked by a shader since: 3); host memory pressure on"), "{first}");
+        assert!(
+            first.contains("draws that read a stand-in 10 (2.0 a second; [6, 0, 0, 0, 4] by what it showed: neutral, tiny, zero, null, not a texture to sample; 0 of them of a noted title slot; title slots marked by a shader since: 3); host memory pressure on"),
+            "{first}"
+        );
         for name in CAUSE_NAMES {
             assert!(second.contains(name), "{second}");
         }
+        assert!(
+            third.starts_with("stand-ins still waiting (DARNER_STREAM_STAGES): 1 slots, [0, 1, 0, 0] by age (under 1 s, 1-10 s, 10-60 s, over 60 s), 0 read by a draw this period; of the 0 waiting over 10 s:"),
+            "{third}"
+        );
+        assert!(third.ends_with("0 read by a draw this period, 0 reads; oldest read: none"), "{third}");
     }
 }
