@@ -211,10 +211,9 @@ fn table_lists() -> bool {
 pub(crate) fn table_line(frames: f64) {
     let t: Vec<f64> = TABLES.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
     tracing::info!(
-        "descriptor tables per frame: {:.0} groups, {:.0} needing their own table; {:.0} entries mirrored at their place; tables of their own: {:.0} found ready, {:.0} known and checked again ({:.0} entries), {:.0} made ({:.0} of more than 64) with {:.0} entries, of which {:.0} from the list's views, {:.0} made; {:.0} entries visited already in their list (DARNER_TABLE_VISITED){}",
+        "descriptor tables per frame: {:.0} groups, {:.0} needing their own table; {:.0} entries mirrored at their place; tables of their own: {:.0} found ready, {:.0} known and checked again ({:.0} entries), {:.0} made ({:.0} of more than 64) with {:.0} entries, of which {:.0} from the list's views, {:.0} made; {:.0} entries visited already in their list (DARNER_TABLE_VISITED)",
         t[0], t[1], t[2], t[3], t[4], t[10], t[5], t[9], t[6], t[7], t[8],
-        VISITED_HITS.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0),
-        crate::table_keep::line(frames)
+        VISITED_HITS.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)
     );
     if darner_shader::emit::table_cbv_root() {
         let r: Vec<f64> = TABLE_CBV_ROOTS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
@@ -1365,9 +1364,6 @@ pub(crate) struct State {
     /// Staged slots the list's table lists name (`crate::table_staging`): title heap, host
     /// heap id, slot; let go when the dynamic slots are given back.
     staged: Vec<(usize, u64, u32)>,
-    /// Tables kept across frames the list used (`crate::table_keep`, `DARNER_TABLE_KEPT`);
-    /// let go when the dynamic slots are given back.
-    kept: Vec<crate::table_keep::Held>,
     /// Root views the list bound at a 256-aligned address (root SRVs, CBVs
     /// not copied to scratch): (address, SRV) → list epoch, count of buffer
     /// changes, GPU address, bytes. The same view again before either
@@ -1410,7 +1406,6 @@ impl Drop for State {
         for &(heap, id, slot) in &self.staged {
             crate::table_staging::let_go(heap, id, slot);
         }
-        crate::table_keep::let_go(&mut self.kept);
         self.slot_refs.let_go();
     }
 }
@@ -1426,7 +1421,6 @@ impl State {
 
     fn release_dynamic_slots(&mut self) {
         self.let_go_staged();
-        crate::table_keep::let_go(&mut self.kept);
         // On the relay, a landed flight's: with `DARNER_RELEASE_ASIDE`, given back by a thread
         // of their own (`crate::descriptor::release_aside`).
         if crate::descriptor::release_aside() {
@@ -1458,12 +1452,7 @@ impl State {
         if retire_resources {
             self.slot_refs.let_go();
         }
-        if self.tables_gone
-            && self.dynamic.is_empty()
-            && self.shared.is_empty()
-            && self.staged.is_empty()
-            && self.kept.is_empty()
-        {
+        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() && self.staged.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -1477,7 +1466,6 @@ impl State {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
         self.let_go_staged();
-        crate::table_keep::let_go(&mut self.kept);
         self.fresh_tables.trim();
         self.table_records.trim();
         self.recording = 0;
@@ -3369,7 +3357,6 @@ impl State {
             SharedTables::let_go(heap, id, first, true);
         }
         self.let_go_staged();
-        crate::table_keep::let_go(&mut self.kept);
         self.slot_refs.let_go();
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
@@ -8144,8 +8131,6 @@ impl State {
         // `DARNER_TABLE_LISTS`: tables of their own only for their constant views.
         let mut listable = [0u64; 4];
         let mut staged = [0u64; 4];
-        // `DARNER_TABLE_KEPT`: of their own only for lying past the host's copy.
-        let mut keepable = [0u64; 4];
         self.table_lists_gpu = 0;
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         crate::tally::add(&TABLES[0], plan.groups.len() as u64);
@@ -8174,9 +8159,6 @@ impl State {
             if snapshot && group.indexed.is_empty() && !group.has_uav && crate::table_staging::on() {
                 listable[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                 staged[usize::from(slot / 64)] |= 1u64 << (slot % 64);
-            }
-            if snapshot && !cbvs_fresh && crate::table_keep::on() {
-                keepable[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
             if needs_snapshot {
                 crate::tally::add(&TABLES[1], 1);
@@ -8292,31 +8274,6 @@ impl State {
                 depth: false,
             };
             let heap_key = (std::ptr::from_ref(heap) as usize, key);
-            // `DARNER_TABLE_KEPT`: a table kept from before (by its records, wherever
-            // they lie) is held by this list now and known to it as one it made (brought
-            // up to date for the draw below); else made to be kept, at its second sight,
-            // or made for the list as before.
-            let mut keep = false;
-            let kept_key = (heap_key.0, host.id(), n, key.2);
-            let mut kept_records: Vec<crate::table_keep::Record> = Vec::new();
-            if selected_slot(&keepable, slot) && !self.fresh_tables.contains_key(&key) {
-                kept_records.extend((0..n).map(|k| {
-                    // SAFETY: a descriptor slot in title memory.
-                    unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
-                }));
-                kept_records.extend(group.rooted.iter().map(|&k| [k, u32::MAX, 0x726f_6f74]));
-                let rooted = &group.rooted;
-                match crate::table_keep::look(&kept_key, &kept_records, table, |k| {
-                    (rooted.binary_search(&k).is_err()).then(|| crate::descriptor::view(table + u64::from(k) * 32)).flatten()
-                }) {
-                    crate::table_keep::Look::Kept(shard, first) => {
-                        self.kept.push((shard, heap_key.0, host.id(), first));
-                        self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-                    }
-                    crate::table_keep::Look::Make => keep = true,
-                    crate::table_keep::Look::Pass => {}
-                }
-            }
             if shared_tables()
                 && !self.fresh_tables.contains_key(&key)
                 && let Some(first) = SharedTables::find(heap_key, host.id())
@@ -8383,8 +8340,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TableMisses, 1);
             let fast_lv = crate::descriptor::host::fast_list_views();
-            // (A table to keep has slots of its own, not a piece of the list's slab.)
-            let use_slab = fast_lv && !shared_tables() && !keep;
+            let use_slab = fast_lv && !shared_tables();
             let mut from_slab = false;
             let first_opt = if use_slab
                 && self.dyn_slab.0 == heap_key.0
@@ -8406,7 +8362,6 @@ impl State {
                 } else {
                     host.dynamic(n)
                         .or_else(|| unparked_room(heap_key.0, host, n))
-                        .or_else(|| kept_room(heap_key.0, host, n))
                         .or_else(|| {
                             crate::host::settle_for_fence();
                             host.dynamic(n)
@@ -8415,7 +8370,6 @@ impl State {
             } else {
                 host.dynamic(n)
                     .or_else(|| unparked_room(heap_key.0, host, n))
-                    .or_else(|| kept_room(heap_key.0, host, n))
                     .or_else(|| {
                         crate::host::settle_for_fence();
                         host.dynamic(n)
@@ -8501,15 +8455,8 @@ impl State {
             let list_views = crate::descriptor::host::list_views();
             // (`DARNER_SLOT_REFS_ONCE=1`: what the slots below show of the
             // list's views and of title memory in place is held by the list,
-            // `slot_refs`, not by each slot. Not of a table to keep: other lists
-            // read its slots after this one has run.)
-            let refs_once = crate::descriptor::host::slot_refs_once() && !keep;
-            // `DARNER_TABLE_KEPT`: the counts before the table is made, and what each
-            // entry rests on, told before and after it is made; kept only if all its
-            // entries are made and told the same both times.
-            let kept_at = if keep { crate::table_keep::stamp() } else { (0, 0, 0) };
-            let mut backing: Vec<usize> = Vec::with_capacity(if keep { n as usize } else { 0 });
-            let mut whole = keep;
+            // `slot_refs`, not by each slot.)
+            let refs_once = crate::descriptor::host::slot_refs_once();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -8535,9 +8482,6 @@ impl State {
                 // (`DARNER_TABLE_CBV_ROOT`): nothing reads it here.
                 if group.rooted.binary_search(&k).is_ok() {
                     host.make_null(index);
-                    if keep {
-                        backing.push(0);
-                    }
                     continue;
                 }
                 let used = group.entry(k);
@@ -8556,11 +8500,8 @@ impl State {
                     continue;
                 }
                 // A view this list has made before: its descriptor copied,
-                // and nothing more if nothing changed in the list since. (Not
-                // in a table to keep: made below, where what it rests on is
-                // told.)
+                // and nothing more if nothing changed in the list since.
                 if list_views
-                    && !keep
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some((mut listed, buf_copy)) = crate::copystat::listed(|| {
                         host.make_listed_batched(
@@ -8648,14 +8589,7 @@ impl State {
                     Some(view) => {
                         #[cfg(feature = "diagnostics")]
                         crate::copystat::add(crate::copystat::C::CreateViews, 1);
-                        let before = if keep { crate::descriptor::host::backing_of(&view) } else { None };
                         let made = host.make_at(index, &view);
-                        if keep {
-                            match before.filter(|&b| made && crate::descriptor::host::backing_of(&view) == Some(b)) {
-                                Some(b) => backing.push(b),
-                                None => whole = false,
-                            }
-                        }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -8686,10 +8620,6 @@ impl State {
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
-                            whole = false;
-                        }
-                        if keep {
-                            backing.push(0);
                         }
                     }
                 }
@@ -8702,17 +8632,7 @@ impl State {
                 crate::copystat::fill_end(fill_ns);
                 crate::copystat::add(crate::copystat::C::FillSlots, u64::from(n));
             }
-            let whole = whole && !constants && backing.len() == n as usize;
-            if keep && !whole {
-                crate::table_keep::not_whole();
-            }
-            if keep
-                && whole
-                && let Some(shard) =
-                    crate::table_keep::add(kept_key, &kept_records, first, kept_at, backing.into_boxed_slice())
-            {
-                self.kept.push((shard, heap_key.0, host.id(), first));
-            } else if shared_tables() && !constants {
+            if shared_tables() && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
             } else if !from_slab {
@@ -10316,12 +10236,6 @@ fn no_table_lists() -> Option<u64> {
 
 fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
     SharedTables::unpark(heap, host).then(|| host.dynamic(n)).flatten()
-}
-
-/// `DARNER_TABLE_KEPT`: no free slot, so the kept tables no list holds go back, and once
-/// more.
-fn kept_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
-    (crate::table_keep::on() && crate::table_keep::room(heap, host)).then(|| host.dynamic(n)).flatten()
 }
 
 /// Title heap, then the table, its slot count and a hash of its records.

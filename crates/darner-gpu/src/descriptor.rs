@@ -2807,8 +2807,6 @@ pub(crate) fn evict_slots(resource: usize, raw: usize, slots: &[EvictionSlot]) -
             n += 1;
         }
     }
-    // (`VIEW_EPOCH` moved before the slots did: kept tables look again after them.)
-    crate::table_keep::moved();
     (n, changed)
 }
 
@@ -3001,9 +2999,6 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
-    // (`VIEW_EPOCH` moved before the views did: kept tables look again after them.)
-    #[cfg(windows)]
-    crate::table_keep::moved();
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
