@@ -501,6 +501,24 @@ pub fn on_frame_thread(start: fn()) {
     cores::on_frame_thread(start);
 }
 
+#[cfg(windows)]
+pub use cores::machine::TitleWorker;
+
+/// `DARNER_TITLE_CORES=workers`: reads the efficiency cores the game's worker threads are
+/// given one each and says so in one line (`mask`: the console processors a worker asks
+/// for, as text); whether any worker will be placed.
+#[cfg(windows)]
+pub fn title_workers_start(mask: &str) -> bool {
+    cores::machine::title_workers_start(mask)
+}
+
+/// `DARNER_TITLE_CORES=workers`: the game's thread `thread` (id `tid`), which asked for the
+/// worker mask, alone on the next free worker core (CPU sets only).
+#[cfg(windows)]
+pub fn place_title_worker(thread: *mut std::ffi::c_void, tid: u32) -> TitleWorker {
+    cores::machine::place_title_worker(thread, tid)
+}
+
 /// For a thread of another crate below the frame's in priority (DirectStorage's): on the
 /// half the process was not placed on ([`place_process`]); nothing where it was not.
 #[cfg(windows)]

@@ -996,13 +996,13 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// title's 0-7 are the eight fast cores there; where all cores are alike the
 /// order is the host's own and nothing changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TitleAffinity {
+pub(crate) enum TitleAffinity {
     Fast,
     Free,
     Keep,
 }
 
-fn title_affinity() -> TitleAffinity {
+pub(crate) fn title_affinity() -> TitleAffinity {
     static MODE: std::sync::OnceLock<TitleAffinity> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         match std::env::var("DARNER_TITLE_AFFINITY")
@@ -1235,6 +1235,9 @@ pub extern "system" fn SetThreadGroupAffinity(
         GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
     };
     super::placement::log_group_affinity(thread, affinity);
+    // `DARNER_TITLE_CORES=workers`: a worker on a core of its own (CPU sets);
+    // its mask is then dealt with as below.
+    super::placement::place_worker(thread, affinity);
     // `DARNER_CORES` set: its placement instead of `DARNER_TITLE_AFFINITY`.
     if let Some(done) = super::placement::set_thread_group_affinity(thread, affinity, previous) {
         return done;

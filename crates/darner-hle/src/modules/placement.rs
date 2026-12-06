@@ -723,12 +723,141 @@ pub extern "system" fn SetThreadIdealProcessorEx(
     unsafe { windows_sys::Win32::System::Threading::SetThreadIdealProcessorEx(thread, ideal, previous) }
 }
 
+/// `DARNER_TITLE_CORES` as text: `Some(true)` for `workers`, `Some(false)` for `free` (the
+/// default), `None` for another value.
+fn parse_title_cores(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        None | Some("") | Some("free") => Some(false),
+        Some("workers") => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// A mask of console processors as text: a list ("0-7", "8-12, 13") or a
+/// number ("0xff"); `None` for none or past the console's processors.
+fn parse_mask(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let mask = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()?
+    } else {
+        let mut mask = 0u64;
+        for part in text.split(',').map(str::trim) {
+            let (first, last) = part.split_once('-').unwrap_or((part, part));
+            let (first, last): (u32, u32) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+            if first > last || last >= 64 {
+                return None;
+            }
+            mask |= (first..=last).fold(0u64, |m, n| m | 1 << n);
+        }
+        mask
+    };
+    (mask != 0 && mask >> CONSOLE_PROCESSORS == 0).then_some(mask)
+}
+
+/// The console processors a worker thread asks for (`DARNER_TITLE_WORKER_MASK`,
+/// default 0-7, where the old log saw a mask the five recording threads' 8-12
+/// left; to be confirmed by `DARNER_TITLE_THREADS_LOG=1`). Read once.
+fn worker_mask() -> u64 {
+    static MASK: OnceLock<u64> = OnceLock::new();
+    *MASK.get_or_init(|| match std::env::var("DARNER_TITLE_WORKER_MASK") {
+        Err(_) => 0xff,
+        Ok(text) => parse_mask(&text).unwrap_or_else(|| {
+            tracing::warn!("title workers: DARNER_TITLE_WORKER_MASK={text} is no mask of console processors; 0-7");
+            0xff
+        }),
+    })
+}
+
+/// Whether a thread asking for `asked` is a worker: its mask is the workers'.
+fn is_worker(asked: &GROUP_AFFINITY, worker: u64) -> bool {
+    asked.Mask as u64 == worker
+}
+
+/// `DARNER_TITLE_CORES=workers` (default `free`: nothing done): each thread
+/// that asks for the workers' console processors ([`worker_mask`]) is given
+/// an efficiency core of its own as it asks, by CPU sets
+/// (`darner_gpu::place_title_worker`; the mask itself is dealt with as
+/// before). Refused, said once, beside `DARNER_CORES=fast|title` and
+/// `DARNER_TITLE_AFFINITY=fast|keep` (unset is `fast`): a hard mask would
+/// void the selection. Read once, at the latest when the modules are listed.
+pub(crate) fn workers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("DARNER_TITLE_CORES").ok();
+        let Some(on) = parse_title_cores(value.as_deref()) else {
+            tracing::warn!("title workers: DARNER_TITLE_CORES={} is neither free nor workers; free", value.unwrap_or_default());
+            return false;
+        };
+        if !on {
+            return false;
+        }
+        if let Some(cores @ (Mode::Fast | Mode::Title)) = mode() {
+            tracing::warn!(?cores, "title workers: DARNER_TITLE_CORES=workers refused beside DARNER_CORES=fast|title (its masks would void the selection)");
+            return false;
+        }
+        let affinity = super::kernel::title_affinity();
+        if mode().is_none() && affinity != super::kernel::TitleAffinity::Free {
+            tracing::warn!(
+                ?affinity,
+                "title workers: DARNER_TITLE_CORES=workers refused beside DARNER_TITLE_AFFINITY=fast|keep (unset is fast; the masks passed on would void the selection)"
+            );
+            return false;
+        }
+        darner_gpu::title_workers_start(&listed(worker_mask()))
+    })
+}
+
+/// [`workers`]: places `thread` where the mask it asks for is the workers'.
+pub(crate) fn place_worker(thread: *mut c_void, affinity: *const GROUP_AFFINITY) {
+    use darner_gpu::TitleWorker;
+    if affinity.is_null() || !workers() {
+        return;
+    }
+    // SAFETY: the title passes a `GROUP_AFFINITY`.
+    let asked = unsafe { affinity.read_unaligned() };
+    if !is_worker(&asked, worker_mask()) {
+        return;
+    }
+    let tid = thread_id(thread);
+    match darner_gpu::place_title_worker(thread, tid) {
+        TitleWorker::Placed { k, group, number, set, process } => {
+            tracing::info!(
+                tid,
+                k,
+                console = listed(asked.Mask as u64),
+                group,
+                processor = number,
+                set,
+                process_logical = process,
+                "title workers: a worker alone on an efficiency core (the process's default sets now hold process_logical logical processors)"
+            );
+            if threads_log() {
+                let name: Vec<u16> = format!("title-w{k}").encode_utf16().chain([0]).collect();
+                // SAFETY: the title's thread handle and a string of ours ended by a zero.
+                unsafe { windows_sys::Win32::System::Threading::SetThreadDescription(thread, name.as_ptr()) };
+            }
+        }
+        TitleWorker::Again(_) => {}
+        TitleWorker::Full => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(tid, "title workers: every worker core is held; this worker and later ones are left as before (logged once)")
+            });
+        }
+        TitleWorker::Refused(why) => {
+            tracing::warn!(tid, why = %why, "title workers: a worker not placed; left as before, its core kept free");
+        }
+    }
+}
+
 /// The module, where `DARNER_CORES` is set: the title's `CreateThread` and
 /// `SetThreadAffinityMask` are ours; with `DARNER_TITLE_THREADS_LOG=1` also
 /// (logging alone where `DARNER_CORES` is unset) its `SetThreadDescription`
 /// and `SetThreadIdealProcessorEx`. Both unset, there is none and those calls
 /// go to the host as before.
 pub(crate) fn module() -> Option<HleModule> {
+    // (`DARNER_TITLE_CORES` read and its line said at start; it needs no module.)
+    workers();
     if mode().is_none() && !threads_log() {
         return None;
     }
@@ -828,6 +957,25 @@ mod tests {
         assert_eq!(listed(0x1f00), "8-12");
         assert_eq!(listed(0x20ff), "0-7, 13");
         assert_eq!(listed(0), "");
+    }
+
+    #[test]
+    fn placement_of_title_workers_by_their_mask() {
+        assert_eq!(parse_title_cores(None), Some(false));
+        assert_eq!(parse_title_cores(Some("free")), Some(false));
+        assert_eq!(parse_title_cores(Some(" workers ")), Some(true));
+        assert_eq!(parse_title_cores(Some("fast")), None);
+        assert_eq!(parse_mask("0-7"), Some(0xff));
+        assert_eq!(parse_mask(" 8-12, 13 "), Some(0x3f00));
+        assert_eq!(parse_mask("0xFF"), Some(0xff));
+        assert_eq!(parse_mask("13"), Some(1 << 13));
+        assert_eq!((parse_mask("0-14"), parse_mask("7-3"), parse_mask(""), parse_mask("0x0")), (None, None, None, None));
+        // The console's 0-7 as the game passes it, in group 0; the others are no workers.
+        let asked = |mask: usize| GROUP_AFFINITY { Mask: mask, Group: 0, Reserved: [0; 3] };
+        assert!(is_worker(&asked(0xff), 0xff));
+        for other in [0x3fff, 0x1f00, 0x3f00, 1 << 13, 0x7f, 0] {
+            assert!(!is_worker(&asked(other), 0xff));
+        }
     }
 
     #[test]

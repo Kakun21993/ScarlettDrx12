@@ -4,6 +4,17 @@
 //! `crate::list::thin`) and where the threads that translate lists are asked to run
 //! (`DARNER_LIST_CORES`, [`place_list_thread`]).
 //!
+//! `DARNER_TITLE_CORES=workers` (default `free`, nothing done): each of the game's worker
+//! threads alone on an efficiency core of its own ([`place_title_worker`], asked by
+//! `darner-hle`'s `SetThreadGroupAffinity` when a thread asks for the workers' console
+//! processors). Measured on 8 performance cores with 2 logical processors each and 16
+//! efficiency cores: the game's eight workers wake about 6,000 times a second each for jobs of
+//! about 100 us, Windows moves them between cores at every wake, 65-91 % of their time is on
+//! efficiency cores anyway, at 0.32-0.38 instructions a cycle, and together they need 92-105 ms
+//! of processor time a frame, which bounds the frame. A core of its own keeps each worker's
+//! cache warm; the core is taken out of the process's default sets, as a single-core
+//! selection that is not exclusive would make the worker wait behind whatever sits there.
+//!
 //! The rest of `crate::cores` reads group 0 only, as tuples; this reads every group.
 
 use std::sync::OnceLock;
@@ -179,6 +190,51 @@ impl Machine {
             .collect();
         let known = self.cores.iter().flat_map(|c| &c.logical).all(|l| l.set != 0);
         (!firsts.is_empty() && !process.is_empty() && known).then_some(Reserved { firsts, process })
+    }
+
+    /// The logical processors the game's worker threads are given, one each
+    /// (`DARNER_TITLE_CORES=workers`, [`place_title_worker`]): of the efficiency cores with a
+    /// logical processor in `allowed` (a group and its affinity mask; `None`: all), the last
+    /// ones, `asked` of them (`DARNER_TITLE_WORKER_CORES`, up to all) or else `E - max(2, E / 4)`
+    /// of the `E` usable, the first ones left to the rest of the process. `None` on a machine of
+    /// one class, with fewer than 4 usable efficiency cores, with a set id not known or with
+    /// several processor groups ([`Machine::why_no_workers`] says which).
+    pub(crate) fn worker_cores(&self, allowed: Option<(u16, usize)>, asked: Option<usize>) -> Option<Vec<Logical>> {
+        if self.why_no_workers(allowed).is_some() {
+            return None;
+        }
+        let mut e = self.usable_efficiency(allowed);
+        let n = asked.map_or(e.len() - (e.len() / 4).max(2), |n| n.min(e.len()));
+        let workers = e.split_off(e.len() - n);
+        (!workers.is_empty()).then_some(workers)
+    }
+
+    /// The first logical processor in `allowed` of each efficiency core that has one.
+    fn usable_efficiency(&self, allowed: Option<(u16, usize)>) -> Vec<Logical> {
+        let ok = |l: &&Logical| allowed.is_none_or(|(g, mask)| l.group == g && mask >> l.number & 1 != 0);
+        self.cores.iter().filter(|c| c.class != self.best).filter_map(|c| c.logical.iter().find(ok).copied()).collect()
+    }
+
+    /// Why [`Machine::worker_cores`] gives none for `allowed`; `None` where it gives some
+    /// (unless asked for none).
+    pub(crate) fn why_no_workers(&self, allowed: Option<(u16, usize)>) -> Option<&'static str> {
+        if self.kinds.len() > 1 {
+            Some("the machine has several processor groups")
+        } else if self.cores.iter().flat_map(|c| &c.logical).any(|l| l.set == 0) {
+            Some("a CPU-set id is not known")
+        } else if self.cores.iter().all(|c| c.class == self.best) {
+            Some("the machine has one class of core")
+        } else if self.usable_efficiency(allowed).len() < 4 {
+            Some("fewer than 4 efficiency cores are inside the process's affinity mask")
+        } else {
+            None
+        }
+    }
+
+    /// The set ids of the logical processors in `allowed` (a group and its mask; `None`: all).
+    pub(crate) fn allowed_sets(&self, allowed: Option<(u16, usize)>) -> Vec<u32> {
+        let ok = |l: &&Logical| allowed.is_none_or(|(g, mask)| l.group == g && mask >> l.number & 1 != 0);
+        self.cores.iter().flat_map(|c| &c.logical).filter(ok).map(|l| l.set).collect()
     }
 
     /// For each logical processor, by group then number: whether another logical processor of
@@ -649,6 +705,112 @@ pub(crate) fn place_list_thread(k: usize) {
     tracing::debug!(k, ?how, sets = ids.len(), ?ideal_at, "list thread placed (DARNER_LIST_CORES)");
 }
 
+/// The process's default sets less the `taken` ones ([`place_title_worker`]).
+fn without(base: &[u32], taken: &[u32]) -> Vec<u32> {
+    base.iter().copied().filter(|id| !taken.contains(id)).collect()
+}
+
+/// `DARNER_TITLE_CORES=workers`: the worker cores, the process's default sets they are taken
+/// out of (read at the first worker, after `DARNER_PROCESS_CORES` set its own), and the id of
+/// the thread that holds each.
+struct Workers {
+    cores: Vec<Logical>,
+    base: Option<Vec<u32>>,
+    held: Vec<Option<u32>>,
+}
+
+static WORKERS: std::sync::Mutex<Option<Workers>> = std::sync::Mutex::new(None);
+
+/// What became of a game thread asking for the worker mask ([`place_title_worker`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TitleWorker {
+    /// On worker core `k`, logical processor `number` of `group` with set id `set`, alone:
+    /// the process's default sets now hold `process` logical processors.
+    Placed { k: usize, group: u16, number: u8, set: u32, process: usize },
+    /// The thread holds worker core `k` already.
+    Again(usize),
+    /// Every worker core is held: left as before.
+    Full,
+    /// Not placed (worker cores not read, or the system refused): left as before.
+    Refused(String),
+}
+
+/// Reads the worker cores once and says so in one line (the usable cores, the candidates and
+/// the cap, or why nothing will be placed); `mask` is the console processors a worker asks
+/// for, as text. Whether any worker will be placed.
+pub(crate) fn title_workers_start(mask: &str) -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let asked = std::env::var("DARNER_TITLE_WORKER_CORES").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let Some(m) = machine() else {
+            tracing::info!("title workers: the machine's processors are not known; no worker is placed (DARNER_TITLE_CORES=workers)");
+            return false;
+        };
+        let allowed = affinity();
+        let u = m.usable(allowed);
+        let Some(cores) = m.worker_cores(allowed, asked) else {
+            let why = m.why_no_workers(allowed).unwrap_or("DARNER_TITLE_WORKER_CORES=0");
+            tracing::info!(
+                "title workers: {} performance and {} efficiency cores usable; no worker is placed: {why} (DARNER_TITLE_CORES=workers)",
+                u.p,
+                u.e
+            );
+            return false;
+        };
+        let at: Vec<String> = cores.iter().map(|l| l.number.to_string()).collect();
+        tracing::info!(
+            "title workers: {} performance and {} efficiency cores usable; {} worker cores at logical processors {} (the last efficiency cores; cap {}, DARNER_TITLE_WORKER_CORES={asked:?}), one each to the threads that ask for console processors {mask} in order of arrival, each core taken out of the process's default CPU sets (DARNER_TITLE_CORES=workers)",
+            u.p,
+            u.e,
+            cores.len(),
+            at.join(", "),
+            asked.map_or_else(|| "E - max(2, E/4)".to_owned(), |n| n.to_string())
+        );
+        let held = vec![None; cores.len()];
+        *WORKERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Workers { cores, base: None, held });
+        true
+    })
+}
+
+/// Places the game's thread `thread` (id `tid`), which asked for the worker mask, alone on
+/// the next free worker core: its CPU-set selection is that core's logical processor, and the
+/// process's default sets are re-issued without every held worker core, so that no other
+/// thread of the process runs there. On a failure the thread is left as before and the core
+/// stays free. Under a lock.
+pub(crate) fn place_title_worker(thread: windows_sys::Win32::Foundation::HANDLE, tid: u32) -> TitleWorker {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
+    let mut guard = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = guard.as_mut() else { return TitleWorker::Refused("no worker cores".to_owned()) };
+    if let Some(k) = w.held.iter().position(|&h| h == Some(tid)) {
+        return TitleWorker::Again(k);
+    }
+    let Some(k) = w.held.iter().position(Option::is_none) else { return TitleWorker::Full };
+    let base = w.base.get_or_insert_with(|| {
+        super::PROCESS_SETS.get().cloned().unwrap_or_else(|| machine().map_or_else(Vec::new, |m| m.allowed_sets(affinity())))
+    });
+    let core = w.cores[k];
+    let taken: Vec<u32> =
+        w.held.iter().zip(&w.cores).filter(|(h, _)| h.is_some()).map(|(_, l)| l.set).chain([core.set]).collect();
+    let process = without(base, &taken);
+    if process.is_empty() {
+        return TitleWorker::Refused("no logical processor would be left to the process".to_owned());
+    }
+    let ids = [core.set];
+    // SAFETY: the game's thread handle, as it passed it, and a system set id.
+    if unsafe { SetThreadSelectedCpuSets(thread, ids.as_ptr(), 1) } == 0 {
+        return TitleWorker::Refused(format!("the thread's selection was refused: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: our own process and a list of the system's own set ids.
+    if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), process.as_ptr(), process.len() as u32) } == 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: as above; no ids clears the selection.
+        unsafe { SetThreadSelectedCpuSets(thread, std::ptr::null(), 0) };
+        return TitleWorker::Refused(format!("the process's default sets were refused: {error}"));
+    }
+    w.held[k] = Some(tid);
+    TitleWorker::Placed { k, group: core.group, number: core.number, set: core.set, process: process.len() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,6 +1005,49 @@ mod tests {
         let mut cores = run(1, 0, 0, 4, 2);
         cores.extend(run(0, 0, 8, 4, 1));
         assert_eq!(Machine::new(cores, &[(0, 0, 256)]).reserve(2, None), None);
+    }
+
+    #[test]
+    fn cores_for_the_title_workers() {
+        let numbers = |cores: Option<Vec<Logical>>| cores.map(|c| c.iter().map(|l| l.number).collect::<Vec<_>>());
+        // 8P (16 logical) + 16E: 12 cores, the last efficiency ones.
+        let m = hybrid(8, 2, 16);
+        assert_eq!(numbers(m.worker_cores(None, None)), Some((20..32).collect()));
+        assert_eq!(m.worker_cores(None, None).unwrap()[0].set, 256 + 20);
+        // 6P+8E and 4P+8E: 6 each.
+        assert_eq!(numbers(hybrid(6, 2, 8).worker_cores(None, None)), Some((14..20).collect()));
+        assert_eq!(numbers(hybrid(4, 2, 8).worker_cores(None, None)), Some((10..16).collect()));
+        // One class of core: none.
+        let eight = machine_of(run(0, 0, 0, 8, 2));
+        assert_eq!(eight.worker_cores(None, None), None);
+        assert_eq!(eight.why_no_workers(None), Some("the machine has one class of core"));
+        assert_eq!(machine_of(run(0, 0, 0, 6, 2)).worker_cores(None, None), None);
+        // An affinity mask without the efficiency cores: none; with 3 of them: none; with 4: 2.
+        assert_eq!(m.worker_cores(Some((0, 0xffff)), None), None);
+        assert_eq!(m.worker_cores(Some((0, 0x7_ffff)), None), None);
+        assert_eq!(numbers(m.worker_cores(Some((0, 0xf_ffff)), None)), Some(vec![18, 19]));
+        // Fewer than 4 efficiency cores; a set id not known; two groups.
+        assert_eq!(hybrid(4, 2, 3).worker_cores(None, None), None);
+        let mut cores = run(1, 0, 0, 2, 2);
+        cores.extend(run(0, 0, 4, 8, 1));
+        assert_eq!(Machine::new(cores, &[(0, 0, 256)]).worker_cores(None, None), None);
+        let mut cores = run(1, 0, 0, 8, 2);
+        cores.extend(run(0, 1, 0, 16, 1));
+        assert_eq!(machine_of(cores).why_no_workers(None), Some("the machine has several processor groups"));
+        // The cap's override: fewer, up to all, none.
+        assert_eq!(numbers(m.worker_cores(None, Some(4))), Some((28..32).collect()));
+        assert_eq!(numbers(m.worker_cores(None, Some(40))), Some((16..32).collect()));
+        assert_eq!(m.worker_cores(None, Some(0)), None);
+        // The process's default sets less the worker cores held.
+        let all = m.allowed_sets(None);
+        assert_eq!(all, (256..288).collect::<Vec<_>>());
+        assert_eq!(m.allowed_sets(Some((0, 0xff))), (256..264).collect::<Vec<_>>());
+        let held = [256 + 20, 256 + 21];
+        let left = without(&all, &held);
+        assert_eq!((left.len(), left.contains(&276), left.contains(&278)), (30, false, true));
+        // Under DARNER_PROCESS_CORES=reserve the base is what it left.
+        let reserved = m.reserve(6, None).unwrap().process;
+        assert_eq!(without(&reserved, &held).len(), reserved.len() - 2);
     }
 
     /// `p` performance cores (`smt` logical processors each), then `e` efficiency cores of one.
