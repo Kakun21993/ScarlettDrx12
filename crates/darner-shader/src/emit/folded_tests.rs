@@ -767,7 +767,7 @@ fn a_mask_with_lanes_outside_exec_is_read_as_the_consoles_number() {
 }
 
 /// A compare into an SGPR pair that reads the pair's low dword (`v_cmp_eq_u32 s[16:17],
-/// s16, v0`, as the title's hair tile classifier picks its first lane) and one that
+/// s16, v0`, as the title's `CS_HairTileClassify` picks its first lane) and one that
 /// reads the high dword: each half compares with the console's value, not with what the
 /// other half's copy wrote.
 #[test]
@@ -806,7 +806,7 @@ fn a_compare_reading_the_sgpr_it_writes_reads_the_consoles_value() {
     }
 }
 
-/// The wave OR of the hair tile classifier (its own words): lanes leave by a `v_cmpx`, the whole
+/// The wave OR of `CS_HairTileClassify` (its own words): lanes leave by a `v_cmpx`, the whole
 /// wave comes back (`s_or_saveexec_b64 s[0:1], -1`), the lanes that left give 0
 /// (`v_cndmask_b32 v2, 0, v1, s[0:1]`), then `dpp8`, `row_mirror`, `v_permlanex16_b32` and
 /// the reads of lanes 32 and 0 take the OR over the console wave.
@@ -844,7 +844,7 @@ fn a_wave_or_after_lanes_left_takes_only_the_lanes_that_stayed() {
     }
 }
 
-/// The title's hair tile classifier (`bfad8c6743ac5977`, 0x1c..0x20c), its own words with each
+/// The title's `CS_HairTileClassify` (`bfad8c6743ac5977`, 0x1c..0x20c), its own words with each
 /// memory access swapped for an instruction of the same length that makes its value from the
 /// thread's place: an 8 x 8 group, lanes out of bounds or without hair leave, each half-tile
 /// (x < 4, x >= 4) gets the OR of its lanes' classes, and the first lane left is picked.
@@ -1013,7 +1013,7 @@ fn the_hair_tile_classifier_ors_each_half_tile_and_picks_the_first_lane() {
 
 
 /// An SDWA compare into EXEC (`v_cmpx_lt_u32 exec, v4, s20 src0_sel:WORD_0`, the title's
-/// trail decals' index update): each half keeps its own lanes whose low half-word is
+/// `CS_UpdateProjDecalTrailMeshIndices`): each half keeps its own lanes whose low half-word is
 /// below the constant, as the console's 64-lane EXEC.
 #[test]
 fn an_sdwa_compare_into_exec_keeps_each_halfs_lanes() {
@@ -1037,7 +1037,7 @@ fn an_sdwa_compare_into_exec_keeps_each_halfs_lanes() {
 }
 
 /// `v_permlanex16_b32 v3, v2, -1, -1` with OP_SEL 0b1001 (fetch-inactive, and the result's
-/// bit, which selects nothing in a 32-bit operation; the title's tree culling): each lane
+/// bit, which selects nothing in a 32-bit operation; the title's `CS_Tree_BatchCull`): each lane
 /// takes lane 15 of the other row of 16 in its half of the console wave.
 #[test]
 fn a_permlanex16_with_the_results_op_sel_reads_the_other_row() {
@@ -1052,7 +1052,7 @@ fn a_permlanex16_with_the_results_op_sel_reads_the_other_row() {
     check(&out, 64, 1, |t, _| ((t as u32) & !15 ^ 16 | 15) * 7 + 1, &["permlanex16"]);
 }
 
-/// A folded program whose own LDS fills the host's 32 KiB (the triangle clip's meshlet gathering: 8,192
+/// A folded program whose own LDS fills the host's 32 KiB (`CS_CollectTriangles_Meshlets`: 8,192
 /// dwords, 1,024 threads) in a group of several host waves: no dword is left for the wave counter
 /// (`ticket`), which a group in one dimension does without. The module validates (no more than
 /// 32 KiB of group-shared memory), and each thread has its console lane and its LDS.
