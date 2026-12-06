@@ -2740,12 +2740,13 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("DARNER_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }
     }
-    // Under Wine a default video memory budget (L8), unless one is set anywhere.
+    // Under Wine a default video memory budget (L8), unless the settings hold one (a preset, the
+    // settings file or `--set`). The environment is not asked: `prepare` clears every DARNER_* that
+    // is not in the settings, so a value there never reaches the title, and after a restart from
+    // F1 it is the last start's own default.
     // The card is `hardware_adapter()`'s: it honours DARNER_ADAPTER from the environment only, not
     // one set in the settings file or `--set` (then the largest card with a monitor may be read).
-    if !crate::on_wine() || std::env::var("DARNER_VRAM_BUDGET_MB").is_ok_and(|v| !v.trim().is_empty()) {
-        // Not Wine, or set in the environment: that wins, as it does in the host.
-    } else {
+    if crate::on_wine() {
         let card_mb = darner_shader::emit::host::hardware_adapter().map(|(_, _, bytes)| bytes >> 20);
         let set = s.get("DARNER_VRAM_BUDGET_MB").map(String::as_str);
         if let Some(budget) = wine_vram_default(true, card_mb, set) {
