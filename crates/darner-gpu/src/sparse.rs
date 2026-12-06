@@ -52,9 +52,11 @@
 //! the unmapping on the same queue.
 //!
 //! Lock order: [`SPARSE`] is taken under `crate::pieces`' state (a piece's
-//! span taken and dropped), never before it; under it only the heaps' lock is
-//! taken (a chunk's piece taken or given back). A new heap is made with no
-//! lock of the heaps held.
+//! span taken and dropped), never before it; under it only the heaps' lock may
+//! be taken. A chunk's piece is taken with [`SPARSE`] let go ([`Sparse::span`]),
+//! a new heap is made with no lock of the heaps held, and pieces a release
+//! gives back are dropped (the heaps' lock, maybe a heap released) with
+//! [`SPARSE`] let go.
 
 // (Some of it is for the front end, which is later work.)
 #![allow(dead_code)]
@@ -298,9 +300,14 @@ impl Sparse {
             match tiles(&host.device, self.chunk) {
                 Some(t) => taken.push((c, t)),
                 None => {
-                    // (The pieces taken go back with no lock of ours held.)
+                    // (The pieces taken go back with no lock of ours held, and those the
+                    // present chunks gave up after the registry's.)
                     drop(taken);
-                    release_chunks(&mut registry(), self.id, present);
+                    let freed = {
+                        let mut r = registry();
+                        release_chunks(&mut r, self.id, present)
+                    };
+                    drop(freed);
                     REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
@@ -342,16 +349,17 @@ impl Sparse {
 impl Drop for Sparse {
     /// Its chunks that are not mapped give their pieces back now; those mapped are mapped to
     /// NULL at the next [`send`], and the buffer goes then. (No span of it is left: each holds
-    /// it.)
+    /// it.) The pieces given back are dropped with the registry's lock let go, as in
+    /// [`release`].
     fn drop(&mut self) {
-        let ended = {
+        let (ended, freed) = {
             let mut r = registry();
             let Some(entry) = r.buffers.get_mut(&self.id) else { return };
-            let before = entry.chunks.len() as u64;
-            entry.chunks.retain(|_, k| k.mapped);
-            let freed = before - entry.chunks.len() as u64;
-            HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
-            if entry.chunks.is_empty() {
+            let (mapped, unmapped): (BTreeMap<u32, Chunk>, BTreeMap<u32, Chunk>) =
+                std::mem::take(&mut entry.chunks).into_iter().partition(|(_, k)| k.mapped);
+            entry.chunks = mapped;
+            HELD[self.class as usize].fetch_sub(unmapped.len() as u64 * self.chunk, Ordering::Relaxed);
+            let ended = if entry.chunks.is_empty() {
                 RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
                 BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
                 r.buffers.remove(&self.id).map(|e| e.resource)
@@ -360,8 +368,10 @@ impl Drop for Sparse {
                 r.dead.push(self.id);
                 PENDING.store(true, Ordering::Release);
                 None
-            }
+            };
+            (ended, unmapped)
         };
+        drop(freed);
         // (a submission running now may have used it)
         if let Some(resource) = ended {
             crate::host::retire_resource(resource);
@@ -378,21 +388,31 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
-        release(&mut registry(), self.sparse.id, self.first, self.last);
+        let freed = {
+            let mut r = registry();
+            release(&mut r, self.sparse.id, self.first, self.last)
+        };
+        // (with the registry's lock let go)
+        drop(freed);
     }
 }
 
 /// Chunks `first` to `last` of buffer `id` count a user less (under [`SPARSE`]'s lock). One
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
-/// stands idle from now.
-fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
-    release_chunks(r, id, first..=last);
+/// stands idle from now. The pieces given back are returned, for the caller to drop once it
+/// let the lock go: a piece's drop takes the heaps' lock and may release a heap. (After larp's
+/// pull request #615 as carried by DelusionFix, GPL-3.0-or-later.)
+#[must_use = "dropped after the registry's lock"]
+fn release(r: &mut Registry, id: u64, first: u32, last: u32) -> Vec<Tiles> {
+    release_chunks(r, id, first..=last)
 }
 
 /// [`release`] of the chunks `chunks` of buffer `id`.
-fn release_chunks(r: &mut Registry, id: u64, chunks: impl IntoIterator<Item = u32>) {
+#[must_use = "dropped after the registry's lock"]
+fn release_chunks(r: &mut Registry, id: u64, chunks: impl IntoIterator<Item = u32>) -> Vec<Tiles> {
+    let mut freed = Vec::new();
     let Registry { buffers, to_map, idle, .. } = r;
-    let Some(entry) = buffers.get_mut(&id) else { return };
+    let Some(entry) = buffers.get_mut(&id) else { return freed };
     let now = crate::host::now_us();
     for c in chunks {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
@@ -405,11 +425,14 @@ fn release_chunks(r: &mut Registry, id: u64, chunks: impl IntoIterator<Item = u3
             idle.push_back((now, id, c));
             PENDING.store(true, Ordering::Release);
         } else {
-            entry.chunks.remove(&c);
+            if let Some(k) = entry.chunks.remove(&c) {
+                freed.push(k.tiles);
+            }
             to_map.remove(&(id, c));
             HELD[entry.class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
         }
     }
+    freed
 }
 
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
@@ -587,8 +610,31 @@ impl Tiles {
     }
 }
 
+// The tests: on a thread that asks for it, each piece's drop looks whether `SPARSE`'s lock is
+// held, and counts the drops (first) and those under the lock (second).
+#[cfg(test)]
+thread_local! {
+    static WATCH: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Drop for Tiles {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some((drops, held)) = WATCH.get() {
+            // Held by this thread it stays held; held by another (a test beside) it is let go
+            // within a moment.
+            let began = std::time::Instant::now();
+            let under = loop {
+                match SPARSE.try_lock() {
+                    Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => break false,
+                    Err(std::sync::TryLockError::WouldBlock) if began.elapsed() < std::time::Duration::from_millis(500) => {
+                        std::thread::yield_now();
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => break true,
+                }
+            };
+            WATCH.set(Some((drops + 1, held + u32::from(under))));
+        }
         crate::cardledger::unplace(crate::cardledger::Kind::PieceSpare, crate::cardledger::Kind::PieceChunks, self.len);
         put_back(self.number, self.at, self.len);
     }
@@ -792,5 +838,32 @@ mod tests {
         // Mapped chunks with no user stand idle; they keep their memory until IDLE_US.
         assert_eq!(held(), 2);
         drop(sparse);
+    }
+
+    /// With a host device: the chunks a span's drop gives back (taken, not yet mapped) are
+    /// dropped with the registry's lock let go, and so are those of a buffer dropped with
+    /// chunks taken and no span (made here by hand: no path leaves one so).
+    #[test]
+    fn chunks_given_back_are_dropped_after_the_registry_lock() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host device; skipped");
+            return;
+        };
+        const CHUNK: u64 = 4 << 20;
+        let Some(sparse) = Sparse::new(16 << 20, CHUNK, D3D12_RESOURCE_STATE_COMMON, Class::Geometry) else {
+            eprintln!("no reserved buffer (tier {}); skipped", tier(&host.device));
+            return;
+        };
+        WATCH.set(Some((0, 0)));
+        let a = sparse.span(0, 2 * CHUNK).expect("two chunks");
+        drop(a);
+        assert_eq!(WATCH.get(), Some((2, 0)), "two pieces back, none under the lock");
+
+        let tiles = super::tiles(&host.device, CHUNK).expect("a piece");
+        HELD[Class::Geometry as usize].fetch_add(CHUNK, Ordering::Relaxed);
+        registry().buffers.get_mut(&sparse.id).expect("alive").chunks.insert(3, Chunk { users: 0, tiles, mapped: false, idle_at: None });
+        drop(sparse);
+        assert_eq!(WATCH.get(), Some((3, 0)), "the buffer's piece back, not under the lock");
+        WATCH.set(None);
     }
 }

@@ -92,8 +92,8 @@
 // (The front end that makes and ends pieces is later work.)
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -157,7 +157,13 @@ pub fn open(base: usize, len: usize) {
     RANGE[1].store(slots * LARGE, Relaxed);
     {
         let mut g = state();
-        *g = Some(State::new(base as u64, slots as u32));
+        let mut s = State::new(base as u64, slots as u32);
+        s.marks = true;
+        // (The table before it, if any, goes with its objects.)
+        for b in &WITH_PIECE {
+            b.store(0, Ordering::Release);
+        }
+        *g = Some(s);
         TAKEABLE.store(false, Ordering::Release);
         NEXT_REST.store(u64::MAX, Ordering::Release);
     }
@@ -290,11 +296,126 @@ struct Buffer {
     /// Its bytes and the slots it takes.
     size: u64,
     slots: u32,
-    /// A large buffer's free units: first unit -> units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// A large buffer's free units.
+    free: Option<FreeRuns>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+}
+
+/// Size classes of free runs: class `c` holds runs of `2^c` to `2^(c+1) - 1`
+/// units, the last any longer ([`UNITS`] is below `2^20`).
+const RUN_CLASSES: usize = 21;
+
+/// A large buffer's free units: the runs by first unit, and the same runs by
+/// size class, so that the first run (lowest unit) of at least `n` units is
+/// found without walking every run under [`STATE`]. The run found is the one
+/// a first-fit walk of `at` gives: placement is unchanged, only the search.
+/// (After larp's pull request #615 as carried by DelusionFix,
+/// GPL-3.0-or-later.)
+struct FreeRuns {
+    /// First unit -> units, apart.
+    at: BTreeMap<u32, u32>,
+    /// By class: the first units of its runs.
+    by_class: [BTreeSet<u32>; RUN_CLASSES],
+    /// Bit `c`: class `c` holds a run.
+    held: u32,
+}
+
+impl FreeRuns {
+    /// `units` units, all free.
+    fn full(units: u32) -> FreeRuns {
+        let mut f = FreeRuns { at: BTreeMap::new(), by_class: std::array::from_fn(|_| BTreeSet::new()), held: 0 };
+        if units > 0 {
+            f.add(0, units);
+        }
+        f
+    }
+
+    fn class(n: u32) -> usize {
+        (n.max(1).ilog2() as usize).min(RUN_CLASSES - 1)
+    }
+
+    fn add(&mut self, first: u32, n: u32) {
+        self.at.insert(first, n);
+        let c = FreeRuns::class(n);
+        self.by_class[c].insert(first);
+        self.held |= 1 << c;
+    }
+
+    fn remove(&mut self, first: u32, n: u32) {
+        self.at.remove(&first);
+        let c = FreeRuns::class(n);
+        self.by_class[c].remove(&first);
+        if self.by_class[c].is_empty() {
+            self.held &= !(1 << c);
+        }
+    }
+
+    /// `n` units from the first free run that has them (lowest first unit).
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            // (As a first-fit walk: the first run, left as it is.)
+            return self.at.keys().next().copied();
+        }
+        let low = FreeRuns::class(n);
+        let classes = self.held & (u32::MAX << low);
+        if classes == 0 {
+            return None;
+        }
+        // Every run of a class above `low` has at least `2^(low+1) > n`
+        // units: such a class's first run is its candidate.
+        let mut best: Option<u32> = None;
+        let mut above = classes & !(1 << low);
+        while above != 0 {
+            let c = above.trailing_zeros() as usize;
+            above &= above - 1;
+            if let Some(&first) = self.by_class[c].first() {
+                best = Some(best.map_or(first, |b| b.min(first)));
+            }
+        }
+        // In class `low` a run may be shorter than `n`: its runs below the
+        // best so far are looked at in order.
+        if classes & (1 << low) != 0 {
+            let below = match best {
+                Some(limit) => self.by_class[low].range(..limit),
+                None => self.by_class[low].range(..),
+            };
+            let mut looked = 0;
+            for &first in below {
+                looked += 1;
+                if self.at.get(&first).is_some_and(|&len| len >= n) {
+                    best = Some(first);
+                    break;
+                }
+            }
+            add(RUNS_LOOKED, looked);
+        }
+        let first = best?;
+        let len = *self.at.get(&first)?;
+        self.remove(first, len);
+        if len > n {
+            self.add(first + n, len - n);
+        }
+        add(RUNS_INDEXED, 1);
+        Some(first)
+    }
+
+    /// Units `[first, first + n)` free again, joined with their neighbours.
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.at.range(..first).next_back()
+            && a + len == first
+        {
+            self.remove(a, len);
+            first = a;
+            n += len;
+        }
+        if let Some(&len) = self.at.get(&(first + n)) {
+            self.remove(first + n, len);
+            n += len;
+        }
+        self.add(first, n);
+    }
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -344,6 +465,9 @@ struct State {
     next_id: u64,
     large_made: u64,
     own_made: u64,
+    /// Whether its objects are counted in [`WITH_PIECE`]: the table behind
+    /// [`STATE`] (not the tests' own tables).
+    marks: bool,
     /// The tests: no card buffer is made.
     #[cfg(test)]
     no_card: bool,
@@ -367,6 +491,45 @@ static TAKEABLE: AtomicBool = AtomicBool::new(false);
 /// changes; read without it.
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// Buckets of [`WITH_PIECE`].
+const OBJECT_BUCKETS: usize = 1 << 12;
+
+/// Objects that may have a piece, read with no lock by the paths that ask
+/// about an object which mostly has none ([`make`] outside streamed memory,
+/// [`ended`], [`alias_source`]): per bucket of objects' addresses
+/// ([`object_bucket`]), how many keys of `State::by_object` fall in it. 0: no
+/// object of the bucket has a piece; more: one may (the lock is taken, as
+/// before). (After larp's pull request #615 as carried by DelusionFix,
+/// GPL-3.0-or-later, which keeps a set of the objects behind a lock of its
+/// own.)
+///
+/// Exact in the "has a piece" direction: a bucket changes only under
+/// [`STATE`], in the same hold as the `by_object` change it counts (added
+/// with the insertion in `State::put`, before [`make`] gives the piece's
+/// address back; taken away with the removal in `State::release_at`), so the
+/// buckets' values, in each one's order of changes, are `by_object`'s counts
+/// as the lock saw them one hold after another. An object is asked about only
+/// after the [`make`] that gave it its piece returned (the title ends or
+/// aliases an object it has been given), so that addition happens before the
+/// read, which sees it or a later value; a later value of 0 means the piece
+/// was released since. The answer is what the lock would have given at some
+/// moment between the piece's making and the read.
+static WITH_PIECE: [AtomicU32; OBJECT_BUCKETS] = [const { AtomicU32::new(0) }; OBJECT_BUCKETS];
+
+fn object_bucket(object: usize) -> usize {
+    ((object as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - OBJECT_BUCKETS.trailing_zeros())) as usize
+}
+
+/// Whether `object` may have a piece ([`WITH_PIECE`]); false is exact. A
+/// false answer is counted (the lock not taken).
+fn may_have_piece(object: usize) -> bool {
+    let may = WITH_PIECE[object_bucket(object)].load(Ordering::Acquire) != 0;
+    if !may {
+        add(FAST_REJECTS, 1);
+    }
+    may
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -387,6 +550,7 @@ impl State {
             next_id: 0,
             large_made: 0,
             own_made: 0,
+            marks: false,
             #[cfg(test)]
             no_card: false,
         }
@@ -427,7 +591,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     drop(span);
                 }
@@ -506,7 +670,7 @@ impl State {
     /// first unit, and the buffer's reserved buffer if it is one.
     fn take_units_anywhere(&mut self, n: u32) -> Option<(u32, u32, Option<Arc<crate::sparse::Sparse>>)> {
         self.buffers.iter_mut().find_map(|(&slot, b)| {
-            let first = take_units(b.free.as_mut()?, n)?;
+            let first = b.free.as_mut()?.take(n)?;
             Some((slot, first, b.sparse.clone()))
         })
     }
@@ -528,7 +692,7 @@ impl State {
         if let (Some(f), Some(r)) = (hooks().made, &resource) {
             f(self.slot_address(slot), size, r);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| FreeRuns::full(UNITS));
         self.buffers.insert(slot, Buffer { resource, size, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -543,7 +707,7 @@ impl State {
     /// (no piece took them).
     fn give_units(&mut self, slot: u32, first: u32, n: u32) {
         if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-            give(free, first, n);
+            free.give(first, n);
         }
     }
 
@@ -588,7 +752,9 @@ impl State {
         for part in system / REACH..=(system + used.max(1) - 1) / REACH {
             self.by_system.entry(part).or_default().push(address);
         }
-        self.by_object.insert(object, address);
+        if self.by_object.insert(object, address).is_none() && self.marks {
+            WITH_PIECE[object_bucket(object)].fetch_add(1, Ordering::Release);
+        }
         (address, id)
     }
 
@@ -618,6 +784,9 @@ impl State {
         }
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
+            if self.marks {
+                WITH_PIECE[object_bucket(p.object)].fetch_sub(1, Ordering::Release);
+            }
         }
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
@@ -842,7 +1011,9 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
+/// `n` units from the first free run that has them: the plain first-fit walk
+/// [`FreeRuns`] replaced, kept as the tests' reference.
+#[cfg(test)]
 fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
     free.remove(&first);
@@ -852,7 +1023,9 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     Some(first)
 }
 
-/// Units `[first, first + n)` free again, joined with their neighbours.
+/// Units `[first, first + n)` free again, joined with their neighbours (the
+/// tests' reference, as [`take_units`]).
+#[cfg(test)]
 fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
     if let Some((&a, &len)) = free.range(..first).next_back()
         && a + len == first
@@ -888,8 +1061,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     }
     if !in_streamed(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
-        // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
+        // ended since: that piece is not its any more. (Mostly it has none:
+        // answered with no lock, [`WITH_PIECE`].)
+        if may_have_piece(object)
+            && let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
             s.release(old);
@@ -966,6 +1141,13 @@ pub fn unmade(address: u64) {
 /// piece is counted.
 pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
+        return;
+    }
+    // (One with no piece is answered with no lock: [`WITH_PIECE`].)
+    if !may_have_piece(object) {
+        if in_streamed(system, 1) {
+            add(ENDED_NO_PIECE, 1);
+        }
         return;
     }
     let mut g = state();
@@ -1304,6 +1486,11 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
     }
+    // (One with no piece is answered with no lock: [`WITH_PIECE`].)
+    if !may_have_piece(object) {
+        add(ALIAS_NO_PIECE, 1);
+        return None;
+    }
     let g = state();
     let s = g.as_ref()?;
     let Some(&address) = s.by_object.get(&object) else {
@@ -1379,7 +1566,10 @@ mod at {
     pub(super) const LOOKUP_NONE: usize = 56;
     pub(super) const UNLOCKED_MADE: usize = 57;
     pub(super) const RACE_KEPT: usize = 58;
-    pub(super) const COUNTS: usize = 59;
+    pub(super) const FAST_REJECTS: usize = 59;
+    pub(super) const RUNS_INDEXED: usize = 60;
+    pub(super) const RUNS_LOOKED: usize = 61;
+    pub(super) const COUNTS: usize = 62;
 }
 use at::*;
 
@@ -1594,7 +1784,8 @@ pub fn line(frames: f64) {
          {:.2}), at their object's making again {:.2}; spaces free again once the submissions started at their \
          release finished {:.2}; buffer objects made over bytes a live piece has {:.2} ({:.3} MB of such bytes); large \
          buffers made {:.3}, own buffers made {:.3} (made with no lock held {}, of them large ones that lost the \
-         race and were kept as room {}); now \
+         race and were kept as room {}); objects with no piece answered with no lock {:.2}; free runs found \
+         through their size classes {:.2} (runs looked at in the least class {:.2}); now \
          {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
          not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
@@ -1619,6 +1810,9 @@ pub fn line(frames: f64) {
         per(OWN_MADE),
         c[UNLOCKED_MADE],
         c[RACE_KEPT],
+        per(FAST_REJECTS),
+        per(RUNS_INDEXED),
+        per(RUNS_LOOKED),
         live_bytes >> 20,
         waiting as f64 / 1e6,
         c[REFUSED],
@@ -1778,6 +1972,59 @@ mod tests {
         give(&mut free, 7, 3);
         assert_eq!(free, BTreeMap::from([(0, UNITS)]), "all joined again");
         assert_eq!(take_units(&mut free, UNITS + 1), None);
+    }
+
+    /// The runs by size class find, at every step of a few thousand random takes and gives, the
+    /// run a first-fit walk finds, and their two indexes agree.
+    #[test]
+    fn free_runs_find_what_first_fit_finds() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(below)) as u32
+        };
+        for units in [20_000, UNITS] {
+            let mut runs = FreeRuns::full(units);
+            let mut plain = BTreeMap::from([(0, units)]);
+            let mut live: Vec<(u32, u32)> = Vec::new();
+            let (mut found, mut refused) = (0, 0);
+            for step in 0..6000 {
+                if live.is_empty() || next(5) < 3 {
+                    // Mostly small, now and then large (a class of its own, or past every run).
+                    let n = match next(10) {
+                        0 => 1 + next(units / 4),
+                        1..=3 => 1 + next(2048),
+                        _ => 1 + next(64),
+                    };
+                    let got = runs.take(n);
+                    assert_eq!(got, take_units(&mut plain, n), "step {step}: {n} units");
+                    match got {
+                        Some(first) => {
+                            live.push((first, n));
+                            found += 1;
+                        }
+                        None => refused += 1,
+                    }
+                } else {
+                    let (first, n) = live.swap_remove(next(live.len() as u32) as usize);
+                    runs.give(first, n);
+                    give(&mut plain, first, n);
+                }
+                assert_eq!(runs.at, plain, "step {step}");
+                if step % 97 == 0 {
+                    for (c, firsts) in runs.by_class.iter().enumerate() {
+                        assert_eq!(runs.held & (1 << c) != 0, !firsts.is_empty(), "step {step}: class {c} marked");
+                        for f in firsts {
+                            assert_eq!(runs.at.get(f).map(|&n| FreeRuns::class(n)), Some(c), "step {step}");
+                        }
+                    }
+                    assert_eq!(runs.by_class.iter().map(BTreeSet::len).sum::<usize>(), runs.at.len());
+                }
+            }
+            assert!(found > 1000 && refused > 0, "{units} units: {found} found, {refused} refused");
+        }
     }
 
     #[test]
@@ -1952,6 +2199,73 @@ mod tests {
         *state() = saved;
         TAKEABLE.store(false, Ordering::Release);
         NEXT_REST.store(u64::MAX, Ordering::Release);
+    }
+
+    /// `ended` on another thread for `object`, whether it returned within `wait`.
+    fn ended_within(object: usize, wait: std::time::Duration) -> (std::sync::mpsc::Receiver<()>, bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            ended(object, 0);
+            let _ = tx.send(());
+        });
+        let got = rx.recv_timeout(wait).is_ok();
+        (rx, got)
+    }
+
+    #[test]
+    fn objects_with_no_piece_are_answered_without_the_lock() {
+        use std::time::Duration;
+        let _one = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        // (Apart from `BASE` and the host test's range.)
+        const AT: u64 = 0xD0_0000_0000;
+        let (with, without) = (0x1234_5670usize, 0x7654_3210usize);
+        assert_ne!(object_bucket(with), object_bucket(without), "two objects of different buckets");
+        let mut held = state();
+        let mut s = State::new(AT, 2);
+        s.no_card = true;
+        s.marks = true;
+        for b in &WITH_PIECE {
+            b.store(0, Ordering::Release);
+        }
+        let saved = held.replace(s);
+        RANGE[0].store(AT, Relaxed);
+        RANGE[1].store(2 * LARGE, Relaxed);
+        let s = held.as_mut().expect("the test's table");
+        assert!(!may_have_piece(with) && !may_have_piece(without));
+        let (address, _) = s.insert(with, Kind::Other, 0x1000, 512, 512, 0).expect("a piece");
+        assert!(may_have_piece(with), "right after its piece is made");
+        assert!(!may_have_piece(without));
+
+        // With the lock held here: the object with no piece is answered at once, the one with
+        // a piece waits for the lock.
+        assert!(ended_within(without, Duration::from_secs(10)).1, "no piece: no lock");
+        assert_eq!(alias_source(without, 16), None);
+        let (rx, early) = ended_within(with, Duration::from_millis(200));
+        assert!(!early, "a piece: ended waits for the lock");
+        drop(held);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(()));
+        {
+            let g = state();
+            let s = g.as_ref().expect("the test's table");
+            assert!(s.at(address).is_none() && !s.by_object.contains_key(&with), "released by its end");
+        }
+        assert!(!may_have_piece(with), "right after its piece is released");
+
+        // Made again and released by the allocator: the same.
+        let address = state().as_mut().expect("the test's table").insert(with, Kind::Other, 0x2000, 256, 256, 0).expect("a piece").0;
+        assert!(may_have_piece(with));
+        assert_eq!(alias_source(with, 16), Some(address));
+        state().as_mut().expect("the test's table").release_at(address, 0);
+        assert!(!may_have_piece(with));
+        assert_eq!(alias_source(with, 16), None);
+
+        RANGE[1].store(0, Relaxed);
+        RANGE[0].store(0, Relaxed);
+        *state() = saved;
+        NEXT_REST.store(u64::MAX, Ordering::Release);
+        for b in &WITH_PIECE {
+            b.store(0, Ordering::Release);
+        }
     }
 
     #[test]
