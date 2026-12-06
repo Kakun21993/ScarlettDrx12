@@ -16,8 +16,8 @@ pub(crate) fn on(name: &str) -> bool {
 }
 
 /// A switch that is on unless its variable is `0`, read once; with
-/// `DARNER_AB` naming it (diagnostics builds, `crate::ab`), on and off while
-/// the title runs.
+/// `DARNER_AB` naming it (diagnostics or `ab` builds, `crate::ab`), on and off
+/// while the title runs.
 #[cfg(windows)]
 #[macro_export]
 #[doc(hidden)]
@@ -64,6 +64,42 @@ macro_rules! asked_for {
             Err(bit) => $crate::ab::on(bit),
             #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
             Err(_) => false,
+        }
+    }};
+}
+
+/// A switch with values, read once into a `$t` by `$parse` (a function of
+/// the variable's text, `None` when it is unset or not Unicode); with
+/// `DARNER_AB` naming it as `NAME=a|b` (diagnostics or `ab` builds,
+/// `crate::ab`), `$parse` of `a` in the phases with its bit off and of `b` in
+/// the others, both parsed once. Named plainly there: `0` off, `1` on.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! valued {
+    ($name:literal, $t:ty, $parse:expr) => {{
+        let parse: fn(Option<&str>) -> $t = $parse;
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        {
+            static BOTH: std::sync::OnceLock<Result<$t, ($t, $t, u32)>> = std::sync::OnceLock::new();
+            match BOTH.get_or_init(|| match $crate::ab::values($name) {
+                Some((off, on, bit)) => Err((parse(Some(off)), parse(Some(on)), bit)),
+                None => Ok(parse(std::env::var($name).ok().as_deref())),
+            }) {
+                Ok(value) => *value,
+                Err((off, on, bit)) => {
+                    if $crate::ab::on(*bit) {
+                        *on
+                    } else {
+                        *off
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+        {
+            static ONCE: std::sync::OnceLock<$t> = std::sync::OnceLock::new();
+            *ONCE.get_or_init(|| parse(std::env::var($name).ok().as_deref()))
         }
     }};
 }

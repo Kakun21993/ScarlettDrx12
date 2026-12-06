@@ -259,6 +259,9 @@ fn sample(bench: &Bench, host_row: u64, present: u64) -> Row {
     if crate::list::thin::wanted() {
         r.set(C::ListCpuMs, crate::list::thin::cpu_us());
     }
+    // `DARNER_AB`: the phase of the row's title Present.
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    r.set_opt(C::AbPhase, crate::ab::phase_of(present));
     // `DARNER_STREAM_STAGES`: the last 5-second line's figures, on one row.
     if let Some(stages) = crate::stagetimes::taken() {
         for (c, v) in bench::STAGE_COLUMNS.into_iter().zip(stages) {

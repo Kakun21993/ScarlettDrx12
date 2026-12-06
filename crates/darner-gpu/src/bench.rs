@@ -164,6 +164,10 @@
 //! | stage_served_unmarked | count | slots served the first time with no streaming write on record | `stagetimes::UNMARKED` |
 //! | stage_uploads, stage_upload_p50_ms, stage_upload_p90_ms, stage_upload_max_ms | count, ms | texture uploads of the pass from hand-off to the copy having run (the submission carrying the list finished; ahead: the copy queue's fence) | `stagetimes::UPLOAD` |
 //! | stage_backlog_max_mb | MB | the most bytes handed off and not run yet, sampled at each title Present | `stagetimes::BACKLOG_MOST` |
+//!
+//! | Column | Unit | Meaning | Source |
+//! |---|---|---|---|
+//! | ab_phase | count | the `DARNER_AB` phase the row's title Present was in, numbered from 0 as its log lines number them (switch n is on where the number has bit n); empty without `DARNER_AB` or in a build without it (the `ab` feature, diagnostics) | `crate::ab::phase_of` |
 
 // The row is built by the host's frame meter, which other platforms lack.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -361,6 +365,7 @@ columns! {
     StageUploadP90Ms "stage_upload_p90_ms" Us G,
     StageUploadMaxMs "stage_upload_max_ms" Us G,
     StageBacklogMaxMb "stage_backlog_max_mb" Mb G,
+    AbPhase "ab_phase" Int G,
 }
 
 /// The columns of `crate::stagetimes`' line, in its order.
@@ -730,7 +735,10 @@ pub(crate) fn get() -> Option<&'static Bench> {
 
 /// Flushes queued frame rows at orderly title shutdown, before Windows
 /// terminates the writer thread. The writer only uses the CSV channel and file.
+/// With `DARNER_AB`, its per-switch lines over the run are logged first.
 pub fn flush_frame_csv_on_exit() {
+    #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+    crate::ab::finish();
     if let Some(bench) = get() && !bench.flush(Duration::from_millis(500)) {
         tracing::warn!("frame CSV did not finish flushing before shutdown");
     }
@@ -877,7 +885,8 @@ mod tests {
              stage_raw_requests,stage_raw_mb,stage_raw_decode_ms,stage_raw_landing_ms,\
              stage_queue_wait_max_ms,\
              stage_served,stage_served_p50_ms,stage_served_p90_ms,stage_served_max_ms,stage_served_unmarked,\
-             stage_uploads,stage_upload_p50_ms,stage_upload_p90_ms,stage_upload_max_ms,stage_backlog_max_mb"
+             stage_uploads,stage_upload_p50_ms,stage_upload_p90_ms,stage_upload_max_ms,stage_backlog_max_mb,\
+             ab_phase"
         );
         // Every column is in the module's table, by name.
         let docs = include_str!("bench.rs");
@@ -892,7 +901,8 @@ mod tests {
         assert_eq!(COLUMNS[C::TagSeq as usize].0, "tag_seq");
         assert_eq!(COLUMNS[C::ListCpuMs as usize].0, "list_cpu_ms");
         assert_eq!(COLUMNS[C::StageBacklogMaxMb as usize].0, "stage_backlog_max_mb");
-        assert_eq!(COLUMNS.len(), C::StageBacklogMaxMb as usize + 1);
+        assert_eq!(COLUMNS[C::AbPhase as usize].0, "ab_phase");
+        assert_eq!(COLUMNS.len(), C::AbPhase as usize + 1);
         // The line's figures land in their columns, past the old last one.
         assert!(STAGE_COLUMNS.iter().all(|&c| c as usize > C::ListCpuMs as usize));
         assert!(STAGE_COLUMNS.windows(2).all(|w| w[0] as usize + 1 == w[1] as usize));

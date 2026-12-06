@@ -254,14 +254,27 @@ unsafe impl Send for Meter {}
 
 static METER: Mutex<Option<Option<Meter>>> = Mutex::new(None);
 
-/// Whether lists are timed.
+/// Whether lists are timed: on in every build (two timestamps and a resolve a
+/// list), unless `DARNER_CARD_METER=0`. With `DARNER_AB` naming it, on and off
+/// by phase: its cost shows in the other figures, its own figure is missing
+/// in the phases without it; what reads `on` once (`times`, `pipelines`)
+/// keeps what it read first.
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("DARNER_CARD_METER") {
-        Some(v) => v != "0",
-        // On in every build: two timestamps and a resolve a list.
-        None => true,
-    })
+    crate::toggled!("DARNER_CARD_METER")
+}
+
+/// Whether [`collect`] reads pairs while lists are not timed: when
+/// `DARNER_AB` turns the meter on and off, so that a phase's pairs are read
+/// in the next one.
+fn read_when_off() -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        crate::ab::bit("DARNER_CARD_METER").is_some()
+    }
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+    {
+        false
+    }
 }
 
 fn make() -> Option<Meter> {
@@ -837,7 +850,7 @@ fn micros(begin: u64, end: u64, frequency: u64) -> u64 {
 /// The pairs recorded long enough ago are read and added to the totals the
 /// frame-rate line prints ([`line`]). Called once a frame.
 pub(crate) fn collect() {
-    if !on() {
+    if !on() && !read_when_off() {
         return;
     }
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
@@ -849,7 +862,13 @@ pub(crate) fn collect() {
     let mut spans: Vec<(u64, u64)> = Vec::new();
     // The windows' report, once the meter's lock is let go.
     let mut hot = None;
-    while let Some(&(pair, kind, at, _)) = m.pending.front() {
+    // `DARNER_AB`: the title's lists read, by the Present count they were
+    // recorded at (`crate::ab::card_read`), once the lock is let go.
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    let mut by_phase: Option<Vec<(u64, u64)>> = crate::ab::active().then(Vec::new);
+    while let Some(&(pair, kind, at, recorded)) = m.pending.front() {
+        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+        let _ = recorded;
         if now.duration_since(at) < AFTER {
             break;
         }
@@ -893,6 +912,10 @@ pub(crate) fn collect() {
                 }
                 TOTALS[4].fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
+                #[cfg(any(feature = "diagnostics", feature = "ab"))]
+                if let Some(by_phase) = by_phase.as_mut() {
+                    by_phase.push((recorded, us));
+                }
                 if let Some(class) = m.classes.remove(&pair) {
                     let e = &mut m.times.pass[usize::from(class).min(4)];
                     e.0 += us;
@@ -976,6 +999,10 @@ pub(crate) fn collect() {
         }
     }
     drop(meter);
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(by_phase) = by_phase {
+        crate::ab::card_read(&by_phase);
+    }
     if let Some(frames) = hot {
         crate::shadow::hot_windows_report(frames);
     }

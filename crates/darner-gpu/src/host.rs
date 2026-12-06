@@ -16838,6 +16838,18 @@ impl Split {
     }
 }
 
+/// The parts of [`SPLIT`] that add up to the submitting thread's time in its
+/// submissions (the others are inside them, or counts).
+const IN_SUBMISSIONS: [usize; 11] = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15];
+
+/// The submitting thread's nanoseconds in its submissions since the start,
+/// as the frame-rate line sums them ([`submit_split_line`]): for the phases
+/// of `DARNER_AB` (`crate::ab`).
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub(crate) fn submitting_ns() -> u64 {
+    IN_SUBMISSIONS.iter().fold(0u64, |sum, &i| sum.wrapping_add(total(&SPLIT[i], &SPLIT_TAKEN[i])))
+}
+
 /// The split of the submitting thread's work, per frame, for the frame-rate
 /// line, in every build: what its submissions spent where (the parts add up
 /// to the first number; refreshes and copies are inside the lists' steps),
@@ -16853,7 +16865,7 @@ fn submit_split_line(frames: f64) {
     crate::backing::line(frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = take(&AFTER_SEND, &AFTER_SEND_TAKEN) as f64 / 1e6 / frames;
-    let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
+    let all: f64 = IN_SUBMISSIONS.iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
         return;
     }
