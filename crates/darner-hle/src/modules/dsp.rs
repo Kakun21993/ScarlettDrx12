@@ -717,6 +717,63 @@ mod tests {
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
+
+    #[test]
+    fn unsupported_modes_output_silence_and_publish_completion() {
+        const BLOCK_SIZE: usize = 1024;
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        let hr = XDspConnectWithMaximumStreamLimit(
+            dsp_mem.as_mut_ptr().cast(),
+            dsp_mem.len() as u32,
+            1,
+            4,
+            2,
+            &mut dsp,
+        );
+        assert_eq!(hr, S_OK);
+        assert!(!dsp.is_null());
+
+        for (kind, channels) in [(CONVOLUTION, 2), (2, 1)] {
+            let desc = StreamDesc {
+                kind,
+                options: 0,
+                frames: BLOCK_SIZE as u32,
+                channels,
+                ir_floats: 0,
+                ir: std::ptr::null(),
+            };
+            let mut status_ptr = std::ptr::null();
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+            assert!(!status_ptr.is_null());
+            assert!(!stream.is_null());
+
+            let samples = BLOCK_SIZE * channels as usize;
+            let input = vec![1.0f32; samples];
+            let mut output = vec![1.0f32; samples];
+            let cmd = Command {
+                gains: [1.0, 1.0],
+                input: input.as_ptr(),
+                output: output.as_mut_ptr(),
+                reserved: 0,
+            };
+            let mut ticket = 0u32;
+            assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+            assert_eq!(ticket, 1);
+            assert!(output.iter().all(|&s| s == 0.0));
+
+            // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
+            let status = unsafe { &*status_ptr };
+            assert_eq!(status.submitted.load(Ordering::Acquire), 1);
+            assert_eq!(status.completed.load(Ordering::Acquire), 1);
+            assert_eq!(status.result.load(Ordering::Acquire), S_OK);
+
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
 }
 
 /// Sizes and offsets as the console lays them out.
