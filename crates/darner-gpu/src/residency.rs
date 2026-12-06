@@ -1,6 +1,7 @@
 //! Host-memory admission for speculative texture work and reusable upload storage, and the
 //! placement ledger: which heap class the API reports for the host buffers the layer creates, and
-//! which copies had to stay in system memory.
+//! which copies had to stay in system memory. With `DARNER_CARD_CLASSES=1` (off by default) it also
+//! writes larp's card-budget line ("The card's budget and its target" below); nothing decides from it.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -341,6 +342,10 @@ pub(crate) fn texture_pressured() -> bool {
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    // (Before the PC's figures: a failed sample of them does not stop the card's.)
+    if card_classes_on() {
+        card_look();
+    }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
@@ -450,6 +455,97 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     } else {
         bytes
     }
+}
+
+// --- The card's budget and its target ---------------------------------------
+//
+// The system gives the process a budget of the card's own memory and does not refuse what goes past
+// it: it moves the excess into the PC's memory and the card reads it from there. larp v1.1.0 says so
+// with its runs (two on a card with a 7.1 GB budget had 11.8 and 13.6 GB in use when the device was
+// removed, `reference/larp/crates/larp-gpu/src/cardmem.rs:5-12`), and Darner's own small-card note
+// with one (an RTX 4050 Laptop 6 GB over its budget for the rest of a run, its shared use from 1.1 to
+// 4.9 GB in ten seconds: `host.rs` `small_card_headroom`). larp keeps one target under the budget,
+// the budget less a sixteenth of it and at least 256 MiB (`cardmem.rs:117-121, 133`), counts the
+// looks over it (170-173), and writes its account's line every 30 s and at once when the card's use
+// passes the system's budget, once until the use is back under it (`hostmem.rs:371-395`). Darner has
+// no one target: each planner keeps a line of its own (`shadow.rs` `copy_line`, `resource.rs`
+// `room`, `pool.rs` `card_target`, `resource/texres.rs` `target`, the small-card headroom), and no
+// line is written when the use passes the budget.
+//
+// `DARNER_CARD_CLASSES=1` (off by default) brings larp's target and line, told only: nothing decides
+// from them. Each `refresh` looks at the card (about twice a second from the sweep's clock,
+// `Host::sweep_every_ms`, and at each sweep), and the line gives the card ledger's kinds by larp's
+// four classes (`crate::cardledger::class_line`). The target is taken from Darner's planned budget
+// (`Host::video_memory`): larp's own with `DARNER_VRAM_BUDGET_MB` (larp's `--card-budget`) or on a
+// card of 7,680 MB and more, and under it by the small-card headroom (512 MB) on a smaller card
+// without that switch. The looks are refresh's, not one a frame as larp's: "N of M looks" is a
+// share of samples. Off, only the switch is read.
+
+/// Whether the card-budget line is written: `DARNER_CARD_CLASSES=1`.
+pub(crate) fn card_classes_on() -> bool {
+    crate::asked_for!("DARNER_CARD_CLASSES")
+}
+
+/// The least margin between the budget and the target (larp's `MARGIN_LEAST`).
+const CARD_MARGIN_LEAST: u64 = 256 * MIB;
+/// How often the card-budget line is written (larp's `EVERY`, `hostmem.rs:372`).
+const CARD_LINE_EVERY_MS: u64 = 30_000;
+
+/// The target under a budget of `budget` bytes: the budget less a sixteenth of it, at least
+/// [`CARD_MARGIN_LEAST`] (larp's `Figures::target`).
+fn card_target(budget: u64) -> u64 {
+    budget.saturating_sub((budget / 16).max(CARD_MARGIN_LEAST))
+}
+
+/// Whether a use of `used` bytes is over the target of a budget of `budget` (none with no budget).
+fn over_target(budget: u64, used: u64) -> bool {
+    budget != 0 && used > card_target(budget)
+}
+
+/// Whether the use passes the system's budget at this look: over it now (`over`), and not at the
+/// last look (`was`). A use that stays over is said once; back under, it is said again next time.
+fn passing(was: bool, over: bool) -> bool {
+    over && !was
+}
+
+/// Whether the line is due at `now` (ms) when it was last written at `written`: every
+/// [`CARD_LINE_EVERY_MS`], and at once as the use passes the system's budget.
+fn card_line_due(now: u64, written: u64, passed: bool) -> bool {
+    passed || now >= written.saturating_add(CARD_LINE_EVERY_MS)
+}
+
+/// Whether the card's use was over the system's budget at the last look.
+static CARD_OVER: AtomicBool = AtomicBool::new(false);
+/// When the line was last written ([`crate::host::coarse_ms`]).
+static CARD_WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// The looks since the last line, and those over the target.
+static CARD_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// One look at the card's figures, and the line when it is due. Two threads call [`refresh`] (the
+/// sweep's and the submission's): the time of the line is taken with a compare-exchange, so a line
+/// is not written twice, and the looks are taken whole into it.
+fn card_look() {
+    // (Never makes the device: a look is no reason to.)
+    let Some(host) = crate::host::host_made() else { return };
+    let Some([budget, ..]) = host.video_memory() else { return };
+    let Some([[system, used, ..], _]) = host.video_memory_groups() else { return };
+    CARD_LOOKS[0].fetch_add(1, Ordering::Relaxed);
+    if over_target(budget, used) {
+        CARD_LOOKS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    // (Swapped at every look, so that a use back under the budget is noted and the next pass said.)
+    let over = system != 0 && used > system;
+    let passed = passing(CARD_OVER.swap(over, Ordering::Relaxed), over);
+    let now = crate::host::coarse_ms();
+    let written = CARD_WRITTEN.load(Ordering::Relaxed);
+    if !card_line_due(now, written, passed) {
+        return;
+    }
+    if CARD_WRITTEN.compare_exchange(written, now, Ordering::Relaxed, Ordering::Relaxed).is_err() && !passed {
+        return;
+    }
+    let looks = CARD_LOOKS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::info!("{}", crate::cardledger::class_line([budget, system, used, card_target(budget)], looks, passed));
 }
 
 // --- Where the copies went -------------------------------------------------
@@ -991,6 +1087,41 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn the_card_target_is_the_budget_less_a_sixteenth_and_at_least_256_mib() {
+        assert_eq!(card_target(16 * GIB), 15_360 * MIB);
+        assert_eq!(card_target(8 * GIB), 7680 * MIB);
+        assert_eq!(card_target(4 * GIB), 3840 * MIB);
+        // Under 4 GiB a sixteenth is under 256 MiB: the margin is 256 MiB.
+        assert_eq!(card_target(2 * GIB), 1792 * MIB);
+        assert_eq!(card_target(GIB), 768 * MIB);
+        assert_eq!(card_target(100 * MIB), 0);
+        assert_eq!(card_target(0), 0);
+        assert!(over_target(8 * GIB, 7680 * MIB + 1));
+        assert!(!over_target(8 * GIB, 7680 * MIB));
+        // No budget, no target to be over.
+        assert!(!over_target(0, GIB));
+    }
+
+    #[test]
+    fn passing_the_budget_is_said_once_and_again_after_the_use_is_back_under() {
+        // As `card_look` does it: the flag swapped at every look.
+        let flag = AtomicBool::new(false);
+        let said: Vec<bool> = [false, true, true, false, true].iter().map(|&over| passing(flag.swap(over, Ordering::Relaxed), over)).collect();
+        assert_eq!(said, [false, true, false, false, true]);
+    }
+
+    #[test]
+    fn the_card_line_comes_every_30_s_and_at_once_as_the_use_passes_the_budget() {
+        assert!(!card_line_due(29_999, 0, false));
+        assert!(card_line_due(30_000, 0, false));
+        assert!(!card_line_due(59_999, 30_000, false));
+        assert!(card_line_due(1, 0, true));
+        assert!(card_line_due(30_001, 30_000, true));
+        // (No overflow at the end of the clock.)
+        assert!(card_line_due(u64::MAX, u64::MAX, false));
     }
 
     #[test]
