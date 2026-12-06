@@ -1,7 +1,7 @@
 //! The heaps' records asked for at the title's submit
 //! (`DARNER_HEAP_SYNC_AT_SUBMIT=1`, off by default).
 //!
-//! Ported from Belobug/VIctory-Belobug-AMD 673be0e and a609a2f (renderer
+//! Ported from Belobug and contributors 673be0e and a609a2f (renderer
 //! port 7, its heaps' records part; there under `DARNER_PORT_JOURNAL` with
 //! the journal in parts, which is not taken here). There the submitting lane
 //! waited 4.5-5.2 ms a frame for the heaps' records, and port 7 took 2.4 ms

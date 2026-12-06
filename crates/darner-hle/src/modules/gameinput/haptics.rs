@@ -1,6 +1,6 @@
 //! DualSense haptics (`DARNER_DS_HAPTICS`, default on when a PlayStation
 //! controller is detected; `0` disables): the PS5 build's haptic sounds,
-//! played on the controller's actuators. Ported from lobomfz/VIctory-xmem#273
+//! played on the controller's actuators. Ported from lobomfz's project #273
 //! (`crates/victory-loader/src/haptics.rs`, f9b5585), Windows only.
 //!
 //! Sounds meant for the pad's actuators carry effect route 7, which both

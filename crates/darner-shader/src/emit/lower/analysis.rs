@@ -1280,7 +1280,7 @@ fn accumulator_identity(name: &str) -> Option<u32> {
 /// or `ds_write2_b32` of one constant at a constant address, and every atomic on which
 /// accumulates with that constant as identity (at least one).
 ///
-/// Ported from `fxceless/victory-fork` commit `a918163` (GPL-3.0): tile compute programs have
+/// Ported from fxceless and contributors commit `a918163` (GPL-3.0): tile compute programs have
 /// thread 0 store starting min/max after per-pixel early returns before every thread runs
 /// `ds_min_u32`/`ds_max_u32`. When thread 0 returns early, atomics combine with uninitialised
 /// LDS (causing flickering dark patches in water tiles). Hoisting those constant stores to

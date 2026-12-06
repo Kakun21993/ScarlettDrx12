@@ -1,7 +1,7 @@
 //! The PS5 build's trigger effects as the title builds them, and the
 //! DualSense's 11 bytes for each. The kinds and their values (bytes from the
 //! object's +0x10) are the PS5 handler's; the encodings are the pad's own.
-//! Ported from lobomfz/VIctory-xmem#273 (`pad_effects.rs`, `dualsense.rs`).
+//! Ported from lobomfz's project #273 (`pad_effects.rs`, `dualsense.rs`).
 
 /// A trigger effect, as the title describes it (the PS5 build's modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

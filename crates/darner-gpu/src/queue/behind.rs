@@ -1,7 +1,7 @@
 //! Submissions prepared and sent by a thread of ours, in order, instead of by
 //! the thread of the title that submits them (`DARNER_ASYNC_SUBMIT=1`).
 //!
-//! The idea and the argument are fxceless/victory-fork's, commit f85101b6
+//! The idea and the argument are fxceless's, commit f85101b6
 //! (GPL-3.0-or-later, as this): a profile had the title's render thread inside
 //! `queue::execute` for 202 of 292 ms of a frame while its recording threads
 //! and the card stood idle, and the title does nothing with the result of that
@@ -1373,7 +1373,7 @@ mod tests {
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// (Ported from Belobug/VIctory-Belobug-AMD 673be0e.) A submission is
+    /// (Ported from Belobug and contributors 673be0e.) A submission is
     /// done with the mark taken when it was put in the line, or, behind a
     /// wait of its queue, at least the one taken when that wait went (what
     /// is behind a wait may be written only before it is met); one taken

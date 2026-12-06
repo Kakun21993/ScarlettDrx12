@@ -38,7 +38,7 @@ pub(crate) enum Rewrite {
     /// The legacy multiply's zero test is `min(|a|, |b|) == 0` for every pair (see
     /// `Lower::legacy_mul`); off, the test of the one known finite factor alone. Off by
     /// default (`DARNER_LEGACY_MIN=1` on): the output differs from the other form, so it is
-    /// part of the fingerprint like every switch here. From lobomfz/VIctory-xmem PR #257
+    /// part of the fingerprint like every switch here. From lobomfz and contributors PR #257
     /// (Jojonobody2).
     LegacyMin = 8,
 }

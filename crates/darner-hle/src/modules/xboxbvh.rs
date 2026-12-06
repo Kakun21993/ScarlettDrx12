@@ -6,8 +6,8 @@
 //! of `XboxBvhBuilder` and forwards BLAS/TLAS prebuild, build, rehydrate, and
 //! copy operations directly to `darner_gpu::hwrt` (native host DXR 1.1).
 //!
-//! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by
-//! dakisback2/VIctory-Nvidia-Linux ecc49d5b (GPL-3.0).
+//! Ported from Leslie-d-a and contributors 61e389e0; original by
+//! dakisback2 and contributors ecc49d5b (GPL-3.0).
 
 use std::ffi::c_void;
 

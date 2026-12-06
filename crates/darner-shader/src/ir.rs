@@ -1169,7 +1169,7 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
 /// In [`Reg`] order, which is also index order. Walks the set's words by
 /// their lowest bit, not every one of the `REGS` places: a set holds a few
 /// registers, and this runs twice a block (slatefield's change,
-/// Marvisak/VIctory#1833: `ir::build` 4.5 % faster on programs of 12,000
+/// Marvisak's project #1833: `ir::build` 4.5 % faster on programs of 12,000
 /// and 24,000 instructions). Only [`insert`] sets bits, so none lies past
 /// `REGS`; one there would end the walk.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {

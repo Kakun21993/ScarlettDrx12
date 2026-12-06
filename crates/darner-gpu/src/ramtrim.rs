@@ -27,7 +27,7 @@
 //!
 //! Modes:
 //!
-//! - `whole`: the behaviour of KyleS98/VIctory-Neo's `mod trim` in
+//! - `whole`: the behaviour of KyleS98's `mod trim` in
 //!   `crates/darner-gpu/src/residency.rs` (GPL-3.0-or-later; commits
 //!   `87f89c5`, `18231b9`, `bbb0995`, `d9d2c3d`; reasoning in its
 //!   `docs/memory.md`), as reported in issue 4687: `K32EmptyWorkingSet` of

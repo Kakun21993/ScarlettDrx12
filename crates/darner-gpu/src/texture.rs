@@ -218,7 +218,7 @@ impl Last {
     /// immediately rather than skipping a list on stale bytes. Four consecutive
     /// changing checks enter a 30-frame video trust window.
     ///
-    /// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+    /// Ported from readmet3xt-lab and contributors commit `4349ab56` (GPL-3.0-or-later).
     fn plane_step(&mut self, frame: u64, sample: impl FnOnce() -> Digest) -> bool {
         const VIDEO: u32 = 4;
         const TRUST: u64 = 30;
@@ -250,10 +250,10 @@ impl Last {
 /// memory changed (`DARNER_PLANE_SAME=0`: by every list that uses it, every
 /// frame, as before).
 ///
-/// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+/// Ported from readmet3xt-lab and contributors commit `4349ab56` (GPL-3.0-or-later).
 /// Every single-level linear R8 texture counts as such a plane, and each list
 /// that used one filled an upload buffer with all of it when submitted,
-/// changed or not (`readmet3xt-lab/foxhound` opt3-prof2: `fill_plane` took
+/// changed or not (readmet3xt-lab and contributors opt3-prof2: `fill_plane` took
 /// ~20% of submitting-thread samples and 19 ms / 25 MB per frame in a world
 /// cutscene with no video).
 fn plane_same() -> bool {
@@ -1943,7 +1943,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
 /// staging buffer was changed then, as before; bakes and movie planes keep
 /// that either way).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 5d6bd84 ("Upload title textures
+/// Ported from Belobug and contributors 5d6bd84 ("Upload title textures
 /// in submission prelude to fix frame-order & flickering"), where it is the
 /// only way. Recorded when the list samples a texture, an upload is left out
 /// if the staging buffer held what the host copy holds at that moment; the
@@ -1963,7 +1963,7 @@ pub(crate) fn prelude_uploads() -> bool {
 /// a host texture ([`PreludeUpload::finish_refresh`]): `Some(first upload)`
 /// when it was never uploaded or its staging buffer was detiled since the
 /// last upload; `None` when the host texture holds what the staging buffer
-/// holds. (Ported from Belobug/VIctory-Belobug-AMD 5d6bd84.)
+/// holds. (Ported from Belobug and contributors 5d6bd84.)
 fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::atomic::AtomicBool) -> Option<bool> {
     use std::sync::atomic::Ordering::AcqRel;
     let was_uploaded = uploaded.swap(true, AcqRel);
@@ -1974,7 +1974,7 @@ fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::ato
 /// A title texture a list samples, its upload decided at the list's
 /// submission ([`prelude_uploads`]): its staging buffer, its host copy (both
 /// held by the list until it is reset), and its levels on demand. (Ported
-/// from Belobug/VIctory-Belobug-AMD 5d6bd84, without its texture store's
+/// from Belobug and contributors 5d6bd84, without its texture store's
 /// prefill, which this tree does not have.)
 #[derive(Clone)]
 pub(crate) struct PreludeUpload {
@@ -2326,7 +2326,7 @@ fn fill_plane(
     // First without the runtime's lock on its mappings: a read that has every
     // page reads the plane's bytes safely, and one that misses a page fails and
     // retries below with the mapping lock held. Avoids submitting-thread waits
-    // behind XMemMapPhysicalPages (`readmet3xt-lab/foxhound` commit `4349ab56`,
+    // behind XMemMapPhysicalPages (readmet3xt-lab and contributors commit `4349ab56`,
     // GPL-3.0-or-later; opt8 tl.70: 19 waits, 4.9 ms/frame).
     // `DARNER_PLANE_PIN=1`: always take the lock first, as before.
     if !crate::asked_for!("DARNER_PLANE_PIN") {
@@ -3185,7 +3185,7 @@ impl Staging {
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             // The last row of the last subresource is not padded to its pitch
-            // (VIctory 4fc9d70): to the end of the buffer at most, where a
+            // (commit 4fc9d70 from Marvisak and contributors): to the end of the buffer at most, where a
             // block of the pool goes on with another texture's.
             let len = (pitch * rows as usize * f.Depth as usize)
                 .min(self.bytes.saturating_sub(footprint.Offset) as usize);
@@ -4054,7 +4054,7 @@ mod title_memory_tests {
     }
 }
 
-/// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
+/// [`claim_upload`] (ported from Belobug and contributors 5d6bd84).
 #[cfg(test)]
 mod prelude_upload_tests {
     use super::claim_upload;

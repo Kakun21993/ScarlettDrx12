@@ -1,4 +1,4 @@
-//! Host FidelityFX upscaling, adapted from Marvisak/VIctory PR #2751
+//! Host FidelityFX upscaling, adapted from Marvisak and contributors PR #2751
 //! (GPL-3.0-or-later). Enabled explicitly and independent of DLSS.
 
 use super::*;
@@ -263,7 +263,7 @@ pub(super) fn create(
             }),
         );
     // Which upscaler AMD's DLL chose for this card (FSR 4 on RDNA 4, FSR 3.1
-    // elsewhere): logged, and shown in the F3 panel (port of RB-404/VIctory-NVIDIA-AMD 0061fa29).
+    // elsewhere): logged, and shown in the F3 panel (port of RB-404 and contributors 0061fa29).
     let provider = provider_version(api, context);
     tracing::info!(
         render = ?asked.max_render,

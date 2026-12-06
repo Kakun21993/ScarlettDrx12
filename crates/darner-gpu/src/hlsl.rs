@@ -6,7 +6,7 @@
 //! source. On Windows the system's compiler takes them all, so nothing
 //! changes there.
 //!
-//! After `hlsl.rs` of JMAN730/victory `dffc5924` (by Codex), which did this
+//! After `hlsl.rs` of JMAN730 and contributors `dffc5924` (by Codex), which did this
 //! for upstream's clamp and rectangle helpers.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;

@@ -9,7 +9,7 @@
 //! and bounded by a multiple of it.
 //!
 //! That a stand-in can be put there, and in which of the program's images,
-//! is beloooo's find (VIctory-Belobug-AMD, 06031237, 4f45ab88, cd9f78ce,
+//! is beloooo's find (commits 06031237, 4f45ab88, cd9f78ce,
 //! GPL-3.0-or-later), which puts a constant there, shaded in creases from the
 //! scene's depth. The estimate here is worked out from the frame instead, so
 //! it follows the hour, the room and its lamps by itself: the light the
@@ -32,7 +32,7 @@
 //! estimate (`DARNER_AMBIENT`'s share: without one, or with a constant,
 //! the band does nothing); reflections and the air stay the title's then,
 //! and `DARNER_PROBE_NEUTRAL` does not replace the traced light.
-//! From avatarmanz/VIctory-7900XTX 77137b9 and 126acb3 (GPL-3.0-or-later),
+//! From avatarmanz and contributors 77137b9 and 126acb3 (GPL-3.0-or-later),
 //! which ships it at 0.7,1.5.
 //!
 //! `DARNER_AMBIENT`:

@@ -2903,11 +2903,11 @@ static OPENING: Bits = Bits::new();
 /// For the other faults on the same block: they waited for it by asking
 /// Windows whether the address was writable (`VirtualQuery`), which in a
 /// cutscene took 0.3 to 0.4 ms a call on the title's threads, 35 to 46 calls
-/// a frame, 11 to 15 ms a frame (`readmet3xt-lab/foxhound` timelines opt8
+/// a frame, 11 to 15 ms a frame (readmet3xt-lab and contributors timelines opt8
 /// tl.55 and tl.70: the query waits for the address space lock behind the
 /// opening fault's change of protection). The bit answers it.
 ///
-/// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+/// Ported from readmet3xt-lab and contributors commit `4349ab56` (GPL-3.0-or-later).
 static OPEN_DONE: Bits = Bits::new();
 
 /// Whether a write fault that waits for another's opening of its block, or

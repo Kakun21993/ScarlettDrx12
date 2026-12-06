@@ -323,7 +323,7 @@ thread_local! {
 /// same variable (`darner_gpu::hwrt::requested`). Not with
 /// `DARNER_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
 /// the translation: the shader cache keys on it. (Ported from
-/// Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c/61e389e0; original by dakisback2
+/// Leslie-d-a and contributors 570a7f7c/61e389e0; original by dakisback2
 /// 85b0b11b, ecc49d5b and 72f8316a.)
 pub fn hw_rt() -> bool {
     #[cfg(test)]
@@ -2123,7 +2123,7 @@ fn emit_program_plain(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.) Mesh outputs too: the title's mesh
+    // (DexNom and contributors 5f4c3df4.) Mesh outputs too: the title's mesh
     // programs pack a constant float beside an integer as its vertex ones do.
     if matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)

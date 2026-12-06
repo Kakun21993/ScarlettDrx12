@@ -61,7 +61,7 @@ mod strides_wb_tests {
 
 /// Bound dynamic raw views to their host buffer. Set DARNER_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
-/// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
+/// lichenlang89 (pull request 1266) (dd5e8c9e), as
 /// carried in CuteBooty/victory-8gb.
 fn raw_view_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -344,7 +344,7 @@ pub(crate) struct HostHeap {
     /// ray-tracing structure's view, by the console structure's address, so
     /// [`HostHeap::refresh_tlas`] points them at the host structure when it
     /// is built or made again elsewhere. (Ported from
-    /// Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
+    /// Leslie-d-a and contributors 61e389e0; original by dakisback2 ecc49d5b.)
     has_tlas_slots: std::sync::atomic::AtomicBool,
     tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
 }
@@ -355,7 +355,7 @@ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std:
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
 /// when the slot is not in it ([`HostHeap::spanned`]; `DARNER_SPANS_QUICK=0`:
-/// off; on by default). Ported from Belobug/VIctory-Belobug-AMD a284ca7
+/// off; on by default). Ported from Belobug and contributors a284ca7
 /// (on by default there). Saved 4 of the 16 ms the submitting thread waited
 /// for the records pass with six recording threads (run city4, timeline 113).
 fn spans_quick() -> bool {
@@ -455,7 +455,7 @@ pub(crate) fn show_after() -> bool {
 /// (`DARNER_SHOW_NEW_LATER=1`; off: at once, as before). Also an A/B switch
 /// in diag builds (`DARNER_AB`).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 4cd2d13 and 91018a5, where it is
+/// Ported from Belobug and contributors 4cd2d13 and 91018a5, where it is
 /// on by default: [`show_after`] leaves out slots made "at once" from a
 /// draw's table, the texture pass's paths that are no upload of theirs, and
 /// the heap's own look at buffer views; that fork's device losses with the
@@ -1410,7 +1410,7 @@ fn record_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     }
 }
 
-/// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
+/// Ranges of memory, those that touch made one (DexNom and contributors 921d8d3b:
 /// several threads map and write, some 5,000 ranges a frame, the same
 /// textures' over and over, and each was looked up).
 fn join(ranges: &mut Vec<(u64, u64)>) {
@@ -1452,7 +1452,7 @@ const TABLED_READ: u32 = 1 << 31;
 /// too (a table showed the slot; whether the shader read it then is not
 /// known): the answer errs toward "used". For slot eviction
 /// (`crate::resource::slot_evict`; memory stack by skornuta,
-/// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+/// skornuta and contributors 57fb136, GPL-3.0).
 pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
     let stamp = stamp & !TABLED_READ;
     if stamp == 0 {
@@ -5076,7 +5076,7 @@ impl HostHeap {
     }
 
     /// For `crate::resource::slot_evict` (`DARNER_SLOT_EVICT=1`; memory
-    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0):
+    /// stack by skornuta, commit 57fb136, GPL-3.0):
     /// every slot (title or dynamic) showing one of the host textures `raws`
     /// (raw pointers), as (index, raw, whether letting it go is safe, whether
     /// a draw's table showed it after frame `cutoff`). Safe: a title slot a
@@ -5169,7 +5169,7 @@ impl HostHeap {
     /// [`HostHeap::slots_showing`] again for one slot found there, when the
     /// look ran a while ago (`crate::resource` slot eviction aside,
     /// `DARNER_SLOT_EVICT_ASIDE`; memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): it still keeps the
+    /// skornuta and contributors 57fb136, GPL-3.0): it still keeps the
     /// host texture `raw`, no draw's table showed it after frame `cutoff`,
     /// and it is still of the kind it was found to be: a title slot a draw
     /// makes again by itself, or (`indexed`) one shaders pick by index.
@@ -5219,7 +5219,7 @@ impl HostHeap {
 
     /// Title slot `index` goes back to null at once, its host copy about to
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
+    /// skornuta and contributors 57fb136, GPL-3.0): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
     /// there and goes now. True if the slot was reset. `None` if another
     /// thread holds the slot's lock or the slot no longer matches the plan.

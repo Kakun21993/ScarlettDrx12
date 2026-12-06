@@ -1381,7 +1381,7 @@ fn v_sin_and_v_cos_f32_reduce_large_turns() {
 
 /// RDNA2 ISA 12.8, opcode 12: nearest integer with ties towards +infinity.
 /// The exact-sum cases were also measured on gfx1036 by Lyrnc:
-/// https://github.com/Marvisak/VIctory/pull/605#issuecomment-7123302580
+/// PR #605, comment 7123302580 in the work maintained by Marvisak.
 #[test]
 fn v_cvt_rpi_i32_f32_rounds_without_an_intermediate_f32_sum() {
     let shader = build_valu_cs(&[vop1(0x00C, 0, vgpr(1))]);

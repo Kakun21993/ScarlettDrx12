@@ -2,7 +2,7 @@
 //! camera sample at draw recording, then associate it with an upscale in
 //! command-list submission order.
 
-// Ported from Marvisak/VIctory PR #2751 (GPL-3.0-or-later).
+// Ported from Marvisak and contributors PR #2751 (GPL-3.0-or-later).
 use std::sync::Mutex;
 
 use crate::host::HostList;

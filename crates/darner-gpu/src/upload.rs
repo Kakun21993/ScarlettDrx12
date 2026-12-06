@@ -6,7 +6,7 @@
 //! reads by address has no more (`darner_shader`'s `Lower::memory`): memory
 //! from the process heap lies above 2^40 and was read at another address, as
 //! zeros. So this memory is taken in blocks of 64 KiB out of arenas in
-//! [4 GiB, 2^37), as upstream VIctory 0f637570 and 6d021fe3 place it (there
+//! [4 GiB, 2^37), as commit 0f637570 from Marvisak and contributors and 6d021fe3 place it (there
 //! an allocation of its own each). An arena is a title buffer to the host
 //! copies ([`crate::shadow`]) and lives as long as the process: the directory
 //! of memory by address ([`crate::memory`]) keeps the copy it found at an

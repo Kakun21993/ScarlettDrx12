@@ -50,7 +50,7 @@ pub fn view_start_remainder() -> bool {
 }
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
-/// (After VIctory 4243a96a.)
+/// (After commit 4243a96a from Marvisak and contributors.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
@@ -105,8 +105,8 @@ pub const SLOT_PAIR_MISSES: u8 = 250;
 /// the host binds to the host structure it built for the console one the
 /// title's descriptor names. Twelve slots, `t230..=t241`: below our own root
 /// views (250 and up), above any title root parameter.
-/// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by
-/// dakisback2/VIctory-Nvidia-Linux 85b0b11b, which used `t240..=t251`.)
+/// (Ported from Leslie-d-a and contributors 570a7f7c; original by
+/// dakisback2 and contributors 85b0b11b, which used `t240..=t251`.)
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
@@ -192,7 +192,7 @@ pub(crate) mod flags {
 }
 
 /// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1).
-/// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by dakisback2 85b0b11b.)
+/// (Ported from Leslie-d-a and contributors 570a7f7c; original by dakisback2 85b0b11b.)
 #[allow(dead_code)]
 pub(crate) mod rq_op {
     pub const ALLOCATE: u32 = 178;
@@ -870,7 +870,7 @@ impl Shader {
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
-        // picked from the heap (VIctory a1a2077a).
+        // picked from the heap (commit a1a2077a from Marvisak and contributors).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;

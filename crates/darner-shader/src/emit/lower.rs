@@ -29,7 +29,7 @@ mod descriptor_data;
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 /// Hardware ray tracing (`DARNER_HW_RT=1`): the console's traversal loops
-/// lifted to DXR 1.1 `RayQuery` (ported from Leslie-d-a/VIctory-NVIDIA-HWRT
+/// lifted to DXR 1.1 `RayQuery` (ported from Leslie-d-a and contributors
 /// 570a7f7c; original by dakisback2 85b0b11b).
 #[path = "rayquery.rs"]
 pub(super) mod rayquery;
@@ -145,7 +145,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 }
 
 /// `DARNER_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. Ported
-/// from rorodev6's victory-nvidia-megafork.
+/// from rorodev6's changes.
 pub(crate) fn nan_scrub() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_NAN_SCRUB").is_some_and(|v| v == "1"))
@@ -1410,7 +1410,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
 /// program's constants follow its instructions, and a load at a computed
 /// offset reads them, not instruction bytes. A table from offset 0 holds
 /// those bytes as constants, and the driver reserves video memory for it in
-/// every thread (desplmfao's change, Marvisak/VIctory#2143).
+/// every thread (desplmfao's change, Marvisak's project #2143).
 pub(super) fn code_table_start(p: &Program, addresses: &[&Address], lowest: u32) -> u32 {
     let code_end = p
         .blocks
@@ -4375,7 +4375,7 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
             }
-            // src_scc: SCC as 0 or 1 (VIctory upstream 0b35b7f, as the dot
+            // src_scc: SCC as 0 or 1 (commit 0b35b7f from Marvisak and contributors, as the dot
             // products and packed multiply-adds below).
             Operand::Const(253) => {
                 let bit = self.scc_in(inst)?;
@@ -7211,7 +7211,7 @@ impl<'a> Lower<'a> {
         // built from its leaves up): what one wrote before its atomic is
         // seen by the thread that comes after it. The console's program
         // waits for its writes there, and those waits are not in the code
-        // here (after beloooo's 72e748ea, VIctory-Belobug-AMD).
+        // here (after beloooo's commit 72e748ea).
         let ordered = (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
             && crate::spill::is_spilled(self.x.native)
             && super::builder_fences();
@@ -10464,7 +10464,7 @@ impl<'a> Lower<'a> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
-                    // Floor the exact x + 0.5 (Marvisak/VIctory#605, gfx1036).
+                    // Floor the exact x + 0.5 (Marvisak's project #605, gfx1036).
                     // An f32 addition first rounds values just below 0.5 up
                     // to 1, and changes odd integers from 2^23 to 2^24.
                     let down = self.unary(27, a);
@@ -12643,7 +12643,7 @@ impl<'a> Lower<'a> {
                     let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     if let Fields::Valu(v) = &inst.fields {
                         // omod, then clamp, before the one rounding to 16 bits; op_sel[3]
-                        // picks the destination half (VIctory e29391f: the low half was
+                        // picks the destination half (commit e29391f from Marvisak and contributors: the low half was
                         // always written, the high one's value never arrived).
                         let (omod, clamp) = (v.omod, v.clamp);
                         if omod != 0 {
@@ -13580,7 +13580,7 @@ impl<'a> Lower<'a> {
                     let texels = self.s.m.bin(c, Bin::Mul, longer, width);
                     // DXIL's logarithm is the one to base 2 (it was taken for
                     // the natural one: every level came out 1.44 times too
-                    // high; DexNom/VIctory 921d8d3b). A length of 0 gives
+                    // high; DexNom and contributors 921d8d3b). A length of 0 gives
                     // minus infinity, which the sampler clamps to level 0.
                     // SampleLevel takes no clamp: the instruction's least
                     // level is applied here.
@@ -14273,7 +14273,7 @@ impl<'a> Lower<'a> {
             if d16 {
                 // d16 data is taken as f16, widened for the 32-bit float
                 // store; through a view of an integer format it is a 16-bit
-                // integer, zero- or sign-extended (VIctory 4243a96a: the face
+                // integer, zero- or sign-extended (commit 4243a96a from Marvisak and contributors: the face
                 // network keeps its halves in UINT views; its output was
                 // noise). Both `ResourceHeap` (`SLOT_STRIDES`) and `Table`
                 // (`SLOT_TABLE_STRIDES`, dynamic table snapshots included)

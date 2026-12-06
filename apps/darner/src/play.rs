@@ -129,10 +129,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
+    // (readmet3xt-lab's build 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
     ("DARNER_TEXSPK_PASS_MS", "8"),
     ("DARNER_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
+    // The layer's threads a frame waits for, above normal priority (readmet3xt-lab's build: cutscene worst second 74.8 -> 63.8 ms)
     ("DARNER_HELPER_PRIORITY", "1"),
     // The title's "highest" job threads held at normal, below the submitting thread and those
     // helpers; time critical (audio) kept: frame time in the heavy part of the Series S bench
@@ -1715,11 +1715,10 @@ fn fetch(to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Where new builds are posted: the exe is not attached to releases (the
-/// repository host's download quota), only announced there.
-const DOWNLOAD_AT: &str = "https://fluxer.gg/tvbi7U5D";
+/// Where new builds are published.
+const DOWNLOAD_AT: &str = "https://github.com/tyr0nsur/Darner/releases/latest";
 /// The newest release's tag, from the repository host's public API (no file is downloaded).
-const LATEST_RELEASE_API: &str = "https://git.gtahub.st/api/v1/repos/TrustNo1/Darner/releases/latest";
+const LATEST_RELEASE_API: &str = "https://api.github.com/repos/tyr0nsur/Darner/releases/latest";
 
 /// The release tag a build name stands on: `v2026.12.02.01-3` (three commits
 /// after the tag) is `v2026.12.02.01`; a name that is no release tag (a
@@ -2389,7 +2388,7 @@ fn mod_dlls(here: &Path) -> Vec<String> {
 }
 
 /// RAM and page file together, in GB, that the game needs at least: while it runs
-/// foxhound's test PC commits about 48 GB in all (31 GB of RAM, the rest in its page
+/// readmet3xt-lab's test PC commits about 48 GB in all (31 GB of RAM, the rest in its page
 /// file), and past Windows' limit allocations fail and the title stops ("Failed to
 /// allocate ...").
 const MEMORY_NEEDED_GB: u64 = 52;
@@ -2419,7 +2418,7 @@ fn page_files_most_mb(files: &[String]) -> Option<u64> {
 /// The warning before a start where Windows can give programs less memory than
 /// [`MEMORY_NEEDED_GB`] (`ram` bytes, the page files as [`page_files_most_mb`]
 /// reads them); `None` where there is enough or Windows manages the page file's size.
-/// (foxhound 0.2.0-pre.4's launcher asks before Play; this one says so and starts,
+/// (readmet3xt-lab's build 0.2.0-pre.4's launcher asks before Play; this one says so and starts,
 /// since its restarts open a console of their own where a question would wait.)
 fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
     let most_mb = page_files_most_mb(files)?;
@@ -2710,7 +2709,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     for line in auto_switches(&mut s, &menu, o) {
         println!("{line}");
     }
-    // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
+    // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1 and contributors, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // DARNER_MNK_BINDINGS already set (--set) names another file.
     if s.get("DARNER_MNK").is_some_and(|v| v == "1") && !s.contains_key("DARNER_MNK_BINDINGS") {

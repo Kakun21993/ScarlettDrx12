@@ -905,7 +905,7 @@ fn deserialize_parts(desc: *const u8, stages: usize) -> String {
 }
 
 /// The host device's state: the console's device is removed when the host's is
-/// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
+/// (commit 13185f5 from Marvisak and contributors: the default answer, E_NOTIMPL, reads as a lost device).
 extern "system" fn removed_reason(_: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {

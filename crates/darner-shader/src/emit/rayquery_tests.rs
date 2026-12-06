@@ -14,7 +14,7 @@
 //!   one validates. It prints counts and the programs' short hashes only.
 //!
 //! Written for this tree; the lifting is ported from
-//! Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c, original by dakisback2 85b0b11b.
+//! Leslie-d-a and contributors 570a7f7c, original by dakisback2 85b0b11b.
 
 use super::bitcode::{Attr, Cast, Term, pred};
 use super::intersect_tests::{WHOLE, native, program};

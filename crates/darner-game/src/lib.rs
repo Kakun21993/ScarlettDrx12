@@ -116,7 +116,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     // FidelityFX upscaler's capability, FSR 4 (type 7), else its own
     // (type 6, as on a Series X). Both functions that make the choice
     // return 6, so a Series S runs its own render profile with its own
-    // upscaler. (From fxceless/victory-fork#798, where FSR 4's frames were
+    // upscaler. (From fxceless's project #798, where FSR 4's frames were
     // black with `--console series-s`.) On this tree FSR 4 runs, through
     // the translator, and costs: in the prologue's cell (RTX 3090 Ti,
     // 4,300 to 4,700 draws a frame) a median of 28.5 frames a second with

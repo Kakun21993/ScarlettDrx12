@@ -2,7 +2,7 @@
 //! its own time went to, so the lines around a hitch say what it was (a new pipeline, a texture
 //! refresh, a move of pages). The once-a-second lines average a hitch away.
 //!
-//! Port of lobomfz/VIctory-xmem PR #258 (author Jojonobody2). Differences: a switch, the run totals
+//! Port of Jojonobody2 (PR #258). Differences: a switch, the run totals
 //! (`total`, which a once-a-second swap does not zero) instead of the live counters, and a pure
 //! decision ([`due`], [`spent`]) that is tested.
 //!

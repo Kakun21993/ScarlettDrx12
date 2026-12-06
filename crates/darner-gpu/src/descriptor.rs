@@ -554,7 +554,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
 /// [`begin_sync_heaps`] for a submission that needs round `mark` (one that
 /// began after what it reads was written, `crate::heap_marks`): asked for if
 /// it has not been. 0: as [`begin_sync_heaps`]. Ported from
-/// Belobug/VIctory-Belobug-AMD 673be0e and a609a2f.
+/// Belobug and contributors 673be0e and a609a2f.
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     if mark == 0 || !sync_aside() {
@@ -644,7 +644,7 @@ impl Drop for SyncedHeaps {
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
 ///
-/// Upstream VIctory 86a5ed6 does the same and counts 1,300 to 14,400 such
+/// Upstream commit 86a5ed6 from Marvisak and contributors does the same and counts 1,300 to 14,400 such
 /// slots a frame in the world of the title this fork works on, against a
 /// few hundred views made by calls; without it those host slots stayed
 /// null, or went on showing what they showed before.
@@ -718,7 +718,7 @@ pub(crate) fn sync_heaps() {
             let began = std::time::Instant::now();
             let taken = written.take(start as usize, end as usize);
             spent[0] += since(began);
-            // Whole records, each in one part only (foxhound #504).
+            // Whole records, each in one part only (readmet3xt-lab and contributors, #504).
             parts = sync_record_parts(taken, start as usize, step, mirrored_count);
         }
         // The hooks' runs are short: more of them a job.
@@ -749,7 +749,7 @@ pub(crate) fn sync_heaps() {
                 // a watch-page boundary is a part of its own. (Before, a record
                 // that straddled a page's start was left to the page holding its
                 // first byte, which was skipped when only the second page was
-                // written: foxhound #504.)
+                // written: readmet3xt-lab and contributors, #504.)
                 let first = slots.start;
                 let lead = from;
                 let to = (start + slots.end * step) as usize;
@@ -904,7 +904,7 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// a time (`DARNER_SYNC_IN_PLACE=1`; off by default: into a copy of the page
 /// first, through the kernel, then compared, as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 15ab94e (measured there: the copy
+/// Ported from Belobug and contributors 15ab94e (measured there: the copy
 /// and the compare were each a pass over all of the page, 7.4 and 5.3 ms a
 /// frame of the six threads for 35 MB, run heapsync-ab1; on by default there
 /// since 8822ed4). Here the round's "reading and comparing" was 2.6-3.1 ms a
@@ -962,7 +962,7 @@ const SYNC_AT_A_TIME_FINE: usize = 64;
 /// (`DARNER_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
 /// off by default: [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`], as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7: a round for a submission
+/// Ported from Belobug and contributors a284ca7: a round for a submission
 /// finds a dozen pages or so; by eight a job that was two jobs, on two of the
 /// six threads, while the submission waited for the round (2 to 3.4 ms at a
 /// time, their run city4).
@@ -1065,7 +1065,7 @@ pub(crate) fn sync_line(frames: f64) {
 /// touches, each in exactly one part. A part is a run of whole records within
 /// one watch page, or a single record that crosses a page boundary, so that a
 /// failed read of one page cannot hide the records of its neighbour.
-/// Ported from foxhound #504 (GPL-3.0).
+/// Ported from readmet3xt-lab and contributors, #504 (GPL-3.0).
 #[cfg(windows)]
 fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, count: u32) -> Vec<(usize, usize)> {
     if !taken.is_sorted_by_key(|part| part.0) {
@@ -1267,7 +1267,7 @@ pub(crate) fn constant_slots_batch(
 /// Hardware ray tracing: points the shader-visible heaps' slots that view the
 /// console structure at `console_va` at the host structure `host_va`, just
 /// built or made again elsewhere ([`host::HostHeap::refresh_tlas`]). (Ported
-/// from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
+/// from Leslie-d-a and contributors 61e389e0; original by dakisback2 ecc49d5b.)
 #[cfg(windows)]
 pub(crate) fn refresh_tlas_views(
     console_va: u64,
@@ -2205,7 +2205,7 @@ pub(crate) fn make_waiting() {
 }
 
 // Slot eviction (`DARNER_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
-// skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
+// skornuta (commit 57fb136, GPL-3.0), patch 06 and its base.
 
 /// A host descriptor observed by the eviction scan.
 #[cfg(windows)]
@@ -2922,7 +2922,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// A null `desc` writes a null constant buffer view (`Constant(0, 0)`, which
 /// the host makes as a null view), as D3D12's `CreateConstantBufferView`
 /// does. It left the slot as it was, so the view written there before
-/// stayed live (makmatvey's fix, Marvisak/VIctory#2449).
+/// stayed live (makmatvey's fix, Marvisak's project #2449).
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let view = match words(desc) {
         Some([lo, hi, size, _]) => View::Constant(u64::from(lo) | u64::from(hi) << 32, size),
@@ -3678,7 +3678,7 @@ mod tests {
 
     /// Written ranges become parts of whole records, each record touched in
     /// exactly one part, none across a watch page unless it is one record
-    /// (foxhound #504).
+    /// (readmet3xt-lab and contributors, #504).
     #[cfg(windows)]
     #[test]
     fn dirty_parts_cover_only_touched_records_once() {
@@ -3797,7 +3797,7 @@ mod tests {
 
     /// A sampler written as bytes across a watch-page boundary (eight bytes
     /// each side) is mirrored at the next sync, and its neighbour is not
-    /// (foxhound #504: before, the record was left to the unwritten first
+    /// (readmet3xt-lab and contributors, #504: before, the record was left to the unwritten first
     /// page and never made). It needs a host GPU; without one it says it was
     /// skipped.
     #[cfg(windows)]

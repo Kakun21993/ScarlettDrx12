@@ -335,7 +335,7 @@ const IMAGE_MAX: usize = 0xb06c200;
 /// The light bar colour the title's own effects asked for last (target 4 of
 /// its effect objects: type 1 sets the colour from the bytes at +0x10, type 2
 /// puts the default back), as the PS5 build shows it (police lights and the
-/// like). From lobomfz/VIctory-xmem#273 (`pad_effects.rs`). `None`: the pad's
+/// like). From lobomfz's project #273 (`pad_effects.rs`). `None`: the pad's
 /// own colour, or `DARNER_DS_LIGHTBAR`'s.
 static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
 
@@ -501,7 +501,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
         note_target(ty, target);
         // Targets: 0 and 1 the rumble motors (they reach the pad as rumble
-        // already), 2 L2, 3 R2, 4 the light bar (lobomfz/VIctory-xmem#273).
+        // already), 2 L2, 3 R2, 4 the light bar (lobomfz's project #273).
         if target == 4 {
             let colour = match ty {
                 1 => Some([values[0], values[1], values[2]]),

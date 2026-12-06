@@ -75,7 +75,7 @@ early development: one game runs so far, and compatibility with others varies.
 **The easy way: one file, nothing to build**
 
 1. Download `darner.exe` from the
-   [latest release](https://git.gtahub.st/TrustNo1/Darner/releases/latest).
+   [latest release](https://github.com/tyr0nsur/Darner/releases/latest).
 2. Put it into the folder of **your own dump** of the title's Xbox Series
    folder, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
@@ -289,7 +289,7 @@ Install [Rust](https://rustup.rs) and the
 with "Desktop development with C++", then in PowerShell:
 
 ```powershell
-git clone https://git.gtahub.st/TrustNo1/Darner
+git clone https://github.com/tyr0nsur/Darner.git
 cd Darner
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File scripts\build-darner.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
@@ -480,7 +480,7 @@ title reads). Steam starts `darner.exe` itself:
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 
-Darner began as a fork of VIctory and is tuned for
+Darner began as a fork of the compatibility layer by Marvisak and contributors and is tuned for
 **NVIDIA RTX** cards.
 
 ## The F1 menu: every setting explained
@@ -582,7 +582,7 @@ some places unlit. They make up for what ray tracing would have provided.
 
 | Setting | Options | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
-| **VIDEO MEMORY LIMIT** | AUTO, 4 GB, 6 GB, 8 GB, 10 GB, 12 GB | **AUTO** | The most video memory (VRAM) the game aims to use. AUTO is what Windows says the card can give. A lower limit leaves room for other programs (browser, recording, Discord), but textures may load later. | Set it **below** your card's size if you get stutters or "out of memory" crashes with apps open. Setting it higher than the card has does not help. |
+| **VIDEO MEMORY LIMIT** | AUTO, 4 GB, 6 GB, 8 GB, 10 GB, 12 GB | **AUTO** | The most video memory (VRAM) the game aims to use. AUTO is what Windows says the card can give. A lower limit leaves room for other programs (browser, recording, voice chat), but textures may load later. | Set it **below** your card's size if you get stutters or "out of memory" crashes with apps open. Setting it higher than the card has does not help. |
 | **SOFT VIEWS (NO CUT FREEZES)** | ON, OFF | **ON** | Memory that the game maps at two addresses is kept as copies rather than as Windows views, which froze the game at cutscene cuts. | ON avoids freezes. It uses a little more RAM. |
 | **TEXTURE NO WAIT** | ON, OFF | **ON** | A texture that is still loading is shown with whatever has arrived instead of the game waiting for all of it. | ON gives **fewer stalls**. A texture may look blurry for a moment. |
 | **SKIP BIG COPY-BACKS** | ON, OFF | **ON** | What shaders write into big buffers stays on the card instead of being copied back to the PC every frame. | ON is **faster**. Turn it OFF only to test whether part of the picture is missing. |
@@ -880,7 +880,7 @@ For logs and tests:
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
 | `DARNER_KEEP_RAM_GB` | a number of GB | off (not set) | Keeps at least that many GB of the game's memory in RAM, so Windows does not push it out to the page file when the PC runs low (which made the game run at half speed for minutes). Other programs are paged out instead; a number too large for the PC is refused and logged. | Avoids long slowdowns when RAM runs low; leaves less RAM for other programs. |
-| `DARNER_VRAM_BUDGET_MB` | a number of MB (2048 at least) | the budget Windows gives (not set) | The most video memory the game aims to use. A lower value leaves room on the card for other programs (browser, recording, Discord) and keeps a small card from overfilling; textures may load later. Also in F1: MEMORY > VIDEO MEMORY LIMIT. | Set below your card's size if you get stutters or out-of-memory crashes with other apps open; higher than the card does not help. |
+| `DARNER_VRAM_BUDGET_MB` | a number of MB (2048 at least) | the budget Windows gives (not set) | The most video memory the game aims to use. A lower value leaves room on the card for other programs (browser, recording, voice chat) and keeps a small card from overfilling; textures may load later. Also in F1: MEMORY > VIDEO MEMORY LIMIT. | Set below your card's size if you get stutters or out-of-memory crashes with other apps open; higher than the card does not help. |
 | `DARNER_SMALL_CARD_HEADROOM_MB` | a number of MB, at most 2048; 0 = off | 512 | On cards whose budget is under 7.5 GB (8 GB cards and smaller), and when `DARNER_VRAM_BUDGET_MB` is not set, the game plans this much under the budget Windows gives. DLSS, the driver and the screen's buffers take card memory the planning does not count; without this room the card sat over its budget and Windows moved memory to the PC on its own (frames of 2-7 s on a 6 GB laptop, #247). Never plans under 2 GB. | Fewer stalls and crashes on small cards; slightly more textures parked in PC memory. |
 | `DARNER_DLSS_WINDOW_HOLD` | 0, 1 (1 = on) | 1 in darner.exe, off otherwise | While DLSS loads, the game's address window (4 to 128 GB) is reserved whole for a moment, so the 36 GB and 20 GB that NVIDIA's libraries reserve as they load go elsewhere; the game's own reservations wait for that moment. Without it the game's big memory requests found no room at first, and some were refused (#238). | Not measured. |
 | `DARNER_PARK_COMPACT_WASTE` | 1 = on | off (not set) | *Under test.* Parked texture blocks in the PC's memory that are mostly holes (1 GB or more free, and at least a third of them free) have their idle textures let go, so the blocks empty and the shared memory is given back, also when the PC has room. Long runs grew the shared memory to 15.8 GB with 6.7 GB of it free inside blocks (#201). | Less shared memory in long runs; a texture let go is made again at its next use. |
@@ -988,7 +988,6 @@ For logs and tests:
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
-| `DARNER_UPDATE_CHECK` | 0 = off | on | At each start, asks git.gtahub.st once for the newest release's name (one small request with Windows' curl.exe, 5 s at most; nothing is downloaded and nothing about you is sent). When it is newer than this build, the console and the top of the picture say so and where to get it (fluxer.gg/tvbi7U5D). | None. |
 | `DARNER_CLEAR_SHADERS` | 1 = clear at this start | off (not set) | Deletes the translated shaders and built pipelines before the game starts, so they are made again (settings, saves, logs and the patched game images are kept). Use it if the picture is broken after an update. The F1 menu's restart sets it; it works only as a variable present when darner.exe starts, not from darner-settings.txt. Also in F1: TOOLS > CLEAR SHADER CACHE. | Stutters until shaders are built again (or preloaded). |
 | `DARNER_EARLY_ALL` | 1 = on | off (not set) | Every shader the game creates is built at once, asked for before or not, so the driver's cache holds it for later runs. | Longer start; fewer shader stutters in later runs. |
 | `DARNER_PRELOAD` | 1 = preload at this start | off (not set); a start also preloads, in its window, until one preload of this darner.exe has finished (`DARNER_FIRST_START_PRELOAD=0`: only when asked) | Builds every shader and known pipeline before the game starts, so it stutters far less while you play; it can take a long time. The F1 menu's restart sets it; it works only as a variable present when darner.exe starts (or use `darner play --preload`). Also in F1: TOOLS > PRELOAD SHADERS. | Fewer stutters afterwards; a long wait first. |
@@ -1933,14 +1932,10 @@ For logs and tests:
 This repository did not come from one place, and the base it stands on today
 is the end of a long comparison, not the start of the work.
 We built, ran and measured many projects on the same NVIDIA PC: Leonida,
-Marvisak's VIctory,
-fxceless's fork,
-the 7900 XTX fork,
-Belobug's,
-DexNom's,
-CGBJ's cool_fox, Kelvaroq's, Neptune,
-xcl (another layer for the same title) and then
-[foxhound](https://github.com/readmet3xt-lab/foxhound). On each we found what
+work by Marvisak, fxceless, avatarmanz, Belobug, DexNom and CGBJ,
+along with Kelvaroq's work and Neptune,
+work by ivall and contributors on another layer for the same title and then
+work by readmet3xt-lab and contributors. On each we found what
 stopped it on an RTX card, fixed or worked around it, measured the result, and
 carried what we learned to the next. Every pull request sent here was built
 and run on the same card before it was merged. No single project got here
@@ -2320,21 +2315,19 @@ need it.
 
 </details>
 
-801 pull requests from 261 contributors merged so far (as of 2026-11-30):
-[the full list](https://git.gtahub.st/TrustNo1/Darner/pulls?q=is%3Apr+is%3Amerged).
+801 pull requests from 261 contributors merged so far (as of 2026-11-30).
 
-### The base since 2026-11-26: foxhound
+### The base since 2026-11-26: readmet3xt-lab and contributors
 
-On 2026-11-26 this fork moved onto
-[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)
+On 2026-11-26 this fork adopted the code base by readmet3xt-lab and contributors
 (`02fc18a`, GPL-3.0-or-later). On the same PC it ran the same rooms at close to
 twice the frame rate of what this fork had, at a higher resolution, so its
 tree is now this one's, with its history kept, and this fork's own additions
-are on top. What foxhound is and how it got there is in its own README, kept as
+are on top. The authors describe their work in the README preserved as
 [docs/README-nvidia.md](docs/README-nvidia.md); its measurements are in
 [docs/findings.md](docs/findings.md).
 
-What foxhound brings:
+What readmet3xt-lab and contributors brought:
 
 - the Series X profile at a native 2560x1440;
 - DLSS Super Resolution and DLSS Frame Generation through NVIDIA Streamline,
@@ -2359,7 +2352,7 @@ rooms.
 | Device losses, crashes | none in the measured runs |
 | Before this base (Series S, 720p to 1080p by DLSS) | 15-17 frames a second in the same rooms |
 
-foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
+The authors' measurements on an RTX 4070 SUPER are in their README.
 
 What is known to be wrong:
 
@@ -2375,10 +2368,10 @@ What is known to be wrong:
 - **Frames are only generated while the game's window has the focus**, and
   about a second passes after a change before they come.
 - **The first run of every new build stutters** while the driver compiles
-  pipelines (foxhound's README, *Warming up*, says how to make them ahead).
+  pipelines (see *Warming up* in [the graphics README](docs/README-nvidia.md)).
 - "SAVE AND RESTART NOW" can leave the old game's process behind without a
   window; it goes when the PC restarts.
-- What foxhound lists as wrong (the heat-haze pass left out, hitches in
+- What the authors list as known issues (the heat-haze pass left out, hitches in
   cutscenes) applies here too.
 
 ## How to run it
@@ -2398,7 +2391,7 @@ and later have this feature. GeForce GTX 10 series cards lack it even with the
 Agility SDK installed.
 
 ```powershell
-git clone https://git.gtahub.st/TrustNo1/Darner
+git clone https://github.com/tyr0nsur/Darner.git
 cd Darner
 copy darner.example.toml darner.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
@@ -2458,7 +2451,7 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 ## How it works, and the findings
 
-- [docs/README-nvidia.md](docs/README-nvidia.md): foxhound's own README
+- [docs/README-nvidia.md](docs/README-nvidia.md): README by readmet3xt-lab and contributors
   (set-up by hand, warming up, its switches).
 - [docs/troubleshooting.md](docs/troubleshooting.md): common errors and what
   to do about them.
@@ -2485,17 +2478,23 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
-- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
-  readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
-- **VIctory** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **fxceless/victory-fork**,
-  **avatarmanz/VIctory-7900XTX**,
-  **codec-d/cool_fox**,
-  **DexNom/VIctory**,
-  **Belobug/VIctory-Belobug-AMD**
-  and the others foxhound's README names.
+- **readmet3xt-lab and contributors** — the current code base, including
+  native 1440p output for the Series X profile, Streamline integration and
+  lighting and reflection work.
+- **Marvisak and contributors** — the loader, runtime services, Direct3D 12
+  backend and shader recompiler.
+- **fxceless and contributors** — rendering compatibility fixes and integration
+  of community pull requests.
+- **avatarmanz** — submission pipeline, write guards, relay and performance
+  improvements.
+- **codec-d** — the earlier code base from which the current graphics work
+  developed.
+- **DexNom** — native 1440p output, the Series X FidelityFX path and ray
+  tracing fixes.
+- **Belobug** — lighting estimates, renderer and heap work, texture upload
+  ordering and the frame rate switch.
+- **Other contributors to the technical foundations** are credited in the
+  [graphics documentation](docs/README-nvidia.md#credits).
 - Everyone who sent pull requests to this project: they are named in
   [CREDITS.md](CREDITS.md).
 - Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves:
@@ -2510,7 +2509,7 @@ A tree of other people's work with a little on top; the history is kept.
     (`crates/darner-shader/src/gfx10/opcodes.rs`, `crates/darner-formats/src/texture.rs`).
   - **Xbox2Windows** (MIT): BC2 format constants
     (`crates/darner-formats/src/bcpack_bc2_tables.rs`).
-  - **XCL** (github.com/ivall/xcl, GPL-2.0-only): the decoder and emulation of
+  - **ivall and contributors** (GPL-2.0-only): the decoder and emulation of
     console-only CPU instructions (`crates/darner-loader/src/console_insn.rs`,
     `console_insn_decode.rs`). GPL-2.0-only code does not combine with this project's
     GPL-3.0-or-later licence: this part is to be replaced with code written from the

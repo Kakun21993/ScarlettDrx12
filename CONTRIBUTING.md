@@ -31,7 +31,7 @@ go up.
 3. Otherwise, open one issue per problem, with both logs (see the top of the
    [README](README.md)), your GPU, Windows version and release.
 
-Ask questions in [Issues](https://git.gtahub.st/TrustNo1/Darner/issues).
+For published builds and known issues, see the [release notes](https://github.com/tyr0nsur/Darner/releases/latest).
 
 ## Sending a pull request
 

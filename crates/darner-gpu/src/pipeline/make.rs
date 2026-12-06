@@ -261,7 +261,7 @@ fn leave_out() -> &'static [String] {
 /// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
 /// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
-/// fxceless/victory-fork's README of 2026-11-27 names the same two programs and form). Left
+/// fxceless's README of 2026-11-27 names the same two programs and form). Left
 /// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739);
 /// `DARNER_WATER_LIGHT=1` (or WATER LIGHT in the F1 menu) runs them again.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
@@ -319,7 +319,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
 /// map, which the title dispatches once: a dispatch dropped while its pipeline
 /// was still being made left the faces without their skin, eyes and teeth
 /// floating (the pipeline was made 29.8 s after its first bind on an RTX 4090,
-/// TaynanGT/Vice-Tay#372; avatarmanz/VIctory-7900XTX#166). Made at creation it
+/// TaynanGT/Vice-Tay#372; avatarmanz's project #166). Made at creation it
 /// was ready 48 s before that bind there.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
@@ -1309,7 +1309,7 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
 /// in the whole run, passes over the screen included; past the cap its draws
 /// are dropped at once while the workers build it. The frame's budget is
 /// shared by what asks in a frame, so a slow pipeline bound every frame takes
-/// it again every frame (fxceless/victory-fork#1181: a median of 761 ms a
+/// it again every frame (fxceless's project #1181: a median of 761 ms a
 /// frame, 1.3 fps, under vkd3d-proton), and re-waits nearly never pay: every
 /// screen wait that ran out its 10 s once ran out again (55 waits, 550 s; 34
 /// of the 43 waits after such a one too), while every wait under 5 s got its

@@ -334,7 +334,7 @@ type File = *mut c_void;
 /// some 80,000 small synchronous calls, each of which then waits for the
 /// drive. The bytes are the same either way. Opens for writing keep their
 /// flags, and so do overlapped ones (`ReadFileScatter` needs no buffering).
-/// The same change as Marvisak/VIctory#2427's for packs.
+/// The same change as Marvisak's project #2427's for packs.
 mod title_io {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

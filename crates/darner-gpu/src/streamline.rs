@@ -1136,7 +1136,7 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
 /// The highest shader model of the card the title's device is made on
 /// (`hardware_adapter`; else the first adapter), from a device made for the
 /// question; `None` without one. Windows' first adapter can be an integrated GPU
-/// (foxhound issue #14), whose answer is not the card's. Windows 10's own
+/// (readmet3xt-lab and contributors, issue #14), whose answer is not the card's. Windows 10's own
 /// Direct3D 12 stops at 6.5; Microsoft's newer runtime (`D3D12\D3D12Core.dll`
 /// beside the program, which darner.exe asks for) runs 6.6. Made in a process of
 /// its own (`darner shader-model`), since a process keeps the first runtime it loads.

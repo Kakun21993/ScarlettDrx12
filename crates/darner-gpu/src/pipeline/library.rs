@@ -1645,7 +1645,7 @@ const COMPACT_LEAST: usize = 1000;
 /// leaves the library as it is too. Loading the world alone uses some 4,000
 /// pipelines, so a run that looked at the world for half a minute passes
 /// [`COMPACT_LEAST`], and the library is rebuilt from that short run's set:
-/// on 2026-12-01 (a VIctory run with the same rule and a 400 MB keep) 1.09
+/// on 2026-12-01 (a the build by Marvisak and contributors run with the same rule and a 400 MB keep) 1.09
 /// → 0.22 GB, and the next run made ~300 pipelines again in the world.
 fn keep_least_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();

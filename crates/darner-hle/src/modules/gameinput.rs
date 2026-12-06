@@ -34,7 +34,7 @@ use crate::{HleExport, HleModule};
 mod playstation;
 #[cfg(any(windows, test))]
 mod ps5_trigger;
-// The PS5 build's haptics on a DualSense's actuators (DARNER_DS_HAPTICS=1), from lobomfz/VIctory-xmem#273.
+// The PS5 build's haptics on a DualSense's actuators (DARNER_DS_HAPTICS=1), from lobomfz's project #273.
 #[cfg(any(windows, test))]
 mod haptics;
 // Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
@@ -5774,7 +5774,7 @@ mod tests {
             (RIGHT_STICK, 1.0, 1.0)
         );
 
-        // AircraftPilot keeps stock VIctory flight mapping: W/S -> left_y pitch, Z/C -> LT/RT, Shift/Ctrl -> L3/R3.
+        // AircraftPilot keeps the flight mapping by Marvisak and contributors: W/S -> left_y pitch, Z/C -> LT/RT, Shift/Ctrl -> L3/R3.
         let pilot = fallback_for_seat(&keys, VehicleSeat::AircraftPilot);
         assert_eq!(pilot, on_foot);
         let pilot_pitch_down = fallback_for_seat(

@@ -635,7 +635,7 @@ impl Module {
     /// exiting latch, as in DXC output.
     ///
     /// Adapted from powplusplus's 364c1bc and desplmfao's 91e3bdf in
-    /// Marvisak/VIctory#2309 (head ec845d633b47e4f98789a8f0353c172f3070d942).
+    /// Marvisak's project #2309 (head ec845d633b47e4f98789a8f0353c172f3070d942).
     pub fn single_latches(&mut self) {
         let n = self.blocks.len();
         if n == 0 {

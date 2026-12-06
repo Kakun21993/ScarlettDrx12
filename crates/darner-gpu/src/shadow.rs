@@ -193,7 +193,7 @@ pub(crate) struct Shadow {
     reads: std::sync::OnceLock<Box<crate::winreads::Reads>>,
 }
 
-/// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
+/// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e and contributors e66dcc25
 /// and advantyx/VIctyx 7f5497c8. The GPU reads the submission's snapshot, so a two-sided
 /// shadow's CPU mirror can use pageable process memory. Single-sided buffers
 /// and the upload checker still need a D3D12 resource.
@@ -5405,7 +5405,7 @@ mod wide_tests {
 /// `runs` takes the runs of the stretch (offsets into `title`, lengths)
 /// whose bytes are the GPU's and differ from the title's as read: only
 /// those are to be written, so a title write that lands between the read
-/// and the write elsewhere in the stretch stays (upstream VIctory #2009).
+/// and the write elsewhere in the stretch stays (Marvisak and contributors, #2009).
 /// `mask` is scratch.
 fn back_piece(
     host: &mut [u8],
@@ -5438,7 +5438,7 @@ fn back_piece(
     // the title's stays: the shader computed its byte from the copy's older
     // data (one cleared a bit of a record the title had already replaced,
     // and copying it back broke the title's object: an access violation
-    // through 0xffffffff00000000; PalmVIDev e0b70476, VIctory f39c6c2).
+    // through 0xffffffff00000000; PalmVIDev e0b70476, commit f39c6c2 from Marvisak and contributors).
     mask.clear();
     mask.resize(n, 0);
     let mut differs = 0u8;
@@ -7185,7 +7185,7 @@ mod piece_tests {
 /// at `written` alone, so a page of a range shaders may be writing that the
 /// copy never took, and the title had not written lately, was neither
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
-/// shaders read zeros there (fxceless/victory-fork#206: missing geometry
+/// shaders read zeros there (fxceless's project #206: missing geometry
 /// with `DARNER_LATE_WAIT`/`DARNER_RELAY`).
 #[cfg(test)]
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
@@ -13686,7 +13686,7 @@ fn trim_exact_pool(pressured: bool) {
 /// view starts at any address, and the title places views at ring
 /// positions inside its big GPU heap. Such a view was refused and its slot
 /// read zeros ("buffer view not on an element of its host copy", in every
-/// run; upstream VIctory 86a5ed6 found its meshlet culling constants and
+/// run; commit 86a5ed6 from Marvisak and contributors found its meshlet culling constants and
 /// colour-bake parameter blocks among them and gives each a copy of its
 /// own bytes, as here).
 ///

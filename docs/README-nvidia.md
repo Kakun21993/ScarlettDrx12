@@ -1,8 +1,8 @@
 # Darner
 
 Darner is an emulator for Xbox Series X|S games on Windows PCs: it runs a game's own code natively and
-emulates the console's system and graphics, from files **you** supply. It began as a fork of
-VIctory. Darner is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
+emulates the console's system and graphics, from files **you** supply. It began as a fork of the layer by Marvisak and contributors.
+Darner is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
 stalls at scene cuts.
 
@@ -171,20 +171,20 @@ checks the asset policy.
 A tree of other people's work with more on top; the history is kept, and commits taken from elsewhere name the
 commit and its author.
 
-- **VIctory** by Marvisak and its contributors: the loader, the runtime
+- **Marvisak and contributors**: the loader, the runtime
   services, the Direct3D 12 back end and the shader recompiler.
-- **fxceless/victory-fork** and the people whose pull requests it carries.
-- **avatarmanz/VIctory-7900XTX**: the submission line, write
+- **fxceless and contributors**: rendering compatibility fixes and integration of community pull requests.
+- **avatarmanz**: the submission line, write
   guards, relay and much of the speed work this fork starts from.
-- **codec-d/cool_fox**: the base this fork was taken from.
-- **DexNom/VIctory**: native 1440p output, the FidelityFX path on Series X,
+- **codec-d**: the base this fork was taken from.
+- **DexNom**: native 1440p output, the FidelityFX path on Series X,
   ray tracing fixes.
-- **Belobug/VIctory-Belobug-AMD**: the light estimate, renderer
+- **Belobug**: the light estimate, renderer
   ports (constants heap in place, heap records), texture upload order, the frame rate switch; ported commits name
   their source.
-- **FQY55kai/ZJOU-DARNER**, **myokex/victory-amd**
+- **FQY55kai**, **myokex**
   (with Spexivus, joroyt and tightfall), Joshua Odom, **Geckomacabre** and **cxy0072019-sketch**.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title behaves under another
+- Code by **ivall and contributors** (GPL-2.0-only) was read for how the same title behaves under another
   layer. One part was ported from it (the decoder and emulation of console-only CPU instructions,
   `crates/darner-loader/src/console_insn.rs`); its licence does not combine with this project's, so
   that part is to be replaced or removed.

@@ -3218,7 +3218,7 @@ fn hosted_with(
         crate::descriptor::texture_made(this as usize);
         // Let go by `slot_evict` (`DARNER_SLOT_EVICT=1`) and back: counted,
         // and not taken so again for a while (memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0).
+        // skornuta and contributors 57fb136, GPL-3.0).
         let evicted = r.host.slot_evicted.swap(0, Relaxed);
         if evicted != 0 {
             let now = crate::host::moment();
@@ -3355,7 +3355,7 @@ fn room_weighing(memory: Option<[u64; 4]>, weighed_out: &mut Option<u64>) -> boo
             let credited = weighed < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`DARNER_ROOM_REAL`, on by default;
-            // `=0` as before). Ported from readmet3xt-lab/foxhound commit
+            // `=0` as before). Ported from readmet3xt-lab and contributors commit
             // 4349ab56 (GPL-3.0-or-later). The room above takes that free space
             // for room, which it is only for a texture that fits a hole: when
             // fragmented holes let `used - free_in_blocks` stay below `line`
@@ -3413,7 +3413,7 @@ static ROOM_REAL: [std::sync::atomic::AtomicU64; 1] =
 /// texture blocks while process VRAM usage is within [`REAL_MARGIN`] of
 /// `budget` (inclusive) or over it.
 ///
-/// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+/// Ported from readmet3xt-lab and contributors commit `4349ab56` (GPL-3.0-or-later).
 #[cfg(any(windows, test))]
 fn real_budget_blocks(credited: bool, budget: u64, used: u64) -> bool {
     credited && used >= budget.saturating_sub(REAL_MARGIN)
@@ -4936,7 +4936,7 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
-    // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
+    // Memory stack by skornuta (commit 57fb136,
     // GPL-3.0): `DARNER_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { card_rule.0 };
     // (On the sweep's thread a slice of its own, with no lock held.)
@@ -4996,7 +4996,7 @@ fn idle_sweep_policy(host_idle: Option<u64>, card_rule: (u64, u64)) -> (u64, u64
     }
 }
 
-// Slot eviction: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
+// Slot eviction: memory stack by skornuta (commit 57fb136, GPL-3.0),
 // patches 06 and 07 and the slot eviction of their base.
 
 /// Counts of [`slot_evict`]: textures let go though slots showed them,
@@ -8542,7 +8542,7 @@ mod tests {
         assert_eq!(page_pools().live.len(), before);
     }
 
-    // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
+    // Slot eviction's tests: memory stack by skornuta (commit 57fb136,
     // GPL-3.0).
 
     /// The slot eviction line says nothing while nothing happened, and what

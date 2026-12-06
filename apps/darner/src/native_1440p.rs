@@ -18,7 +18,7 @@
 //! at 0 and no legacy size, so with a 1440p output its menus and HUD were laid
 //! out on a 2560x1440 stage with their 4K-sized content, 1.5 times too large.
 //!
-//! Ported from DexNom's fork (DexNom/VIctory, `apps/darner/src/native_1440p.rs`,
+//! Ported from DexNom and contributors (`apps/darner/src/native_1440p.rs`,
 //! GPL-3.0-or-later), its native 1440p part only. Every field is checked
 //! against the stock bytes first: another build is refused, not patched.
 
@@ -423,7 +423,7 @@ pub(super) fn prepare_temporal(image: &mut PreparedImage) -> Result<()> {
 /// image pairs them (2/3 each). Every patched instruction is checked against
 /// the stock bytes first; nothing is written if one differs.
 ///
-/// From DexNom's fork (DexNom/VIctory, `apps/darner/src/native_1440p.rs`,
+/// From DexNom and contributors (`apps/darner/src/native_1440p.rs`,
 /// `prepare_fsr_4k`, GPL-3.0-or-later), there for a 4K output; kept here
 /// with the 1440p one.
 pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<()> {

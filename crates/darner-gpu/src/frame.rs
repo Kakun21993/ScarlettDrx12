@@ -109,7 +109,7 @@ fn interval_override() -> Option<Duration> {
 /// draws between the world and what comes before it.
 ///
 /// The title's opening animation and videos are made for its 30 frames a
-/// second. Ticked at 60 (RX 7900 GRE under Wine, borntofrag34/VIctory-7900XTX
+/// second. Ticked at 60 (RX 7900 GRE under Wine, borntofrag34 and contributors
 /// run 98, frames compared one by one), 7 of 100 frames in a row of the
 /// animation were the frame before again, a hitch every fourteenth frame,
 /// and 58 of 100 of a video of 24 pictures a second, two and three ticks a

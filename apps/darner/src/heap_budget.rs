@@ -43,7 +43,7 @@
 //!    +0x24796bc) and fills it as a cache; all title memory is pinned RAM
 //!    here, so on 16 GB of RAM little stays free. The size in that
 //!    instruction is replaced. Below 1,024 MiB the title stops in System
-//!    Init. The offset and bytes are from lobomfz/VIctory-xmem PR #264
+//!    Init. The offset and bytes are from lobomfz and contributors PR #264
 //!    (author Simo). Their numbers (RX 9070 16 GB, Ryzen 7 5700X3D, 16 GB
 //!    RAM, not ours): stock 6,236 MiB was OOM-killed, 127-151 MB free; 3,977
 //!    (the Series S size) ran through, least free RAM 1,808 MB, p99 80 ms

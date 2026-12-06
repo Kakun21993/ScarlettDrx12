@@ -190,7 +190,7 @@ Write-Host "Starting the game: $what"
 Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
 $env:DARNER_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
-# foxhound reads these but build-darner.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
+# readmet3xt-lab's build reads these but build-darner.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
 # (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. NVIDIA_NO_TUNE=1: leave them out.
 $cpus = [Environment]::ProcessorCount
 $more = @{ DARNER_PLACED_ORDER = '1' }

@@ -874,7 +874,7 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
 }
 
 /// A dispatch counted in threads: of the last group only the lanes below the
-/// count store (after DexNom/VIctory bc3cd4b0).
+/// count store (after DexNom and contributors bc3cd4b0).
 #[test]
 fn the_lanes_past_a_count_of_threads_do_not_run() {
     // Each lane that runs adds 1 to counter[local x].
@@ -3990,7 +3990,7 @@ fn lower_uav_order_case(
     (wave_size, shader)
 }
 
-/// Regression test for Marvisak/VIctory#3766: a wave64 compute shader with no lane reads and no
+/// Regression test for Marvisak's project #3766: a wave64 compute shader with no lane reads and no
 /// LDS where one half writes a UAV dword and the other half subsequently loads it without an
 /// `s_barrier`.
 /// - On 64-lane hosts (`host_wave = 64`): requests `WaveSize(64)` at zero barrier cost.

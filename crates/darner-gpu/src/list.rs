@@ -235,7 +235,7 @@ pub(crate) fn external(this: This, work: External) -> bool {
 /// [`crate::hwrt`]) at this place of title list `this`: [`external`] work, so
 /// it runs in the list's order with `DARNER_THIN=1` and the title's binding
 /// is set again after the instance remapping's dispatch. (Ported from
-/// Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0, which gave it an op of its own.)
+/// Leslie-d-a and contributors 61e389e0, which gave it an op of its own.)
 #[cfg(windows)]
 pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
     external(this, Box::new(move |host| crate::hwrt::execute_op(host, op)));
@@ -390,7 +390,7 @@ pub(crate) fn trim_idle(now: u64) {
     drop(retired);
 }
 
-// Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
+// Idle-list trim: memory stack by skornuta (commit 57fb136, GPL-3.0),
 // patch 13 (and the idle trim of its base).
 
 /// Idle lists destroyed by [`idle_trim`] since the start.
@@ -502,7 +502,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
             // With `DARNER_ALLOCATOR_TRIM=1` (memory stack by skornuta,
-            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
+            // skornuta and contributors 57fb136, GPL-3.0): lists the
             // frames did not need for that long are destroyed, with their
             // allocators. Their submissions have run, as every idle list's.
             if let Some(secs) = idle_trim() {
@@ -4731,7 +4731,7 @@ mod tests {
     }
 
     /// Only the oldest idle lists, those past the age, are stale (memory
-    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    /// stack by skornuta, commit 57fb136, GPL-3.0).
     #[cfg(windows)]
     #[test]
     fn only_the_oldest_idle_lists_are_stale() {

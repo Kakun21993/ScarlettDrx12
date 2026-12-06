@@ -9,8 +9,8 @@
 //! the GPU with a tiny compute shader, and hands host TLAS GPU VAs to lifted
 //! `RayQuery` trace shaders.
 //!
-//! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0 + 5f55bca8 (hwrt branch
-//! 7fdb87fa); original by dakisback2/VIctory-Nvidia-Linux ecc49d5b and 72f8316a
+//! Ported from Leslie-d-a and contributors 61e389e0 + 5f55bca8 (hwrt branch
+//! 7fdb87fa); original by dakisback2 and contributors ecc49d5b and 72f8316a
 //! (GPL-3.0). Adapted to this tree: its descriptor views, residency books and
 //! counters.
 //!
@@ -20,14 +20,14 @@
 //!   `VertexCount` becomes `0,0,0` (`clamp_ib`), at every build and refit,
 //!   whatever the CPU could read of the title's buffer, and a geometry that
 //!   cannot be given keeps its place as an inactive one, so `GeometryIndex`
-//!   stays the title's (idea from mrvdkpro/VIctory-NativeRT);
+//!   stays the title's (idea from mrvdkpro and contributors);
 //! - positions that are not finite or farther than 1e10 become NaN, which DXR
 //!   takes for an inactive triangle (`copy_vb`, and [`sane_position`] for the
-//!   vertices decoded here) (idea from mrvdkpro/VIctory-NativeRT);
+//!   vertices decoded here) (idea from mrvdkpro and contributors);
 //! - every build has scratch and instance memory of its own, used again only
 //!   once the list that used it has run its last time ([`LeasePool`]), and a
 //!   TLAS keeps the BLASes it may name until it is built again or let go
-//!   (idea from akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox #455)).
+//!   (idea from akimfomin and contributors issue #8 (TuxBox #455)).
 
 // The `XboxBvhBuilder` entry points take the title's pointers as the DLL's do
 // (`darner-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
@@ -1040,7 +1040,7 @@ const LEASE_SPARE: u64 = 256 << 20;
 /// list that used it is reset after its last execution ([`HostList::hold`]):
 /// two lists, or two executions in flight, never share one. Before, one
 /// scratch buffer and one instance buffer served every list. (Idea from
-/// akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox #455).)
+/// akimfomin and contributors issue #8 (TuxBox #455).)
 struct LeasePool<T> {
     free: Vec<(u64, T)>,
     free_bytes: u64,
@@ -1102,7 +1102,7 @@ impl Drop for Lease {
 /// The BLAS buffers a TLAS may name (those of the remap table it was built
 /// from): kept with it until it is built again or let go, then retired, so
 /// that a BLAS built anew elsewhere or evicted is never freed under a TLAS
-/// still used. (Idea from akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox
+/// still used. (Idea from akimfomin and contributors issue #8 (TuxBox
 /// #455).)
 #[derive(Default)]
 struct BlasRefs {

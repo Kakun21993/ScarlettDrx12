@@ -657,7 +657,7 @@ pub(crate) fn making() -> u64 {
 
 /// Host pipelines created or loaded from the library since the start: each
 /// is the display driver at its cache of compiled programs (for
-/// `crate::ramtrim`'s pipeline gate; from KyleS98/VIctory-Neo 18231b9).
+/// `crate::ramtrim`'s pipeline gate; from KyleS98 and contributors 18231b9).
 #[cfg(windows)]
 pub(crate) fn made_so_far() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;

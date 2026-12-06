@@ -40,7 +40,7 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 
 /// Pre-flight check of a known build's startup archive (`KnownBuild::startup_archive`):
 /// there, readable, and an RPF9 archive ("9FPR"), else an error that names the file.
-/// Ported from Marvisak/VIctory a3acc87 (Peter Bonanni).
+/// Ported from Peter Bonanni (commit a3acc87).
 #[cfg(windows)]
 fn check_startup_archive(path: &Path) -> Result<()> {
     use std::io::Read;
@@ -67,8 +67,8 @@ const ARCHIVE_CHECK_ENV: &str = "DARNER_ARCHIVE_CHECK";
 
 /// The package's archives that do not start as RPF9 ones ("9FPR"): every `.rpf` beside the
 /// executable and under its `pack` folder. All 22 of Series 1.0.2.1's are RPF9 (counted by
-/// superboynick in Marvisak/VIctory#12), so one that is not is damaged. In
-/// Marvisak/VIctory#3492 a resumed download had left a file of the right size with its first
+/// superboynick in Marvisak's project #12), so one that is not is damaged. In
+/// Marvisak's project #3492 a resumed download had left a file of the right size with its first
 /// 16 MiB zeroed (`pack\story000_restofworld\story000_restofworld.rpf`), and the title
 /// trapped at +0x29defb1 one to four minutes into the start, which names nothing. Blocks
 /// zeroed further in are not seen here.
@@ -510,7 +510,7 @@ pub fn run(
             println!("build          {} ({hash})", build.label);
             // The archive the title opens first: without it, or with another file in its
             // place, the title stops in its package mounts at a breakpoint (+0x2237178)
-            // before any window, which names nothing (Marvisak/VIctory#8 and #12).
+            // before any window, which names nothing (Marvisak's project #8 and #12).
             if execute {
                 let title_dir = exe.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 // Every archive of the package first, by name (a look-alike named) and by its
@@ -1292,7 +1292,7 @@ fn timers(base: usize, size: usize) {
 /// that reads as a crash). Here a stall that recovers (a long shader build or stream-in on a slow
 /// PC) is not a hang, and every run on an RTX 5060 Laptop that ended at `+0x23cf683` had stood 30 s
 /// with its frames stopped first. Bit 0 of the byte at `+0x71b6340` is the watchdog's quit flag:
-/// set, its thread leaves before it counts (found in trustno1-coder/VIctory-NVIDIA#1428). Set here
+/// set, its thread leaves before it counts (found in TrustNo1-Coder's project #1428). Set here
 /// only for the image this was read from: the trap must be where it was found. Set again every
 /// half second, as the title may clear it while it starts. `DARNER_TITLE_WATCHDOG=1`: the
 /// title's watchdog is left alone.
@@ -2247,7 +2247,7 @@ mod startup_archive_tests {
     }
 
     /// Every `.rpf` beside the executable and under `pack` must start as RPF9: a zeroed one
-    /// (as Marvisak/VIctory#3492's), a short one and a foreign one are named, in order and
+    /// (as in report #3492 from Marvisak's project), a short one and a foreign one are named, in order and
     /// relative to the folder; other files and folders are not looked at.
     #[test]
     fn damaged_archives_of_the_package_are_named() {

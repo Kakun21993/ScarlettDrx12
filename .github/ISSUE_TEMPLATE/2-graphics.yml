@@ -22,7 +22,7 @@ body:
     attributes:
       label: Before you post
       options:
-        - label: I read the pinned known-issues thread at the top of the issue list (https://git.gtahub.st/TrustNo1/Darner/issues). If my problem is listed there, I reply in that thread instead of opening this.
+        - label: I read the notes for the latest release (https://github.com/tyr0nsur/Darner/releases/latest) and checked for a matching issue.
           required: true
         - label: This issue is about one problem.
           required: true

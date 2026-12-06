@@ -1,7 +1,7 @@
-//! Port of DexNom/VIctory PR 62 (MrToucann, 2152e55b), size-query part only: AMD's shader
+//! Port of MrToucann (PR 62, commit 2152e55b), size-query part only: AMD's shader
 //! compiler (amdxc64, RX 9060 XT / 9070 XT, driver 32.0.32029.2010) reads a null pointer
 //! building a pipeline where a buffer's size is asked through the same uniform heap handle
-//! the buffer's loads use (fxceless/victory-fork#1213, IxMxAMAR). Here the size gets a heap
+//! the buffer's loads use (fxceless's project #1213, IxMxAMAR). Here the size gets a heap
 //! handle of its own, marked non-uniform, so the compiler cannot merge the two.
 //!
 //! The shader cache keys on the translator's sources (`darner-gpu`'s `build.rs`), so

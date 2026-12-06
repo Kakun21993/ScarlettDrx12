@@ -1,11 +1,10 @@
-> This is the README of fxceless/victory-fork as this fork had it, kept for its
+> This is the README by fxceless and contributors, preserved for its
 > description of upstream, the commands and the debugging switches. What it says of
 > speed and state is of that fork and another PC; this fork: [README](../README.md).
 
 # Darner fork (work in progress)
 
-A work-in-progress fork of VIctory, a
-compatibility layer that runs an Xbox Series title natively on Windows from
+A work-in-progress fork of the compatibility layer by Marvisak and contributors. It runs an Xbox Series title natively on Windows from
 files the user supplies. This fork follows upstream
 `main` and adds fixes aimed at one goal: getting the game's world to render
 correctly and playably on one particular PC.
@@ -16,12 +15,11 @@ developer or publisher.
 
 ## Credits
 
-- **VIctory** by Marvisak and its
-  contributors is the base of everything here: the loader, the runtime
+- **Marvisak and contributors** wrote the code this work builds on: the loader, the runtime
   services, the Direct3D 12 back end and the shader recompiler. Licensed
   GPL-3.0-or-later; so is this fork. Upstream's history is kept intact below
   the single commit that carries this fork's changes.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
+- Code by **ivall and contributors**
   (GPL-2.0-only) was used as a reference for how the same title behaves under
   another layer. Fixes inspired by it were written anew in Darner's code.
 - The guard over every view of a memory page is code by **myokex**
@@ -155,8 +153,8 @@ described in a comment where it is read.
 - A few style lints are switched off for this fork in the workspace `Cargo.toml` until the newer code is tidied.
 - Many changes here are specific to this title and this GPU, and some are marked `shortcut:` in the code where they approximate what the console does.
 
-Everything below this line is upstream VIctory's own README, unchanged; its
-status section describes upstream, not this fork.
+The original README by Marvisak and contributors is reproduced below. Its
+status section describes their version.
 
 ---
 
