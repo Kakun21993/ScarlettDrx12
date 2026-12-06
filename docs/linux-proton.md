@@ -45,6 +45,23 @@ env GAMEID=umu-default \
 Logs are in the prefix, under
 `drive_c/users/steamuser/AppData/Local/darner/logs`.
 
+`scripts/linux/darner.sh` wraps that line. It also sets what this page found
+useful: `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` (see "GPU hangs"
+below) and the two shader caches of "Compiled pipelines between runs", each
+left alone if you set it yourself:
+
+```sh
+scripts/linux/darner.sh --exe /path/to/darner.exe \
+    /path/to/dump/game_scarlett_master.exe DARNER_VRAM_BUDGET_MB=12000 --dlss off
+```
+
+`--prefix` and `--proton` (or `WINEPREFIX` and `PROTONPATH`) give the two
+folders, `--cache` the caches' folder, and `--dry-run` prints the command and
+starts nothing. Darner switches go after the game's exe as `NAME=VALUE`, or
+stay in the environment: the script hands both to `darner play` as `--set`,
+because `darner play` drops `DARNER_*` variables it did not set itself (#298).
+The script was checked with `--dry-run` only, not yet in a run under Proton.
+
 ### Recording memory during a systemd user service
 
 While the service is active, run the sampler from a separate terminal outside
