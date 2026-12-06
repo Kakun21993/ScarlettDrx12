@@ -50,7 +50,8 @@ For published builds and known issues, see the [release notes](https://github.co
 5. Say what you ran and what you didn't. If it hasn't been run in the game, say so
    plainly at the top. A change of a default (any switch or value that changes
    behaviour for users who set nothing) needs an A/B result on the cards it affects
-   (change off and on, same scene, settings and hardware). A switch that is off by
+   (change off and on, same scene, settings and hardware), measured with the bench kit
+   ([tools/bench-kit](tools/bench-kit/README.md)). A switch that is off by
    default says how it was checked. A docs-only or tests-only change says so and
    needs no A/B result.
 6. Before opening another, update or close any of yours that conflict with `main`,

@@ -10,3 +10,6 @@ How to take and deliver a task: [AGENTS.md, "The roadmap: what to work on"](AGEN
 - `claim` on a bug issue takes that issue.
 
 Bugs and questions go in a new issue, not in the roadmap's comments.
+
+Measuring: game benchmarks and A/B results use the bench kit, [tools/bench-kit](tools/bench-kit/README.md)
+(AGENTS.md, "Benchmarks").
