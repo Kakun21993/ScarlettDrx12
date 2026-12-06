@@ -43,6 +43,10 @@ early development: one game runs so far, and compatibility with others varies.
 > Many errors already have an answer in
 > [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
 
+> **Want to help?** The work anyone (and their agent) can pick up is in the pinned
+> [ROADMAP issue #693](https://git.gtahub.st/TrustNo1/Darner/issues/693); see [ROADMAP.md](ROADMAP.md)
+> and [AGENTS.md](AGENTS.md).
+
 ## Frame generation: what your card supports
 
 | Your card | Frame generation | Limits |
