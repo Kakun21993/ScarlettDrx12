@@ -197,6 +197,12 @@ fn key(name: &str) -> Option<u8> {
         "SHIFT" => 16,
         "CTRL" => 17,
         "ALT" => 18,
+        "LSHIFT" => 0xA0,
+        "RSHIFT" => 0xA1,
+        "LCTRL" | "LCONTROL" => 0xA2,
+        "RCTRL" | "RCONTROL" => 0xA3,
+        "LALT" | "LMENU" => 0xA4,
+        "RALT" | "RMENU" => 0xA5,
         "ESC" => 27,
         "SPACE" => 32,
         "LEFT" => 37,
@@ -214,9 +220,10 @@ fn parse(file: &str) -> Result<Bindings, String> {
         sensitivity: 0.045,
         driver_handbrake: vehicle::DEFAULT_HANDBRAKE,
     };
+    let file = file.strip_prefix('\u{FEFF}').unwrap_or(file);
     for (i, line) in file.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        let line = line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
             continue;
         }
         let err = || format!("Invalid binding on line {}: {}", i + 1, line);
@@ -441,7 +448,7 @@ impl Mouse {
             self.stick = [0.0; 2];
             return;
         }
-        let seconds = elapsed.as_secs_f32();
+        let seconds = elapsed.as_secs_f32().clamp(0.001, 0.05);
         let weight = 1.0 - (-seconds / 0.020).exp();
         // Filter velocity before limiting it. Clamping bursts first loses motion at low FPS.
         for (v, d) in self
@@ -531,6 +538,7 @@ pub(super) fn sample() -> Option<PadState> {
         .axes
         .each_ref()
         .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    let (right_x, right_y) = look_stick(axes[7] - axes[6], axes[9] - axes[8], m.stick);
     Some(PadState {
         buttons: b
             .buttons
@@ -541,16 +549,24 @@ pub(super) fn sample() -> Option<PadState> {
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],
         left_y: axes[5] - axes[4],
-        // The look keys over the mouse while one is held.
-        right_x: look(axes[7] - axes[6], m.stick[0]),
-        right_y: look(axes[9] - axes[8], m.stick[1]),
+        // The look keys over the mouse while held, normalized to the unit circle on diagonals.
+        right_x,
+        right_y,
     })
 }
 
-/// The right stick from the look keys (`keys`, -1 to 1) and the mouse: the keys while one is
-/// held, the mouse otherwise.
-fn look(keys: f32, mouse: f32) -> f32 {
-    if keys != 0.0 { keys } else { mouse }
+/// The right stick from the look keys (`kx`, `ky` in -1..=1) and the mouse:
+/// diagonal key holds normalize onto the unit circle so sweeps stay circular,
+/// and any axis with no look key held falls back to the mouse stick.
+fn look_stick(kx: f32, ky: f32, mouse: [f32; 2]) -> (f32, f32) {
+    if kx != 0.0 && ky != 0.0 {
+        let len = kx.hypot(ky);
+        return (kx / len, ky / len);
+    }
+    (
+        if kx != 0.0 { kx } else { mouse[0] },
+        if ky != 0.0 { ky } else { mouse[1] },
+    )
 }
 
 #[cfg(test)]
@@ -662,5 +678,43 @@ DpadDown = wheeldown",
         let mut w = Wheel::default();
         w.scroll(120 * 100);
         assert_eq!(w.queue.len(), WHEEL_QUEUE_MAX);
+    }
+
+    #[test]
+    fn parse_supports_utf8_bom_semicolon_comments_sections_and_side_modifiers() {
+        let raw = "\u{FEFF}Sensitivity = 0.2 ; fast\r\n[Controls]\r\nA = LShift, RShift # sprint\r\nB = LCtrl, RCtrl\r\nX = LAlt, RAlt\r\n";
+        let b = parse(raw).unwrap();
+        assert!((b.sensitivity - 0.2).abs() < 1e-6);
+        assert!(b.buttons.contains(&(0xA0, A)));
+        assert!(b.buttons.contains(&(0xA1, A)));
+        assert!(b.buttons.contains(&(0xA2, B)));
+        assert!(b.buttons.contains(&(0xA3, B)));
+        assert!(b.buttons.contains(&(0xA4, X)));
+        assert!(b.buttons.contains(&(0xA5, X)));
+    }
+
+    #[test]
+    fn update_look_clamps_extreme_elapsed_intervals() {
+        let start = Instant::now();
+        let mut m = Mouse::default();
+        // Zero elapsed time must not produce NaN/Inf.
+        m.update_look([5, -5], start, Duration::ZERO, 0.135);
+        assert!(m.stick[0].is_finite() && m.stick[1].is_finite());
+        assert!(m.stick[0] > 0.0 && m.stick[1] > 0.0);
+        // Large stall elapsed time is clamped to 50 ms so motion stays responsive and finite.
+        let mut m2 = Mouse::default();
+        m2.update_look([10, 0], start, Duration::from_secs(5), 0.135);
+        assert!(m2.stick[0].is_finite() && m2.stick[0] > 0.24);
+    }
+
+    #[test]
+    fn keyboard_look_diagonal_normalizes_to_unit_circle() {
+        let (rx, ry) = look_stick(1.0, 1.0, [0.0, 0.0]);
+        assert!((rx.hypot(ry) - 1.0).abs() < 1e-5);
+        assert!((rx - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!((ry - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        // Single-axis key preserves mouse on the perpendicular axis.
+        assert_eq!(look_stick(1.0, 0.0, [0.2, -0.5]), (1.0, -0.5));
+        assert_eq!(look_stick(0.0, 0.0, [0.2, -0.5]), (0.2, -0.5));
     }
 }
