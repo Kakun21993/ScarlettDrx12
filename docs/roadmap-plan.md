@@ -139,6 +139,33 @@ This section is the plan. The sections below it are kept as they were written.
 
 Unchanged: the lowest frame time, the card at its power limit, as little CPU overhead as possible, on machines from 2 cores to many. Two things were added by the user on this date: the streamed data that stays in PC memory is a priority, and the console's instruction set is to be handled properly instead of by faults.
 
+### Update of 2026-12-07: what the measurements since changed, and the order now
+
+**Late textures: the cause is in our own bookkeeping, not in decoding or uploading.** On the route at native 1440p the textures that become ready wait 15 ms at the median (with the texture pass at 16 ms a frame; 29 ms at 8). The lateness is 800-1,150 slots that wait more than 10 s, the oldest for the whole run, all with one signature: the game writes a placed view into the slot before the texture's bytes are streamed, the slot is put off ("later"), the bytes arrive afterwards, and the pass over textures picked by index never sees the slot again ("never seen" for 1,140 of 1,146). The draws that "read a stand-in" through tables are all the game's own null views and targets: no lateness there. A study of why such slots are never revisited is under way; the fix (a landed stream write over a waiting slot's memory makes it due) is the first item below. Decoding on the card would not change this.
+
+**The texture pass budget:** 16 ms a frame instead of 8 halves the waits that end and costs no frame at 1440p; 32 gains nothing and costs frames. To do: an adaptive cap (more where the card sets the frame).
+
+**List translation: no existing switch is a time gain; the host-heap idea is dead.** Counters by region of the game's view heap (2 list threads, per frame): tables made anew for chunks 9 and above 7,399 with 45,868 entries, of which 44,746 come from the list's own view cache and only 725 are made; on the direct path the three ring chunks inside the copy (6-8) take the slow branch for 7,395 of 10,388 entries every frame (a driver create each), chunk 5 mostly answers "known in the list" (54,404). So making tables anew is already the cheaper path per entry; mirroring more in place would cost more. Measured in instructions per draw against a base of 52,700: the list-view trio 49,400 with the same cycles (no time gained), the heap memo 51,600, null keep and stride skip nothing, the boundary shifts nothing; sharing tables across lists slows the frame from 35 to 51-58 ms as built. What does cut list time is placement: whole cores for the list threads take a quarter off their processor time.
+
+**The game's own threads.** Its eight workers are the threads that ask for console processors 0-7 (confirmed by the thread log: 55 threads, masks none 35, 0-13 15, 8-12 11, 0-7 8, 8-13 3, 13 1). Each on an efficiency core of its own (`DARNER_TITLE_CORES=workers`): 88.5 ms of processor time a frame against 94.9, instructions per cycle unchanged at 0.34, frame unchanged: a small gain, and it shows that the low instruction throughput is not caused by being moved between cores. The `umwait` wait pair is live; its effect is not measured yet.
+
+**The card (plan by a Fable agent at high effort).** The global bracket around placed copies fires about once a frame: not a lever. The waits are inside the game's lists: about 800 of its barriers a frame each become a global wait, 200-290 clamp passes of ours precede indirect dispatches, every list ends with bookkeeping copies, and 333 texture copies a frame have no known owner; together about a third of the card's floor, the rest is shader latency. Narrowing barriers never measured a gain; leaving waits out did. Single-run comparisons of the existing switches are inside the noise (16.1-17.3 ms of card time against 16.7); `DARNER_GROUP_WAITS` turned out to do nothing with our list threads (the replayed call passes no groups), which is itself an item.
+
+**Tooling.** One run can now flip switches in phases and report on against off with the spread between cycles (`DARNER_AB`, the `ab` build feature, `sampler/absum.pl`); counters per thread (`pmc-run`, `pmcrow.pl`); the late-texture lines (`DARNER_STREAM_STAGES`, `standsum.pl`); capture markers (`DARNER_MARKS=1`); the game's thread log (`DARNER_TITLE_THREADS_LOG=1`). Standstill runs are 40-60 s of world instead of 75.
+
+**Merged since the table above was written:** the console instructions replaced before the game runs, only where the CPU lacks them, the wait pair as `umwait` where the CPU has it; thread pool sizes from the kinds of cores; the index of reads in flight; libdeflate as the zlib decoder (21 % less decode time); the driver-cache trim as default; the allocator's second slice; the masked wait, the view-finish guard and the audio lock fix; three small per-draw switches (off); capture markers; the stuck-slot lines; the thread log and the worker placement (off). Done and waiting to be merged alone: the shader fix for accesses that cross a 64 KiB page (every shader retranslates once).
+
+**Order now**
+1. Late textures: the fix for slots never revisited, then the adaptive texture pass budget; verify on the route (stuck slots over 10 s toward zero).
+2. The daily exe built with the `ab` feature (after one run shows it costs nothing unused); then every comparison below is one run.
+3. The card, in the plan's order: bookkeeping out of the lists; a capture with markers to see what precedes each idle; fewer clamp passes; the game's waits passed with their groups (the `DARNER_GROUP_WAITS` replay), then lazy waits; texture copies by cause.
+4. Placement as one policy on the route: whole cores for 4-6 list threads, a core for the submitting thread, the workers on their own efficiency cores; `umwait` against `pause` measured.
+5. Memory: the streamed-data arena tried in a run (its index is in), the discard switch repaired, staging accounting, the trim seen acting in a warm drive.
+6. The shader page-crossing fix merged alone, with its warm-up and a before-and-after of the card's time.
+7. Every known pipeline made ahead of the user's next drive (`darner preload --all`).
+8. The submitting thread's three largest parts profiled.
+Behind these, in the user's order: the `.rpf` reader with the game as the key, textures stored detiled by the converter, decoding on the card.
+
 ### What limits performance, in order (the card left out, on the user's word)
 
 Ranked by the time each bounds a frame by, from the measurements in the table below. The card is left out of this ranking (track G stays paused): at native 1440p it is still what the frame waits for, so each item below is what comes next once it is not.
