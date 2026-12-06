@@ -968,7 +968,14 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                     }
                 }
             }
-            if ($short) { $why.Add("the frame lines end early ($($window.Count) in the window, about $(Format-Number ($Seconds / 5.5)) expected)") }
+            # A run that ended early is weighed by the part it measured: its frame lines end with it (2026-12-06: 299 lines in 1551.7 s).
+            $span = if ($null -ne $measured -and $measured -lt $Seconds - $tolerance) { $measured } else { $Seconds }
+            $lastLine = if ($window.Count) { $window[-1].at } else { $from }
+            $linesShort = if ($span -lt $Seconds) { $window.Count -lt $span / 7 -or $lastLine -lt $from.AddSeconds($span - 14) } else { $short }
+            if ($linesShort) {
+                $why.Add("the frame lines end early ($($window.Count) in the window, about $(Format-Number ($span / 5.5)) expected" +
+                    $(if ($span -lt $Seconds) { " in the $(Format-Number $span) s measured" }) + ')')
+            }
             if ($route -and $worldSince) {
                 $route.s_at_window_start = [math]::Round(($from - $worldSince).TotalSeconds, 1)
                 $end = $worldSince.AddSeconds([double]$route.covers_s)
@@ -1134,7 +1141,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         } else { '' }
         $md.Add('- soak: ' + $state + '; ' + (Format-Number $soak.measured_s) + ' of ' + $soak.requested_s + ' s measured' + $repeat)
         $names = [ordered]@{ private_gb = 'private (the title)'; commit_gb = 'commit (the PC)'; vram_mb = 'card (nvidia-smi, the whole card)' }
-        $md.Add('- memory growth over the window, least squares (MiB an hour; R2; samples): ' + (($names.Keys | ForEach-Object {
+        $over = if ($soak.status -ne 'complete' -and $null -ne $soak.measured_s) { 'the ' + (Format-Number $soak.measured_s) + ' s of the window measured' } else { 'the window' }
+        $md.Add('- memory growth over ' + $over + ', least squares (MiB an hour; R2; samples): ' + (($names.Keys | ForEach-Object {
             $g = $soak.memory[$_]
             $names[$_] + ' ' + $(if ($null -ne $g.slope_mib_per_h) { (Format-Number $g.slope_mib_per_h) + ' (' + (Format-Number $g.r2 '0.###') + '; ' + $g.samples + ')' } else { '- (' + $g.samples + ' samples)' })
         }) -join ', '))
@@ -1144,7 +1152,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             $md.Add('- ' + $names[$k] + ': ' + (Format-Number $g.first_mib) + ' MiB first, ' + (Format-Number $g.last_mib) + ' last (' +
                 (Format-Number $g.change_mib) + '), peak ' + (Format-Number $g.peak_mib) + '; MiB an hour in the first half ' +
                 (Format-Number $g.first_half_mib_per_h) + ', the second ' + (Format-Number $g.second_half_mib_per_h) + ', the last 30 minutes ' +
-                (Format-Number $g.last_30min_mib_per_h))
+                $(if ($null -ne $g.last_30min_mib_per_h) { Format-Number $g.last_30min_mib_per_h } else { '- (under an hour measured)' }))
         }
         $md.Add('- (a slope is growth seen, not a leak: gone by the last 30 minutes is filling that levels off, falling then is memory given back, holding is sustained, a low R2 is memory going up and down)')
     }
