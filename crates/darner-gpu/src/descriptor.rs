@@ -2954,6 +2954,19 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Releases that made views stale ([`forget`]), since the start. A host slot
+/// made from such a view keeps its quick word (`host::HostHeap::quick_shows`):
+/// `crate::draw`'s visited table entries (`DARNER_TABLE_VISITED`) whose record
+/// names a view object ([`names_object`]) are gone through again after one.
+pub(crate) static FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a record with generation word `generation` names a view object,
+/// which [`forget`] can make stale (constant and placed views are held whole
+/// in their record words).
+pub(crate) fn names_object(generation: u32) -> bool {
+    generation >> KIND_SHIFT == 0
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -2969,6 +2982,9 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    // (Before the generations move below, under the same lock: a visit that
+    // read the old count saw the views alive.)
+    FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another

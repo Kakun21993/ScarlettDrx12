@@ -7611,6 +7611,15 @@ impl HostHeap {
         }
     }
 
+    /// Whether slot `index` is made from record `key` and stays so
+    /// ([`HostHeap::quick_is`]): one load, no lock (`DARNER_TABLE_VISITED`).
+    /// A slot made null, made again or evicted has 0 there; one whose view
+    /// object was released keeps its key (`super::forget` changes only the
+    /// view's generation: `super::FORGOTTEN`).
+    pub(crate) fn quick_shows(&self, index: u32, key: u64) -> bool {
+        key != 0 && self.quick.get(index as usize).is_some_and(|q| q.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
     /// Whether slot `index` is backed by a made host descriptor (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {

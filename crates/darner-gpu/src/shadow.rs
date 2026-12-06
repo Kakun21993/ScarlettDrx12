@@ -8347,6 +8347,17 @@ impl Shadow {
         self.refresh_named(list, address, len, read, true);
     }
 
+    /// Whether [`Shadow::refresh`] has nothing to bring up to date for this
+    /// copy (the early returns of `refresh_named`): placed in the graphics
+    /// heap's twin, placed in the ReBAR pool, or the card's own. A second
+    /// refresh of it in a list does nothing (the card's own is kept with the
+    /// list at its first).
+    pub(crate) fn refresh_free(&self) -> bool {
+        (self.place.is_some() && crate::heap_twin::contains(self.start, self.len))
+            || self.place.as_ref().is_some_and(|place| place.backing == crate::inplace::PlacementBacking::RebarPool)
+            || self.owned
+    }
+
     fn refresh_named(self: &Arc<Self>, list: &HostList, address: u64, len: u64, read: Option<crate::winreads::Kind>, name: bool) {
         // Placed in the graphics heap's twin (`crate::heap_twin`): brought up
         // to date before each submission, whole.
