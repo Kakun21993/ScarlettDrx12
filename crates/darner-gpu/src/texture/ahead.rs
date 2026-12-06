@@ -280,6 +280,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if !contained {
         BYTES.fetch_add(bytes, Relaxed);
     }
+    crate::stagetimes::ahead_handed(bytes);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
@@ -536,6 +537,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         BYTES.fetch_sub(staging.read as u64, Relaxed);
     }
     for job in &jobs {
+        crate::stagetimes::ahead_ran(job.asked, job.staging.read as u64);
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;

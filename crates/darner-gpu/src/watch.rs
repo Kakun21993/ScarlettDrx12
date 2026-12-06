@@ -5413,6 +5413,8 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
         return;
     }
     crate::texdiscard::written(at, len);
+    // When, for the first serve of a texture there (`DARNER_STREAM_STAGES`).
+    crate::stagetimes::stream_written(at, len);
     crate::streamed::write_seen(crate::streamed::Site::Storage, at, len, false);
     crate::pagenotes::note(crate::pagenotes::Source::DirectStorage, at, len, true);
     if epochs_on() {

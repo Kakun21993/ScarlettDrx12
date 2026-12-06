@@ -1520,6 +1520,8 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = darner_gpu::timeline::span("streaming: a request");
+        // Decode and landing apart, by kind (`DARNER_STREAM_STAGES`).
+        let stages = darner_gpu::stagetimes::request(job.note.enqueued, started);
         // With `staging_next`, the staging goes back once the source is
         // read; the rest of the request still runs on this worker.
         let (staging, mut released) = (job.staging, false);
@@ -1537,6 +1539,12 @@ fn work(scheduler: &'static Scheduler) {
             job.staging = 0;
         }
         reading.end();
+        if let Some(stages) = stages {
+            let r = &job.request;
+            let kind = darner_gpu::stagetimes::kind(r.options & BCPACK != 0, r.options & ZLIB != 0);
+            let out = if r.options & (ZLIB | BCPACK) == 0 { r.source_size } else { r.destination_size };
+            stages.end(kind, u64::from(out), result.is_ok());
+        }
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -2051,7 +2059,7 @@ struct Note {
 impl Note {
     fn enqueued(request: &Request) -> Note {
         match trace() {
-            0 if stream_log::on() || stuck::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
+            0 if stream_log::on() || stuck::on() || darner_gpu::stagetimes::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
             _ => Note {
                 enqueued: Some(std::time::Instant::now()),
@@ -2571,6 +2579,7 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     landed();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
+        let _decoding = darner_gpu::stagetimes::decoding();
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
@@ -3113,8 +3122,11 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
 fn into_destination(
     request: &Request,
     len: usize,
-    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // `DARNER_STREAM_STAGES`: the fill is the decode, the rest the landing.
+    let _landing = darner_gpu::stagetimes::landing();
+    let mut fill = darner_gpu::stagetimes::timed_fill(fill);
     let audit = darner_gpu::touch_audit::on().then(|| darner_gpu::touch_audit::Stream {
         file: source_path(request),
         codec: match (request.options & ZLIB != 0, request.options & BCPACK != 0) {

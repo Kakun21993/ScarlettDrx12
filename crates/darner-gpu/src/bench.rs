@@ -25,7 +25,7 @@
 //! default) keeping the title's Present count beside each timestamp pair it
 //! queues, one relaxed load under the lock it already takes. With it set the
 //! present thread reads about a hundred relaxed atomics per row and hands a
-//! plain `Copy` row (under 1 KiB) to `SyncSender::try_send`. Formatting and
+//! plain `Copy` row (about 1 KiB) to `SyncSender::try_send`. Formatting and
 //! `WriteFile` happen on the `darner-bench` thread. That thread never blocks
 //! on the channel: it sleeps ([`SLEEP`]) and drains with `try_recv`, because
 //! a receiver parked in `recv_timeout` makes every `try_send` take the
@@ -150,6 +150,20 @@
 //! | idle_let_go_runs, idle_let_go_ms | count, ms, Δ | runs of the idle let-go of host texture copies and their time (part of the sweep, not all of it; slot eviction after it not included) | `resource::SWEPT_US[0]`, `[1]` |
 //! | events_lost | count, Δ | phase 2, empty | (reserved) |
 //! | list_cpu_ms | ms, Δ | the time the threads that translate lists (`DARNER_THIN`) ran on a processor while translating, all threads summed (the thread's cycles, `QueryThreadCycleTime`, in time-stamp counter ticks turned into time); empty without `DARNER_THIN` | `list::thin::cpu_us()` |
+//!
+//! The `stage_*` columns are the figures of `crate::stagetimes`' 5-second line (`DARNER_STREAM_STAGES=1`), on the
+//! row after each line and empty on the others (and always without the switch); each is over that line's 5 s.
+//!
+//! | Column | Unit | Meaning | Source |
+//! |---|---|---|---|
+//! | stage_bcpack_requests, stage_bcpack_mb, stage_bcpack_decode_ms, stage_bcpack_landing_ms | count, MB, ms | streaming requests with BCPack (zlib first or not) that went through: bytes out, time decoding (the fill of the destination and the inflate before it), time landing (the rest of the destination's time: guards, notices), all workers summed | `stagetimes::BY_KIND` |
+//! | stage_zlib_requests, stage_zlib_mb, stage_zlib_decode_ms, stage_zlib_landing_ms | count, MB, ms | as above, zlib alone | `stagetimes::BY_KIND` |
+//! | stage_raw_requests, stage_raw_mb, stage_raw_decode_ms, stage_raw_landing_ms | count, MB, ms | as above, raw: "decode" is the read into the destination | `stagetimes::BY_KIND` |
+//! | stage_queue_wait_max_ms | ms | the longest wait of a request from the title's enqueue to a worker's start | `stagetimes::WAIT_MOST_US` |
+//! | stage_served, stage_served_p50_ms, stage_served_p90_ms, stage_served_max_ms | count, ms | slots of textures picked by index served the first time, with a streaming write on record over their memory: the time since the newest such write (64 KiB marks, 1 ms steps) | `stagetimes::GAME` |
+//! | stage_served_unmarked | count | slots served the first time with no streaming write on record | `stagetimes::UNMARKED` |
+//! | stage_uploads, stage_upload_p50_ms, stage_upload_p90_ms, stage_upload_max_ms | count, ms | texture uploads of the pass from hand-off to the copy having run (the submission carrying the list finished; ahead: the copy queue's fence) | `stagetimes::UPLOAD` |
+//! | stage_backlog_max_mb | MB | the most bytes handed off and not run yet, sampled at each title Present | `stagetimes::BACKLOG_MOST` |
 
 // The row is built by the host's frame meter, which other platforms lack.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -324,7 +338,57 @@ columns! {
     IdleLetGoMs "idle_let_go_ms" Us D,
     EventsLost "events_lost" Int D,
     ListCpuMs "list_cpu_ms" Us D,
+    StageBcpackRequests "stage_bcpack_requests" Int G,
+    StageBcpackMb "stage_bcpack_mb" Mb G,
+    StageBcpackDecodeMs "stage_bcpack_decode_ms" Us G,
+    StageBcpackLandingMs "stage_bcpack_landing_ms" Us G,
+    StageZlibRequests "stage_zlib_requests" Int G,
+    StageZlibMb "stage_zlib_mb" Mb G,
+    StageZlibDecodeMs "stage_zlib_decode_ms" Us G,
+    StageZlibLandingMs "stage_zlib_landing_ms" Us G,
+    StageRawRequests "stage_raw_requests" Int G,
+    StageRawMb "stage_raw_mb" Mb G,
+    StageRawDecodeMs "stage_raw_decode_ms" Us G,
+    StageRawLandingMs "stage_raw_landing_ms" Us G,
+    StageQueueWaitMaxMs "stage_queue_wait_max_ms" Us G,
+    StageServed "stage_served" Int G,
+    StageServedP50Ms "stage_served_p50_ms" Us G,
+    StageServedP90Ms "stage_served_p90_ms" Us G,
+    StageServedMaxMs "stage_served_max_ms" Us G,
+    StageServedUnmarked "stage_served_unmarked" Int G,
+    StageUploads "stage_uploads" Int G,
+    StageUploadP50Ms "stage_upload_p50_ms" Us G,
+    StageUploadP90Ms "stage_upload_p90_ms" Us G,
+    StageUploadMaxMs "stage_upload_max_ms" Us G,
+    StageBacklogMaxMb "stage_backlog_max_mb" Mb G,
 }
+
+/// The columns of `crate::stagetimes`' line, in its order.
+pub(crate) const STAGE_COLUMNS: [C; crate::stagetimes::COLUMNS] = [
+    C::StageBcpackRequests,
+    C::StageBcpackMb,
+    C::StageBcpackDecodeMs,
+    C::StageBcpackLandingMs,
+    C::StageZlibRequests,
+    C::StageZlibMb,
+    C::StageZlibDecodeMs,
+    C::StageZlibLandingMs,
+    C::StageRawRequests,
+    C::StageRawMb,
+    C::StageRawDecodeMs,
+    C::StageRawLandingMs,
+    C::StageQueueWaitMaxMs,
+    C::StageServed,
+    C::StageServedP50Ms,
+    C::StageServedP90Ms,
+    C::StageServedMaxMs,
+    C::StageServedUnmarked,
+    C::StageUploads,
+    C::StageUploadP50Ms,
+    C::StageUploadP90Ms,
+    C::StageUploadMaxMs,
+    C::StageBacklogMaxMb,
+];
 
 /// Columns in the header now and written empty until the record's second
 /// phase fills them. (Named for the tests and the table until then.)
@@ -343,8 +407,8 @@ pub(crate) const PHASE_TWO: [C; 11] = [
     C::EventsLost,
 ];
 
-// A row's known cells are one bit each in a u128.
-const _: () = assert!(COLUMNS.len() <= 128);
+// A row's known cells are one bit each in two u128s.
+const _: () = assert!(COLUMNS.len() <= 256);
 
 /// The header line, without its line end.
 pub(crate) fn header() -> String {
@@ -355,12 +419,12 @@ pub(crate) fn header() -> String {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Row {
     values: [u64; COLUMNS.len()],
-    known: u128,
+    known: [u128; 2],
 }
 
 impl Row {
     /// Every cell empty.
-    pub(crate) const EMPTY: Row = Row { values: [0; COLUMNS.len()], known: 0 };
+    pub(crate) const EMPTY: Row = Row { values: [0; COLUMNS.len()], known: [0; 2] };
 
     pub(crate) fn set(&mut self, c: C, value: u64) {
         self.put_at(c as usize, value);
@@ -380,17 +444,17 @@ impl Row {
     }
 
     fn get_at(&self, i: usize) -> Option<u64> {
-        ((self.known >> i) & 1 != 0).then(|| self.values[i])
+        ((self.known[i / 128] >> (i % 128)) & 1 != 0).then(|| self.values[i])
     }
 
     fn put_at(&mut self, i: usize, value: u64) {
         self.values[i] = value;
-        self.known |= 1 << i;
+        self.known[i / 128] |= 1 << (i % 128);
     }
 
     fn clear_at(&mut self, i: usize) {
         self.values[i] = 0;
-        self.known &= !(1 << i);
+        self.known[i / 128] &= !(1 << (i % 128));
     }
 }
 
@@ -807,7 +871,13 @@ mod tests {
              host_tex_copies_mb,title_copies_mb,staging_mb,proc_private_mb,proc_ws_mb,\
              sys_avail_phys_mb,sys_commit_left_mb,sys_commit_limit_mb,host_pressured,\
              upload_refused,alloc_failed,\
-             idle_let_go_runs,idle_let_go_ms,events_lost,list_cpu_ms"
+             idle_let_go_runs,idle_let_go_ms,events_lost,list_cpu_ms,\
+             stage_bcpack_requests,stage_bcpack_mb,stage_bcpack_decode_ms,stage_bcpack_landing_ms,\
+             stage_zlib_requests,stage_zlib_mb,stage_zlib_decode_ms,stage_zlib_landing_ms,\
+             stage_raw_requests,stage_raw_mb,stage_raw_decode_ms,stage_raw_landing_ms,\
+             stage_queue_wait_max_ms,\
+             stage_served,stage_served_p50_ms,stage_served_p90_ms,stage_served_max_ms,stage_served_unmarked,\
+             stage_uploads,stage_upload_p50_ms,stage_upload_p90_ms,stage_upload_max_ms,stage_backlog_max_mb"
         );
         // Every column is in the module's table, by name.
         let docs = include_str!("bench.rs");
@@ -821,7 +891,11 @@ mod tests {
         assert_eq!(COLUMNS[C::EventsLost as usize].0, "events_lost");
         assert_eq!(COLUMNS[C::TagSeq as usize].0, "tag_seq");
         assert_eq!(COLUMNS[C::ListCpuMs as usize].0, "list_cpu_ms");
-        assert_eq!(COLUMNS.len(), C::ListCpuMs as usize + 1);
+        assert_eq!(COLUMNS[C::StageBacklogMaxMb as usize].0, "stage_backlog_max_mb");
+        assert_eq!(COLUMNS.len(), C::StageBacklogMaxMb as usize + 1);
+        // The line's figures land in their columns, past the old last one.
+        assert!(STAGE_COLUMNS.iter().all(|&c| c as usize > C::ListCpuMs as usize));
+        assert!(STAGE_COLUMNS.windows(2).all(|w| w[0] as usize + 1 == w[1] as usize));
     }
 
     #[test]

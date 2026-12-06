@@ -348,6 +348,8 @@ mod pairmiss;
 pub mod stream_retire;
 #[cfg(windows)]
 pub mod stream_texture_trim;
+/// Which stage makes streamed textures arrive late (`DARNER_STREAM_STAGES=1`).
+pub mod stagetimes;
 #[cfg(windows)]
 pub mod touch_audit;
 #[cfg(windows)]

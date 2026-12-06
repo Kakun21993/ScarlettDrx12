@@ -259,6 +259,12 @@ fn sample(bench: &Bench, host_row: u64, present: u64) -> Row {
     if crate::list::thin::wanted() {
         r.set(C::ListCpuMs, crate::list::thin::cpu_us());
     }
+    // `DARNER_STREAM_STAGES`: the last 5-second line's figures, on one row.
+    if let Some(stages) = crate::stagetimes::taken() {
+        for (c, v) in bench::STAGE_COLUMNS.into_iter().zip(stages) {
+            r.set(c, v);
+        }
+    }
     r
 }
 

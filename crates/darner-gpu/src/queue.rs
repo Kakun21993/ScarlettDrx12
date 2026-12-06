@@ -1417,6 +1417,7 @@ extern "system" fn present(
     {
         crate::streamline::simulation_end(frame as u32);
         crate::texture::ahead::presented();
+        crate::stagetimes::frame();
         crate::chain::present_called(frame);
     }
     // An outside tool's pins, patches to the title's code (put in and taken

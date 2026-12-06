@@ -2696,6 +2696,20 @@ impl Drop for Tells<'_> {
     }
 }
 
+/// `DARNER_STREAM_STAGES`: the pass serves slot `index`, at `memory`; the
+/// first time if it was not looked at before and nothing of it was
+/// uploaded in part before (`crate::stagetimes::served`).
+fn stage_served(
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    looked_before: bool,
+    memory: impl FnOnce() -> Option<(u64, u64)>,
+) {
+    if crate::stagetimes::on() && !looked_before && rest(0, || host.texture_slot_mapped(index)) == 0 {
+        crate::stagetimes::served(memory());
+    }
+}
+
 /// Of [`HEAP_TEXTURE_REST`]' place 4 (slots shown after their upload,
 /// flipped or made at once), since the last 5-second line: nanoseconds and
 /// calls of slots made at once (`HostHeap::mirror` by the pass), of slots
@@ -6161,6 +6175,8 @@ impl State {
             let mut placed_len = 1u64;
             let mut is_texture = false;
             let mut first_upload = false;
+            // A placed texture's memory, for `DARNER_STREAM_STAGES` ([`stage_served`]).
+            let mut stage_memory = None;
             // The view the slot holds now, read once for the looks below.
             let (held, held_key) = rest(1, || {
                 heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle))
@@ -6172,6 +6188,7 @@ impl State {
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                 placed_len = len;
+                stage_memory = Some((address, len));
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -6506,6 +6523,7 @@ impl State {
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
+                stage_served(host, index, checked.is_some(), || stage_memory.or_else(|| crate::texture::title_span(resource, first)));
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
@@ -6656,6 +6674,13 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
+            stage_served(host, index, checked.is_some(), || stage_memory.or_else(|| crate::texture::title_span(resource, first)));
+            // Run when the submission carrying the list has (an upload ahead: `texture::ahead`).
+            if ahead.is_none()
+                && let Some(handed) = crate::stagetimes::handed(bytes)
+            {
+                list.defer_host(move || handed.carry(crate::host::submissions().0));
+            }
             let staged_fingerprint = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))

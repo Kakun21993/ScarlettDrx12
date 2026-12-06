@@ -11395,6 +11395,7 @@ impl Host {
         let retire_started = trace.then(Instant::now);
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            crate::stagetimes::finished(last);
             uav_pool::drain_retired_uavs(last);
         }
         let retire_time = retire_started.map(|start| start.elapsed());
@@ -12141,6 +12142,7 @@ impl Host {
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
+                crate::stagetimes::finished(last);
                 bury(last);
             }
             line().landed.extend(landed);
@@ -13248,6 +13250,7 @@ impl Host {
             ));
         }
         FINISHED.store(this_submission, Ordering::Release);
+        crate::stagetimes::finished(this_submission);
         bury(this_submission);
         submitting(3, runs.len());
         next("submit: copying back");
