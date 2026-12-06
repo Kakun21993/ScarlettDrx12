@@ -113,7 +113,7 @@ The tools never edit the title's files, and nothing they change in memory surviv
 
 ## What is known to work, and what is not
 
-- The tools came from the VIctory-era kit, where they ran clean on one PC from one save (camera drawn 100% of the
+- The tools came from an earlier kit, where they ran clean on one PC from one save (camera drawn 100% of the
   time, character held 100%, route end reached; 14 saved runs ending "BENCH OK"). Darner's `main` has the same remote
   block (version 3) and per-frame record (`crates\darner-gpu\src\remote.rs`, `bench.rs`), so no Darner code is added
   here. The port to Darner's names was checked by parsing (PowerShell), compiling (Python), `bench-report.py
@@ -193,5 +193,5 @@ flight-against-still A/Bs). To find a street's height for a new route, stand on 
 | `routes\` | the routes and the part names for the report |
 | `examples\` | one report, to show its format |
 
-Older parts of the VIctory-era kit are left out: the car flight (`-Car` is refused), its fixed save, the layer
+Older parts of an earlier kit are left out: the car flight (`-Car` is refused), its fixed save, the layer
 patches (`main` has that code), and the research notes.
