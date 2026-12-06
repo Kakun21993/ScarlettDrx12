@@ -39,7 +39,6 @@ unsafe extern "C" {
     fn mi_register_output(out: Option<unsafe extern "C" fn(*const c_char, *mut c_void)>, arg: *mut c_void);
     fn mi_debug_show_arenas();
     fn mi_arena_area(arena: *mut c_void, size: *mut usize) -> *mut c_void;
-    fn mi_collect(force: bool);
 }
 
 /// mimalloc's reserved and committed bytes, now and at the peak.
@@ -122,51 +121,6 @@ pub(crate) fn arenas() -> Vec<(usize, usize)> {
         }
     }
     out
-}
-
-/// Seconds between `mi_collect(false)` calls on the heap's thread
-/// (`DARNER_HEAP_COLLECT_S`, 5 unset; `0`: no thread, as before).
-fn collect_every_s() -> u64 {
-    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("DARNER_HEAP_COLLECT_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(5))
-}
-
-static COLLECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// `mi_collect` calls since the start.
-pub(crate) fn collects() -> u64 {
-    COLLECTS.load(Relaxed)
-}
-
-/// Starts the heap's thread once (`darner-heap`, lowest priority): it sleeps
-/// and every [`collect_every_s`] asks mimalloc to give back what it holds
-/// free (`mi_collect(false)`: this thread's pages, and the purges others
-/// left due). mimalloc v3.3's purge delay is 1000 ms by default
-/// (`mi_option_purge_delay`, arenas' multiplier 1), so its options are left
-/// as they are. Takes no lock of Darner's.
-pub(crate) fn collect_start() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let every = collect_every_s();
-        if every == 0 {
-            return;
-        }
-        let made = std::thread::Builder::new().name("darner-heap".into()).spawn(move || {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
-            // SAFETY: this thread's own pseudo-handle.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(every));
-                // SAFETY: mimalloc's own call, safe from any thread.
-                unsafe { mi_collect(false) };
-                COLLECTS.fetch_add(1, Relaxed);
-            }
-        });
-        match made {
-            Ok(_) => tracing::info!(every_s = every, "mimalloc gives back freed memory from a thread of its own (DARNER_HEAP_COLLECT_S)"),
-            Err(e) => tracing::warn!(error = %e, "no thread for mimalloc's collect"),
-        }
-    });
 }
 
 #[cfg(test)]

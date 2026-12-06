@@ -872,56 +872,17 @@ thread_local! {
     /// thread. Each texture kept its own, a second copy in memory of every
     /// write-watched or partly mapped texture ever sampled, for the run.
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The read buffer's recent sizes: uses in this block of
-    /// [`READ_BLOCK`], the largest in it and in the block before.
-    static READ_RECENT: std::cell::Cell<(u32, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
-}
-
-/// Uses per block of the read buffer's recent sizes: the largest of this
-/// block and the one before covers at least the last this many uses.
-const READ_BLOCK: u32 = 256;
-
-/// Bytes a read buffer keeps beyond what it needed lately
-/// (`DARNER_READ_BUFFER_KEEP_MB`, 4 unset; `0`: never shrunk, as before).
-/// Each buffer was kept at its largest size ever, about 170 MB over the
-/// threads.
-fn read_keep() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("DARNER_READ_BUFFER_KEEP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4) << 20)
-}
-
-/// The size a read buffer of `capacity` bytes is shrunk to, if any: when
-/// it holds more than both `keep` and twice the largest size used lately
-/// (`recent`), the larger of the two. `keep` 0 never shrinks.
-fn read_shrunk(capacity: usize, recent: usize, keep: usize) -> Option<usize> {
-    (keep != 0 && capacity > keep && capacity > recent.saturating_mul(2)).then(|| keep.max(recent))
 }
 
 /// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left). After the use the buffer
-/// is shrunk by [`read_shrunk`].
+/// contents are whatever the last texture left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
             read.resize(size, 0);
         }
-        let out = f(&mut read[..size]);
-        let keep = read_keep();
-        if keep != 0 {
-            let (mut uses, mut most, mut before) = READ_RECENT.get();
-            most = most.max(size);
-            uses += 1;
-            if uses == READ_BLOCK {
-                (uses, before, most) = (0, most, 0);
-            }
-            READ_RECENT.set((uses, most, before));
-            if let Some(to) = read_shrunk(read.capacity(), most.max(before), keep) {
-                read.truncate(to);
-                read.shrink_to(to);
-            }
-        }
-        out
+        f(&mut read[..size])
     })
 }
 
@@ -4195,29 +4156,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
-}
-
-#[cfg(test)]
-mod read_buffer_tests {
-    use super::read_shrunk;
-
-    /// A read buffer is shrunk only above both the keep and twice the
-    /// recent largest size, to the larger of the two; keep 0 never.
-    #[test]
-    fn read_buffer_keeps_what_it_needed_lately() {
-        const MIB: usize = 1 << 20;
-        let keep = 4 * MIB;
-        assert_eq!(read_shrunk(64 * MIB, MIB, keep), Some(keep));
-        assert_eq!(read_shrunk(64 * MIB, 10 * MIB, keep), Some(10 * MIB));
-        // Needed lately: kept.
-        assert_eq!(read_shrunk(64 * MIB, 32 * MIB, keep), None);
-        assert_eq!(read_shrunk(64 * MIB, 40 * MIB, keep), None);
-        // At or under the keep: kept.
-        assert_eq!(read_shrunk(keep, 0, keep), None);
-        assert_eq!(read_shrunk(MIB, 0, keep), None);
-        // Off.
-        assert_eq!(read_shrunk(64 * MIB, 0, 0), None);
-    }
 }
 
 #[cfg(test)]

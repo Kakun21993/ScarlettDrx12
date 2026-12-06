@@ -951,9 +951,6 @@ fn sweep() {
     crate::poolcensus::tick();
     // The RAM census, if asked for (`DARNER_RAM_CENSUS`).
     crate::ramcensus::tick();
-    // mimalloc's collect on a thread of its own, started once
-    // (`DARNER_HEAP_COLLECT_S`).
-    crate::ramcensus::collect_start();
     crate::page_backing::tick();
     // The alias pool's line (`DARNER_POOL_OWNED`), once the title reserved it.
     crate::poolheap::tick();

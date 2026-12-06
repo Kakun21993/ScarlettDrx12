@@ -54,7 +54,6 @@ mod heapprof;
 pub(crate) mod maps;
 
 pub use allocs::{AllocHook, alloc_hook_placed, alloc_hooks};
-pub(crate) use heap::collect_start;
 pub use heapprof::{Heap, heap_profile_start};
 
 const PAGE: usize = 4 << 10;
@@ -766,12 +765,11 @@ fn walk(n: u64) {
         || "mimalloc's statistics not read (another layout than mimalloc-stats.h version 5)".to_string(),
         |f| {
             format!(
-                "mimalloc's own count (mi_subproc_stats_get_exclusive): reserved {:.0} MB (peak {:.0}), committed {:.0} MB (peak {:.0}); mi_collect calls since the start {} (DARNER_HEAP_COLLECT_S)",
+                "mimalloc's own count (mi_subproc_stats_get_exclusive): reserved {:.0} MB (peak {:.0}), committed {:.0} MB (peak {:.0})",
                 mb(f.reserved),
                 mb(f.reserved_peak),
                 mb(f.committed),
-                mb(f.committed_peak),
-                heap::collects()
+                mb(f.committed_peak)
             )
         },
     );
