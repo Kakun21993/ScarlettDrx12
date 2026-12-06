@@ -87,6 +87,10 @@ pub mod dxgi;
 mod external;
 #[cfg(windows)]
 mod fileback;
+#[cfg(windows)]
+pub mod finals;
+#[cfg(windows)]
+pub mod streamed;
 /// Configure optional file-backed CPU mirrors before the GPU is initialised.
 /// The caller must validate this absolute folder with `ensure_outside_repo`.
 /// Only submission-owned two-sided copies use it; no file is imported by D3D12.
@@ -285,6 +289,10 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+/// The title's alias pool, whose buffers' host copies the card owns (`DARNER_POOL_OWNED=1`);
+/// `xmem` tells it of the pool's reservation.
+#[cfg(windows)]
+pub mod poolheap;
 /// A census of the title's memory pools (`DARNER_POOL_CENSUS=1`); `xmem` feeds it.
 #[cfg(windows)]
 pub mod poolcensus;
@@ -342,9 +350,16 @@ mod tiles;
 mod pagebuf;
 pub mod page_backing;
 #[cfg(windows)]
+pub mod pager;
+#[cfg(windows)]
+pub(crate) mod pagenotes;
+#[cfg(windows)]
+#[cfg(windows)]
 mod hotpages;
 #[cfg(windows)]
 mod winreads;
+#[cfg(windows)]
+mod winused;
 pub mod signature;
 #[cfg(windows)]
 pub mod start_notice;
@@ -402,6 +417,9 @@ mod askfast;
 mod askline;
 #[cfg(windows)]
 mod texback;
+/// Texture copies we record, counted by site and cause (`DARNER_TEXCOPY_STATS=1`).
+#[cfg(windows)]
+mod texcopy;
 #[cfg(windows)]
 mod readwatch;
 #[cfg(windows)]

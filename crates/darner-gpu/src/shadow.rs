@@ -83,6 +83,9 @@ pub(crate) struct Shadow {
     len: u64,
     /// Serializes writers updating `copied` and `ranged` (`copy_stale`, `merge_under_writes`, `landed`).
     copy_lock: Mutex<()>,
+    /// The final streamed ranges this copy holds, by generation (`DARNER_STREAMED_FINAL`;
+    /// [`Shadow::update_final`]).
+    held: crate::finals::Held,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never). Written under `copy_lock`,
     /// read lock-free by [`Shadow::nothing_new_with`].
@@ -191,6 +194,14 @@ pub(crate) struct Shadow {
     taken_over: std::sync::atomic::AtomicBool,
     /// A window's reads, made at its first read (`crate::winreads`, `DARNER_WINDOW_READS=1`).
     reads: std::sync::OnceLock<Box<crate::winreads::Reads>>,
+    /// A window's named ranges, made at its first naming (`crate::winused`, `DARNER_WINDOW_USED`).
+    used_ranges: std::sync::OnceLock<Box<crate::winused::Used>>,
+    /// Whether the copy lay wholly in the title's alias pool when made (`crate::poolheap`):
+    /// counted there while it lives.
+    in_pool: bool,
+    /// The card owns it ([`Shadow::owned_copy`], `DARNER_POOL_OWNED=1`): no CPU side, never
+    /// refreshed from title memory, and what the card writes to it never lands.
+    owned: bool,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -2239,6 +2250,25 @@ pub(crate) fn windows_by_use() -> [u64; 10] {
     }
     out[8] = WINDOW_ROOM_REFUSED[0].load(Ordering::Relaxed);
     out[9] = WINDOW_ROOM_REFUSED[1].load(Ordering::Relaxed);
+    out
+}
+
+/// For `crate::winused`'s line: windows outside buffers alive (each once) and their bytes, of
+/// them those with named ranges, their ranges and named bytes.
+pub(crate) fn used_census() -> [u64; 5] {
+    let mut out = [0u64; 5];
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    for s in loose.values().filter(|s| seen.insert(Arc::as_ptr(s) as usize)) {
+        out[0] += 1;
+        out[1] += s.len;
+        if let Some(used) = s.used_ranges.get() {
+            let (ranges, bytes) = used.sums();
+            out[2] += 1;
+            out[3] += ranges;
+            out[4] += bytes;
+        }
+    }
     out
 }
 
@@ -5875,9 +5905,10 @@ fn unified_alias_max() -> u64 {
     })
 }
 
-/// Whether a host copy other than `owner` holds any of `[a, b)`.
+/// Whether a host copy other than `owner` holds any of `[a, b)`. Not the card's own copies
+/// (`crate::poolheap`): nothing is brought up to date in them from title memory.
 fn shared_with_others(owner: &Shadow, a: u64, b: u64) -> bool {
-    peek_overlapping(a, b - a).iter().any(|s| !std::ptr::eq(Arc::as_ptr(s), owner))
+    peek_overlapping(a, b - a).iter().any(|s| !std::ptr::eq(Arc::as_ptr(s), owner) && !s.owned)
 }
 
 /// Bytes declared written that the class rule would have left on the card
@@ -7082,6 +7113,12 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if self.in_pool {
+            crate::poolheap::copy_made(self.len, false);
+        }
+        if self.owned {
+            crate::poolheap::owned_made(self.len, false);
+        }
         if let Some(place) = &self.place {
             crate::inplace::gone(self.window, self.len);
             crate::residency::placement_freed(place.backing, self.window, self.len);
@@ -7289,6 +7326,42 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
         }
     }
     out
+}
+
+#[cfg(test)]
+mod poolheap_owned_tests {
+    use super::Shadow;
+    use std::sync::Arc;
+
+    /// A copy the card owns (`crate::poolheap`): nothing goes between it and title memory either
+    /// way; writes declared for it leave no step to land.
+    #[test]
+    fn poolheap_owned_copy_copies_nothing() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        // (Title memory that is never read: the copy's range only has to be an address.)
+        let start = 0x7_0000_0000u64;
+        let len = 3 << 16;
+        let copy = Arc::new(Shadow::owned_copy(start, len).expect("an owned copy"));
+        assert!(copy.owned() && copy.copies_nothing() && copy.data.is_null());
+        assert_eq!(copy.update(start as usize, len as usize), 0, "a refresh copies nothing");
+        assert!(copy.nothing_new(start as usize, len as usize));
+        assert!(!copy.early_ok());
+        assert!(!copy.declared_writes_land());
+        copy.writing(start as usize, 256);
+        assert!(!copy.writes_pending(), "no snapshot, nothing pending");
+        assert_eq!(copy.copy_back(start as usize, 256), 0, "nothing lands");
+        let mut notes = crate::land::Notes::default();
+        assert_eq!(copy.land_back(0, 256, &mut notes), 0);
+        let list = host.new_list().expect("a list");
+        copy.refresh(&list, start, len);
+        copy.gpu_writes(&list, start, 256);
+        copy.shader_writes(&list, start + 256, 256, 0);
+        assert!(copy.card_written(), "declared written all the same");
+        assert_eq!(list.steps_len(), 0, "neither a refresh nor a write to land is left for the submission");
+        assert_eq!(list.kept_len(), 1, "its buffer is kept with the list, once");
+    }
 }
 
 #[cfg(test)]
@@ -8262,12 +8335,17 @@ impl Shadow {
         self.refresh_as(list, address, len, Some(crate::winreads::Kind::Wide));
     }
 
-    /// [`Shadow::refresh`] of a range `crate::winreads` counted already (the heap pass).
+    /// [`Shadow::refresh`] of a range `crate::winreads` counted already (the heap pass). Not
+    /// named for `crate::winused`: the pass names its views' ranges one by one.
     pub(crate) fn refresh_counted(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        self.refresh_as(list, address, len, None);
+        self.refresh_named(list, address, len, None, false);
     }
 
     fn refresh_as(self: &Arc<Self>, list: &HostList, address: u64, len: u64, read: Option<crate::winreads::Kind>) {
+        self.refresh_named(list, address, len, read, true);
+    }
+
+    fn refresh_named(self: &Arc<Self>, list: &HostList, address: u64, len: u64, read: Option<crate::winreads::Kind>, name: bool) {
         // Placed in the graphics heap's twin (`crate::heap_twin`): brought up
         // to date before each submission, whole.
         if self.place.is_some() && crate::heap_twin::contains(self.start, self.len) {
@@ -8278,7 +8356,21 @@ impl Shadow {
         if self.place.as_ref().is_some_and(|place| place.backing == crate::inplace::PlacementBacking::RebarPool) {
             return;
         }
+        // The card's own (`crate::poolheap`): title memory has nothing newer than it.
+        // Its buffer is kept alive with the list all the same, as a refresh would keep the copy.
+        if self.owned {
+            crate::poolheap::refresh_left_out(len.min(self.left(address)));
+            if list.first_use(windows::core::Interface::as_raw(&self.buffer) as usize | 4) {
+                list.keep(&self.buffer);
+            }
+            return;
+        }
         let len = len.min(self.start + self.len - address);
+        // (Wide: a root view without a length, counted apart on the windows line.)
+        let _naming = (read == Some(crate::winreads::Kind::Wide)).then(|| crate::winused::naming(crate::winused::Namer::RootEnd));
+        if name {
+            self.name_used(address, len);
+        }
         if let Some(kind) = read
             && self.window
             && crate::winreads::on()
@@ -8291,7 +8383,7 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
         list.defer_refresh(self, address as usize, len as usize);
-        self.forward(address, len, |before, address, len| before.refresh_as(list, address, len, None));
+        self.forward(address, len, |before, address, len| before.refresh_named(list, address, len, None, name));
     }
 
     /// `crate::winreads`: of a window, its reads (made now if it has none yet).
@@ -8305,6 +8397,100 @@ impl Shadow {
     /// `crate::winreads`: of a window, its reads if it was ever read.
     pub(crate) fn window_reads_now(&self) -> Option<&crate::winreads::Reads> {
         self.reads.get().map(|r| &**r)
+    }
+
+    /// `crate::winused`: of a window, `[address, address + len)` is read or written by the card
+    /// through it from now on. Nothing without `DARNER_WINDOW_USED`.
+    pub(crate) fn name_used(&self, address: u64, len: u64) {
+        if self.window && len > 0 && crate::winused::kept() {
+            self.note_used(address, len, crate::winused::on());
+        }
+    }
+
+    /// [`Shadow::name_used`] past its checks; `fresh`: a part new to the set is taken whole at
+    /// the next refresh.
+    fn note_used(&self, address: u64, len: u64, fresh: bool) {
+        let from = address.max(self.start);
+        let to = address.saturating_add(len).min(self.start + self.len);
+        if from < to {
+            crate::winused::named(to - from);
+            let used = self.used_ranges.get_or_init(Default::default);
+            used.note(from - self.start, to - self.start, self.len, fresh);
+        }
+    }
+
+    /// `crate::winused`: whether all of `[address, address + len)` (cut to the copy) is named.
+    pub(crate) fn used_covers(&self, address: u64, len: u64) -> bool {
+        let from = address.max(self.start);
+        let to = address.saturating_add(len.max(1)).min(self.start + self.len);
+        from >= to || self.used_ranges.get().is_some_and(|u| u.covers(from - self.start, to - self.start))
+    }
+
+    /// `crate::winused`: a part named for the first time waits for the next refresh, which takes
+    /// it whole: no answer that it holds nothing new may skip that refresh.
+    fn used_fresh(&self) -> bool {
+        self.used_ranges.get().is_some_and(|u| u.has_fresh())
+    }
+
+    /// `crate::winused` check: a lookup gave this copy out for `[address, address + len)`.
+    #[track_caller]
+    fn asked_used(self: &Arc<Self>, address: u64, len: u64) {
+        if self.window && crate::winused::mode() == crate::winused::Mode::Check {
+            crate::winused::asked(self, address, len, std::panic::Location::caller());
+        }
+    }
+
+    /// [`Shadow::update`] of a window with `DARNER_WINDOW_USED`: with `on`, only the parts of
+    /// `[address, address + len)` something named are brought up to date; else all of it, as
+    /// without the switch. Parts named for the first time have their notes cleared first, so
+    /// they are taken whole. The used set's lock is not held while copying.
+    fn update_used(&self, address: usize, len: usize, on: bool) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to {
+            return 0;
+        }
+        let used = self.used_ranges.get();
+        if on && let Some(used) = used.filter(|u| u.has_fresh()) {
+            let fresh = used.take_fresh();
+            self.forget_held_parts(fresh.iter().map(|&(a, b)| (start + a as usize, start + b as usize)));
+        }
+        let pieces = used.map_or_else(Vec::new, |u| u.pieces((from - start) as u64, (to - start) as u64));
+        let named: usize = pieces.iter().map(|&(a, b)| (b - a) as usize).sum();
+        let copied = if on {
+            pieces.iter().map(|&(a, b)| self.update_ranges(start + a as usize, (b - a) as usize)).sum()
+        } else {
+            self.update_ranges(from, to - from)
+        };
+        crate::winused::refreshed((to - from) as u64, named as u64, copied as u64);
+        copied
+    }
+
+    /// The notes that say what of `parts` (title addresses inside the copy) the copy holds are
+    /// cleared: their pages, and the ranges taken whole that meet them. The next refresh of
+    /// any of it copies it whole, whatever the write tracking says.
+    fn forget_held_parts(&self, parts: impl Iterator<Item = (usize, usize)>) {
+        let base = self.start as usize / PAGE;
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.ranged_seq.load(Ordering::Relaxed);
+        self.ranged_seq.store(seq + 1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        for (a, b) in parts {
+            if a >= b {
+                continue;
+            }
+            for page in a / PAGE..=(b - 1) / PAGE {
+                if let Some(stamp) = self.copied.get(page - base) {
+                    stamp.store(0, Ordering::Release);
+                }
+            }
+            for slot in self.ranged.iter().chain(self.memo.iter()) {
+                if slot.0.load(Ordering::Relaxed) < b && a < slot.1.load(Ordering::Relaxed) {
+                    slot.2.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+        self.ranged_seq.store(seq + 2, Ordering::Release);
     }
 
     /// `crate::winreads`: where shaders read this copy now.
@@ -8394,6 +8580,7 @@ impl Shadow {
             start,
             len,
             copy_lock: Mutex::new(()),
+            held: Default::default(),
             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
             ranged_seq: AtomicU64::new(0),
             ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
@@ -8435,7 +8622,56 @@ impl Shadow {
             before_me: Mutex::default(),
             taken_over: Default::default(),
             reads: Default::default(),
+            used_ranges: Default::default(),
+            in_pool: {
+                let in_pool = crate::poolheap::holds(start, len);
+                if in_pool {
+                    crate::poolheap::copy_made(len, true);
+                }
+                in_pool
+            },
+            owned: false,
         }
+    }
+
+    /// The host copy of `[start, start + len)` in the title's alias pool, which the card owns
+    /// (`crate::poolheap`; design from CNF-Larp's `owned_copy`): a buffer in the card's memory of
+    /// the copy's size on 64 KiB, made zeroed, that no CPU maps (no mirror, `data` null). Shaped
+    /// as a copy so that whatever binds, views or keeps one works on it unchanged; what would
+    /// copy between it and title memory does nothing for it.
+    fn owned_copy(start: u64, len: u64) -> Option<Shadow> {
+        let size = len.next_multiple_of(1 << 16);
+        // (Made now, not one made ahead: a new committed buffer is zeroed.)
+        let buffer = host()?.uav_buffer_now(size)?;
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::BufferCopy);
+        crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}, the card's own"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
+        crate::poolheap::owned_made(len, true);
+        Some(shadow)
+    }
+
+    /// Whether the card owns the copy ([`Shadow::owned_copy`]).
+    pub(crate) fn owned(&self) -> bool {
+        self.owned
+    }
+
+    /// A landing of the copy put `bytes` into title memory: counted if the copy is in the title's
+    /// alias pool (`crate::poolheap`). Returns `bytes`.
+    pub(crate) fn pool_landed<T: Copy + TryInto<u64>>(&self, bytes: T) -> T {
+        if self.in_pool {
+            crate::poolheap::landed(bytes.try_into().unwrap_or(0));
+        }
+        bytes
+    }
+
+    /// Whether nothing is ever copied between the copy and title memory, either way: placed
+    /// (the card reads title memory, or a twin kept apart), or the card's own.
+    fn copies_nothing(&self) -> bool {
+        self.place.is_some() || self.owned
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -8617,6 +8853,24 @@ impl Shadow {
     /// shortcut: what shaders wrote is found by keeping the range's bytes
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
+    /// Writes declared for a copy in the title's alias pool are counted (`crate::poolheap`). Of
+    /// the card's own copy nothing more is done: no snapshot, no compare, nothing lands; the
+    /// range is still noted for the list's batch, so its card copies and clamps see the write.
+    /// Whether it was the card's own.
+    fn owned_writes(&self, list: &HostList, address: u64, len: u64) -> bool {
+        if !self.in_pool && !self.owned {
+            return false;
+        }
+        let len = len.min(self.left(address));
+        crate::poolheap::declared(len);
+        if !self.owned {
+            return false;
+        }
+        list.note_batch_write(address, len);
+        self.written.store(true, Ordering::Relaxed);
+        true
+    }
+
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
@@ -8629,6 +8883,9 @@ impl Shadow {
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
+        if self.owned_writes(list, address, len) {
+            return;
+        }
         if self.place.is_some() {
             list.note_batch_write(address, len);
             // In place the shaders write title memory itself: no snapshot, no compare and nothing
@@ -8704,6 +8961,9 @@ impl Shadow {
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
         self.pages_declared(address, len);
+        if self.owned_writes(list, address, len) {
+            return;
+        }
         if self.place.is_some() {
             list.note_batch_write(address, len);
             return;
@@ -8825,7 +9085,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.copies_nothing() {
             return;
         }
         // (Before the submission's sends are taken, [`no_mirror`].)
@@ -8982,7 +9242,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.copies_nothing() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -9089,7 +9349,7 @@ impl Shadow {
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.card.is_some() || self.owned || n == 0 || at + n > self.len as usize {
             return 0;
         }
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -9199,7 +9459,7 @@ impl Shadow {
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         #[cfg(feature = "diagnostics")]
         crate::facewatch::landed(self.face_side(), ranges);
-        if self.place.is_some() {
+        if self.copies_nothing() {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -9614,15 +9874,22 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         crate::touch_audit::use_range(address, len, crate::touch_audit::Kind::Buffer);
-        let n = self.update_ranges(address, len);
+        let n = if self.window && crate::winused::kept() {
+            self.update_used(address, len, crate::winused::on())
+        } else {
+            self.update_ranges(address, len)
+        };
+        if self.in_pool {
+            crate::poolheap::refreshed(n as u64);
+        }
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
     }
 
     fn update_ranges(&self, address: usize, len: usize) -> usize {
-        // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        // In place: the card reads title memory itself. The card's own: title memory is stale.
+        if self.copies_nothing() {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -9683,13 +9950,16 @@ impl Shadow {
     /// ([`crate::host::early`]): its memory's writes are tracked, no shader
     /// was ever declared to write it, and its CPU side is kept.
     pub(crate) fn early_ok(&self) -> bool {
-        self.place.is_none()
+        !self.copies_nothing()
             && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
             && (crate::host::early::exact() || !self.written.load(Ordering::Relaxed))
             && !self.has_pending.load(Ordering::Acquire)
             && !self.left.load(Ordering::Relaxed)
             && !self.mirrorless()
             && !self.is_taken_over()
+            // (A window with `DARNER_WINDOW_USED=1` is refreshed only at its submission: the early
+            // path would take its whole span.)
+            && !(self.window && crate::winused::on())
     }
 
     /// For `DARNER_SUBMIT_DETAIL`'s counts of refreshes: how its memory is
@@ -9709,6 +9979,14 @@ impl Shadow {
     /// where the asking did not cover the range, or something in it was
     /// written since.
     pub(crate) fn update_early(&self, address: usize, len: usize, asked: &[(usize, usize)], now: u64) -> usize {
+        let n = self.update_early_ranges(address, len, asked, now);
+        if self.in_pool {
+            crate::poolheap::refreshed(n as u64);
+        }
+        n
+    }
+
+    fn update_early_ranges(&self, address: usize, len: usize, asked: &[(usize, usize)], now: u64) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to || !self.early_ok() || crate::gpu_owned::has_any() && crate::gpu_owned::any_in_range(from, to) {
@@ -9730,8 +10008,11 @@ impl Shadow {
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.copies_nothing() {
             return true;
+        }
+        if self.used_fresh() {
+            return false;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -9778,8 +10059,11 @@ impl Shadow {
     /// with others'. Notes copied out can only be older than the copy's, so
     /// the answer can only be `false` more often.
     fn new_look(&self, from: usize, to: usize) -> Result<(usize, usize, Vec<u64>, u64), bool> {
-        if self.place.is_some() {
+        if self.copies_nothing() {
             return Err(true);
+        }
+        if self.used_fresh() {
+            return Err(false);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
@@ -9807,8 +10091,11 @@ impl Shadow {
     /// common (no pending shader writes) path.
     #[allow(dead_code)] // the lock-free ask, not wired into the sweep yet
     pub(crate) fn nothing_new_with(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.copies_nothing() {
             return true;
+        }
+        if self.used_fresh() {
+            return false;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -9970,11 +10257,57 @@ impl Shadow {
             // With [`no_mirror`] a copy's mirror is let go and made again
             // under `copy_lock`: not in the middle of this copy.
             let _lock = no_mirror().then(|| self.copy_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Some(copied) = self.update_final(from, to) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+                return copied;
+            }
             self.copy(from, to);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
+    }
+
+    /// The whole-range copy of [`Shadow::update_free`] where final streamed ranges lie
+    /// (`DARNER_STREAMED_FINAL=1`, `crate::finals::refresh`): their parts this copy does not hold
+    /// at their generation are copied, the others left alone, the rest copied as before. The
+    /// bytes copied; `None` (nothing done) without the switch, for a copy whose CPU side is not
+    /// kept whole, or if no final range meets `[from, to)`. From CNF-Larp's
+    /// `Shadow::update_final`.
+    fn update_final(&self, from: usize, to: usize) -> Option<usize> {
+        if !crate::streamed::on() || self.mirrorless() || self.sparse_mirror() || self.direct_paged().is_some() {
+            return None;
+        }
+        self.update_final_now(from, to)
+    }
+
+    /// [`Shadow::update_final`] past its checks.
+    fn update_final_now(&self, from: usize, to: usize) -> Option<usize> {
+        let Some((plain, once)) = crate::finals::refresh(&self.held, from, to, crate::finals::Path::Refresh, |a, b| self.copy(a, b))
+        else {
+            crate::streamed::outside(self.streamed_copy(), &[(from, to)], self.streamed_watch());
+            return None;
+        };
+        let rest: usize = plain.iter().map(|&(a, b)| self.copy(a, b)).sum();
+        crate::streamed::outside(self.streamed_copy(), &plain, self.streamed_watch());
+        Some(once + rest)
+    }
+
+    /// The copy's start and length, for `crate::streamed::outside`.
+    fn streamed_copy(&self) -> (usize, usize) {
+        (self.start as usize, self.len as usize)
+    }
+
+    /// How the copy is watched, for `crate::streamed::outside`.
+    fn streamed_watch(&self) -> crate::streamed::Watch {
+        use crate::streamed::Watch;
+        match self.watched.load(Ordering::Relaxed) {
+            1 => Watch::Kernel,
+            NOT_WATCHED => Watch::None,
+            GUARDED => Watch::Guards,
+            _ => Watch::Unknown,
+        }
     }
 
 }
@@ -10385,6 +10718,24 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        // Final streamed ranges (`DARNER_STREAMED_FINAL=1`): what the copy holds of them at their
+        // generation is left alone, whatever told the range as written (a block opened beside
+        // it); a write into one ended it before, and it is taken as before.
+        if crate::streamed::on() && !self.mirrorless() && !self.sparse_mirror() && self.direct_paged().is_none() {
+            if let Some((plain, once)) =
+                crate::finals::refresh(&self.held, from, to, crate::finals::Path::Refresh, |a, b| self.copy(a, b))
+            {
+                let rest: usize = plain.iter().map(|&(a, b)| self.take_plain(a, b, known)).sum();
+                crate::streamed::outside(self.streamed_copy(), &plain, self.streamed_watch());
+                return once + rest;
+            }
+            crate::streamed::outside(self.streamed_copy(), &[(from, to)], self.streamed_watch());
+        }
+        self.take_plain(from, to, known)
+    }
+
+    /// [`Shadow::take`] of a range with no final streamed part.
+    fn take_plain(&self, from: usize, to: usize, known: bool) -> usize {
         #[cfg(feature = "diagnostics")]
         crate::backing::refreshed(from, to.saturating_sub(from));
         // `DARNER_PAGE_BUFFERS=3`: a window written straight into its tiles has no mirror to
@@ -10520,9 +10871,18 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    #[track_caller]
     fn copy(&self, from: usize, to: usize) -> usize {
+        self.copy_at(from, to, std::panic::Location::caller())
+    }
+
+    /// [`Shadow::copy`] asked for at `caller` (`DARNER_PAGE_NOTES=check` names it).
+    fn copy_at(&self, from: usize, to: usize, caller: &'static std::panic::Location<'static>) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // Counts what copying only the pages noted as written would get wrong
+        // (`DARNER_PAGE_NOTES=check`); the copy below is as without it.
+        crate::pagenotes::check(self.id, from, to, caller);
         // `DARNER_PAGE_BUFFERS=3`: straight into the tiles, nothing to send.
         if from < to
             && let Some(paged) = self.direct_paged()
@@ -10550,10 +10910,10 @@ impl Shadow {
                 self.changed(a - start, b - start);
                 let mut done = b - a;
                 if from < a {
-                    done += self.copy(from, a);
+                    done += self.copy_at(from, a, caller);
                 }
                 if b < to {
-                    done += self.copy(b, to);
+                    done += self.copy_at(b, to, caller);
                 }
                 return done;
             }
@@ -10795,7 +11155,7 @@ impl Shadow {
     /// (`crate::gpu_owned`). Mirrors the branches of `gpu_writes`; `crate::host::card_steps`
     /// stage 3 does a copy on the card only where this holds, so the title's CPU still gets it.
     pub(crate) fn declared_writes_land(&self) -> bool {
-        if self.place.is_some() || unified_back().is_some() {
+        if self.copies_nothing() || unified_back().is_some() {
             return false;
         }
         let left = (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
@@ -10942,7 +11302,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        if from >= to || self.copies_nothing() {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -11462,6 +11822,17 @@ impl Shadow {
         shadow
     }
 
+    /// As [`Shadow::unbacked`], a window outside buffers with no card side.
+    pub(crate) fn unbacked_window(start: u64, data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none, data, 0, start, len);
+        shadow.window = true;
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
     /// What shaders wrote goes into title memory ([`put_changed`]).
     pub(crate) fn put(at: usize, title: &[u8], merged: &[u8]) {
         put_changed(at, title, merged);
@@ -11482,6 +11853,85 @@ impl Shadow {
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
         std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod window_used_tests {
+    use super::Shadow;
+
+    /// `DARNER_WINDOW_USED=1`: a window's refresh copies only what was named; a part named later
+    /// is taken whole at its first refresh; writes inside a named part are copied.
+    #[test]
+    fn window_used_copies_only_named_ranges() {
+        const LEN: usize = 256 << 10;
+        let mut title = vec![0u8; LEN];
+        let mut mirror = vec![0u8; LEN];
+        let start = title.as_mut_ptr() as u64;
+        let at = start as usize;
+        let shadow = Shadow::unbacked_window(start, mirror.as_mut_ptr(), LEN as u64);
+        // SAFETY: `title` outlives the test's writes; the copy reads it through its address.
+        let write = |off: usize, value: u8, n: usize| unsafe { std::ptr::write_bytes((at + off) as *mut u8, value, n) };
+        let held = |off: usize| unsafe { *shadow.data.add(off) };
+        write(0, 1, LEN);
+        // Nothing named: nothing copied.
+        assert_eq!(shadow.update_used(at, LEN, true), 0);
+        assert_eq!(held(0), 0);
+        assert_eq!(held(5000), 0);
+        // Named: that part (rounded out to 64 bytes) is copied, nothing else.
+        shadow.note_used(start + 4100, 4000, true);
+        let copied = shadow.update_used(at, LEN, true);
+        assert!(copied >= 4000 && copied <= 4096 + 64, "{copied}");
+        assert_eq!(held(4100), 1);
+        assert_eq!(held(8000), 1);
+        assert_eq!(held(0), 0);
+        assert_eq!(held(100_000), 0);
+        // A write inside the named part is copied, one outside is not.
+        write(5000, 2, 1);
+        write(100_000, 3, 1);
+        shadow.update_used(at, LEN, true);
+        assert_eq!(held(5000), 2);
+        assert_eq!(held(100_000), 0);
+        // Named later: taken whole at the next refresh.
+        shadow.note_used(start + 100_000, 64, true);
+        assert!(shadow.used_fresh());
+        assert!(!shadow.nothing_new(at + 100_000, 64));
+        shadow.update_used(at, LEN, true);
+        assert!(!shadow.used_fresh());
+        assert_eq!(held(100_000), 3);
+        // (Rounded out to 64 bytes from the window's start: 99,968..100,096.)
+        assert_eq!(held(100_095), 1);
+        assert_eq!(held(100_096), 0);
+        assert!(shadow.used_covers(start + 100_000, 96));
+        assert!(!shadow.used_covers(start + 100_000, 97));
+        // Without the switch on (check): all of the span, as before.
+        shadow.update_used(at, LEN, false);
+        assert_eq!(held(200_000), 1);
+        drop(title);
+    }
+
+    /// The heap pass's way: two views' ranges far apart in one window named one by one, then
+    /// the span over both refreshed: two pieces copied, not the bytes between them.
+    #[test]
+    fn window_used_heap_ranges_name_pieces_not_span() {
+        const LEN: usize = 256 << 10;
+        let mut title = vec![7u8; LEN];
+        let mut mirror = vec![0u8; LEN];
+        let start = title.as_mut_ptr() as u64;
+        let shadow = Shadow::unbacked_window(start, mirror.as_mut_ptr(), LEN as u64);
+        let ranges =[(start + 1024, start + 2048), (start + 200_000, start + 200_512)];
+        for &(from, to) in &ranges {
+            shadow.note_used(from, to - from, true);
+        }
+        let used = shadow.used_ranges.get().unwrap();
+        assert_eq!(used.pieces(0, LEN as u64), [(1024, 2048), (200_000, 200_512)]);
+        let (from, to) = (ranges[0].0 as usize, ranges[1].1 as usize);
+        let copied = shadow.update_used(from, to - from, true);
+        assert!((1024 + 512..4096).contains(&copied), "{copied}");
+        let held = |off: usize| unsafe { *shadow.data.add(off) };
+        assert_eq!((held(1024), held(2047), held(200_000), held(200_511)), (7, 7, 7, 7));
+        assert_eq!((held(2048), held(100_000), held(199_999)), (0, 0, 0));
+        drop(title);
     }
 }
 
@@ -11508,6 +11958,11 @@ impl Shadow {
             return 0;
         }
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
+        // What shaders wrote goes back: final streamed ranges there end first, before the
+        // copy's lock (`DARNER_STREAMED_FINAL`; CNF-Larp's `watch::opening`).
+        if from < to {
+            crate::streamed::write_seen(crate::streamed::Site::Landed, self.start as usize + from, to - from, true);
+        }
         let _forget = self.onepass_forget_after(from, to);
         let waiting = std::time::Instant::now();
         let _merging = self.merge_read_pages(
@@ -11557,9 +12012,11 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.card.is_some() || self.owned || n == 0 || at + n > self.len as usize {
             return 0;
         }
+        // As in [`Shadow::land_card`].
+        crate::streamed::write_seen(crate::streamed::Site::Landed, self.start as usize + at, n, true);
         let waiting = std::time::Instant::now();
         let _merging = self.merge_read_pages(
             (self.start as usize + at) / PAGE,
@@ -12336,8 +12793,13 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
+#[track_caller]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    let found = lookup(address, len, false);
+    if let Some(shadow) = &found {
+        shadow.asked_used(address, len);
+    }
+    found
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -12362,11 +12824,16 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// window is taken when it is there; when it is not, a window that begins
 /// in the cell and holds the range (made for an ask over more than one
 /// cell) is taken over making the cell's own ([`TAKEN`]).
+#[track_caller]
 pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() && !take_longer() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    let found = lookup(address, len, true);
+    if let Some(shadow) = &found {
+        shadow.asked_used(address, len);
+    }
+    found
 }
 
 /// `DARNER_WINDOW_TAKE=1`: on whole windows, a draw takes a longer window
@@ -12474,7 +12941,17 @@ fn unsized_window_left(address: u64, reach: u64) -> u64 {
 ///   (`loose(address, address + 1, true, false)`) so aligned loose root CBVs
 ///   keep the exact same window identity and GPU-write coherence as root UAVs
 ///   and root SRVs and grown windows keep their exact `shadow.left(address)`.
+#[track_caller]
 pub(crate) fn find_root_cbv(address: u64) -> Option<RootCbv> {
+    let found = find_root_cbv_now(address);
+    if let Some(RootCbv::Shadow(shadow)) = &found {
+        shadow.asked_used(address, 1);
+    }
+    found
+}
+
+/// [`find_root_cbv`] past the `crate::winused` check.
+fn find_root_cbv_now(address: u64) -> Option<RootCbv> {
     match lookup_buffer(address, 1) {
         BufferHit::Found(shadow) => shadow.map(RootCbv::Shadow),
         BufferHit::Miss => {
@@ -12578,6 +13055,15 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        // In the title's alias pool with `DARNER_POOL_OWNED=1`: the card's own copy
+        // (`crate::poolheap`). One that cannot be made is mirrored as before.
+        if crate::poolheap::owns(key.0, len)
+            && let Some(shadow) = Shadow::owned_copy(key.0, len)
+        {
+            tracing::debug!(start = format_args!("{:#x}", key.0), len, "a buffer of the alias pool: its host copy is the card's own");
+            entry.shadow = Some(Arc::new(shadow));
+            return BufferHit::Found(entry.shadow.clone());
+        }
         // Renderer port 1 (`crate::port`, `DARNER_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -15426,5 +15912,43 @@ mod hot_window_tests {
         assert_eq!(top.iter().map(|r| r.1).collect::<Vec<_>>(), vec![0x4000, 0x2000]);
         let (_, one) = hot_table(&rows, 1);
         assert_eq!(one.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod streamed_final_tests {
+    use super::*;
+    use crate::finals::{Class, make, reset_for_test, test_lock, written};
+
+    #[test]
+    fn final_range_copied_once_per_generation() {
+        let _l = test_lock();
+        reset_for_test();
+        let mut title = vec![1u8; 3 * PAGE];
+        let mut side = vec![0u8; 3 * PAGE];
+        let start = title.as_ptr() as usize;
+        let copy = Shadow::unbacked(start as u64, side.as_mut_ptr(), side.len() as u64, false);
+        let (all, mid) = ((start, start + 3 * PAGE), (start + PAGE, start + 2 * PAGE));
+        make(Class::Streamed, mid.0, mid.1, mid.0, "test");
+        // First sight: all of it.
+        assert_eq!(copy.update_final_now(all.0, all.1), Some(3 * PAGE));
+        assert_eq!(side, title);
+        // The final range is left alone, the rest copied.
+        title[0] = 7;
+        title[PAGE] = 9;
+        assert_eq!(copy.update_final_now(all.0, all.1), Some(2 * PAGE));
+        assert_eq!((side[0], side[PAGE]), (7, 1));
+        // Wholly inside it: nothing.
+        assert_eq!(copy.update_final_now(mid.0, mid.1), Some(0));
+        // A write ends it: copied as before by the caller.
+        written(mid.0 + 5, 1, false);
+        assert_eq!(copy.update_final_now(all.0, all.1), None);
+        // Placed again: copied once more, then left alone.
+        make(Class::Streamed, mid.0, mid.1, mid.0, "test");
+        assert_eq!(copy.update_final_now(mid.0, mid.1), Some(PAGE));
+        assert_eq!(side[PAGE], 9);
+        assert_eq!(copy.update_final_now(mid.0, mid.1), Some(0));
+        reset_for_test();
+        drop(title);
     }
 }

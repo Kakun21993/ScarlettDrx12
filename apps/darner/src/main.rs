@@ -24,6 +24,9 @@ mod replay;
 mod rig;
 mod run;
 mod shader;
+mod stream_pager;
+#[cfg(windows)]
+mod subrender;
 mod translate;
 #[cfg(windows)]
 mod warm;

@@ -82,9 +82,9 @@ pub const MOST: usize = 3 << 30;
 /// The pools at most (the registry reads them without a lock).
 const POOLS: usize = 4;
 
-/// `DARNER_REBAR_POOLS=1`, read once.
+/// `DARNER_REBAR_POOLS`, on unless `0`, read once.
 pub fn asked() -> bool {
-    crate::asked_for!("DARNER_REBAR_POOLS")
+    crate::toggled!("DARNER_REBAR_POOLS")
 }
 
 /// Makes the host device now, if a pool may be made for an allocation of `size` with protection

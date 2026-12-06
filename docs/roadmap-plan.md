@@ -131,7 +131,164 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
        - `beside` stands aside.
      - Counted as "submissions that waited for one not landed" on the pool copies line. A run should show it near 0. If it isn't, take those fills on the card instead.
 
-## Roadmap (in order)
+## Roadmap (adjusted 2026-12-06)
+
+This sets the order of work. The roadmap of 2026-12-05 further down is kept for what it says about the switches built from it.
+
+### Goal
+- **Darner's own cost as small as possible, on the CPU and on the card.** The frame rate should end at the game's own threads, and the card should run at its power limit (about 360 W on an RTX 5080).
+- 16.67 ms is the first mark, not the end.
+
+### What the measurements changed
+- **Where the per-frame copies come from** (standstill, per frame; `DARNER_PAGE_NOTES=check`, `DARNER_STREAM_PAGER=count`):
+  - **The alias pool** (render targets and pass-lifetime buffers; addresses over few physical pages): about 5 MB of card writes are landed into game memory and uploaded again through other addresses of the same pages. Nearly all landings are in this pool.
+  - **The streamed windows:** about 6.5 MB of buffer copies. 78 % of those bytes did not change (66 % were marked by a guard fault elsewhere in the same 64 KiB page, 12 % by nothing); 7.5 % changed.
+  - **The game's pager** is quiet: about 57 MB a second placed and freed.
+- **So the copies need neither a tile-mapped page store nor a replaced pager.** Two rules of CNF-Larp's remove them: the alias pool is owned by the card, and a streamed chunk is final from its placement to its release.
+- **The first slices of Larp's descriptor model are slower than the base** (`DARNER_TABLE_LISTS` frame +4 ms, `DARNER_TABLE_STAGING` +10 ms). Lists are still made per draw, every view through a table costs a compare and a load in the shader, and staged views are dropped 2.8 times a frame by global counters. Larp drops one record at the event that changes it. Both stay off; track C does it in full.
+- **The card's time is overhead too, not rendering.** Its lists take 17–19 ms at 853x480 at about 110 W, and about 20 ms at a ninth of the pixels against 27 ms native. That time is latency: drains, small dispatches run alone, slow lookups. The card reaches its power limit only when this floor falls. Resolution and ray tracing then turn the frame into pixel work.
+
+### Where a frame goes now (standstill, 853x480 internal, all defaults, means)
+| | per frame |
+|---|---:|
+| frame | 24–25 ms |
+| submitting thread | 18 ms |
+| of it: copies to the card (22 MB) | 7 ms |
+| of it: copying back | 3.5 ms |
+| card lists (card idle 3–4 ms) | 17–19 ms |
+| list threads, CPU (about 8,000 draws and dispatches) | 150–160 ms, 19 µs each |
+
+### Marks
+| | now | first mark | after |
+|---|---:|---:|---:|
+| frame at standstill, mean | 24–25 ms | 16.67 ms | 10 ms |
+| submitting thread | 18 ms | 12 ms | 6 ms |
+| card lists at 853x480 (the card's floor) | 17–19 ms | 14 ms | 7 ms |
+| list threads, CPU per draw | 19 µs | | 5 µs |
+| card power at the user's settings | about 110 W | | the limit |
+
+The marks are estimates: the frame is about the longer of the submitting thread and the card's lists, plus hand-offs.
+
+### Track A: the submitting thread
+Per-frame memory work is replaced by what the game says.
+
+- **A1. The alias pool is owned by the card** (`DARNER_POOL_OWNED=1`, in progress).
+  - Larp: `regions.rs` (`own`, `owned`), `shadow.rs` `owned_copy`.
+  - A buffer in the pool gets a card-only copy: never refreshed, its card writes never landed.
+  - Removes about 5 MB of copies and the copying back.
+  - Before it becomes a default: the frame line's CPU reads of pool memory, by caller, must be 0.
+- **A2. Streamed chunks are final from placement to release.**
+  - Larp: `streamed.rs`, `finals.rs`. The three pager functions are already detoured for counting (`apps/darner/src/stream_pager.rs`).
+  - A copy (buffer, page buffer, texture) inside a placed physical chunk is brought up to date once per placement. It is not looked at again until the chunk is released, replaced, or written by the card.
+  - No pager replacement is needed: a chunk is named by its address in the CPU window, and its card-facing address is that plus the distance between the windows.
+  - Removes most of the 6.5 MB of window copies and the textures' reads for hashing (3–5 MB).
+  - A final copy must not enter a submission's refresh list at all: the list's length is part of the cost per draw.
+- **A3. The graphics heap by announcements, then constants in the heap.**
+  - `DARNER_HEAP_ANNOUNCE=check` costs nothing, but 500–900 4 KiB parts a run are written without an announcement, at 18 places. Find that writer, then `replace`.
+  - Then shaders read constants in the heap (Larp `table_constants`): no fills (about 850 a frame, 2 MB) and no table of its own for a constant view (7,200 a frame).
+- **A4. Profile what is left** (`sampler`, `profile-run.ps1`) and cut by what it shows. The 67 submissions a frame each have a fixed cost.
+
+### Track B: the card's floor
+- **B0. A new Nsight GPU trace with all defaults, and card power logged beside every timed run.**
+  - The last trace (`ngfx-20261204d`) is from before the memory switches.
+  - It had: draws 9.7 ms (6.3 ms in 127 slow draws of five large mesh programs), 27 slow dispatches 5.4 ms, copies 2.8 ms, barriers 1.6 ms, gaps 3.5 ms (3,134 drains).
+- **B1. Anything shaders still read from PC memory goes to card memory.** A dependent load costs about 920 ns from PC memory and 132–150 ns from card memory. The lists' scratch in card memory alone gave 1.5 ms.
+- **B2. Darner's own traffic on the graphics queue** (uploads, compares, fetches for landings) falls with A1 and A2. Confirm in the trace.
+- **B3. Shader translation** (the harness in `scarlett-results\harness`).
+  - Found: every buffer access makes a handle, clamps, calls `getDimensions`, loads from the stride table and checks the range, none of it hoisted. Wave operations exchange through group-shared memory with two barriers each. Loops are capped at 4,096, and one program runs to the cap every frame (0.7–1.2 ms).
+  - Do: per-binding work once at the program's start, lane pairs for wave64 (Larp `emit/wave.rs`), loop limits per program.
+- **B4. Barriers and drains.** A frame has 2,700 barrier calls, 800 global UAV barriers and 890 waits; 470 runs between waits are a single dispatch. Keep a barrier only where a dispatch reads what an earlier one wrote. Bound: 2.5 ms, measured with the groups left out.
+- **B5. The card's cost per draw** (0.83 µs) comes with C1: bindings that do not change per draw.
+
+### Track C: CPU per draw
+- **C1. Descriptors, Larp's model in full.**
+  - Larp: `descriptor/stage.rs` (a record's host view is made once and dropped by the event that changes it: "nothing is checked at a use"), `draw.rs` `table_lists`, `Memo`, `Sent` (a table's list is reused while nothing changed).
+  - What the measured slices lack: dropping single records at events, lists reused across draws, and the index read once per binding in the shader.
+  - Depends on A1 and A2: views stop changing when copies stop being made again.
+  - Measure by CPU per draw, and by a drive through the city (10,000–20,000 draws).
+- **C2. The driver's recording** is the largest part after C1 (25 % today). Leave out state that did not change, then translate repeated command streams once.
+
+### Track D: memory footprint
+The card's memory stood at 95 % of its budget in a drive, and textures came late.
+
+- **D1. The alias pool packed** (Larp `poolheap.rs`): members overlap on the card where the game has them share pages. 1.6 GB → 0.5 GB in Larp's count. Needs A1.
+- **D2. Streamed memory native in card memory.**
+  - Larp's pager replacement (`crates/darner-gpu/src/pager.rs`: ported, tested, not wired), with the arena of the card's chunks in ReBAR heaps, as the pool of 1e.
+  - Streamed buffers are then read where the loader wrote them: no window copies (3.5 GB of card memory) and no upload.
+  - Gate: sampling (`DARNER_POOL_READS`) limited to physical chunks must show that the game's CPU does not read them.
+- **D3. Decoding on the card.** Decided (2026-12-06): an offline tool recompresses the game's streamed data as GDeflate, so the card decodes what it needs at once. The tool is to be usable by players on their own copy; its output is derived from game content and stays local. After D2.
+
+### Track E: the game's own threads
+Once Darner's cost is gone the frame rate ends at the game's threads. In the last critical-path trace they already held about 10 ms of a frame's path, beside 4.8 ms of the present thread's spin on its fence.
+
+- **E1. More recording threads.**
+  - The game records its parallel render phases on five threads, a count compiled into it. CNF-Larp raises it to eight (`LARP_SUBRENDER_WORKERS`): it moves the per-thread arrays to memory with room behind them, gives an added thread an index the build never used, and replays the setters written out for five.
+  - Larp: `apps/larp/src/subrender.rs` (the mechanism), `larp-game/src/subrender.rs` and `subrender_table.rs` (the tables), `larp-loader` `relocate.rs` (`move_data`), `replay.rs`, `after.rs` (`call_after`).
+  - Darner has the tables (`crates/darner-game/src/subrender.rs`, `subrender_table.rs`) and not the mechanism or those loader pieces.
+  - To check in the port: Darner's own patches of the game's code (`cbv_align`, `write_sites`, `heap_sites`, `descriptor_sites`, `vi_patch`, `frame_rate`) must not touch the instructions it moves, or it must run before them. A step that fails leaves the count at five.
+  - It turns the game's async compute off (the game has track slots for eleven contexts). Try that one patch by itself first: it may also remove the card's "mixed" waits between queues (3.4 ms of the card's empty time a frame).
+- **E2. Where threads run.**
+  - The game's masks are already not passed on (`DARNER_TITLE_AFFINITY=free`, a launch default). Pinned as on the console, the five recording threads share five hardware threads of two and a half cores; that measured 4.7 ms a frame slower on an i9-13900K (one comparison).
+  - Larp binds the game's threads and the layer's frame threads to the better cores as a set (`larp-hle` `placement.rs`, `LARP_CORES=fast`). Try that as a mode once E1 is in: eight recording threads change what the fast cores carry.
+- **E3. The present thread's spin** on its fence (a `Sleep(0)` loop) costs a core's time, not the frame's. Last.
+
+### CNF-Larp's performance pieces checked against Darner (2026-12-06)
+From a read of CNF-Larp's source as packaged in a fork's build of 2026-12-05 (the same base as `cnf-larp-ro`; the fork's own changes are frame generation, input, audio and fixes, none for frame time).
+
+**Not in Darner, added to the tracks:**
+- **E1: eight recording threads** (`apps/larp/src/subrender.rs`). The one with the largest reach.
+- **A3: fills at the list's close** (`larp-gpu/src/fillclose.rs`). A fill whose source lies in the game's transient pool is done by the recording thread when the game closes the list, not by the submitting thread. Darner does about 850 fills a frame at submission.
+- **A2: final copies on a copy queue** (`queues.rs`). Bytes an event says are final go up on a copy queue behind a fence, so no submission waits for them.
+- **B3: rules for single programs** (`larp-shader/src/emit/by_hash/`: half-wave group-shared memory, idle group-shared reads, a program's own barriers, batched lane reads, exchanged adds) and whole-wave sections (`emit/wave.rs`).
+- **B3: replacement shaders** (`shaders/replace/`, `larp-gpu/src/shader_replace.rs`): hand-written HLSL in place of the translation for 85 programs, by hash. Most are ray-tracing programs with the console's walks as host ray queries; some are wave64 compute programs, among them `CS_WriteRasterClassificationResults` (`b8f3f7979d6bbc50`, 0.5 ms here). None of them is one of the other slow programs of our trace.
+- **D: the write-combined heap committed as it is used** (`wcdemand.rs`, hooks on the heap's allocator). With 1e that heap is 2.2 GB of card memory whatever the game uses of it (about 0.9 GB was placed in one run): make its ReBAR heaps as the allocator reaches them.
+- **D: streamed mips under handles** (`mips.rs`), buffers whose card memory follows their use (`sparse.rs`), and the game's own streaming budget lowered for a card that fills (`stream_budget`, the pager's `lower_budget`).
+- **D3: a store of decoded results** (`larp-hle/src/modules/dstorage/store.rs`): a BCPack request decoded once is a read and a copy in later runs. Cheaper to try than decoding on the card.
+- **B: a second host queue for the game's compute queues** (`queues.rs`, waits between the queues met on the card with `ID3D12CommandQueue::Wait`). Still parked (at most 2.2 ms); E1 turns the game's async compute off anyway.
+
+**In Darner already:** textures and their staging buffers cut from blocks (`pool.rs`), buffers made ahead (`ahead`), pooled lists and allocators, the frame-rate patch (30, 60, 120), the game's thread masks not passed on (`DARNER_TITLE_AFFINITY=free`), the card-memory budget.
+
+### Revised plan for the copies and the card (2026-12-06, after `sf-3`, `sc-1` and trace `ngfx-20261206a`)
+
+**What the runs showed**
+- The per-frame copies left are not of buffers. They are 6 MiB *windows*: the copies that serve buffer views over streamed memory (3.5 GB of them; buffer copies there are 4 MB). A window covers whatever lies in its 6 MiB, CPU-side (virtual) chunks included, and is refreshed wherever a guard told a write: 6.4 MB a frame in virtual chunks, 2.6 MB in physical chunks not final, 1.5 MB in no live chunk. Nothing shows that the card reads those bytes.
+- Final physical chunks are never told written (0 refreshes inside final ranges), and none changed while final.
+- On the card the mesh stretch has no drains (2–29 a ms), no reads of PC memory and little card-memory traffic, with the shader cores at 4–5 %: its programs wait on dependent loads at low concurrency. Its large mesh programs have no group-sync barriers. Barrier-emulated wave64 is in two or three compute programs only (441 and 32 barriers in the 0.63 ms and 0.27 ms dispatches).
+- Both costs come from one thing: every buffer access goes through a copy found per access.
+
+**Steps**
+1. **A window is kept current only where something reads it** (`DARNER_WINDOW_USED=1`). Each window keeps the ranges that views, copies and fills have named; a told write outside them is not copied; a range named for the first time is copied whole then. With the final ranges (`DARNER_STREAMED_FINAL=1`) a named range inside a placed physical chunk is copied once. Needs no pager replacement. Expected: about 10 of the 14–16 MB of copies a frame gone (about 4 ms).
+2. **Copies that never change leave the refresh lists**: owned, placed, and final-and-held copies add no entry (9,200 of 9,400 entries a frame copy nothing; about 1.4 ms).
+3. **Card, small and backed by the trace:** lane pairs (CNF-Larp `emit/wave.rs`) for the programs with group-sync barriers (about 1 ms); the texture copies by cause (`DARNER_TEXCOPY_STATS=1`, built); per-binding work hoisted in translated shaders.
+   - **Reference found in CNF-Larp, and it is the better form of this step:** `larp-gpu/src/pieces.rs` with `apps/larp/src/pieces.rs`. The game`s buffer object holds its CPU memory at +0x18 and the address the GPU reads at +0x38, both written by `gbuf_create_resource` alone. Larp replaces that function: a buffer whose memory is streamed gets a *piece*, card memory at an address of the layer`s own that no CPU memory backs; +0x38 names the piece, so every view the game makes is exact and names the piece. Bytes go up once at the making (a placed buffer`s are final) on a copy queue, again at a vertex copy`s fill, and the piece ends at `gbuf_release` or when the pager takes the memory back. Pieces are packed in large reserved buffers (`sparse.rs`): 611 MB of pieces in a drive as a Series S. No windows, no megabyte views, no write tracking for them. Darner has the hook table entries (not installed), card-owned copies (`Shadow::owned_copy`), the pager`s release events and the fill hook.
+   - **Also `larp-gpu/src/rootsize.rs`:** the exact sizes of root views from the engine`s setters (`gctx_set_root_srv`, `cctx_set_root_srv`). If Darner`s megabyte ranges come from views without a size, this alone makes step 1 (`DARNER_WINDOW_USED`) effective.
+4. **Write-once stream windows (structural; replaces D2's reason for the pager replacement and revives the tile design without its hard part).** A placed physical chunk gets card memory tile-mapped at its own offset in reserved buffers that span the card-facing window (4 GiB each), filled once at placement on a copy queue, given back at release. Then: a view over streamed memory is an offset, not a copy looked up (no windows: 3.5 GB of card memory becomes the 1.4 GB of physical chunks); nothing is refreshed or guarded there; shaders reach the bytes in one step. With bindings as offsets, runs of draws or dispatches of one pipeline differ only in root constants and can go out as one `ExecuteIndirect` of several records (0.18 µs a record measured, against 0.8–2.7 µs a call now).
+5. **The mesh stretch** (5.5 ms) stays unexplained in its concurrency (about 18 draws in flight). Test in the harness before building for it: one mesh-like kernel, dependent loads through today's lookup against through an offset, groups in flight and time per group.
+
+**What this changes in the tracks:** A2 is done as far as it goes (final ranges are right, but the copies were elsewhere); the pager replacement is not needed for the copies; step 4 is the new D2 and feeds C1, C2 and B5.
+
+### Order of work
+1. A1: run, picture check, default.
+2. B0, in parallel with the port of A2. E1 beside them: it touches only the loader, the app and `darner-game`.
+3. A2.
+4. B1–B4 by what the trace shows, each a small task, in parallel with A3.
+5. C1: design once A2 is in.
+6. D1, D2.
+7. C2, D3, E2, E3.
+
+### Parked or dropped
+- **The tile-mapped page store** (`docs/1c-page-tiles.md`): not needed for the copies; D2 covers the memory.
+- **The pager replacement as a way to remove copies:** moved to D2.
+- **`DARNER_TABLE_LISTS` and `DARNER_TABLE_STAGING` as built:** off; C1 replaces them.
+- **A second compute queue:** at most 2.2 ms.
+- **Decoding the game's inline command packets:** the game's threads spend 2–3 % of their time in Darner's calls.
+
+### What to expect
+- **After A1–A3:** the submitting thread goes from 18 to about 9–10 ms. The card then sets the frame at about 19–20 ms, unless track B has moved it.
+- **16.67 ms** needs the card's floor at about 14 ms: B1–B3.
+- **Beyond that** the frame rate ends at the game's own threads, which track E widens. They had about 10 ms of the critical path in the last trace, measured with Darner's overhead around them. Measure again after A and B (`sampler\batch-w3.ps1`).
+
+## Roadmap of 2026-12-05, with what was built from it
 1. **Finish 1e:** open problems 1 and 2, then several runs on and off for the tail, then a picture check by a person. Then make it a default candidate.
 2. **CNF-Larp descriptor model.** The biggest cut in per-draw CPU.
    - What it is: the host heap mirrored in console slot order, one host view per 32-byte console descriptor made once and cached, and tables as per-draw lists of u32 host-slot indices read by shaders through one raw SRV.
@@ -204,6 +361,3 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
    - decoding the game's inline command packets instead of 45,000–60,000 calls a frame;
    - DirectStorage decoding on the card (GDeflate, or BCPack as a compute shader) for the moving case.
 
-## Expected effect
-- **Standstill:** the submitting thread could go from about 20 to about 10–12 ms, after which the card limits the frame at about 19–20 ms. Reaching 16.67 needs step 7 too.
-- **High draw counts:** step 2 is what keeps the frame flat.

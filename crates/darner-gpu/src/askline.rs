@@ -70,7 +70,7 @@ use std::sync::{Condvar, Mutex};
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("DARNER_ASK_LINE").is_some_and(|v| v == "1" || v == "2");
+        let asked = std::env::var_os("DARNER_ASK_LINE").is_none_or(|v| v == "1" || v == "2");
         let on = asked && !crate::host::watch_pipe::on() && !crate::watch::first() && crate::watch::once();
         if asked {
             tracing::info!(on, "write-watch askings made ahead for the submissions in the line (DARNER_ASK_LINE=1; not with DARNER_SUBMIT_PIPE or DARNER_ASK_FIRST)");
@@ -84,7 +84,7 @@ pub(crate) fn on() -> bool {
 /// apart yet.
 pub(crate) fn wide() -> bool {
     static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WIDE.get_or_init(|| std::env::var_os("DARNER_ASK_LINE").is_some_and(|v| v == "2") && on())
+    *WIDE.get_or_init(|| std::env::var_os("DARNER_ASK_LINE").is_none_or(|v| v == "2") && on())
 }
 
 thread_local! {

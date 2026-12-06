@@ -509,7 +509,7 @@ impl Job {
                 },
             };
             // SAFETY: the caller's.
-            { let _m = crate::marks::copy(list, "ours: texture ahead upload"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
+            { crate::texcopy::region(crate::texcopy::Cause::Upload, &to, &from, None); let _m = crate::marks::copy(list, "ours: texture ahead upload"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
         }
     }
 }

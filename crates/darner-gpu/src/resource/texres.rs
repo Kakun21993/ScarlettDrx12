@@ -1753,6 +1753,7 @@ pub(super) fn defrag_on_present(
             if !before.is_empty() {
                 list.ResourceBarrier(&before);
             }
+            crate::texcopy::resource(crate::texcopy::Cause::Defrag, &m.new, &m.old);
             list.CopyResource(&m.new, &m.old);
             if state != copy_dest {
                 list.ResourceBarrier(&after[..]);

@@ -81,6 +81,10 @@ pub use darner_gpu::heap_twin_layout;
 /// `heap_events` detours tell it).
 #[cfg(windows)]
 pub use darner_gpu::heap_announce;
+/// Streamed chunks' final ranges (`DARNER_STREAMED_FINAL`; `apps/darner`'s
+/// `stream_pager` detours tell it).
+#[cfg(windows)]
+pub use darner_gpu::streamed;
 /// `DARNER_CBV_ALIGN`'s level (0 without `DARNER_HEAP_TWIN=1`).
 #[cfg(windows)]
 pub use darner_gpu::cbv_align_level;

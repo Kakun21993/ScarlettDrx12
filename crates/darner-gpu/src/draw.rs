@@ -2860,6 +2860,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut views = 0u32;
     let measured = crate::winreads::on();
     let (copies, bytes, found);
+    // `crate::winused`: each kept view's own range is named here, before the pass's refreshes
+    // are queued; the spans below (lowest to highest per copy) are refreshed but not named, so
+    // other data between two buffers of a window is not taken for read.
+    if crate::winused::kept() {
+        let _naming = crate::winused::naming(crate::winused::Namer::Heap);
+        for (shadow, from, to) in ranges.ranges() {
+            shadow.name_used(*from, to.saturating_sub(*from));
+        }
+    }
     // (`every` and the loops that use it are in `heap_listing`.)
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
@@ -3706,6 +3715,7 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
+            let _naming = crate::winused::naming(crate::winused::Namer::Vertex);
             shadow.refresh(list, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -3727,6 +3737,7 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
             };
+            let _naming = crate::winused::naming(crate::winused::Namer::Vertex);
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -7858,6 +7869,7 @@ impl State {
                         } else if let Some((shadow, address, len)) = buf_copy {
                             // Fast path: cached buffer shadow from ListView (no listed_view(),
                             // View::clone(), placed_texture(), or shadow::find()).
+                            let _naming = crate::winused::naming(crate::winused::Namer::Table);
                             shadow.refresh(list, address, len);
                             if kind == ResourceType::Uav {
                                 if STORES.get() || !write_skip() {
@@ -8781,6 +8793,7 @@ impl State {
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
+            let _naming = crate::winused::naming(crate::winused::Namer::Vertex);
             args.refresh(list, arguments, len);
             self.batched(list, &args, (arguments, len), kind)
         } else {
@@ -8844,10 +8857,12 @@ impl State {
                     }
                     _ => (stride, max),
                 };
+                let naming = crate::winused::naming(crate::winused::Namer::Vertex);
                 args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
                 }
+                drop(naming);
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0. What is held back runs before it.
@@ -9766,6 +9781,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+        let _naming = crate::winused::naming(crate::winused::Namer::Table);
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as

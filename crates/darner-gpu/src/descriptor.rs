@@ -1260,7 +1260,7 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)], retire_re
 /// thread, and asks again (`HostHeap::dynamic`, [`release_aside_take`]), so no table is left out
 /// for slots that are only waiting.
 pub(crate) fn release_aside() -> bool {
-    crate::asked_for!("DARNER_RELEASE_ASIDE")
+    crate::toggled!("DARNER_RELEASE_ASIDE")
 }
 
 /// The slot ranges handed to the thread aside ([`release_aside`]) and not given back yet.

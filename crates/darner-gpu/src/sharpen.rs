@@ -734,6 +734,8 @@ fn record(
             transition(output, uav, source),
             transition(copy, read, dest),
         ]);
+        // (Subresource 0 of each: counted as the whole texture.)
+        crate::texcopy::resource(crate::texcopy::Cause::Upscaler, copy, output);
         l.CopyTextureRegion(
             &D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(copy),

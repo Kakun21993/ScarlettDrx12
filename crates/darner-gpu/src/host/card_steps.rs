@@ -290,6 +290,42 @@ fn count3(why: &'static str) {
     }
 }
 
+thread_local! {
+    /// Why the last [`Host::card_steps`] of this thread took nothing, or took what it did.
+    static WHY: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+fn said(why: &'static str) {
+    WHY.with(|w| w.set(why));
+}
+
+/// Why this thread's last [`Host::card_steps`] left what it did to the CPU.
+pub(super) fn last_why() -> &'static str {
+    WHY.with(std::cell::Cell::get)
+}
+
+/// The title copies and fills of `runs` that read a host copy the card owns (`crate::poolheap`,
+/// `DARNER_POOL_OWNED=1`) and that `own` does not take: done by the CPU out of stale title
+/// memory. Counted with `why`, for the alias pool's line. Changes nothing.
+pub(super) fn owned_left(runs: &[&HostList], own: Option<&Taken>, why: &'static str) {
+    let mut n = 0;
+    for list in runs {
+        for (i, step) in list.deferred().copies.iter().enumerate() {
+            let (src, len) = match *step {
+                Step::Copy(_, src, len) | Step::Fill(_, src, len, _) => (src, len),
+                _ => continue,
+            };
+            if len == 0 || !crate::poolheap::holds(src as u64, len as u64) || own.is_some_and(|t| t.takes(list, i)) {
+                continue;
+            }
+            if crate::shadow::peek(src as u64, len as u64).is_some_and(|s| s.owned()) {
+                n += 1;
+            }
+        }
+    }
+    crate::poolheap::left_to_cpu(why, n);
+}
+
 /// Every 600 frames: what [`three`] did and left (totals over those frames).
 fn log3(frames: f64) {
     const EVERY: u64 = 600;
@@ -820,7 +856,7 @@ fn forward_on() -> bool {
 /// nor a writer that is no copy done here (a read-back, a value).
 fn pool_forward_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_POOL_FORWARD"))
+    *ON.get_or_init(|| crate::toggled!("DARNER_POOL_FORWARD"))
 }
 
 /// Which of the forwards are on.
@@ -1333,7 +1369,7 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// sync and never reach the title's side; a copy over title memory in place is read over the bus
 /// and is not asked for here (both still refused, each with its own reason on the frame line).
 fn in_place_sources() -> bool {
-    crate::asked_for!("DARNER_CARD_STEPS_IN_PLACE")
+    crate::toggled!("DARNER_CARD_STEPS_IN_PLACE")
 }
 
 /// [`holder`]'s refusal of a copy in place with `backing`, read (`read`) or written, with
@@ -2436,9 +2472,11 @@ impl Host {
     /// the slots it fills are not written here but kept in it
     /// ([`Taken::slots`]).
     pub(super) fn card_steps(&self, runs: &[&HostList], later: bool) -> Option<Taken> {
+        said("steps on the card are off (DARNER_CARD_STEPS)");
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        said("nothing held the submission up, and no step asked to be looked at");
         // ([`three`]: a buffer copy left to submission is reason enough to look.)
         let copying = three() && runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..))));
         // (`DARNER_REBAR_POOLS=1`: so is a fill of the card's bytes out of a pool, [`fills_in_pools`].)
@@ -2476,6 +2514,11 @@ impl Host {
             }
             Err(why) => crate::rebar_pool::copies_lost(*why, copy_n as u64),
         }
+        said(match &taken {
+            Ok(Some(_)) => "not among the steps taken",
+            Ok(None) => "nothing chosen",
+            Err(why) => *why,
+        });
         match taken {
             Ok(taken) => {
                 // The pool's fills left to the CPU, by why (`crate::rebar_pool`).
@@ -2865,9 +2908,11 @@ impl Host {
                 (span.1, span.2) = (span.1.min(at), span.2.max(at + len));
             }
         }
+        let naming = crate::winused::naming(crate::winused::Namer::Copy);
         for (shadow, from, to) in spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
+        drop(naming);
         let mut copied = Vec::new();
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {

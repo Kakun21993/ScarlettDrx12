@@ -2,8 +2,7 @@
 //!
 //! Ported from CNF-Larp (recklessfish, GPL-3.0-or-later),
 //! `crates/larp-loader/src/detour.rs`; adapted: it uses Darner's `tls::near`
-//! for its pages, `near_data` is left out (nothing here moves a title table
-//! yet) and the tests are new. Nothing calls it yet.
+//! for its pages and the tests are new.
 //!
 //! ```text
 //! function:  jmp relay              ; E9 rel32, over its first instructions
@@ -282,6 +281,14 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+/// `len` zeroed, writable bytes of ours that a 32-bit displacement in code
+/// near `target` reaches, for a table of the title's moved out of its
+/// image ([`patch`] then aims the instructions that address it). Never
+/// freed.
+pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
+    crate::tls::near_block(target, 0, len).map(|p| p as usize).map_err(|_| DetourError::NoRoom(target))
 }
 
 /// Writes `new` over the bytes `old` of title code at `target` (whole

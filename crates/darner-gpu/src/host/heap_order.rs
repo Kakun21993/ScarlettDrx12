@@ -89,6 +89,7 @@ fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
         .filter(|(_, from, to)| to > from)
         .map(|(shadow, from, to)| {
             bytes += to - from;
+            // (Not named for `crate::winused`: the pass named its views' ranges.)
             Step::Refresh(shadow.clone(), *from as usize, (to - from) as usize)
         })
         .collect();
@@ -99,7 +100,7 @@ fn steps(passes: &[Pass]) -> (Vec<Step>, u64) {
 /// skipped (`DARNER_HEAP_WAIT_NEEDED=1`; off by default: it waits for every
 /// pass not ended, also one begun for lists translated ahead of it).
 fn wait_needed() -> bool {
-    crate::asked_for!("DARNER_HEAP_WAIT_NEEDED")
+    crate::toggled!("DARNER_HEAP_WAIT_NEEDED")
 }
 
 /// At a submission, under its lock, before anything looks at its steps:

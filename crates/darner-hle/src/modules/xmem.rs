@@ -805,6 +805,10 @@ pub extern "system" fn XMemVirtualAlloc(
         noncoherent_no_back(asked as u64, flags, at as usize, size);
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // The title's alias pool, by its three arguments (`DARNER_POOL_OWNED`, `darner_gpu::poolheap`).
+    if !at.is_null() && kind & MEM_RESERVE != 0 {
+        darner_gpu::poolheap::reserved_by_title(at as usize, size, asked_kind, flags, asked, !base.is_null());
+    }
     // The pool census (`DARNER_POOL_CENSUS`): a reservation is a pool; a
     // commit or a replaced placeholder is a part of one.
     if !at.is_null() && darner_gpu::poolcensus::on() {
@@ -5015,6 +5019,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         // The pool census forgets a released reservation (`DARNER_POOL_CENSUS`).
         if kind & MEM_RELEASE != 0 {
             darner_gpu::poolcensus::freed(address as usize, size);
+            darner_gpu::poolheap::freed(address as usize);
         }
     }
     // A pool of card memory the CPU maps (`DARNER_REBAR_POOLS`): its release unmaps and lets go

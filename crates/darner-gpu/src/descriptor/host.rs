@@ -45,7 +45,7 @@ fn strides_wb(scratch_wb: impl FnOnce() -> bool) -> bool {
 /// [`HostHeap::write_stride`]).
 fn strides_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_STRIDES_CARD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_STRIDES_CARD").is_none_or(|v| v != "0"))
 }
 
 /// [`strides_wb`] for the switch's value `set` (`None`: unset).
@@ -664,6 +664,7 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
             };
+            crate::texcopy::region(crate::texcopy::Cause::Other, &to, &source, None);
             { let _m = crate::marks::copy(&*list, "ours: neutral texture"); list.CopyTextureRegion(&to, 0, 0, 0, &source, None); }
         }
         list.Close().ok()?;

@@ -243,6 +243,11 @@ pub fn say(warn: bool, line: std::fmt::Arguments<'_>) {
     }
 }
 
+/// An info line of the detours' (`apps/darner` `stream_pager.rs`).
+pub fn info(line: std::fmt::Arguments<'_>) {
+    tracing::info!("{line}");
+}
+
 /// Every detour is placed (`apps/darner` `heap_events.rs`).
 pub fn hooked() {
     if level() != Level::Off {

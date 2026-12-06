@@ -24,6 +24,8 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 #[cfg(windows)]
+mod after;
+#[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
@@ -55,6 +57,10 @@ mod stacks;
 #[cfg(windows)]
 pub mod ps5_rumble;
 #[cfg(windows)]
+mod relocate;
+#[cfg(windows)]
+mod replay;
+#[cfg(windows)]
 mod threads;
 #[cfg(windows)]
 mod thunks;
@@ -85,6 +91,18 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use profile::profile_on_schedule;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use sampler::sample_on_request;
+#[cfg(windows)]
+pub use after::call_after;
+#[cfg(windows)]
+pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+#[cfg(windows)]
+pub use relocate::{MoveError, Moved, function_ends, move_data};
+#[cfg(windows)]
+pub use replay::{
+    MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed,
+};
+#[cfg(windows)]
+pub use tls::title_tls_index;
 #[cfg(windows)]
 pub use threads::disable_thread_calls;
 #[cfg(windows)]

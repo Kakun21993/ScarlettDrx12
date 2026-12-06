@@ -412,7 +412,7 @@ static TARGETS: std::sync::LazyLock<Mutex<HashMap<usize, (Arc<crate::resource::H
 
 fn cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_TEXBACK_CACHE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_TEXBACK_CACHE").is_none_or(|v| v != "0"))
 }
 
 pub(crate) struct Target {
@@ -679,7 +679,7 @@ fn record_texture(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         // SAFETY: an open list; the texture is in the copy-source state.
-        { let _m = crate::marks::copy(list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
+        { crate::texcopy::region(crate::texcopy::Cause::ReadBack, &to, &from, None); let _m = crate::marks::copy(list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
     Some(Back { buffer, footprints, layout, ticket, card: None })
 }
@@ -749,6 +749,7 @@ fn record_on_card(
         // SAFETY: an open list; the texture is in the copy-source state; the buffer is in the
         // common state (promoted to a copy destination by the first copy).
         {
+            crate::texcopy::region(crate::texcopy::Cause::ReadBack, &to, &from, None);
             let _m = crate::marks::copy(list, "ours: texture back to a pool");
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }

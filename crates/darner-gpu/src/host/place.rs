@@ -460,9 +460,11 @@ unsafe fn wait_for_all(host: &Host, list: &HostList) {
 }
 
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
-/// a place in a list is not what title memory holds at submission.
+/// a place in a list is not what title memory holds at submission. So is one
+/// the card owns (`crate::poolheap`): title memory has none of its bytes.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
+    crate::shadow::peek(src as u64, len as u64)
+        .filter(|s| s.owned() || owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
 }
 
 /// `DARNER_BVH_SIZE_COPY=1` (off unless asked for): a source that shaders
@@ -543,7 +545,9 @@ impl HostList {
         };
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
+        let naming = crate::winused::naming(crate::winused::Namer::Copy);
         to.refresh(self, dst as u64, len as u64);
+        drop(naming);
         let narrow = narrow_place() && enhanced_barriers(host);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
@@ -593,7 +597,9 @@ impl HostList {
         }
         match (&own, &scratch) {
             (Some(from), _) => {
+                let naming = crate::winused::naming(crate::winused::Namer::Copy);
                 from.refresh(self, src as u64, len as u64);
+                drop(naming);
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let Some(between) = self.between(host, len as u64) else {
@@ -799,7 +805,9 @@ impl HostList {
         let host = host()?;
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
+        let naming = crate::winused::naming(crate::winused::Namer::Copy);
         from.refresh(self, src as u64, len as u64);
+        drop(naming);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         let narrow = narrow_place() && enhanced_barriers(host);
         // SAFETY: an open list; live buffers, ranges inside them.

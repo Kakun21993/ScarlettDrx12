@@ -4414,6 +4414,7 @@ impl Menu {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+            crate::texcopy::region(crate::texcopy::Cause::Overlay, &to, &from, Some(&part));
             list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
         }
     }

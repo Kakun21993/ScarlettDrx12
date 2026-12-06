@@ -948,6 +948,16 @@ fn sweep() {
     // The pool census, if asked for (`DARNER_POOL_CENSUS`).
     crate::poolcensus::tick();
     crate::page_backing::tick();
+    // The alias pool's line (`DARNER_POOL_OWNED`), once the title reserved it.
+    crate::poolheap::tick();
+    // Windows' named ranges, if asked for (`DARNER_WINDOW_USED`).
+    crate::winused::tick();
+    // Texture copies by site and cause, if asked for (`DARNER_TEXCOPY_STATS`).
+    crate::texcopy::tick();
+    // The page notes' check, if asked for (`DARNER_PAGE_NOTES=check`).
+    crate::pagenotes::tick();
+    // Streamed chunks' final ranges, if asked for (`DARNER_STREAMED_FINAL`).
+    crate::streamed::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("DARNER_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -3482,7 +3492,7 @@ fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList
 
 /// Whether the preludes of a published submission that only change states
 /// (and copy depth twins) are recorded by the thread that sends it
-/// (`DARNER_PRELUDE_SEND=1`; off by default), not by the one that prepares
+/// (`DARNER_PRELUDE_SEND`, on unless `0`), not by the one that prepares
 /// it: 2 ms a frame of it in the standstill scene. What such a prelude
 /// records is all in its plan, made in the order of the submissions by the
 /// preparing thread as before ([`HostList::prepare_prelude`] moved the
@@ -3490,7 +3500,7 @@ fn record_preludes(jobs: &[(usize, PreludeJob)]) -> Vec<Option<ID3D12CommandList
 /// Not those with uploads, detiles or card copies: what they record the next
 /// submission's preparing may write.
 fn prelude_send() -> bool {
-    crate::asked_for!("DARNER_PRELUDE_SEND")
+    crate::toggled!("DARNER_PRELUDE_SEND")
 }
 
 impl PreludePlan {
@@ -3900,6 +3910,7 @@ fn record_twin_copy(
     }
     let Some(through) = &twin.through else {
         // SAFETY: an open list and two live textures.
+        crate::texcopy::resource(crate::texcopy::Cause::Twin, to, from);
         { let _m = crate::marks::copy(list, "ours: texture twin, whole"); unsafe { list.CopyResource(to, from) }; }
         return;
     };
@@ -3963,12 +3974,16 @@ fn record_twin_copy(
         crate::barstat::rb(list, &[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
-            { let _m = crate::marks::copy(list, "ours: texture twin, out to rows"); list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None); }
+            let (into, out) = (placed(row), subresource(from, index));
+            crate::texcopy::region(crate::texcopy::Cause::Twin, &into, &out, None);
+            { let _m = crate::marks::copy(list, "ours: texture twin, out to rows"); list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
         }
         crate::barstat::rb(list, &[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
-            { let _m = crate::marks::copy(list, "ours: texture twin, in from rows"); list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None); }
+            let (into, out) = (subresource(to, index), placed(row));
+            crate::texcopy::region(crate::texcopy::Cause::Twin, &into, &out, None);
+            { let _m = crate::marks::copy(list, "ours: texture twin, in from rows"); list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
         }
         crate::barstat::rb(list, &[transition(through, source, common)]);
     }
@@ -4469,16 +4484,15 @@ static SPARE_CARD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub(crate) fn scratch_card(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Off until a run of ours checks it (#198; measured only in a combined build):
-        // `=1` turns it on for discrete NVIDIA cards with resizable BAR and at least
-        // 12 GiB, `=force` on any resizable-BAR adapter.
-        let on = match std::env::var_os("DARNER_SCRATCH_CARD") {
-            Some(v) if v == "1" => {
+        // On unless `0` (measured): unset or `=1` turns it on for discrete NVIDIA cards with
+        // resizable BAR and at least 12 GiB, `=force` on any resizable-BAR adapter.
+        let on = match std::env::var_os("DARNER_SCRATCH_CARD").as_deref().map(|v| v.to_str().unwrap_or("")) {
+            None | Some("1") => {
                 host.discrete_nvidia()
                     && host.mapped_card_memory()
                     && host.video_memory().is_some_and(|v| v[0] >= 12 << 30)
             }
-            Some(v) if v == "force" => host.mapped_card_memory(),
+            Some("force") => host.mapped_card_memory(),
             _ => false,
         };
         if on {
@@ -6503,7 +6517,7 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("DARNER_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        std::env::var("DARNER_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512).max(1)
     })
 }
 
@@ -8747,7 +8761,8 @@ impl RelayBack {
                 let mut notes = land::Notes::default();
                 for &p in &order[jobs[j].clone()] {
                     let (i, at, n) = pieces[p];
-                    put[i].fetch_add(self.work[i].0.land_back(at, n, &mut notes), Ordering::Relaxed);
+                    let copy = &self.work[i].0;
+                    put[i].fetch_add(copy.pool_landed(copy.land_back(at, n, &mut notes)), Ordering::Relaxed);
                 }
                 *job_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
                 land::spent(land::stat::BACK_ALL, working);
@@ -8760,7 +8775,7 @@ impl RelayBack {
         } else {
             let (mut now, mut title) = (Vec::new(), Vec::new());
             for ((shadow, ..), found) in self.work.iter().zip(found) {
-                let merge = |(at, n)| shadow.relay_merge(at, n, &mut now, &mut title) as u64;
+                let merge = |(at, n)| shadow.pool_landed(shadow.relay_merge(at, n, &mut now, &mut title)) as u64;
                 written.push(found.into_iter().map(merge).sum());
             }
         }
@@ -9344,7 +9359,7 @@ fn hand_back(back: &[Declared]) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
-            let written = shadow.copy_back_with(*from, to - from, Some(found));
+            let written = shadow.pool_landed(shadow.copy_back_with(*from, to - from, Some(found)));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
@@ -9376,7 +9391,7 @@ fn hand_back(back: &[Declared]) {
             }
         }
         for (from, to) in spans {
-            let written = shadow.copy_back(from, to - from);
+            let written = shadow.pool_landed(shadow.copy_back(from, to - from));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -10673,7 +10688,7 @@ impl Host {
                     // SAFETY: the capture's mapping; the compares that wrote
                     // these slots have run (their flights are landing), and
                     // the slots are no other plan's before `card_done`.
-                    let landed = unsafe { run[0].0.land_card(&addressed, run[0].4, &mut notes) };
+                    let landed = run[0].0.pool_landed(unsafe { run[0].0.land_card(&addressed, run[0].4, &mut notes) });
                     put.fetch_add(landed, Ordering::Relaxed);
                 }
                 notes.flush();
@@ -10686,7 +10701,7 @@ impl Host {
             for (shadow, lo, hi, at, after) in &taken {
                 // SAFETY: as above.
                 let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
-                let merged = shadow.card_merge_relay(*lo, gpu, *after, &mut title);
+                let merged = shadow.pool_landed(shadow.card_merge_relay(*lo, gpu, *after, &mut title));
                 shadow.walls_merged(gpu.len(), merged);
                 written += merged as u64;
             }
@@ -11011,7 +11026,7 @@ impl Host {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    put.fetch_add(run[0].0.pool_landed(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }), Ordering::Relaxed);
                 }
                 *job_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
                 land::spent(land::stat::CARD_ALL, working);
@@ -11031,7 +11046,7 @@ impl Host {
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
                 // the copy into it has run.
                 let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-                let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+                let merged = shadow.pool_landed(shadow.card_merge_relay(*lo, gpu, after, &mut title));
                 shadow.walls_merged(gpu.len(), merged);
                 written += merged as u64;
             }
@@ -11407,7 +11422,7 @@ impl Host {
                                 // the copy into it has run, and the caller
                                 // waits for this job.
                                 let gpu = unsafe { std::slice::from_raw_parts((fetched + at as usize) as *const u8, hi - lo) };
-                                let merged = shadow.card_merge(lo, gpu, &mut title);
+                                let merged = shadow.pool_landed(shadow.card_merge(lo, gpu, &mut title));
                                 shadow.walls_merged(gpu.len(), merged);
                                 counts[i].fetch_add(merged, Ordering::Relaxed);
                             }
@@ -11424,7 +11439,7 @@ impl Host {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run.
                     let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
-                    let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
+                    let merged = plan.ranges[i].shadow.pool_landed(plan.ranges[i].shadow.card_merge(lo, gpu, &mut title));
                     plan.ranges[i].shadow.walls_merged(gpu.len(), merged);
                     written[i] += merged;
                 }
@@ -12143,6 +12158,12 @@ impl Host {
         // what they write.
         // Or the reads are done on the card, behind the flights.
         let mut own = if late { self.card_steps(runs, publish && off_line()) } else { None };
+        // Steps that read the card's own copies of the alias pool and stay with the CPU, counted
+        // (`DARNER_POOL_OWNED`).
+        if crate::poolheap::on() {
+            let why = if late { card_steps::last_why() } else { "flights are settled first (no late waits)" };
+            card_steps::owned_left(runs, own.as_ref(), why);
+        }
         // The slots left for the sender ([`off_line`]), taken now: the list of
         // the steps on the card is one of the submission's below.
         let later_slots = own.as_mut().and_then(card_steps::Taken::slots);
@@ -13642,9 +13663,11 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        deferred.copies.splice(
+            at..at,
+            // (Not named for `crate::winused`: the heap pass named its views' ranges.)
+            found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)),
+        );
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -14891,6 +14914,11 @@ impl HostList {
         self.deferred().kept.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn steps_len(&self) -> usize {
+        self.deferred().copies.len()
+    }
+
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -15053,6 +15081,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        let naming = crate::winused::naming(crate::winused::Namer::Write);
+        shadow.name_used(address as u64, len as u64);
+        drop(naming);
         let mut deferred = self.deferred();
         if let Some(log) = &mut deferred.batch_writes {
             log.note(address as u64, len as u64);
@@ -15073,6 +15104,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        let naming = crate::winused::naming(crate::winused::Namer::Write);
+        shadow.name_used(address as u64, len as u64);
+        drop(naming);
         let mut deferred = self.deferred();
         if let Some(log) = &mut deferred.batch_writes {
             log.note(address as u64, len as u64);
@@ -17880,6 +17914,10 @@ fn flush_sift() -> bool {
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    if title_dst {
+        // Final streamed ranges there end before the write (`DARNER_STREAMED_FINAL`).
+        crate::streamed::write_seen(crate::streamed::Site::Ours, dst as usize, len, false);
+    }
     copy_mapped_now(dst, src, len, title_dst);
     // Counted after the copy by the pool census (`DARNER_POOL_CENSUS`).
     if crate::poolcensus::on() {
@@ -17887,14 +17925,18 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     // What of it Darner's CPU read of a pool of card memory the CPU maps (`DARNER_REBAR_POOLS`).
     crate::rebar_pool::read_by(std::panic::Location::caller().file(), src as usize, len);
+    // And of the title's alias pool, whose bytes the card may own (`DARNER_POOL_OWNED`).
+    crate::poolheap::read(src as usize, len, std::panic::Location::caller());
     if title_dst {
         crate::rebar_pool::wrote(dst as usize, len);
         crate::heap_announce::layer_wrote(dst as usize, len);
+        // After the bytes are there (`DARNER_PAGE_NOTES=check`).
+        crate::pagenotes::note(crate::pagenotes::Source::Ours, dst as usize, len, true);
     }
 }
 
 /// The copy of [`copy_mapped`].
-fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+pub(crate) fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     // A copy of ours reads and writes title memory without faulting: a block
     // the card owns comes back first.
     crate::gpu_owned::ensure_cpu_accessible(src as usize, len);
@@ -18968,6 +19010,7 @@ mod present_aside {
                 super::transition(&c.from, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 super::transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
+            crate::texcopy::resource(crate::texcopy::Cause::Present, &back, &c.from);
             { let _m = crate::marks::copy(&*c.list, "ours: present copy in"); c.list.CopyResource(&back, &c.from); }
             c.list.ResourceBarrier(&[
                 super::transition(&c.from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
@@ -20877,6 +20920,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
                 crate::barstat::rb(list, &pre);
+                crate::texcopy::resource(crate::texcopy::Cause::Present, &back, texture);
                 { let _m = crate::marks::copy(list, "ours: present placed"); list.CopyResource(&back, texture); }
             }
             // (`read_now`: asked once per frame; a `now` file landing between two asks

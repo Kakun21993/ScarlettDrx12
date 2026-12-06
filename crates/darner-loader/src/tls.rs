@@ -25,6 +25,18 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+/// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
+static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The slot of the thread's TLS array that holds the title's static TLS
+/// block (`gs:[0x58]` then `[index]`): what the title's `[gs:58h][0]`
+/// reads once its loads are redirected. `None` before the image is mapped,
+/// or if it has no static TLS. (From CNF-Larp's `tls.rs`.)
+pub fn title_tls_index() -> Option<u32> {
+    let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+    (index != u32::MAX).then_some(index)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -39,6 +51,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     if index == 0 {
         return Ok(0);
     }
@@ -169,6 +182,39 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
         }
     }
     bail!("no free page near the image for TLS thunks")
+}
+
+/// `len` writable, zeroed bytes within `rel32` reach of `[base, base +
+/// size)`, leaked like [`near`]'s page (from CNF-Larp's `tls.rs`; for a
+/// page it searches the same addresses as [`near`]).
+pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
+    const GRANULE: usize = 0x1_0000;
+    // The search spans 1 GiB each side, so every call site stays in reach.
+    if size >= 1 << 30 {
+        bail!("image too large for a page of ours within rel32 reach");
+    }
+    let above = (base + size).next_multiple_of(GRANULE);
+    for k in 0..(1usize << 14) {
+        for hint in [
+            base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE),
+            Some(above + k * GRANULE),
+        ] {
+            let Some(hint) = hint else { continue };
+            // SAFETY: a fresh allocation at a free address, or null.
+            let p = unsafe {
+                VirtualAlloc(
+                    hint as *const c_void,
+                    len,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            if !p.is_null() {
+                return Ok(p.cast());
+            }
+        }
+    }
+    bail!("no free page near the image")
 }
 
 #[cfg(test)]

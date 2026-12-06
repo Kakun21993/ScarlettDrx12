@@ -819,25 +819,10 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = darner_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
-    // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
-    // or DARNER_PROMPTS is playstation, or a PlayStation pad is connected at
-    // the start (unless DARNER_PROMPTS is xbox), the title's own Xbox
-    // pictures otherwise. (Keys used to be drawn unless DARNER_PROMPTS said
-    // otherwise, so players on a pad saw keys.)
-    if execute && keyboard_selected() {
-        redraw_prompts(&image, build, darner_game::prompts::Style::KeyCaps);
-    } else if execute && playstation_selected() {
-        redraw_prompts(&image, build, darner_game::prompts::Style::PlayStation);
-    } else if execute {
-        println!(
-            "prompts        gamepad pictures: CONTROLS is not KEYBOARD or DUALSENSE, MOUSE AND KEYBOARD is off, DARNER_PROMPTS is not playstation and no PlayStation pad is connected (or DARNER_PROMPTS is xbox)"
-        );
-    }
     // `DARNER_HOOKS_CHECK=1` (off by default): reads the entry bytes of every hook site
     // of the known build's table (`darner_game::hooks`, from CNF-Larp) out of the loaded
     // image and says how many match. Writes nothing and installs nothing; it comes
-    // before the changes of the settings below.
+    // before every change below.
     #[cfg(windows)]
     if execute && std::env::var("DARNER_HOOKS_CHECK").as_deref() == Ok("1") {
         match build.and_then(|b| b.hooks().map(|h| (b, h))) {
@@ -862,6 +847,30 @@ pub fn run(
             }
         }
     }
+    // `DARNER_RECORDING_THREADS=6|7|8` or `DARNER_TITLE_ASYNC_COMPUTE=0` (both off
+    // by default): more recording threads, or the title's async compute off
+    // (`subrender`, from CNF-Larp). Before any other hook or patch of the code
+    // after loading: it aims the title's instructions at moved arrays, and a
+    // detour's copy of some would not follow.
+    #[cfg(windows)]
+    if execute {
+        crate::subrender::install(hash.as_str(), image.base());
+    }
+    // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
+    // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
+    // or DARNER_PROMPTS is playstation, or a PlayStation pad is connected at
+    // the start (unless DARNER_PROMPTS is xbox), the title's own Xbox
+    // pictures otherwise. (Keys used to be drawn unless DARNER_PROMPTS said
+    // otherwise, so players on a pad saw keys.)
+    if execute && keyboard_selected() {
+        redraw_prompts(&image, build, darner_game::prompts::Style::KeyCaps);
+    } else if execute && playstation_selected() {
+        redraw_prompts(&image, build, darner_game::prompts::Style::PlayStation);
+    } else if execute {
+        println!(
+            "prompts        gamepad pictures: CONTROLS is not KEYBOARD or DUALSENSE, MOUSE AND KEYBOARD is off, DARNER_PROMPTS is not playstation and no PlayStation pad is connected (or DARNER_PROMPTS is xbox)"
+        );
+    }
     // `DARNER_HEAP_ANNOUNCE=check|replace` with `DARNER_HEAP_TWIN=1` (both off by
     // default): the detours that hear the title's statements of graphics heap
     // writes (`heap_events`, from CNF-Larp), placed before the title runs.
@@ -871,6 +880,16 @@ pub fn run(
         match build.and_then(|b| b.hooks()) {
             Some(hooks) => crate::heap_events::heap_events(hooks, image.base()),
             None => darner_hle::heap_announce::say(true, format_args!("DARNER_HEAP_ANNOUNCE: no hook table for this build; nothing is placed")),
+        }
+    }
+    // `DARNER_STREAM_PAGER=count` or `DARNER_STREAMED_FINAL=1` (both off by
+    // default): detours on the title's streaming pager (`stream_pager`, from
+    // CNF-Larp's hook tables) that count its calls or tell `streamed`.
+    #[cfg(windows)]
+    if execute && (std::env::var("DARNER_STREAM_PAGER").as_deref() == Ok("count") || darner_hle::streamed::on()) {
+        match build.and_then(|b| b.hooks()) {
+            Some(hooks) => crate::stream_pager::stream_pager(hooks, image.base()),
+            None => darner_hle::heap_announce::say(true, format_args!("DARNER_STREAM_PAGER, DARNER_STREAMED_FINAL: no hook table for this build; nothing is placed")),
         }
     }
     // The known build's graphics heap, for `DARNER_HEAP_TWIN=1` (experimental,

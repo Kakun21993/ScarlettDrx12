@@ -1234,6 +1234,7 @@ impl Buffers {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w.min(width - at.0), bottom: h.min(height - at.1), back: 1 };
+            crate::texcopy::region(crate::texcopy::Cause::Overlay, &to, &from, Some(&part));
             list.CopyTextureRegion(&to, at.0, at.1, 0, &from, Some(&part));
         }
     }

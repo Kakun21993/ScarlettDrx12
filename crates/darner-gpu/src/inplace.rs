@@ -1,4 +1,4 @@
-//! Title memory as the card's own memory: a host heap opened on memory
+//! Title memory a the card's own memory: a host heap opened on memory
 //! the title already has, and a buffer placed in it, so that shaders read
 //! and write the title's bytes themselves and no host copy stands between
 //! (the console's one memory). This file holds the two openings Direct3D
@@ -786,7 +786,7 @@ pub fn title_memory_section_gone(section: usize) {
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     crate::touch_audit::view(at, len, section, offset);
-    {
+    let generation = {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
         let identity = v
@@ -803,6 +803,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
                 generation: 0,
                 native_importable: false,
             });
+        let generation = identity.generation;
         v.identities.insert(at, identity);
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
@@ -811,7 +812,10 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.pages_twice += usize::from(twice);
         }
         sync_view_bounds(&v);
-    }
+        generation
+    };
+    // The pages the view shows now count as written (`DARNER_PAGE_NOTES`).
+    crate::pagenotes::note_section(crate::pagenotes::Source::Remap, generation, offset, len);
     #[cfg(feature = "diagnostics")]
     crate::backing::view_made(section);
     // This view is writable from now on: a guard over the same bytes at
@@ -983,6 +987,50 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
         return Vec::new();
     }
     v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+}
+
+/// For each 64 KiB page that `[at, at + len)` touches, in address order, the
+/// physical page it shows (the section's generation and the page's byte
+/// offset in it), or `None` where no view shows one. `None` overall: the
+/// views are being changed and were not waited for (`wait` false). A name
+/// that stays the same through remaps of the views (`DARNER_PAGE_NOTES`).
+pub(crate) fn physical_pages(at: usize, len: usize, wait: bool) -> Option<Vec<Option<(u64, u64)>>> {
+    let first = at & !(K64 - 1);
+    let end = at.checked_add(len)?.next_multiple_of(K64);
+    let count = end.saturating_sub(first) / K64;
+    if end <= VIEWS_MIN.load(Ordering::Acquire) || first >= VIEWS_MAX.load(Ordering::Acquire) {
+        return Some(vec![None; count]);
+    }
+    let v = if wait {
+        views()
+    } else {
+        match VIEWS.try_read() {
+            Ok(v) => v,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    };
+    let mut generations: Vec<(usize, u64)> = Vec::new();
+    let mut out = Vec::with_capacity(count);
+    for page in (first..end).step_by(K64) {
+        let one = v.views.range(..=page).next_back().and_then(|(&base, &(bytes, section, offset))| {
+            let within = page - base;
+            if within >= bytes || !within.is_multiple_of(K64) {
+                return None;
+            }
+            let generation = match generations.iter().find(|g| g.0 == section) {
+                Some(g) => g.1,
+                None => {
+                    let g = v.sections.iter().find(|s| s.0 == section).map_or(0, |s| s.3);
+                    generations.push((section, g));
+                    g
+                }
+            };
+            Some((generation, offset + within as u64))
+        });
+        out.push(one);
+    }
+    Some(out)
 }
 
 /// The view of physical pages that holds `at`: its address and bytes, as
@@ -2081,6 +2129,28 @@ pub(crate) mod tests {
         assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
         super::views_gone(at, 8 * K64);
         assert_eq!(shown(0, 8 * K64), None);
+    }
+
+    /// A page shown at two addresses has one name; an address no view shows has none.
+    #[test]
+    fn a_physical_page_has_one_name_through_every_view() {
+        const K64: usize = 64 << 10;
+        let (one, two) = (0x7ff2_0000_0000_usize, 0x7ff2_4000_0000_usize);
+        super::title_memory_view(one, 2 * K64, 8888, 0);
+        super::title_memory_view(two, 2 * K64, 8888, K64 as u64);
+        let of = |at: usize, len: usize| super::physical_pages(at, len, true).expect("waited");
+        let a = of(one, 2 * K64);
+        let b = of(two, 2 * K64);
+        assert_eq!(a.len(), 2);
+        // The second page of the first view is the first of the second.
+        assert_eq!(a[1], b[0]);
+        assert!(a[0].is_some() && b[1].is_some() && a[0] != a[1] && b[0] != b[1]);
+        // A range that starts inside a page and ends inside the next.
+        assert_eq!(of(one + K64 - 8, 16), a);
+        assert_eq!(of(one + 2 * K64, 8), vec![None]);
+        super::views_gone(one, 2 * K64);
+        super::views_gone(two, 2 * K64);
+        assert_eq!(of(one, K64), vec![None]);
     }
 
     #[test]

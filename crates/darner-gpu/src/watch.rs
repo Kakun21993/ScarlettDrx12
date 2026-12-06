@@ -2314,6 +2314,8 @@ pub(crate) fn wrote(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::streamed::write_seen(crate::streamed::Site::Ours, at, len, false);
+    crate::pagenotes::note(crate::pagenotes::Source::Ours, at, len, true);
     if epochs_on() {
         record_write_epoch(at, len);
     }
@@ -3372,6 +3374,8 @@ fn open_unlocked(block: usize) -> bool {
     // old protection was another's, `done` is false: taken, as before.)
     let took = !(done && old == PAGE_READWRITE);
     if done {
+        // (Its other views are the same physical page.)
+        crate::pagenotes::note(crate::pagenotes::Source::Guard, block * BLOCK, (widened + 1) * BLOCK, false);
         OPEN_DONE.set(block);
         for next in block + 1..=block + widened {
             OPEN_DONE.set(next);
@@ -3583,6 +3587,7 @@ pub(crate) fn unguarded(first: usize, last: usize) -> Vec<usize> {
 /// lock went from 56 to 22 ms a frame over all threads.
 pub(crate) fn opened_for_writing(at: usize) {
     let block = at / BLOCK;
+    crate::streamed::write_seen(crate::streamed::Site::Guard, block * BLOCK, BLOCK, false);
     if crate::toggled!("DARNER_COPY_OPEN_UNLOCKED") && unlocked() {
         // Not guarded now, or another thread is opening it, or it is to be
         // opened with every view of its page: the copy's write is left to
@@ -5320,6 +5325,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
         #[cfg(feature = "diagnostics")]
         ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
     }
+    crate::pagenotes::note_blocks(crate::pagenotes::Source::Guard, &blocks, BLOCK, false);
     unguard(g, &blocks);
     here
 }
@@ -5369,6 +5375,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::streamed::write_seen(crate::streamed::Site::Kernel, at, len, false);
+    crate::pagenotes::note(crate::pagenotes::Source::Kernel, at, len, true);
     if epochs_on() {
         record_write_epoch(at, len);
     }
@@ -5404,6 +5412,8 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     if len == 0 {
         return;
     }
+    crate::streamed::write_seen(crate::streamed::Site::Storage, at, len, false);
+    crate::pagenotes::note(crate::pagenotes::Source::DirectStorage, at, len, true);
     if epochs_on() {
         record_write_epoch(at, len);
     }
@@ -5461,6 +5471,7 @@ pub struct KernelWrite {
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::streamed::write_seen(crate::streamed::Site::Kernel, at, len, false);
     let audit = crate::touch_audit::kernel_access(at, len, false);
     // The kernel's write does not fault into the handler: a block the card
     // owns is brought back first, as for a read through the kernel.
@@ -5497,6 +5508,8 @@ impl Drop for KernelWrite {
             g.kernel.swap_remove(i);
         }
         drop(g);
+        // Its bytes are there now.
+        crate::pagenotes::note(crate::pagenotes::Source::Kernel, self.first * BLOCK, (self.last - self.first) * BLOCK, true);
         if epochs_on() {
             record_write_epoch(self.first * BLOCK, (self.last - self.first) * BLOCK);
         }
@@ -5554,6 +5567,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::streamed::write_seen(crate::streamed::Site::Storage, at, len, false);
+    crate::pagenotes::note(crate::pagenotes::Source::DirectStorage, at, len, true);
     if epochs_on() {
         record_write_epoch(at, len);
     }
@@ -5668,13 +5683,13 @@ pub(crate) mod rangelock;
 static RANGES: rangelock::RangeLock = rangelock::RangeLock::new();
 
 /// `DARNER_RANGE_LOCK=1`: reads of title memory in place hold only their
-/// range ([`RANGES`]); off by default, every read holds [`MAPPING`].
+/// range ([`RANGES`]); on unless `0`; with `0` every read holds [`MAPPING`].
 pub(crate) fn range_lock() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     // 0 not asked yet, 1 off, 2 on.
     match RANGE_LOCK.load(Relaxed) {
         0 => {
-            let on = std::env::var_os("DARNER_RANGE_LOCK").is_some_and(|v| v == "1");
+            let on = std::env::var_os("DARNER_RANGE_LOCK").is_none_or(|v| v != "0");
             // Only the first answer stands: a `set_range_lock` that came in
             // while the variable was read is not put back (#2420).
             match RANGE_LOCK.compare_exchange(0, if on { 2 } else { 1 }, Relaxed, Relaxed) {
@@ -5943,6 +5958,10 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // Counted where it meets a final streamed range, nothing ended (`crate::finals::remapped`).
+    if crate::streamed::on() {
+        crate::finals::remapped(at, len);
+    }
     crate::touch_audit::remap(at, len);
     // The bytes at the address change: the card's are not the title's now.
     crate::gpu_owned::ensure_cpu_accessible(at, len);
@@ -6433,6 +6452,9 @@ pub(crate) fn install() {
             crate::heap_hooks::guard_fault(at, r.ExceptionAddress as usize, context);
             // Noted by the pool census (`DARNER_POOL_CENSUS`): no lock here.
             crate::poolcensus::guard_fault(at);
+            // A write after a placement: the block's final streamed ranges end
+            // (`DARNER_STREAMED_FINAL`; one fault opens the whole block).
+            crate::streamed::write_seen(crate::streamed::Site::Guard, block * BLOCK, BLOCK, false);
         }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)

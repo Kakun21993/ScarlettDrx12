@@ -2128,6 +2128,7 @@ fn snapshot_fg_inputs(
         // these: `crate::alias_rt::Site::FgSnapshot`.)
         crate::alias_rt::layer(crate::alias_rt::Site::FgSnapshot, || {
             crate::list::ensure_state(list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+            crate::texcopy::resource(crate::texcopy::Cause::Upscaler, &snapshot.textures[index], sources[index]);
             // SAFETY: the source is in COPY_SOURCE and the matching snapshot is in COPY_DEST.
             unsafe { list.list.CopyResource(&snapshot.textures[index], sources[index]) };
             // (Back to the state the evaluation reads it in: no use.)
@@ -3003,6 +3004,8 @@ pub(crate) fn before_target_draw(
     // SAFETY: an open list; the source is in the copy source state in it,
     // ours stays a copy's destination; same size, one level, formats of one
     // family.
+    crate::texcopy::resource(crate::texcopy::Cause::Upscaler, &copy, texture);
+    // SAFETY: as above.
     unsafe { list.list.CopyResource(&copy, texture) };
     list.keep(&copy);
     list.keep(texture);

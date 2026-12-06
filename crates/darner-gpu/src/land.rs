@@ -620,7 +620,8 @@ impl Notes {
 ///
 /// # Safety
 /// `now` and `held` are ours from 0 to the last part's end, and nothing but
-/// the card writes `now` there, nothing but this call `held`.
+/// the card writes `now` there, nothing but this call `held`. `copy` is null or alive for the
+/// call.
 pub(crate) unsafe fn piece(
     title: usize,
     now: *const u8,
@@ -723,6 +724,13 @@ unsafe fn piece_at(
         }
         blocks += done.new;
         dwords += done.dwords;
+        if done.dwords > 0 {
+            // (Not waiting for the views: the piece holds a reading of the mappings.)
+            // (Whose card writes: the copy's id, when `copy` is given.)
+            // SAFETY: `copy`, if not null, is alive for the call, as for `notes.landed`.
+            let by = (crate::pagenotes::on() && !copy.is_null()).then(|| unsafe { (*copy).id() });
+            crate::pagenotes::note_landed(title + from, n, by);
+        }
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;

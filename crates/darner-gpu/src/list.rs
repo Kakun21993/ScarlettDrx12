@@ -1619,13 +1619,17 @@ unsafe fn twin_record(
     use windows::Win32::Graphics::Direct3D12::*;
     let [x, y, z] = at;
     match (plan, buffer) {
-        // SAFETY: the caller's.
-        (TwinPlan::Direct, _) => unsafe { list.CopyTextureRegion(to, x, y, z, from, region) },
+        (TwinPlan::Direct, _) => {
+            crate::texcopy::region(crate::texcopy::Cause::Twin, to, from, region);
+            // SAFETY: the caller's.
+            unsafe { list.CopyTextureRegion(to, x, y, z, from, region) }
+        }
         (TwinPlan::Retag(format), _) => {
             // SAFETY: a bitwise copy of the location; it holds no reference
             // of its own (`ManuallyDrop`).
             let mut from = unsafe { std::ptr::read(from) };
             from.Anonymous.PlacedFootprint.Footprint.Format = format;
+            crate::texcopy::region(crate::texcopy::Cause::Twin, to, &from, region);
             // SAFETY: the caller's; the same bytes, named in the twin's format.
             unsafe { list.CopyTextureRegion(to, x, y, z, &from, region) }
         }
@@ -1644,7 +1648,10 @@ unsafe fn twin_record(
             barrier(&[transition(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
             // The whole source subresource, as the source's format lays it out
             // ... (SAFETY: the caller's; the buffer holds the footprint) ...
-            unsafe { list.CopyTextureRegion(&middle(footprint.Footprint.Format), 0, 0, 0, from, None) };
+            let into = middle(footprint.Footprint.Format);
+            crate::texcopy::region(crate::texcopy::Cause::Twin, &into, from, None);
+            // SAFETY: as above.
+            unsafe { list.CopyTextureRegion(&into, 0, 0, 0, from, None) };
             barrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             // ... then the title's region of it (the same coordinates) into
             // the twin, the same bytes named in the twin's format. A box on a
@@ -1657,8 +1664,10 @@ unsafe fn twin_record(
                 bottom: b.bottom.next_multiple_of(block).min(footprint.Footprint.Height.max(b.bottom)),
                 ..*b
             });
+            let out = middle(twin);
+            crate::texcopy::region(crate::texcopy::Cause::Twin, to, &out, region.as_ref().map(std::ptr::from_ref));
             // SAFETY: the caller's.
-            unsafe { list.CopyTextureRegion(to, x, y, z, &middle(twin), region.as_ref().map(std::ptr::from_ref)) };
+            unsafe { list.CopyTextureRegion(to, x, y, z, &out, region.as_ref().map(std::ptr::from_ref)) };
             barrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
         }
         (TwinPlan::Through { .. }, None) | (TwinPlan::Left, _) => {}
@@ -1762,6 +1771,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
+            crate::texcopy::resource(crate::texcopy::Cause::Title, to, from);
             { let _m = crate::marks::copy(&*list.list, "title: copy resource"); unsafe { list.list.CopyResource(to, from) }; }
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
@@ -1803,6 +1813,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 ensure_state(list, twin, COPY_DEST);
                 if alike {
                     // SAFETY: an open list; live textures laid out alike.
+                    crate::texcopy::resource(crate::texcopy::Cause::Twin, other, from);
                     { let _m = crate::marks::copy(&*list.list, "title: copy resource, placed twin"); unsafe { list.list.CopyResource(other, from) }; }
                     continue;
                 }
@@ -1817,6 +1828,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 };
                 for (to_sub, from_sub) in pairs {
                     let (dest, source) = (at(other, to_sub), at(from, from_sub));
+                    crate::texcopy::region(crate::texcopy::Cause::Twin, &dest, &source, None);
                     // SAFETY: an open list; live textures of one format
                     // family whose two subresources are the same size
                     // (`crate::resource::host_target`).
@@ -2059,6 +2071,7 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        crate::texcopy::region(crate::texcopy::Cause::Title, (&raw const to_location).cast(), (&raw const from).cast(), host_box);
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
@@ -2246,6 +2259,8 @@ fn read_back(
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
+    crate::texcopy::region(crate::texcopy::Cause::Title, (&raw const to).cast(), (&raw const from).cast(), host_box);
+    // SAFETY: as above.
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)

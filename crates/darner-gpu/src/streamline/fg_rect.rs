@@ -512,6 +512,7 @@ impl Bars {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
                 };
+                crate::texcopy::region(crate::texcopy::Cause::Upscaler, &to, &from, None);
                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             }
             if !post.is_empty() {
@@ -590,6 +591,7 @@ impl Bars {
                         if n > 0 {
                             let from = src(n);
                             let area = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: n, back: 1 };
+                            crate::texcopy::region(crate::texcopy::Cause::Upscaler, &dst, &from, Some(&area));
                             list.CopyTextureRegion(&dst, 0, y, 0, &from, Some(&area));
                         }
                     }
