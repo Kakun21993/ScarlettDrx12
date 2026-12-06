@@ -56,6 +56,8 @@ through Darner's shared remote block. Some anti-virus programs may dislike that.
    Where the character stands does not matter: the tools carry him to the route (the camera flight holds him 90 m
    above the camera from the route's first point on; `-InGame` holds him at the first point until he is there). A
    save that loads with the character seated needs `-Taps 1` (a stand-up push at 46 s).
+   To keep saves alike anyway, save outside the first home the story gives you, on the street, on foot: every
+   player can reach that spot, so loads start from the same place.
 6. If PowerShell refuses to run scripts: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, or start each run
    with `powershell -ExecutionPolicy Bypass -File ...` as below.
 
