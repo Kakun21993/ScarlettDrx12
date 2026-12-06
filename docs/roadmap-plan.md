@@ -139,6 +139,20 @@ This section is the plan. The sections below it are kept as they were written.
 
 Unchanged: the lowest frame time, the card at its power limit, as little CPU overhead as possible, on machines from 2 cores to many. Two things were added by the user on this date: the streamed data that stays in PC memory is a priority, and the console's instruction set is to be handled properly instead of by faults.
 
+### What limits performance, in order (the card left out, on the user's word)
+
+Ranked by the time each bounds a frame by, from the measurements in the table below. The card is left out of this ranking (track G stays paused): at native 1440p it is still what the frame waits for, so each item below is what comes next once it is not.
+
+| Rank | What | How much, per frame | What is planned against it |
+|---|---|---|---|
+| 1 | List translation | 121-151 ms summed over 8 threads = 15-19 ms of wall time; already level with the card at 853x480 (frame 19.4 ms, card 16.2) | C1 (the host heap that mirrors what the game uses: a quarter to a third of it, estimated), P1-P4 (whole cores and counts from the machine: a quarter of its processor time, measured), C2, C3 |
+| 2 | The game's own threads | Each of its eight workers needs 11-14 ms of processor time a frame at any frame rate: a floor of about 13-14 ms | P3 (each worker on a core of its own instead of being moved at every wake), I3 (a real wait for `mwaitx`: a game thread spins on a core while the card is busy), I1-I2 (no more instruction faults), P5 (the game's waits served in user mode) |
+| 3 | The submitting thread | 10-11 ms (18 when the work began) | S2 (creations under locks every submission takes), then its three largest parts: the lists' steps 2.5-3.2, copies in the card's memory 2.6, planning 1.3-1.6 |
+| 4 | Memory running out (smoothness, not the median) | Working set 17-20 GB in motion at the user's settings, the PC out of RAM: paging stutter, and texture prefetch throttled by the layer itself (late textures) | M1-M5, the streamed data first (4.8-5.2 GB of it resident, 2 GB more for the game's view of it) |
+| 5 | Compiles in play (smoothness) | Frames of 130-450 ms in areas not visited before | S1 (every known pipeline made ahead) |
+
+Ranks 4 and 5 do not move the median frame; they are what the user sees as stutter and late textures, and the streamed data in memory was named a priority by the user.
+
 ### Where a frame goes now (medians per frame)
 
 | | Standstill, 853x480 internal | Standstill, 6 reserved cores | Route, native 1440p | The user's drive, native 1440p |
@@ -216,7 +230,14 @@ Runs: `pmc-f8`, `pmc-r6`, `mv-ram-1440-nc`, the user's drive of 2026-12-06 eveni
 
 ### Order of work
 
-M1 and I1 now; S1 before the next drive; then M2 (index, arena) beside I2-I3; P2 and P3 with P4; the census for C1, then its design; G1 when the card track is resumed; S2-S5 as agents are free. GDeflate decoding on the card stays behind these: the stage timers showed that neither decoding nor uploading is late on the route.
+1. **List translation:** the census by page for C1 and then its design (the largest single lever); P2 (counts from the performance cores) and P3 (the whole placement policy) tuned on the route (P4).
+2. **The game's own threads:** I2 done for the standstill scene (16 places in the table; fly the route and a drive for the rest), then I3 (`umwait`: this CPU has it) with I4; P3's part for the game's workers.
+3. **The submitting thread:** S2 (in progress), then a profile of its three largest parts.
+4. **Memory:** the driver-cache trim is the default now; M2 (the index of reads in flight, then the arena) and M3; `DARNER_RAM_TRIM=soft` repeated for its tail.
+5. **Compiles in play:** S1 before the next drive.
+6. S3-S6 as agents are free. The card (G1, G2) when the user resumes that track. GDeflate decoding on the card stays behind these: the stage timers showed that neither decoding nor uploading is late on the route.
+
+Progress on 2026-12-06 night: I1 built and measured (five seeded places replaced at load, the range-allocator fix placed, the game runs; the emulation counter reached 65,536 at 72 s into the world against 24 s before; eleven more places taken from the run's log into the table); this CPU reports `waitpkg` yes, `monitorx` no; the driver-cache trim is the default mode of `DARNER_RAM_TRIM`.
 
 ## Roadmap (adjusted 2026-12-06)
 
