@@ -16847,10 +16847,23 @@ const IN_SUBMISSIONS: [usize; 11] = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15];
 
 /// The submitting thread's nanoseconds in its submissions since the start,
 /// as the frame-rate line sums them ([`submit_split_line`]): for the phases
-/// of `DARNER_AB` (`crate::ab`).
-#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+/// of `DARNER_AB` (`crate::ab`) and `DARNER_TEXSPK_PASS_MS=auto`
+/// (`crate::draw`).
 pub(crate) fn submitting_ns() -> u64 {
     IN_SUBMISSIONS.iter().fold(0u64, |sum, &i| sum.wrapping_add(total(&SPLIT[i], &SPLIT_TAKEN[i])))
+}
+
+/// The intervals between presents the frame meter measured since the start
+/// (nanoseconds summed) and how many: the frame times of
+/// `DARNER_TEXSPK_PASS_MS=auto` (`crate::draw`), without a clock of their own.
+static PRESENTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`PRESENTED`]: (intervals, their nanoseconds). Read apart from the meter's
+/// two adds, the pair can be one present apart, which the reader's averages
+/// over many frames do not notice.
+pub(crate) fn presented_totals() -> (u64, u64) {
+    let count = PRESENTED[1].load(Ordering::Relaxed);
+    (count, PRESENTED[0].load(Ordering::Relaxed))
 }
 
 /// The split of the submitting thread's work, per frame, for the frame-rate
@@ -20440,6 +20453,10 @@ impl Meter {
         if let (Some(dt), Some(samples)) = (interval, &mut self.samples) {
             samples.push(dt.as_nanos());
         }
+        if let Some(dt) = interval {
+            PRESENTED[0].fetch_add(dt.as_nanos() as u64, Ordering::Relaxed);
+            PRESENTED[1].fetch_add(1, Ordering::Relaxed);
+        }
         self.intervals.push(elapsed_frame.as_secs_f32() * 1000.0);
         crate::hot::presented(elapsed_frame.as_secs_f32() * 1000.0);
         self.last = now;
@@ -20731,6 +20748,8 @@ impl Meter {
                 let waits = crate::descriptor::LOCK_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
                 let passes = crate::draw::HEAP_TEXTURE_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 let slots = crate::draw::HEAP_TEXTURE_SLOTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                // (Empty unless `DARNER_TEXSPK_PASS_MS=auto` chose budgets.)
+                let auto = crate::draw::texspk_auto_line();
                 if all > 0 {
                     tracing::info!(
                         "the pass over textures picked by index, in the last 5 seconds: {all} ms in all, of them {looks} ms looking \
@@ -20773,7 +20792,7 @@ impl Meter {
                          {n_early} early ({} ms), {n_bake} before bakes ({} ms), {at_time} stopped at their time, {at_bytes} at their \
                          bytes; slots taken {}: {} looked at again and unchanged, {} memory not there, {} no more of it there, \
                          {} nothing to bring up to date, {} held back for room, {} the same as their host copy, {} uploaded \
-                         ahead, {} uploaded in the pass's list, {} read through tables",
+                         ahead, {} uploaded in the pass's list, {} read through tables{auto}",
                         rest.saturating_sub(queue + records + prints + ahead + shown + whole + checks),
                         waits[0],
                         waits[1],

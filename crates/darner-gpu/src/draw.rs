@@ -5910,11 +5910,18 @@ impl State {
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `DARNER_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
-        let span = match texspk_pass_ms() {
-            Some(cap) if frame_pass => {
+        let span = match texspk_pass_setting() {
+            Some(setting) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+                    // `auto`: the frame's baseline, once a frame
+                    // ([`pass_auto`]); a run of this frame on another thread
+                    // at this moment may still take the last frame's.
+                    if setting == PassMs::Auto {
+                        pass_auto::frame();
+                    }
                 }
+                let cap = setting.ms();
                 // (Past the line only with `DARNER_TEXTURE_CATCHUP_FULL=1`: the
                 // catch-up's cap then, not the plain one.)
                 let cap = texspk_cap_ms(cap, vram_budget, room || catchup_active, pressured, catchup_active);
@@ -10936,12 +10943,256 @@ static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
 /// or more later in such a burst (its slot shows what it showed until then,
 /// `DARNER_SHOW_NEW_LATER`).
 ///
-/// With `DARNER_AB` (`DARNER_TEXSPK_PASS_MS=8|16`): each run takes the cap of
-/// the moment; slots left wait for the next run either way.
+/// With `DARNER_AB` (`DARNER_TEXSPK_PASS_MS=8|16`, or `8|auto`): each run
+/// takes the cap of the moment; slots left wait for the next run either way.
+///
+/// `DARNER_TEXSPK_PASS_MS=auto` (opt-in, under test): the frame's baseline
+/// from the slack of the frames before it ([`pass_auto`]).
 fn texspk_pass_ms() -> Option<u64> {
-    crate::valued!("DARNER_TEXSPK_PASS_MS", Option<u64>, |v| {
-        v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).map(|ms| ms.min(1000))
-    })
+    texspk_pass_setting().map(PassMs::ms)
+}
+
+/// What `DARNER_TEXSPK_PASS_MS` says ([`parse_pass_ms`]).
+fn texspk_pass_setting() -> Option<PassMs> {
+    crate::valued!("DARNER_TEXSPK_PASS_MS", Option<PassMs>, parse_pass_ms)
+}
+
+/// `DARNER_TEXSPK_PASS_MS`: a number of milliseconds or `auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassMs {
+    Fixed(u64),
+    Auto,
+}
+
+impl PassMs {
+    /// The frame's baseline: the number, or under `auto` the one
+    /// [`pass_auto::frame`] chose at the frame's first run.
+    fn ms(self) -> u64 {
+        match self {
+            PassMs::Fixed(ms) => ms,
+            PassMs::Auto => pass_auto::BUDGET_MS.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// `auto` (any case, spaces around it allowed), or a number as before: 1 to
+/// 1000 (more is 1000); 0, garbage or unset is `None`, as before.
+fn parse_pass_ms(v: Option<&str>) -> Option<PassMs> {
+    let v = v?.trim();
+    if v.eq_ignore_ascii_case("auto") {
+        return Some(PassMs::Auto);
+    }
+    v.parse::<u64>().ok().filter(|&ms| ms > 0).map(|ms| PassMs::Fixed(ms.min(1000)))
+}
+
+/// `DARNER_TEXSPK_PASS_MS=auto`: the pass's baseline a frame from the frame's
+/// slack. The 8 ms of the launcher was chosen where the processor limits the
+/// frame; at native 1440p, where the card does (frame 27 ms, the submitting
+/// thread about 10 ms of it), 16 ms halved how long late textures waited
+/// (median 29 -> 12 ms) at no frame cost, and 32 ms gained nothing more and
+/// cost frames.
+///
+/// slack = smoothed frame time - smoothed submitting time (the submitting
+/// thread's time in its submissions, `host::submitting_ns`), each an
+/// exponential average over about [`SMOOTH_FRAMES`] frames; budget =
+/// clamp([`FLOOR_MS`] + slack x [`SHARE`], [`FLOOR_MS`], [`CEILING_MS`]).
+/// `texspk_cap_ms` applies on top as with a number.
+///
+/// It cannot run away: the pass runs inside the submitting thread's time, so
+/// each millisecond more of budget it uses is a millisecond more of
+/// submitting time and a millisecond less of slack, which takes back half a
+/// millisecond of budget (a gain of one half against itself); where the
+/// submitting thread fills the frame the slack is near 0 and the budget the
+/// floor, and the ceiling holds it whatever the measures say.
+///
+/// No clock is read for it: frame times are the intervals the frame meter
+/// already measures at each present (`host::presented_totals`), the
+/// submitting time the sum the frame-rate line prints, both run totals
+/// read once a frame and differenced.
+mod pass_auto {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) const FLOOR_MS: f64 = 8.0;
+    pub(super) const CEILING_MS: f64 = 16.0;
+    /// The share of the slack the budget grows by.
+    pub(super) const SHARE: f64 = 0.5;
+    /// The span of the exponential averages, in frames.
+    pub(super) const SMOOTH_FRAMES: f64 = 30.0;
+
+    /// The current frame's budget (milliseconds), the floor until a frame
+    /// has been measured.
+    pub(super) static BUDGET_MS: AtomicU64 = AtomicU64::new(FLOOR_MS as u64);
+    /// Since the last 5-second line: frames chosen for, their budgets' sum,
+    /// lowest, highest; and the last smoothed slack (microseconds, may be
+    /// under zero), frame and submitting times (microseconds).
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static SUM_MS: AtomicU64 = AtomicU64::new(0);
+    static LOW_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static HIGH_MS: AtomicU64 = AtomicU64::new(0);
+    static SLACK_US: AtomicU64 = AtomicU64::new(0);
+    static FRAME_US: AtomicU64 = AtomicU64::new(0);
+    static SUBMIT_US: AtomicU64 = AtomicU64::new(0);
+
+    /// The smoothed frame and submitting times (milliseconds); `primed` once
+    /// a frame was measured.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(super) struct Smoothed {
+        pub(super) frame_ms: f64,
+        pub(super) submit_ms: f64,
+        pub(super) primed: bool,
+    }
+
+    /// The averages, and the run totals last read: presents, their
+    /// nanoseconds, the submitting thread's nanoseconds.
+    struct State {
+        smoothed: Smoothed,
+        last: Option<[u64; 3]>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State { smoothed: Smoothed { frame_ms: 0.0, submit_ms: 0.0, primed: false }, last: None });
+
+    /// One frame's step: the frame's frame and submitting times
+    /// (milliseconds) into the averages; the new averages and the budget in
+    /// whole milliseconds. The first measured frame starts the averages.
+    pub(super) fn step(prev: Smoothed, frame_ms: f64, submit_ms: f64) -> (Smoothed, u64) {
+        let alpha = 2.0 / (SMOOTH_FRAMES + 1.0);
+        let next = if prev.primed {
+            Smoothed {
+                frame_ms: prev.frame_ms + alpha * (frame_ms - prev.frame_ms),
+                submit_ms: prev.submit_ms + alpha * (submit_ms - prev.submit_ms),
+                primed: true,
+            }
+        } else {
+            Smoothed { frame_ms, submit_ms, primed: true }
+        };
+        (next, budget(next.frame_ms - next.submit_ms))
+    }
+
+    /// clamp(floor + slack x share, floor, ceiling), whole milliseconds
+    /// (rounded); a slack that is not a number gives the floor.
+    pub(super) fn budget(slack_ms: f64) -> u64 {
+        let ms = FLOOR_MS + slack_ms * SHARE;
+        if ms.is_nan() { FLOOR_MS as u64 } else { ms.clamp(FLOOR_MS, CEILING_MS).round() as u64 }
+    }
+
+    /// At a frame's first run of the pass (once a frame): the frames since
+    /// the last call, measured, into the averages and [`BUDGET_MS`].
+    pub(super) fn frame() {
+        let (presents, present_ns) = crate::host::presented_totals();
+        let submitting = crate::host::submitting_ns();
+        let Ok(mut state) = STATE.lock() else { return };
+        let now = [presents, present_ns, submitting];
+        let last = state.last.replace(now);
+        let Some([p0, n0, s0]) = last else { return };
+        // No present since the last call: nothing new to measure.
+        let frames = presents.wrapping_sub(p0);
+        if frames == 0 || frames > 1 << 32 {
+            return;
+        }
+        let per = |a: u64, b: u64| a.wrapping_sub(b) as f64 / 1e6 / frames as f64;
+        let (smoothed, ms) = step(state.smoothed, per(present_ns, n0), per(submitting, s0));
+        state.smoothed = smoothed;
+        drop(state);
+        BUDGET_MS.store(ms, Ordering::Relaxed);
+        FRAMES.fetch_add(1, Ordering::Relaxed);
+        SUM_MS.fetch_add(ms, Ordering::Relaxed);
+        LOW_MS.fetch_min(ms, Ordering::Relaxed);
+        HIGH_MS.fetch_max(ms, Ordering::Relaxed);
+        let us = |ms: f64| (ms * 1000.0) as i64 as u64;
+        SLACK_US.store(us(smoothed.frame_ms - smoothed.submit_ms), Ordering::Relaxed);
+        FRAME_US.store(us(smoothed.frame_ms), Ordering::Relaxed);
+        SUBMIT_US.store(us(smoothed.submit_ms), Ordering::Relaxed);
+    }
+
+    /// The 5-second line's part (empty when no frame chose a budget since
+    /// the last), and starts the period again.
+    pub(crate) fn take_line() -> String {
+        let frames = FRAMES.swap(0, Ordering::Relaxed);
+        let sum = SUM_MS.swap(0, Ordering::Relaxed);
+        let low = LOW_MS.swap(u64::MAX, Ordering::Relaxed);
+        let high = HIGH_MS.swap(0, Ordering::Relaxed);
+        if frames == 0 {
+            return String::new();
+        }
+        let ms = |us: &AtomicU64| us.load(Ordering::Relaxed) as i64 as f64 / 1000.0;
+        format!(
+            "; budget a frame under DARNER_TEXSPK_PASS_MS=auto over {frames} frames: mean {:.1} ms, lowest {low}, highest \
+             {high}; smoothed slack {:.1} ms (frame {:.1} ms, submitting thread {:.1} ms)",
+            sum as f64 / frames as f64,
+            ms(&SLACK_US),
+            ms(&FRAME_US),
+            ms(&SUBMIT_US)
+        )
+    }
+}
+
+pub(crate) use pass_auto::take_line as texspk_auto_line;
+
+#[cfg(test)]
+mod pass_auto_tests {
+    use super::pass_auto::{Smoothed, budget, step};
+    use super::{PassMs, parse_pass_ms};
+
+    /// Smoothed (frame, submitting) after `n` frames of the same times.
+    fn settled(frame_ms: f64, submit_ms: f64) -> (Smoothed, u64) {
+        step(Smoothed::default(), frame_ms, submit_ms)
+    }
+
+    /// The measured cases: native 1440p (frame 27 ms, the submitting thread
+    /// 10 ms) gives the ceiling; a frame the submitting thread fills, the
+    /// floor; a slack below zero, the floor; in between, half the slack.
+    #[test]
+    fn the_budget_follows_half_the_slack_between_floor_and_ceiling() {
+        assert_eq!(settled(27.0, 10.0).1, 16);
+        assert_eq!(settled(17.7, 17.7).1, 8);
+        assert_eq!(settled(17.0, 19.5).1, 8);
+        assert_eq!(settled(20.0, 14.0).1, 11);
+        assert_eq!(budget(-100.0), 8);
+        assert_eq!(budget(1000.0), 16);
+        assert_eq!(budget(f64::NAN), 8);
+    }
+
+    /// A step from a full frame to a slack one moves the budget over some
+    /// thirty frames, not at once, and back down the same way.
+    #[test]
+    fn a_step_change_is_smoothed() {
+        let (mut s, first) = settled(18.0, 18.0);
+        assert_eq!(first, 8);
+        let mut budgets = Vec::new();
+        for _ in 0..120 {
+            let (next, ms) = step(s, 27.0, 10.0);
+            s = next;
+            budgets.push(ms);
+        }
+        assert!(budgets[0] <= 9, "one frame moves it little: {}", budgets[0]);
+        assert!(budgets.windows(2).all(|w| w[0] <= w[1]), "it only rises: {budgets:?}");
+        let reached = budgets.iter().position(|&ms| ms == 16).expect("reaches the ceiling");
+        assert!((15..=60).contains(&reached), "over tens of frames: {reached}");
+        let (mut down, mut at) = (s, 16);
+        for _ in 0..5 {
+            (down, at) = step(down, 18.0, 18.0);
+        }
+        assert!(at > 8, "five full frames do not drop it to the floor: {at}");
+        for _ in 0..200 {
+            (down, at) = step(down, 18.0, 18.0);
+        }
+        assert_eq!(at, 8);
+    }
+
+    /// `auto` or a number; 0, garbage or unset as before (no cap).
+    #[test]
+    fn the_switch_reads_auto_a_number_or_nothing() {
+        assert_eq!(parse_pass_ms(Some("auto")), Some(PassMs::Auto));
+        assert_eq!(parse_pass_ms(Some(" AUTO ")), Some(PassMs::Auto));
+        assert_eq!(parse_pass_ms(Some("8")), Some(PassMs::Fixed(8)));
+        assert_eq!(parse_pass_ms(Some("5000")), Some(PassMs::Fixed(1000)));
+        assert_eq!(parse_pass_ms(Some("0")), None);
+        assert_eq!(parse_pass_ms(Some("eight")), None);
+        assert_eq!(parse_pass_ms(Some("8ms")), None);
+        assert_eq!(parse_pass_ms(None), None);
+        assert_eq!(PassMs::Fixed(12).ms(), 12);
+    }
 }
 
 /// A run's time within the frame's cap of `cap_ms` milliseconds when the
