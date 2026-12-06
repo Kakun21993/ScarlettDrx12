@@ -220,14 +220,14 @@ const PASSERS: [&str; 7] = ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "ucrt
 
 /// Module names by address, asked of the loader on the census's thread.
 #[derive(Default)]
-struct Modules {
+pub(crate) struct Modules {
     /// (start, end, file name), as found.
     known: Vec<(usize, usize, String)>,
     exe: usize,
 }
 
 impl Modules {
-    fn new() -> Modules {
+    pub(crate) fn new() -> Modules {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         // SAFETY: the exe's own module.
         Modules { known: Vec::new(), exe: unsafe { GetModuleHandleW(std::ptr::null()) } as usize }
@@ -261,7 +261,7 @@ impl Modules {
 
     /// `module+0xoffset`, darner.exe's as `darner.exe+0x...`, or the raw
     /// address in no module.
-    fn place(&mut self, at: usize) -> String {
+    pub(crate) fn place(&mut self, at: usize) -> String {
         match self.of(at) {
             Some((start, name)) => format!("{name}+{:#x}", at - start),
             None => format!("{at:#x}"),

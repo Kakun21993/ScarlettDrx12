@@ -553,6 +553,11 @@ pub extern "system" fn XMemVirtualAlloc(
 ) -> *mut c_void {
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
+        // A commit in a view left uncommitted (`DARNER_PLACEHOLDER_LAZY`):
+        // through us, so that the section's record has it.
+        if kind & MEM_COMMIT != 0 {
+            uncommitted::commit_range(base as usize, size);
+        }
         materialize_for(base as usize, size, Touch::TitleCall);
     }
     // A pool that may become card memory needs the host device: made here, before the window's
@@ -936,7 +941,9 @@ pub extern "system" fn XMemVirtualQuery(
     out: *mut BasicInformation,
 ) -> BOOL {
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
-    // A lazy view is committed memory to the title.
+    // A lazy view is committed memory to the title; so is one left
+    // uncommitted (`DARNER_PLACEHOLDER_LAZY`): its page is committed first.
+    uncommitted::commit_range(address as usize, 1);
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
@@ -1292,6 +1299,7 @@ struct Section {
 }
 
 mod texture_trim;
+mod uncommitted;
 
 impl Section {
     fn new(size: usize, pages: usize, dir: Option<&Path>) -> io::Result<Self> {
@@ -3668,6 +3676,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 real_gone(op.at);
+                uncommitted::gone(op.at);
                 darner_gpu::poolcensus::dropped(op.at, PAGE);
                 darner_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
@@ -3934,6 +3943,13 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         );
         return false;
     }
+    // The alias pool's views and the stream pool's placeholder view stay
+    // uncommitted (`DARNER_PLACEHOLDER_LAZY`): an access commits its page
+    // and marks it in the section's record ([`uncommitted`]).
+    if let Some(kind) = uncommitted::kind(base, len, slice) {
+        uncommitted::noted(base, len, slice, kind);
+        return true;
+    }
     // A view of the alias pool stays uncommitted (`DARNER_ALIAS_ON_CARD`):
     // an access commits its page (`darner_gpu::alias_pool::fault`).
     if !darner_gpu::alias_pool::leave_uncommitted(base, len) && !slice.section.commit_shown(slice.index, base, len) {
@@ -4087,6 +4103,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         real_gone(at);
+        uncommitted::gone(at);
         // Told to the pool census (`DARNER_POOL_CENSUS`): the part of the view taken away.
         darner_gpu::poolcensus::dropped(at.max(base), (at + size).min(end).saturating_sub(at.max(base)));
         shown_mut().forget(at, size, &slice);
@@ -4177,7 +4194,9 @@ fn lazy_views() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
         let on = std::env::var_os("DARNER_LAZY_VIEWS").is_some_and(|v| v == "1");
         if on {
-            darner_gpu::use_lazy_views(materialize);
+            // (With [`uncommitted`]'s commit ahead, which does nothing
+            // without its switch: whichever registers first stands.)
+            darner_gpu::use_lazy_views(uncommitted::touch_ahead);
             tracing::info!("title pages are mapped on the host when first touched (DARNER_LAZY_VIEWS=1)");
         }
         on
@@ -4280,7 +4299,10 @@ fn soft_views() -> u8 {
 /// and made real ([`soft_views`]).
 fn use_soft_views() {
     darner_gpu::use_soft_views(darner_gpu::SoftViews {
-        materialize: |at, len| materialize_for(at, len, Touch::Asked),
+        materialize: |at, len| {
+            uncommitted::commit_range(at, len);
+            materialize_for(at, len, Touch::Asked)
+        },
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
         runs: soft_runs,
@@ -5081,6 +5103,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 /// the placeholder the host has.
 extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
     use darner_gpu::memcalls::sys::VirtualQuery;
+    uncommitted::commit_range(address as usize, 1);
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     unsafe { VirtualQuery(address, out, size) }
@@ -5097,6 +5120,8 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     if !pool {
         darner_gpu::title_memory_freeing(address as usize, size.max(1));
     }
+    // (Windows refuses to protect pages that are not committed.)
+    uncommitted::commit_range(address as usize, size);
     materialize_for(address as usize, size, Touch::TitleCall);
     // The console's GPU bits are no host CPU protection: forward the CPU part
     // only (Windows refuses a value with them, and then the GPU change was
@@ -6107,6 +6132,51 @@ mod tests {
         let shown = unsafe { (a.cast::<u8>().read(), at(a, 1).cast::<u8>().read(), at(a, 2).cast::<u8>().read()) };
         assert_eq!(shown, (11, 11, 22));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// `DARNER_PLACEHOLDER_LAZY`: the view of a whole large section is left
+    /// uncommitted; a touched page is committed by the fault, holds what was
+    /// written, is marked in the section's record and shows through another
+    /// view; a page nothing touched stays uncommitted.
+    #[test]
+    fn a_lazily_shown_view_is_committed_when_touched() {
+        use darner_gpu::memcalls::sys::VirtualQuery;
+        uncommitted::ON_IN_TEST.set(true);
+        let state = |at: usize| {
+            // SAFETY: plain data filled in by the query of our own memory.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            assert_ne!(unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) }, 0);
+            info.State
+        };
+        const N: usize = uncommitted::LARGE / PAGE;
+        let mut pages = vec![0usize; N];
+        let mut n = N;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let pool = XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let other = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!pool.is_null() && !other.is_null());
+        assert_eq!(XMemMapPhysicalPages(pool, N, pages.as_ptr()), pool);
+        let (touched, untouched) = (pool as usize + 5 * PAGE, pool as usize + 7 * PAGE);
+        assert_eq!(state(touched), MEM_RESERVE);
+        let slice = page_table().pages.get(&pages[5]).cloned().unwrap();
+        let marked = || slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64) & 1 == 1;
+        assert!(!marked());
+        // SAFETY: a page of the view: the fault commits it, the write runs again.
+        unsafe { std::ptr::write_volatile((touched + 8) as *mut u32, 0x1234_5678) };
+        // SAFETY: committed now.
+        assert_eq!(unsafe { std::ptr::read_volatile((touched + 8) as *const u32) }, 0x1234_5678);
+        assert_eq!(state(touched), MEM_COMMIT);
+        assert!(marked());
+        assert_eq!(state(untouched), MEM_RESERVE);
+        // The page through a view of its own, committed as marked: the same bytes.
+        assert_eq!(XMemMapPhysicalPages(other, 1, pages[5..].as_ptr()), other);
+        assert_eq!(state(other as usize), MEM_COMMIT);
+        // SAFETY: mapped and committed.
+        assert_eq!(unsafe { std::ptr::read_volatile((other as usize + 8) as *const u32) }, 0x1234_5678);
+        assert_eq!(XMemMapPhysicalPages(other, 1, std::ptr::null()), other);
+        assert_eq!(XMemMapPhysicalPages(pool, N, std::ptr::null()), pool);
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+        uncommitted::ON_IN_TEST.set(false);
     }
 
     /// A source is there when its turn comes if it is mapped now or an

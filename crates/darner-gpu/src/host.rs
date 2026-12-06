@@ -16755,6 +16755,8 @@ impl Split {
 fn submit_split_line(frames: f64) {
     crate::askline::line(frames);
     crate::memcalls::line(frames);
+    // (Says nothing unless `DARNER_PLACEHOLDER_LAZY=1`.)
+    crate::alias_pool::line(frames);
     let ms: [f64; 16] = std::array::from_fn(|i| take(&SPLIT[i], &SPLIT_TAKEN[i]) as f64 / 1e6 / frames);
     // (Says nothing unless `DARNER_BACKING_STATS=1`.)
     #[cfg(feature = "diagnostics")]
