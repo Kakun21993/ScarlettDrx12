@@ -890,6 +890,10 @@ pub fn run(
         // allocator's slot ensure under its own lock and its free-node check
         // rejecting -1 (`range_allocator`, from Victory-xmem via Gimzzy-Larp).
         crate::range_allocator::install(hash.as_str(), image.base());
+        // `DARNER_AUDIO_LOCK_FIX=0` (on by default): the title's audio mix
+        // without an output stream gives its lock back (`audio_lock`, from
+        // CNF-Larp via Gimzzy-Larp).
+        crate::audio_lock::install(hash.as_str(), image.base());
         // Upstream's port (`DARNER_RECORD_THREADS`, off by default): nothing
         // while ours above is asked for.
         crate::subrender_up::recording_threads(hash.as_str(), image.base());

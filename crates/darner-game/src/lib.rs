@@ -512,6 +512,54 @@ mod tests {
         assert!(checked > 0, "no build has the range allocator's fix");
     }
 
+    /// The audio mix's patch and the no-output mode's hook (`apps/darner`
+    /// `audio_lock.rs`, on by default), and the unlocking exit the patch
+    /// compares, as above: apart from the build's own code changes, from the
+    /// heap-event hooks and the range allocator's fix, and from each other.
+    #[test]
+    fn audio_lock_fix_touches_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let Some(a) = hooks.audio_mix_unlock else { continue };
+            let mut changed: Vec<(&str, usize, usize)> =
+                build.patches.iter().map(|p| (p.name, p.rva as usize, p.expect.len())).collect();
+            if let Some(cbv) = build.cbv_align {
+                changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name, p.rva as usize, p.expect.len())));
+                changed.extend(cbv.heap_rounds.iter().map(|d| (d.name, d.rva as usize, d.expect.len())));
+            }
+            changed.extend(build.write_sites.iter().map(|&rva| ("write site", rva as usize, 15)));
+            if let Some(e) = hooks.heap_events {
+                let events = [
+                    &e.writeback, &e.flip, &e.enqueue_lists, &e.enqueue_batch, &e.discard_batch, &e.kick, &e.kick_async,
+                    &e.end_phase_submit, &e.material_create, &e.material_set_param, &e.material_copy_param,
+                    &e.material_set_texture, &e.material_rebuild_textures, &e.material_bind, &e.hit_record,
+                    &e.record_rebuild, &e.drawpacket_build, &e.view_finish,
+                ];
+                changed.extend(events.iter().map(|f| ("heap event hook", f.rva, f.entry.len())));
+            }
+            if let Some(r) = hooks.range_allocator {
+                changed.push(("range allocator's slot ensure", r.slot_ensure.rva, r.slot_ensure.entry.len()));
+                changed.push(("range allocator's free-node check", r.is_free_node_head.rva, r.is_free_node_head.old.len()));
+            }
+            let ours = [
+                (a.rva, a.bytes.len()),
+                (a.tail, a.tail_bytes.len()),
+                (a.no_output.rva, a.no_output.entry.len()),
+            ];
+            for (i, &(at, len)) in ours.iter().enumerate() {
+                for &(name, rva, n) in &changed {
+                    assert!(rva + n <= at || at + len <= rva, "{}: the audio lock fix's {at:#x} overlaps {name} at {rva:#x}", build.label);
+                }
+                for &(other, n) in &ours[i + 1..] {
+                    assert!(other + n <= at || at + len <= other, "{}: the audio lock fix's {at:#x} and {other:#x} overlap", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has the audio lock fix");
+    }
+
     /// The most a five-byte jump displaces (4 bytes and one 15-byte
     /// instruction), and one instruction.
     #[cfg(windows)]

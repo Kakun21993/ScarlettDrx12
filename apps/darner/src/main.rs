@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod audio_lock;
 mod census;
 #[cfg(windows)]
 mod heap_events;
