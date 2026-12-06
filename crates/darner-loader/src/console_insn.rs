@@ -8,15 +8,21 @@
 //! A second thread can fault before the first replaces an instruction, but reach the handler
 //! after the replacement is installed (#2393). Take a snapshot under the patch lock and
 //! resume only through a replacement recorded at that address whose bytes still match.
+//!
+//! The places a known build's hook tables name (`darner_game::hooks`, `console_places`) are
+//! replaced before any thread of the title runs ([`replace_known`]), with the replacement
+//! their first fault would install; every other place that still faults in the title's code
+//! is logged once with its offset and bytes, so that the table can be completed.
 
 #[path = "console_insn_decode.rs"]
 mod decode;
 
+use crate::{ConsoleKind, ConsolePlace};
 use decode::ConsoleOnly;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 const CONTINUE_EXECUTION: i32 = -1;
@@ -449,6 +455,182 @@ unsafe fn patch(at: usize, was: &[u8], new: &[u8], resume: usize) -> bool {
     true
 }
 
+/// Whether the places of the build's table are replaced once the image is mapped and before
+/// any thread of the title runs ([`replace_known`]), each with the replacement its first fault
+/// would install. Then no thread can be inside one while it changes, which is why `insertq`
+/// is replaced here although [`patches_sse4a`] stays off for the first-fault path (#2393,
+/// #3775): at standstill the title's `insertq` faulted about 3,300 times a second. On by
+/// default; `DARNER_PATCH_AT_LOAD=0` changes not one byte at load (the first-fault path is the
+/// same either way).
+fn patches_at_load() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PATCH_AT_LOAD").is_none_or(|v| v != "0"))
+}
+
+/// The title's image (base, size), from [`replace_known`]: a fault inside it is logged by its
+/// offset ([`note_place`]).
+static TITLE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
+/// Places in the title's code already logged by [`note_place`] (a set of addresses, open
+/// addressing with relaxed atomics), and the lines written.
+static PLACES_SEEN: [AtomicUsize; 512] = [const { AtomicUsize::new(0) }; 512];
+static PLACES_LOGGED: AtomicUsize = AtomicUsize::new(0);
+const MOST_PLACES_LOGGED: usize = 256;
+
+fn kind_name(what: ConsoleOnly) -> &'static str {
+    match what {
+        ConsoleOnly::Clwb => "clwb",
+        ConsoleOnly::Clzero => "clzero",
+        ConsoleOnly::ClzeroLoop { .. } => "clzero loop",
+        ConsoleOnly::Rdpru => "rdpru",
+        ConsoleOnly::Monitorx => "monitorx",
+        ConsoleOnly::Mwaitx => "mwaitx",
+        ConsoleOnly::Rdpid(_) => "rdpid",
+        ConsoleOnly::Extrq { .. } => "extrq",
+        ConsoleOnly::Insertq { .. } => "insertq",
+        ConsoleOnly::Ud2 => "ud2",
+    }
+}
+
+/// The table's kind of `what`, for the forms [`replace_known`] replaces.
+fn kind_of(what: ConsoleOnly) -> Option<ConsoleKind> {
+    match what {
+        ConsoleOnly::Insertq { reg: false, .. } => Some(ConsoleKind::Insertq),
+        ConsoleOnly::Extrq { src: None, .. } => Some(ConsoleKind::Extrq),
+        ConsoleOnly::Monitorx => Some(ConsoleKind::Monitorx),
+        ConsoleOnly::Mwaitx => Some(ConsoleKind::Mwaitx),
+        ConsoleOnly::ClzeroLoop { .. } => Some(ConsoleKind::ClzeroLoop),
+        _ => None,
+    }
+}
+
+/// Logs the first fault at `at` in the title's code (`code` its instruction's bytes): one
+/// line per place, at most [`MOST_PLACES_LOGGED`] a run, never one per execution. Places
+/// outside the image, and every fault before [`replace_known`] gave the image, are not.
+fn note_place(at: usize, what: ConsoleOnly, code: &[u8]) {
+    let Some(&(base, size)) = TITLE.get() else { return };
+    if !(base..base + size).contains(&at) || PLACES_LOGGED.load(Relaxed) >= MOST_PLACES_LOGGED {
+        return;
+    }
+    let mut i = (at ^ at >> 9) % PLACES_SEEN.len();
+    let mut new = false;
+    for _ in 0..PLACES_SEEN.len() {
+        match PLACES_SEEN[i].compare_exchange(0, at, Relaxed, Relaxed) {
+            Ok(_) => {
+                new = true;
+                break;
+            }
+            Err(there) if there == at => return,
+            Err(_) => i = (i + 1) % PLACES_SEEN.len(),
+        }
+    }
+    // (not new: the set is full, which the cap on lines keeps from happening)
+    if new && PLACES_LOGGED.fetch_add(1, Relaxed) < MOST_PLACES_LOGGED {
+        let bytes: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+        tracing::info!("console instruction not in the table: {} at title+{:#x} bytes {}", kind_name(what), at - base, bytes.join(" "));
+    }
+}
+
+/// One line: whether this CPU has user-mode waits (WAITPKG: `umonitor`, `umwait`, `tpause`)
+/// and AMD's `monitorx`. Nothing uses it yet (a stand-in for the title's wait loops).
+fn cpu_line() {
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    let waitpkg = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx & (1 << 5) != 0;
+    let monitorx = __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & (1 << 29) != 0;
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    tracing::info!("this CPU: waitpkg {}, monitorx {}", yes(waitpkg), yes(monitorx));
+}
+
+/// What [`replace_known`] did with a build's table.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Replaced {
+    /// Places replaced, by kind, in [`ConsoleKind`] order.
+    pub replaced: [usize; 5],
+    /// Places whose bytes in the image (or whose kind) were not the table's: nothing written.
+    pub mismatched: usize,
+    /// Places that matched but were left as they are: their kind's switch is off
+    /// (`DARNER_PATCH_WAITS=0`, `DARNER_PATCH_CLZERO=0`), or the replacement does not fit (it
+    /// would cross 16 aligned bytes, or no stub room is in reach).
+    pub kept: usize,
+}
+
+/// Replaces the console-only instructions at the `places` of the title's image (`base`, `size`
+/// bytes), unless `DARNER_PATCH_AT_LOAD=0` ([`patches_at_load`]): each one whose bytes there
+/// are the table's gets the replacement its first fault would install ([`patch_sse4a`],
+/// [`patch`] with [`wait_patch`], [`patch_clzero`]: the same bytes, stubs and [`PATCHING`]
+/// record), and nothing is written at one whose bytes differ. Also gives this module the
+/// image, so that places still faulting are logged ([`note_place`]), and logs [`cpu_line`].
+/// One info line says what was done.
+///
+/// # Safety
+/// `base..base + size` is the title's mapped image, which stays mapped, and no thread runs
+/// its code yet.
+pub unsafe fn replace_known(places: &[ConsolePlace], base: usize, size: usize) -> Replaced {
+    let _ = TITLE.set((base, size));
+    cpu_line();
+    if !patches_at_load() {
+        tracing::info!("console instructions at known places: none replaced at load (DARNER_PATCH_AT_LOAD=0), {} in the table", places.len());
+        return Replaced::default();
+    }
+    // SAFETY: as this function's contract.
+    let done = unsafe { replace_places(places, base, size) };
+    let [insertq, extrq, monitorx, mwaitx, loops] = done.replaced;
+    tracing::info!(
+        "console instructions replaced at load: insertq {insertq}, extrq {extrq}, monitorx {monitorx}, mwaitx {mwaitx}, clzero loop {loops}; \
+         not matching {}, matching but kept {} (of {} in the table)",
+        done.mismatched,
+        done.kept,
+        places.len()
+    );
+    done
+}
+
+/// [`replace_known`]'s work, without its switch, image and lines.
+///
+/// # Safety
+/// As [`replace_known`].
+unsafe fn replace_places(places: &[ConsolePlace], base: usize, size: usize) -> Replaced {
+    let mut done = Replaced::default();
+    for place in places {
+        let len = place.bytes.len();
+        let at = base.wrapping_add(place.rva);
+        let inside = len > 0 && place.rva.checked_add(len).is_some_and(|end| end <= size);
+        // SAFETY: `len` bytes inside the mapped image, found readable first.
+        let matches = inside && readable(at, len) && unsafe { std::slice::from_raw_parts(at as *const u8, len) } == place.bytes;
+        let what = decode::decode(place.bytes).filter(|&(what, n)| n == len && kind_of(what) == Some(place.kind));
+        let (true, Some((what, _))) = (matches, what) else {
+            done.mismatched += 1;
+            continue;
+        };
+        // Each: the title's code, which stays mapped and which no thread runs yet; each
+        // replacement does what the first fault's would, and `patch` compares the bytes again
+        // in the store that replaces them.
+        let replaced = match what {
+            // SAFETY: as above.
+            ConsoleOnly::Insertq { .. } | ConsoleOnly::Extrq { .. } => unsafe { patch_sse4a(at, place.bytes, what) },
+            ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
+                len == 3 && patches_waits() && wait_patch(what).is_some_and(|new| {
+                    // SAFETY: as above; both are waits that wait for nothing, as the emulation is.
+                    unsafe { patch(at, place.bytes, &new, at) }
+                })
+            }
+            ConsoleOnly::ClzeroLoop { .. } => {
+                // SAFETY: as above.
+                len == 12 && patches_clzero() && unsafe { patch_clzero(at, place.bytes) }
+            }
+            _ => false,
+        };
+        if replaced {
+            done.replaced[place.kind as usize] += 1;
+            #[cfg(feature = "diagnostics")]
+            sites::patched();
+        } else {
+            done.kept += 1;
+        }
+    }
+    done
+}
+
 /// Diagnostics: how often each place in the title's code raises one of these exceptions, the
 /// busiest logged every five seconds.
 #[cfg(feature = "diagnostics")]
@@ -628,6 +810,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         if what != ConsoleOnly::Ud2 {
             tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
         }
+    }
+    if what != ConsoleOnly::Ud2 {
+        note_place(rip, what, &code[..len]);
     }
     #[cfg(feature = "diagnostics")]
     if what != ConsoleOnly::Ud2 {
@@ -1097,6 +1282,130 @@ mod tests {
         let insertq = ConsoleOnly::Insertq { dst: 0, src: 1, reg: true, len: 0, idx: 0 };
         assert!(sse4a_stub(0x1000, 4, insertq, 0x2000).is_none(), "the register form is not replaced");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    /// The places of a table replaced before anything runs them ([`replace_places`]): an
+    /// `insertq` (without and with REX, as the title's) and `monitorx; mwaitx; ret` run without
+    /// a fault, the `insertq` giving what the emulation of the same bytes gives, and each
+    /// place has the record the first fault would leave. A place whose bytes or kind differ
+    /// from the table's is left as it is.
+    #[test]
+    fn known_places_are_replaced_before_they_run() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return; // nothing is replaced without it
+        }
+        /// `movdqu xmm(reg), [base]` (`op` 6f) or `movdqu [base], xmm(reg)` (7f), base a
+        /// register below r8, or r8 with `disp8`.
+        fn movdqu(op: u8, reg: u8, base: u8, disp8: Option<u8>) -> Vec<u8> {
+            let rex = 0x40 | (reg >> 3 & 1) << 2 | (base >> 3 & 1);
+            let mut code = vec![0xf3];
+            if rex != 0x40 {
+                code.push(rex);
+            }
+            code.extend([0x0f, op, (disp8.is_some() as u8) << 6 | (reg & 7) << 3 | (base & 7)]);
+            code.extend(disp8);
+            code
+        }
+        let (a, b) = ([0x0123_4567_89ab_cdefu64, 0x1111_2222_3333_4444], [0xfedc_ba98_7654_3210u64, 0x5555_6666_7777_8888]);
+        // (instruction, destination, source): the forms of two of the title's places.
+        let cases: [(&[u8], u8, u8); 2] = [(&[0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10], 0, 1), (&[0xf2, 0x44, 0x0f, 0x78, 0xcf, 0x08, 0x00], 9, 7)];
+        for (insn, dst, src) in cases {
+            // SAFETY: memory of our own, written and run inside it; xmm7 and xmm9, which the
+            // caller keeps, are saved at r8 and put back.
+            unsafe {
+                let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                assert_ne!(page, 0);
+                // fn(destination at rcx, source at rdx, room for two at r8): the instruction at
+                // 32, the waits at 64.
+                let mut code = movdqu(0x7f, 7, 8, None);
+                code.extend(movdqu(0x7f, 9, 8, Some(16)));
+                code.extend(movdqu(0x6f, dst, 1, None));
+                code.extend(movdqu(0x6f, src, 2, None));
+                code.resize(32, 0x90);
+                code.extend(insn);
+                code.extend(movdqu(0x7f, dst, 1, None));
+                code.extend(movdqu(0x7f, src, 2, None));
+                code.extend(movdqu(0x6f, 7, 8, None));
+                code.extend(movdqu(0x6f, 9, 8, Some(16)));
+                code.resize(64, 0x90);
+                code.extend([0x0f, 0x01, 0xfa, 0x0f, 0x01, 0xfb, 0xc3]);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+                // What the emulation gives for the same bytes, elsewhere in the page.
+                let elsewhere = page + 0x800;
+                std::ptr::copy_nonoverlapping(insn.as_ptr(), elsewhere as *mut u8, insn.len());
+                let mut context: CONTEXT = std::mem::zeroed();
+                context.Rip = elsewhere as u64;
+                {
+                    let x = &mut context.Anonymous.FltSave.XmmRegisters;
+                    (x[dst as usize].Low, x[dst as usize].High) = (a[0], a[1] as i64);
+                    (x[src as usize].Low, x[src as usize].High) = (b[0], b[1] as i64);
+                }
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                let x = &context.Anonymous.FltSave.XmmRegisters;
+                let want = [[x[dst as usize].Low, x[dst as usize].High as u64], [x[src as usize].Low, x[src as usize].High as u64]];
+                assert_eq!(want, [[decode::insertq(a[0], b[0], insn[insn.len() - 2], insn[insn.len() - 1]), 0], b]);
+
+                let table = [
+                    ConsolePlace { rva: 32, kind: ConsoleKind::Insertq, bytes: insn },
+                    ConsolePlace { rva: 64, kind: ConsoleKind::Monitorx, bytes: &[0x0f, 0x01, 0xfa] },
+                    ConsolePlace { rva: 67, kind: ConsoleKind::Mwaitx, bytes: &[0x0f, 0x01, 0xfb] },
+                ];
+                let done = replace_places(&table, page, 4096);
+                let waits = usize::from(patches_waits());
+                assert_eq!(done, Replaced { replaced: [1, 0, waits, waits, 0], mismatched: 0, kept: 2 - 2 * waits });
+                assert_eq!(*((page + 32) as *const u8), 0xe9, "a jump");
+                if patches_waits() {
+                    assert_eq!(std::slice::from_raw_parts((page + 64) as *const u8, 6), [0x0f, 0x1f, 0x00, 0xf3, 0x90, 0x90]);
+                }
+                {
+                    let installed = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+                    assert!(installed.contains_key(&(page + 32)), "the first fault's record");
+                    assert_eq!(installed.contains_key(&(page + 64)), patches_waits());
+                }
+                if patches_waits() {
+                    // No fault: nothing here handles one, and the test would end.
+                    let (mut x, mut y, mut saved) = (a, b, [[0u64; 2]; 2]);
+                    let run: extern "system" fn(*mut [u64; 2], *mut [u64; 2], *mut [[u64; 2]; 2]) = std::mem::transmute(page);
+                    run(&mut x, &mut y, &mut saved);
+                    assert_eq!([x, y], want, "{insn:02x?}");
+                }
+                let mut installed = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+                // (and the emulation's, under DARNER_PATCH_SSE4A=1)
+                for at in [32, 64, 67, 0x800] {
+                    installed.remove(&(page + at));
+                }
+                drop(installed);
+                VirtualFree(page as *mut _, 0, MEM_RELEASE);
+            }
+        }
+
+        // Bytes that are not the table's, a kind that is not the bytes', a place past the
+        // image: nothing written, nothing recorded.
+        // SAFETY: memory of our own.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let code = [0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10, 0x0f, 0x01, 0xfa, 0xc3];
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (page + 16) as *mut u8, code.len());
+            let table = [
+                ConsolePlace { rva: 16, kind: ConsoleKind::Insertq, bytes: &[0xf2, 0x0f, 0x78, 0xc1, 0x08, 0x10] },
+                ConsolePlace { rva: 22, kind: ConsoleKind::Mwaitx, bytes: &[0x0f, 0x01, 0xfa] },
+                ConsolePlace { rva: 4094, kind: ConsoleKind::Monitorx, bytes: &[0x0f, 0x01, 0xfa] },
+            ];
+            // (other tests leave records at addresses of pages they freed, which this page may
+            // have now: the records here are compared before and after)
+            let records = || {
+                let installed = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+                [16, 22].map(|at| installed.get(&(page + at)).map(|r| (r.bytes.clone(), r.resume)))
+            };
+            let before = records();
+            let done = replace_places(&table, page, 4096);
+            assert_eq!(done, Replaced { replaced: [0; 5], mismatched: 3, kept: 0 });
+            assert_eq!(std::slice::from_raw_parts((page + 16) as *const u8, code.len()), code);
+            assert_eq!(records(), before);
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// `clzero` loops more than 2 GiB apart (in two images, say) are each replaced. The room

@@ -1218,6 +1218,21 @@ pub fn run(
         eprintln!("Darner: DARNER_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
     }
     quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
+    // The console-only instructions at the places the build's table names, replaced as their
+    // first fault would replace them (`DARNER_PATCH_AT_LOAD=0`: not one byte changes here);
+    // every place that still faults is logged once. After every hook and patch above, so
+    // their compares saw the build's own bytes. No thread of the title can be running: none
+    // is made before `spawn_main` below, and nothing above calls into the title's code (its
+    // DLLs' entries and TLS callbacks run in `spawn_main` too).
+    #[cfg(windows)]
+    {
+        let places = build.and_then(|b| b.hooks()).map_or(&[][..], |h| h.console_places);
+        // SAFETY: the title's image is mapped and stays mapped, and no thread runs its code
+        // yet (above).
+        unsafe {
+            darner_loader::replace_known(places, image.base(), image.info().size_of_image as usize)
+        };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

@@ -86,6 +86,8 @@ pub use crash::{
 pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::note_at_crash;
+#[cfg(windows)]
+pub use console_insn::{Replaced, replace_known};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -117,6 +119,29 @@ pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
     load_title_dlls,
 };
+
+/// A console-only instruction of a known build at a place the hook tables name
+/// (`darner_game::hooks`): replaced before any thread of the title runs
+/// ([`replace_known`]), as its first fault would replace it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleKind {
+    /// SSE4a `insertq xmm, xmm, imm8, imm8`.
+    Insertq,
+    /// SSE4a `extrq xmm, imm8, imm8`.
+    Extrq,
+    Monitorx,
+    Mwaitx,
+    /// `clzero; add rax, 40h; cmp rax, reg; jb` (12 bytes).
+    ClzeroLoop,
+}
+
+/// Where a [`ConsoleKind`] is in a build's image, and its bytes there.
+#[derive(Debug, Clone, Copy)]
+pub struct ConsolePlace {
+    pub rva: usize,
+    pub kind: ConsoleKind,
+    pub bytes: &'static [u8],
+}
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;

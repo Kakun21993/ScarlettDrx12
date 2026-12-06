@@ -1235,11 +1235,30 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// The console-only instructions (AMD's, which fault on an Intel CPU)
+    /// at places confirmed by faults at run time: replaced before any
+    /// thread of the title runs (`darner_loader::replace_known`). Only
+    /// places seen faulting, never ones found by a byte pattern (which can
+    /// lie inside another instruction or in data); a run logs every place
+    /// still faulting as "console instruction not in the table".
+    pub console_places: &'static [darner_loader::ConsolePlace],
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
+    console_places: {
+        use darner_loader::{ConsoleKind::*, ConsolePlace as P};
+        &[
+            // insertq xmm9, xmm7, 8, 0 / xmm11, xmm12, 16, 16 / xmm0, xmm1, 16, 16.
+            P { rva: 0x27_C8F2, kind: Insertq, bytes: &[0xF2, 0x44, 0x0F, 0x78, 0xCF, 0x08, 0x00] },
+            P { rva: 0x7F_1AC9, kind: Insertq, bytes: &[0xF2, 0x45, 0x0F, 0x78, 0xDC, 0x10, 0x10] },
+            P { rva: 0x2E_7FF1, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10] },
+            // The wait loop's pair.
+            P { rva: 0x4FB_0BD7, kind: Monitorx, bytes: &[0x0F, 0x01, 0xFA] },
+            P { rva: 0x4FB_0C00, kind: Mwaitx, bytes: &[0x0F, 0x01, 0xFB] },
+        ]
+    },
     pieces: Some(Pieces {
         create: Function {
             rva: 0x006_DC20,
@@ -2166,6 +2185,9 @@ impl Hooks {
         // (`DARNER_CBV_ALIGN` makes it 100h, after this has been read).
         for (i, rva) in self.constant_alignments.iter().enumerate() {
             c.at(&format!("constant_alignments[{i}]"), *rva, &[0x41, 0xB8, 0x10, 0x00, 0x00, 0x00]);
+        }
+        for (i, p) in self.console_places.iter().enumerate() {
+            c.at(&format!("console_places[{i}]"), p.rva, p.bytes);
         }
         c.0
     }
