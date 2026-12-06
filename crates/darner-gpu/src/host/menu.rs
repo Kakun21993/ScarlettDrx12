@@ -2009,6 +2009,9 @@ struct Hits {
     rows: Vec<(usize, [u32; 4], Option<(u32, u32)>)>,
     /// The Q and E boxes, then the tabs: the page each turns to, and its rectangle.
     tabs: Vec<(usize, [u32; 4])>,
+    /// The lowest line of the description beside the list ends this many pixels from the
+    /// box's top.
+    about_bottom: u32,
 }
 
 fn inside(r: [u32; 4], (x, y): (u32, u32)) -> bool {
@@ -2237,6 +2240,47 @@ fn wrapped(c: &mut Canvas, text: &str, face: Face, room: i32) -> Vec<String> {
     lines
 }
 
+/// `text` as it is when it is at most `room` pixels wide in `face`, else cut short and ended
+/// with "\u{2026}" (nothing, when not even that fits).
+fn cut(c: &mut Canvas, text: &str, face: Face, room: i32) -> String {
+    if c.text_width(text, face) <= room {
+        return text.to_owned();
+    }
+    let mark = c.text_width("\u{2026}", face);
+    let mut keep = c.fitted(text, face, room - mark).trim_end();
+    // The face is picked by the text (Chinese in its own), so the cut text is measured whole.
+    loop {
+        let shown = format!("{keep}\u{2026}");
+        if c.text_width(&shown, face) <= room {
+            return shown;
+        }
+        match keep.char_indices().next_back() {
+            Some((at, _)) => keep = keep[..at].trim_end(),
+            None => return String::new(),
+        }
+    }
+}
+
+/// Line `n` of `lines` as the description shows it with its top at `top`: None when it would
+/// reach below `floor`; when it is the last that does (`step` pixels between lines) and more
+/// lines follow, it ends with "\u{2026}".
+fn about_line(c: &mut Canvas, lines: &[String], n: usize, face: Face, room: i32, (top, floor): (i32, i32), step: i32) -> Option<String> {
+    let lh = c.text_size(&lines[n], face).1;
+    if top + lh > floor {
+        return None;
+    }
+    if n + 1 < lines.len() && top + 2 * lh + step > floor {
+        return Some(cut(c, &format!("{} \u{2026}", lines[n]), face, room));
+    }
+    Some(lines[n].clone())
+}
+
+/// The values `item` takes as the description lists them, each with whether it is the
+/// current one (`at`, from 1, as [`Row::Setting::place`] counts).
+fn about_values(item: &Item, at: usize) -> Vec<(String, bool)> {
+    item.values().iter().enumerate().map(|(i, (value, _))| (nice(&shown_value(item, value)), i + 1 == at)).collect()
+}
+
 /// The pieces a line of `text` may break between, each with whether a space comes before it:
 /// its words, and each Chinese character on its own (Chinese has no spaces between words).
 /// Closing punctuation (，。、） and the like) stays with the character before it: a line
@@ -2414,12 +2458,12 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
                     end -= c.text_mid(end, mid, &count, font(13.0, false), if picked { theme::LABEL } else { theme::MUTED }, true) + px(12.0);
                 }
                 let shown = nice(value);
-                let shown = c.fitted(&shown, face, px(330.0)).to_owned();
+                let shown = cut(&mut c, &shown, face, px(330.0));
                 end - c.text_mid(end, mid, &shown, face, *colour, true)
             }
             Row::Bind { value, .. } => {
                 let colour = if value == tr("menu.value.none") { theme::MUTED } else { theme::CYAN };
-                let shown = c.fitted(&nice(value), face, px(330.0)).to_owned();
+                let shown = cut(&mut c, &nice(value), face, px(330.0));
                 px(right) - c.text_mid(px(right), mid, &shown, face, colour, true)
             }
             Row::Line { .. } => px(right),
@@ -2428,15 +2472,15 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
         match row {
             Row::Setting { label, mark, .. } => {
                 let name = if matches!(*mark, "*" | "menu.mark.changed_live") { format!("{} *", nice(label)) } else { nice(label) };
-                let name = c.fitted(&name, face, room).to_owned();
+                let name = cut(&mut c, &name, face, room);
                 c.text_mid(label_x, mid, &name, face, ink, false);
             }
             Row::Bind { label, .. } => {
-                let name = c.fitted(&nice(label), face, room).to_owned();
+                let name = cut(&mut c, &nice(label), face, room);
                 c.text_mid(label_x, mid, &name, face, ink, false);
             }
             Row::Line { text, colour, strong, .. } => {
-                let shown = c.fitted(text, font(19.0, *strong || picked), room).to_owned();
+                let shown = cut(&mut c, text, font(19.0, *strong || picked), room);
                 c.text_mid(label_x, mid, &shown, font(19.0, *strong || picked), *colour, false);
             }
         }
@@ -2488,32 +2532,52 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
     let left = px(ABOUT_LEFT);
     let head = font(23.0, true);
     let mut top = px(140.0);
-    for line in wrapped(&mut c, &heading, head, right - left) {
+    // The description stops above the buttons.
+    let floor = px(BUTTONS_TOP - 8.0);
+    let lines = wrapped(&mut c, &heading, head, right - left);
+    for n in 0..lines.len() {
+        let Some(line) = about_line(&mut c, &lines, n, head, right - left, (top, floor), 0) else {
+            top = floor;
+            break;
+        };
         let lh = c.text_size(&line, head).1;
         c.text_mid(left, top + lh / 2, &line, head, theme::TEXT, false);
         top += lh;
+        hits.about_bottom = hits.about_bottom.max(top as u32);
     }
     top += px(8.0);
     c.shade((left as f32, top as f32, right as f32, top as f32 + hair), theme::PINK, theme::CYAN, 0.9, 0.9);
     top += px(14.0);
     let body = font(17.0, false);
     let about = view.about.iter().filter(|l| !l.is_empty()).map(|l| menu_text(l)).collect::<Vec<_>>().join(" ");
-    for line in wrapped(&mut c, &sentence(&about), body, right - left) {
+    let lines = wrapped(&mut c, &sentence(&about), body, right - left);
+    for n in 0..lines.len() {
+        let Some(line) = about_line(&mut c, &lines, n, body, right - left, (top, floor), px(2.0)) else {
+            top = floor;
+            break;
+        };
         let lh = c.text_size(&line, body).1;
         c.text_mid(left, top + lh / 2, &line, body, theme::LABEL, false);
+        hits.about_bottom = hits.about_bottom.max((top + lh) as u32);
         top += lh + px(2.0);
     }
     top += px(12.0);
     if let Some(live) = live {
         let (said, colour) = if live { (sentence("menu.look.applies_now"), theme::MINT) } else { (sentence("menu.look.applies_next_start"), theme::AMBER) };
         let lh = c.text_size(&said, body).1;
-        c.text_mid(left, top + lh / 2, &said, body, colour, false);
-        top += lh + px(4.0);
+        if top + lh <= floor {
+            c.text_mid(left, top + lh / 2, &said, body, colour, false);
+            hits.about_bottom = hits.about_bottom.max((top + lh) as u32);
+            top += lh + px(4.0);
+        }
     }
     if let Some(Row::Setting { detail: Some(detail), .. }) = picked {
-        for line in wrapped(&mut c, &nice(detail), body, right - left) {
+        let lines = wrapped(&mut c, &nice(detail), body, right - left);
+        for n in 0..lines.len() {
+            let Some(line) = about_line(&mut c, &lines, n, body, right - left, (top, floor), px(2.0)) else { break };
             let lh = c.text_size(&line, body).1;
             c.text_mid(left, top + lh / 2, &line, body, theme::CYAN, false);
+            hits.about_bottom = hits.about_bottom.max((top + lh) as u32);
             top += lh + px(2.0);
         }
     } else if let Some(now) = now {
@@ -2521,9 +2585,35 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
         let label = sentence("menu.look.now");
         let space = if label.ends_with('\u{ff1a}') { "" } else { " " };
         let said = format!("{label}{space}{}", nice(&now));
-        let said = c.fitted(&said, body, right - left).to_owned();
+        let said = cut(&mut c, &said, body, right - left);
         let lh = c.text_size(&said, body).1;
-        c.text_mid(left, top + lh / 2, &said, body, theme::CYAN, false);
+        if top + lh <= floor {
+            c.text_mid(left, top + lh / 2, &said, body, theme::CYAN, false);
+            hits.about_bottom = hits.about_bottom.max((top + lh) as u32);
+        }
+        top += lh + px(10.0);
+    }
+    // The values the row takes, the one it has marked (a short list, as many as fit).
+    if let Some(Row::Setting { var, place: Some((at, of)), detail: None, .. }) = picked
+        && !matches!(*var, PAGE | PRESET)
+        && (3..=12).contains(of)
+        && let Some(item) = ITEMS.iter().find(|i| i.var == *var)
+    {
+        let values = about_values(item, *at);
+        let step = c.text_size("0", body).1 + px(2.0);
+        let fit = (((floor - top) / step.max(1)).max(0) as usize).min(values.len());
+        let first = values.iter().position(|(_, current)| *current).unwrap_or(0).saturating_sub(fit / 2).min(values.len() - fit);
+        for (n, (value, current)) in values[first..first + fit].iter().enumerate() {
+            let face = if *current { font(17.0, true) } else { body };
+            let lh = c.text_size(value, face).1;
+            let line = top + n as i32 * step;
+            if *current {
+                c.shade((left as f32, line as f32, (left + px(4.0)) as f32, (line + lh) as f32), theme::PINK, theme::PINK, 1.0, 1.0);
+            }
+            let shown = cut(&mut c, value, face, right - left - px(14.0));
+            c.text_mid(left + px(14.0), line + lh / 2, &shown, face, if *current { theme::TEXT } else { theme::LABEL }, false);
+            hits.about_bottom = hits.about_bottom.max((line + lh) as u32);
+        }
     }
 
     // The note, and where this build comes from.
@@ -2535,7 +2625,7 @@ fn render_hits(view: &View, layout: &Layout) -> Option<(Canvas, Hits)> {
     let build = format!("darner {}", crate::start_notice::BUILD);
     let link_w = link_w + px(18.0) + c.text_mid(px(w - 36.0) - link_w - px(18.0), px(674.0), &build, foot, theme::LABEL, true);
     let note = sentence(&view.note);
-    let note = c.fitted(&note, foot, px(w - 72.0) - link_w - px(24.0)).to_owned();
+    let note = cut(&mut c, &note, foot, px(w - 72.0) - link_w - px(24.0));
     c.text_mid(px(36.0), px(674.0), &note, foot, theme::AMBER, false);
     Some((c, hits))
 }
@@ -6612,6 +6702,111 @@ mod tests {
         for pct in SCALES {
             assert_fits(&view, &Layout::new(pct), &mut m);
         }
+    }
+
+    /// A cut text ends with "…" and fits its room; one that fits is left as it is; the mark
+    /// is drawn by the menu's face.
+    #[test]
+    fn a_cut_text_ends_with_an_ellipsis_and_fits() {
+        let mut c = Canvas::new(64, 40).expect("a canvas");
+        let face = Face::ui(19, false);
+        let long = r"C:\Users\someone\Documents\a folder with a very long name\saves";
+        let whole = c.text_width(long, face);
+        assert_eq!(cut(&mut c, long, face, whole), long);
+        assert_eq!(cut(&mut c, "", face, 0), "");
+        for room in [whole - 1, whole / 2, c.text_width("abc\u{2026}", face), c.text_width("\u{2026}", face)] {
+            let shown = cut(&mut c, long, face, room);
+            assert!(shown.ends_with('\u{2026}') && c.text_width(&shown, face) <= room, "{shown} in {room}");
+        }
+        // Not even the mark fits: nothing.
+        assert_eq!(cut(&mut c, long, face, 0), "");
+        let mark = c.text_width("\u{2026}", face);
+        assert_eq!(cut(&mut c, long, face, mark - 1), "");
+        // Trailing spaces go before the mark; Chinese is cut between characters.
+        let room = c.text_width("ab\u{2026}", face);
+        assert_eq!(cut(&mut c, "ab cd", face, room), "ab\u{2026}");
+        let chinese = "预编译着色器缓存目录预编译着色器缓存目录";
+        let room = c.text_width(chinese, face) / 2;
+        let shown = cut(&mut c, chinese, face, room);
+        assert!(shown.ends_with('\u{2026}') && chinese.starts_with(shown.trim_end_matches('\u{2026}')) && c.text_width(&shown, face) <= room, "{shown}");
+        // The mark leaves ink on the ground.
+        c.clear(theme::BG);
+        c.text_mid(4, 20, "\u{2026}", face, theme::TEXT, false);
+        assert!((0..64).any(|x| (0..40).any(|y| c.pixel(x, y) != theme::BG)));
+    }
+
+    /// Every tab's name, in each language, is narrower than its tab at every scale: the names
+    /// are centred and never cut.
+    #[test]
+    fn every_tab_name_fits_its_tab_at_every_scale() {
+        let mut m = Measure::new();
+        let each = (BOX_W - 140.0) / TABS.len() as f32;
+        let mut names = 0;
+        for locale in [include_str!("../../../../locales/en.json"), include_str!("../../../../locales/zh-CN.json")] {
+            for key in TABS {
+                let line = locale.lines().find(|l| l.trim_start().starts_with(&format!("\"{key}\":"))).expect("the tab is named");
+                let name = line.split_once(':').and_then(|(_, v)| v.trim().trim_end_matches(',').strip_prefix('"')?.strip_suffix('"')).expect("a name");
+                for pct in SCALES {
+                    let k = Layout::new(pct).k();
+                    let face = Face::ui(((15.0 * k).round() as u32).max(8), true);
+                    let room = ((each - 16.0) * k).round() as i32;
+                    assert!(m.width(name, face) <= room, "{name} at {pct}%");
+                }
+                names += 1;
+            }
+        }
+        assert_eq!(names, 2 * TABS.len());
+    }
+
+    /// The description beside the list ends above the buttons, whichever row of whichever page
+    /// is picked, at every scale.
+    #[test]
+    fn the_description_ends_above_the_buttons_at_every_scale() {
+        let mut menu = blank_menu();
+        let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
+        let console = ITEMS.iter().position(|i| i.var == CONSOLE).unwrap();
+        let mut lowest = std::collections::HashMap::new();
+        // The description depends on the row picked and its text only: each is drawn once.
+        let mut seen = std::collections::HashSet::new();
+        for series in ["series-x", "series-s"] {
+            series.clone_into(&mut menu.values[console]);
+            for (value, _) in ITEMS[page].values {
+                turn_to(&mut menu, value);
+                for at in menu.rows() {
+                    menu.at = at;
+                    let view = menu.view();
+                    if !seen.insert(format!("{:?} {:?}", view.picked.and_then(|i| view.rows.get(i)), view.about)) {
+                        continue;
+                    }
+                    for pct in SCALES {
+                        let layout = Layout::new(pct);
+                        let (_, hits) = render_hits(&view, &layout).expect("a picture");
+                        let floor = (((BUTTONS_TOP - 8.0) * layout.k()).round()) as u32;
+                        let worst = lowest.entry(pct).or_insert(0);
+                        *worst = (*worst).max(hits.about_bottom);
+                        assert!(hits.about_bottom <= floor, "{value} row {at} at {pct}%: ends at {} of {floor}", hits.about_bottom);
+                    }
+                }
+            }
+        }
+        assert!(lowest.values().all(|&bottom| bottom > 0));
+    }
+
+    /// The description lists a setting's values in their order, the current one marked.
+    #[test]
+    fn about_values_marks_the_current_one() {
+        let item = ITEMS.iter().find(|i| i.var == "DARNER_SHADOW_LIFT").expect("in the menu");
+        let listed = item.values();
+        assert!(listed.len() >= 3);
+        for at in 1..=listed.len() {
+            let values = about_values(item, at);
+            assert_eq!(values.len(), listed.len());
+            assert_eq!(values.iter().filter(|(_, current)| *current).count(), 1);
+            assert!(values[at - 1].1);
+            assert!(values.iter().zip(listed).all(|((shown, _), (value, _))| *shown == nice(&shown_value(item, value))));
+        }
+        // A value the item does not list marks none.
+        assert!(about_values(item, 0).iter().all(|(_, current)| !current));
     }
 
     /// Turning the page shows that page's rows and no others: PRESETS and PAGE on top of
