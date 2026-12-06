@@ -3887,6 +3887,104 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// An access to the `count` dwords at the address `lo`, `hi` of title
+    /// memory whose first dword is at `first` (the view and byte that
+    /// [`Lower::memory`] or a look gave for the address's page). `access`
+    /// runs once for each part of the group on one page, with that page's
+    /// view, the byte of the part's first dword there and which dwords of the
+    /// group the part is; the words it gives are joined in group order (a
+    /// store gives none).
+    ///
+    /// The pages' copies lie anywhere in the heap (each its own slot from
+    /// the host's free list), so dwords past the end of the first page are
+    /// another page's: with the first page's view a load read, and a store
+    /// wrote, whatever copy lies after it. A group that can cross looks up
+    /// the second page; DXIL wants a constant component mask, so each split
+    /// has its own pair of accesses, and only those paths make the second
+    /// look. One dword cannot cross and keeps the single access (an address
+    /// is never a constant here: resource tracking refuses one). Ported from CNF-Larp as carried by
+    /// Gimzzy-Larp 2.0.0 (GPL-3.0-or-later), `memory_group`; here the fit is
+    /// judged on the address with its two low bits cleared, as the console
+    /// addresses the dwords ([`Lower::align4`]), and a fault on the second
+    /// page is noted as on the first.
+    #[allow(clippy::too_many_arguments)]
+    fn memory_group(
+        &mut self,
+        lo: V,
+        hi: V,
+        first: (V, V),
+        guard: Option<V>,
+        store: bool,
+        count: u8,
+        mut access: impl FnMut(&mut Self, V, V, std::ops::Range<u8>) -> Vec<V>,
+    ) -> Vec<V> {
+        const PAGE: u32 = 1 << 16;
+        let (h, byte) = first;
+        if count == 1 {
+            return access(self, h, byte, 0..count);
+        }
+        let c = self.cur;
+        let page_mask = self.s.m.i32(PAGE - 4);
+        let within = self.s.m.bin(c, Bin::And, lo, page_mask);
+        let (fast, split, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let last_start = self.s.m.i32(PAGE - 4 * u32::from(count));
+        let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
+        self.s.m.terminate(c, Term::CondBr(fits, fast, split));
+
+        self.cur = fast;
+        let words = access(self, h, byte, 0..count);
+        let mut paths = vec![(self.cur, words)];
+        self.s.m.terminate(self.cur, Term::Br(join));
+
+        // The last dword is on the next page: keep the high word of the
+        // full addition and clear the offset for the page's start.
+        self.cur = split;
+        let (last_lo, next_hi) = self.address_plus(lo, hi, 4 * i32::from(count - 1));
+        let page_start = self.s.m.i32(!(PAGE - 1));
+        let next_lo = self.s.m.bin(self.cur, Bin::And, last_lo, page_start);
+        // What the first page's look found stays what callers see.
+        let there = self.page_there;
+        let (next_h, next_byte) = self.memory(next_lo, next_hi, guard, store);
+        self.page_there = there;
+        for on_first in (1..count).rev() {
+            let next_case = (on_first > 1).then(|| {
+                let c = self.cur;
+                let last_start = self.s.m.i32(PAGE - 4 * u32::from(on_first));
+                let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
+                let (here, next_case) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(c, Term::CondBr(fits, here, next_case));
+                self.cur = here;
+                next_case
+            });
+            let mut words = access(self, h, byte, 0..on_first);
+            words.extend(access(self, next_h, next_byte, on_first..count));
+            paths.push((self.cur, words));
+            self.s.m.terminate(self.cur, Term::Br(join));
+            if let Some(next_case) = next_case {
+                self.cur = next_case;
+            }
+        }
+
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        (0..paths[0].1.len())
+            .map(|k| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, paths.iter().map(|(block, words)| (words[k], *block)).collect());
+                phi
+            })
+            .collect()
+    }
+
+    /// [`Lower::memory_words`] for the `n` dwords at the address `lo`, `hi`
+    /// whose page's view and byte are `first`, split where they cross a page
+    /// ([`Lower::memory_group`]).
+    fn memory_group_words(&mut self, lo: V, hi: V, first: (V, V), guard: Option<V>, n: u8) -> Vec<V> {
+        self.memory_group(lo, hi, first, guard, false, n, |l, h, byte, words| {
+            l.memory_words(h, byte, words.end - words.start)
+        })
+    }
+
     /// The `n` dwords at the address `lo`, `hi` of title memory, for a
     /// program that walks ([`Lower::memory_shares`]); see
     /// [`Lower::memory_near`].
@@ -3906,7 +4004,7 @@ impl<'a> Lower<'a> {
                 home: self.cur,
                 view: Some(view),
             });
-            return self.memory_words(view, byte, n);
+            return self.memory_group_words(lo, hi, (view, byte), guard, n);
         };
         let look = self.looks[earlier];
         let head = self.cur;
@@ -3928,13 +4026,14 @@ impl<'a> Lower<'a> {
         let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(short, Bin::And, lo, k64k);
         let byte = self.s.m.bin(short, Bin::Add, look.start, within);
-        let near_words = self.memory_words(view, byte, n);
-        self.s.m.terminate(short, Term::Br(join));
+        let near_words = self.memory_group_words(lo, hi, (view, byte), guard, n);
+        let short_end = self.cur;
+        self.s.m.terminate(short_end, Term::Br(join));
         // Another page: a look of its own.
         self.cur = far;
         let (slot, start, there) = self.memory_entry(page, guard, false);
         let (view, byte) = self.memory_view(slot, start, lo);
-        let far_words = self.memory_words(view, byte, n);
+        let far_words = self.memory_group_words(lo, hi, (view, byte), guard, n);
         let far_end = self.cur;
         self.s.m.terminate(far_end, Term::Br(join));
         self.cur = join;
@@ -3944,12 +4043,12 @@ impl<'a> Lower<'a> {
             .zip(&far_words)
             .map(|(&a, &b)| {
                 let phi = self.s.m.phi(join, i32t);
-                self.s.m.set_phi(phi, vec![(a, short), (b, far_end)]);
+                self.s.m.set_phi(phi, vec![(a, short_end), (b, far_end)]);
                 phi
             })
             .collect();
         let (slot, start, there) =
-            self.memory_joined(join, (short, look.slot, look.start, look.there), (far_end, slot, start, there));
+            self.memory_joined(join, (short_end, look.slot, look.start, look.there), (far_end, slot, start, there));
         self.page_there = Some(there);
         self.looks.push(Look {
             ir: self.cur_ir,
@@ -4129,20 +4228,9 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let (h, byte) = self.memory(lo, hi, guard, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let first = self.memory(lo, hi, guard, false);
+            let words = self.memory_group_words(lo, hi, first, guard, n);
+            for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::V(reg + u16::from(k)), x, guard);
             }
             return Ok(());
@@ -4151,15 +4239,18 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
-            let mut args = vec![h, byte, iu];
-            args.extend(&vals);
-            args.resize(3 + 4, iu);
-            args.push(self.s.m.i8((1u8 << n) - 1));
-            args.push(align);
+            let first = self.memory(lo, hi, guard, true);
             let at = self.begin_guarded(guard);
-            self.s
-                .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            // Each page's part to that page ([`Lower::memory_group`]).
+            self.memory_group(lo, hi, first, guard, true, n, |l, h, byte, words| {
+                let mut args = vec![h, byte, iu];
+                args.extend(&vals[usize::from(words.start)..usize::from(words.end)]);
+                args.resize(3 + 4, iu);
+                args.push(l.s.m.i8((1u8 << (words.end - words.start)) - 1));
+                args.push(align);
+                l.s.op(l.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+                Vec::new()
+            });
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -4299,7 +4390,7 @@ impl<'a> Lower<'a> {
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -4309,26 +4400,14 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
-        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
             // The console drops the two low bits of the final address.
             let lo = self.align4(lo);
-            let (h, byte) = self.memory(lo, hi, None, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let page = self.memory(lo, hi, None, false);
+            let words = self.memory_group_words(lo, hi, page, None, n);
+            for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
         }

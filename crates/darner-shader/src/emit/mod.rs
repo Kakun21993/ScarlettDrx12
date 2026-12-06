@@ -111,6 +111,8 @@ mod lds_loop_tests;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
+mod page_cross_tests;
+#[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
 #[cfg(all(test, windows))]
