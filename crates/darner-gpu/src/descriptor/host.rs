@@ -6308,8 +6308,7 @@ pub(crate) fn fast_list_views() -> bool {
 /// lists read a shared table's slots after its own list has run, so the
 /// slots hold their own reference then, as before.
 pub(crate) fn slot_refs_once() -> bool {
-    // (`DARNER_LIST_UNSHARED=1` asks for it too: `crate::unshared`, part 3.)
-    (crate::asked_for!("DARNER_SLOT_REFS_ONCE") || crate::unshared::on()) && !crate::draw::shared_tables()
+    crate::asked_for!("DARNER_SLOT_REFS_ONCE") && !crate::draw::shared_tables()
 }
 
 /// Whether view heaps keep the words of what dynamic slots show apart from
@@ -6324,9 +6323,7 @@ fn slot_refs_apart() -> bool {
         let flipped = crate::ab::bit("DARNER_SLOT_REFS_ONCE").is_some();
         #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
         let flipped = false;
-        let asked = flipped
-            || std::env::var_os("DARNER_SLOT_REFS_ONCE").is_some_and(|v| v == "1")
-            || crate::unshared::on();
+        let asked = flipped || std::env::var_os("DARNER_SLOT_REFS_ONCE").is_some_and(|v| v == "1");
         let shared = crate::draw::shared_tables();
         let how = match (asked, flipped, shared) {
             (false, _, _) => "one reference per slot (DARNER_SLOT_REFS_ONCE off)",
@@ -6850,9 +6847,6 @@ impl HostHeap {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::slot_refs(0, 1, 0);
-                if crate::unshared::on() {
-                    crate::unshared::count(crate::unshared::SLOT_UNHELD);
-                }
             }
             self.show_unheld(index, word, raw);
             return;
@@ -8023,53 +8017,6 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     let shadow = crate::shadow::find(address, len)?;
     let carries = widens(view, &shadow);
     Some((view_home(shadow, address, len, view_elements(view)?, carries), address, len))
-}
-
-thread_local! {
-    /// This list thread's [`buffer_copy`] answers for the stream it translates
-    /// (`DARNER_LIST_UNSHARED=1`, [`crate::unshared::SpanCache`]).
-    static OWN_COPIES: std::cell::RefCell<crate::unshared::SpanCache<View, CachedBufCopy>> =
-        const { std::cell::RefCell::new(crate::unshared::SpanCache::new()) };
-}
-
-/// Runs `f` on [`buffer_copy`] of `view`. On a list thread with `DARNER_LIST_UNSHARED=1`
-/// the answer is the thread's own for the stream being translated, taken without touching
-/// the copy's count, while `crate::shadow::changes` is as it was read before the lookup
-/// (every change of the buffer table raises it: a copy made, replaced or let go). Kept
-/// answers go when the stream is translated ([`copies_let_go`]), so a copy is held no
-/// longer than the list that reads it. Not with `DARNER_WINDOW_USED=check`, whose look at
-/// each ask is in the lookup.
-pub(crate) fn with_buffer_copy<R>(
-    view: &View,
-    f: impl FnOnce(&std::sync::Arc<crate::shadow::Shadow>, u64, u64) -> R,
-) -> Option<R> {
-    if !crate::unshared::here() || crate::winused::mode() == crate::winused::Mode::Check {
-        let (shadow, address, len) = buffer_copy(view)?;
-        return Some(f(&shadow, address, len));
-    }
-    use crate::unshared::{COPY_HIT, COPY_LOOKED_UP, count};
-    let changes = crate::shadow::changes();
-    let kept = OWN_COPIES.with_borrow_mut(|own| own.take(view, changes));
-    let found = match kept {
-        Some(found) => {
-            count(COPY_HIT);
-            found
-        }
-        None => {
-            count(COPY_LOOKED_UP);
-            buffer_copy(view)?
-        }
-    };
-    let answer = f(&found.0, found.1, found.2);
-    OWN_COPIES.with_borrow_mut(|own| own.put(view.clone(), changes, found));
-    Some(answer)
-}
-
-/// The stream is translated: this thread's [`with_buffer_copy`] answers go.
-pub(crate) fn copies_let_go() {
-    if crate::unshared::on() {
-        OWN_COPIES.with_borrow_mut(crate::unshared::SpanCache::clear);
-    }
 }
 
 /// Whether the slot of buffer view `view` is made on `shadow` itself when its

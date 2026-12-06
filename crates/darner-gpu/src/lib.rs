@@ -403,8 +403,6 @@ mod stall;
 mod switch;
 /// Per-thread counts added up once per translated list (`crate::list::thin`).
 mod tally;
-/// Shared tables' lookups kept per list thread (`DARNER_LIST_UNSHARED`).
-mod unshared;
 #[cfg(windows)]
 mod texheap;
 mod hot;
