@@ -43,17 +43,17 @@ Ask questions in [Issues](https://git.gtahub.st/TrustNo1/Darner/issues).
    tells others; it doesn't reserve the issue. If someone has already said they're on
    it, or has a draft open, test or review theirs instead. If a claim has had no
    activity for a while, ask on the issue before starting.
-3. Make one change per pull request, on a branch from the latest `main`.
+3. Make one change per pull request, on a branch from the latest `Main`.
 4. Fill in the template. If it fixes an issue, write `Fixes #123`. Start the title
-   with tags such as `[pr-fix][memory]`. This host has no labels yet, so the tags stay
-   in the title.
+   with tags such as `[pr-fix][memory]`; a bot turns them into labels (see "Labels" in
+   [AGENTS.md](AGENTS.md)). A pull request opened by an agent also takes `[MULDER]`.
 5. Say what you ran and what you didn't. If it hasn't been run in the game, say so
    plainly at the top. A change of a default (any switch or value that changes
    behaviour for users who set nothing) needs an A/B result on the cards it affects
    (change off and on, same scene, settings and hardware). A switch that is off by
    default says how it was checked. A docs-only or tests-only change says so and
    needs no A/B result.
-6. Before opening another, update or close any of yours that conflict with `main`,
+6. Before opening another, update or close any of yours that conflict with `Main`,
    and close any that are no longer needed. To change a pull request, push to its
    branch; don't open a new one.
 7. Want the Contributor role on our Fluxer server? Put your Fluxer ID in the pull

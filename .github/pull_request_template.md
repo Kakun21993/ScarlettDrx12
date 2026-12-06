@@ -1,6 +1,6 @@
 <!-- Thanks for the pull request. Start the title with its type (pr-fix, pr-feature, pr-performance,
 pr-diagnostics, pr-refactor, pr-docs or pr-tests) and the area tags, like [pr-fix][memory].
-This host has no labels yet, so the tags stay in the title. -->
+A bot turns the tags into labels (see "Labels" in AGENTS.md); an agent's pull request also takes [MULDER]. For a ROADMAP task, the first line below is Task: <id>. -->
 
 <!-- Use Fixes #N for a complete fix or Refs #N for a partial change. -->
 
@@ -40,7 +40,7 @@ This host has no labels yet, so the tags stay in the title. -->
   - Depends on: none
   <!-- Replace the indented item above with one item per prerequisite using
   "- Depends on #N (reason)". Keep this PR in draft while any prerequisite is
-  unmerged. Add the same PRs in CodeFloe's Dependencies panel if you can edit it. -->
+  unmerged. Add the same PRs in the Dependencies panel if you can edit it. -->
 
 <!-- Address review feedback in this PR. Open a new PR for follow-up work. -->
 
