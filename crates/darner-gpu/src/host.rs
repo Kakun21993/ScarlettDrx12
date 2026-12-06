@@ -8961,7 +8961,7 @@ pub use hdr::hdr_display_info;
 pub(crate) use hdr::{hdr_active, paper_white, set_plane_color_space};
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
-pub(crate) use menu::{followed as followed_link, merged_settings, presets as menu_presets, rows as menu_rows, settings_file, write_whole};
+pub(crate) use menu::{followed as followed_link, merged_settings, presets as menu_presets, rows as menu_rows, write_whole};
 mod pace;
 mod low_commit;
 mod panel;

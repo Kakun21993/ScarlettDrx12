@@ -219,15 +219,6 @@ mod pack;
 #[cfg(windows)]
 mod port;
 
-/// Whether renderer port 1 (`DARNER_PORT_CONSTANTS`) is on, as the GPU side
-/// decides it (unset: on, except on Ampere cards). The runtime's memory side
-/// does not ask this: xmem reads the variable itself and takes unset as off
-/// (`port_on` there records why), so unset the 32-bit heap's pages are not
-/// arranged and the port places nothing.
-#[cfg(windows)]
-pub fn port_constants_on() -> bool {
-    port::on()
-}
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]

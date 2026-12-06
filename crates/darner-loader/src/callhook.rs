@@ -178,21 +178,6 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
-/// Writes `new` over the code at `at` if the bytes there are `expected`
-/// (refuses, changing nothing, otherwise; the error names what is there).
-///
-/// # Safety
-/// `at` is mapped title code that no thread runs yet.
-pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
-    // SAFETY: the caller's mapped code.
-    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
-    if found != expected {
-        bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
-    }
-    // SAFETY: the caller's promise.
-    unsafe { write_code(at, new) }
-}
-
 /// Replaces the whole function at `at`, whose first bytes are `expected` (at
 /// least the 5 a `jmp rel32` covers), with `target`: the entry becomes a
 /// jump to a stub near it, `jmp [rip+0]` to `target`. The title's calls of
