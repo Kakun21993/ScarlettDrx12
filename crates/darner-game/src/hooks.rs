@@ -1094,6 +1094,52 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// The title's 16-bit range allocator, whose two defects are issue #395's
+/// (of Victory-xmem): the slot ensure reads a slot's two sizes outside the
+/// allocator's lock and only then runs helpers that each lock around
+/// themselves, so two workers can both pass the size test on one slot and
+/// overwrite a live node (the lists take a cycle: a walker spins, or a link
+/// becomes -1); and `is_free_node` accepts -1 as an index, which the merge
+/// then scales by the node's 20 bytes into a write far outside the array.
+/// Both fixes are ported from Victory-xmem
+/// (`crates/victory-loader/src/range_allocator.rs`, upstream PR #466, by
+/// vMohammad24, GPL-3.0-or-later), as carried by Gimzzy-Larp 2.0.0
+/// (GPL-3.0-or-later, `crates/larp-game/src/hooks.rs`): same sites, same
+/// mechanism, with the detour built by `darner_loader::detour`
+/// (`apps/darner` `range_allocator.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size, slot) -> usize` (`.pdata` `0xBC0380..0xBC0442`,
+    /// one caller at `+0x82CD41`): reads slot A's and slot B's sizes, then
+    /// frees and allocates on whichever is short, and ends in a tail call
+    /// that reads the slot again. Wrapped whole so the read, the four helper
+    /// calls and the tail call are one step under the allocator's lock.
+    pub slot_ensure: Function,
+    /// Offset in the image of the allocator's recursive critical section:
+    /// the lock object, its lock entry (which counts its owner's
+    /// re-entries) and its unlock entry. The helpers the slot ensure calls
+    /// take the same object, so the wrapper's lock nests. The two entries
+    /// are the ones the stream pager's lock uses (`StreamPager::lock_fn`,
+    /// `unlock_fn`), on another object.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check, `je` -> `jbe`: the two list heads are
+    /// the array's last two nodes (`capacity-2`, `capacity-1`), so "from the
+    /// lower head up" is exactly the out-of-range half, -1 included, and
+    /// every legal node index means what it did.
+    pub is_free_node_head: Load,
+    /// Offsets in the image of the allocator's globals: the node array's
+    /// capacity (u32), the free-range watermark (u16) and the two reserved
+    /// list heads (u16), which the allocator's init sets to the capacity's
+    /// last two nodes. Logged once at the first slot ensure, to see on the
+    /// running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1175,6 +1221,7 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    pub range_allocator: Option<RangeAllocator>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1852,6 +1899,27 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+    range_allocator: Some(RangeAllocator {
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [head], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
+    }),
 }];
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2061,6 +2129,10 @@ impl Hooks {
             c.function("speech.line_play", &s.line_play);
             c.function("speech.prepare_sound", &s.prepare_sound);
             c.function("speech.prepare_with_dsp", &s.prepare_with_dsp);
+        }
+        if let Some(r) = &self.range_allocator {
+            c.function("range_allocator.slot_ensure", &r.slot_ensure);
+            c.at("range_allocator.is_free_node_head", r.is_free_node_head.rva, r.is_free_node_head.old);
         }
         if let Some(s) = self.subrender {
             c.site("subrender.count", &s.count);

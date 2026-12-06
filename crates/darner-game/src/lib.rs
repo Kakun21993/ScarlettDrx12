@@ -482,6 +482,36 @@ mod tests {
         assert!(checked > 0, "no build has stream pager hooks");
     }
 
+    /// The range allocator's detour and patch (`apps/darner`
+    /// `range_allocator.rs`, on by default) as above: apart from the build's
+    /// own code changes and from each other.
+    #[test]
+    fn range_allocator_fix_touches_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(r) = build.hooks().and_then(|h| h.range_allocator) else { continue };
+            let mut changed: Vec<(&str, usize, usize)> =
+                build.patches.iter().map(|p| (p.name, p.rva as usize, p.expect.len())).collect();
+            if let Some(cbv) = build.cbv_align {
+                changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name, p.rva as usize, p.expect.len())));
+                changed.extend(cbv.heap_rounds.iter().map(|d| (d.name, d.rva as usize, d.expect.len())));
+            }
+            changed.extend(build.write_sites.iter().map(|&rva| ("write site", rva as usize, 15)));
+            let ours = [
+                (r.slot_ensure.rva, r.slot_ensure.entry.len()),
+                (r.is_free_node_head.rva, r.is_free_node_head.old.len()),
+            ];
+            for &(at, len) in &ours {
+                for &(name, rva, n) in &changed {
+                    assert!(rva + n <= at || at + len <= rva, "{}: the range allocator's {at:#x} overlaps {name} at {rva:#x}", build.label);
+                }
+            }
+            assert!(ours[0].0 + ours[0].1 <= ours[1].0 || ours[1].0 + ours[1].1 <= ours[0].0);
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has the range allocator's fix");
+    }
+
     /// The most a five-byte jump displaces (4 bytes and one 15-byte
     /// instruction), and one instruction.
     #[cfg(windows)]

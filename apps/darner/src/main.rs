@@ -20,6 +20,8 @@ mod preload_resume;
 mod preload_scope;
 #[cfg(windows)]
 mod preload_ui;
+#[cfg(windows)]
+mod range_allocator;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 #[cfg(windows)]
