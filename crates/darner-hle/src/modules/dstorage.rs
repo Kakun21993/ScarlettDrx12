@@ -2592,6 +2592,28 @@ fn decode_for_check(request: &Request, bc: u8, tables: &Tables) -> Option<Vec<u8
     Some(out)
 }
 
+/// A request's source decoded on the CPU as `execute` decodes it (zlib, then
+/// BCPack), for `darner repack`. `options` as in the request; `intermediate`
+/// is the room for the zlib stage before BCPack. Returns the decoded length
+/// and, with zlib before BCPack, the inflated length between the stages.
+pub fn decode_on_cpu(options: u64, intermediate: usize, source: &[u8], out: &mut [u8]) -> Result<(usize, usize), String> {
+    let bc = ((options & BCPACK) >> 1) as u8;
+    if bc == 0 {
+        return inflate(source, out).map(|n| (n, 0)).map_err(|_| "zlib".into());
+    }
+    let tables = bcpack_tables().map_err(|_| "no BCPack tables".to_string())?;
+    let mut packed = Vec::new();
+    let source = if options & ZLIB != 0 {
+        packed.resize(intermediate, 0);
+        let n = inflate(source, &mut packed).map_err(|_| "zlib".to_string())?;
+        &packed[..n]
+    } else {
+        source
+    };
+    bcpack::decode(bc, source, out, tables).map_err(|e| e.to_string())?;
+    Ok((out.len(), if options & ZLIB != 0 { source.len() } else { 0 }))
+}
+
 /// A request into physical pages kept to be run again
 /// (`DARNER_TEX_DISCARD`, `xmem::texgive`): pages whose bytes it wrote may
 /// be given up, and are made again by running it into a buffer of ours.

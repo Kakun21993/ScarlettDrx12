@@ -23,6 +23,8 @@ mod preload_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 #[cfg(windows)]
+mod repack;
+#[cfg(windows)]
 mod rig;
 mod run;
 mod shader;
@@ -482,6 +484,26 @@ enum Command {
         #[arg(long = "exe", value_name = "NAME")]
         exes: Vec<String>,
     },
+    /// Re-encode the decoded streaming ranges a streaming log (DARNER_DSTORAGE_LOG)
+    /// names as GDeflate side stores in another folder; the input is only read.
+    #[cfg(windows)]
+    Repack {
+        /// The game's folder.
+        #[arg(long)]
+        input: PathBuf,
+        /// Where the side stores go (`<archive>.gdeflate` folders).
+        #[arg(long)]
+        output: PathBuf,
+        /// A streaming log of the game's requests.
+        #[arg(long)]
+        requests: PathBuf,
+        /// Stop after this many GB of GDeflate streams written in this run.
+        #[arg(long)]
+        limit_gb: Option<f64>,
+        /// The folder of dstorage.dll and dstoragecore.dll (else DARNER_DSTORAGE_RUNTIME, else this program's).
+        #[arg(long)]
+        runtime: Option<PathBuf>,
+    },
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.pads"))]
     Pads {
@@ -880,6 +902,10 @@ fn main() -> Result<()> {
             play::pad_settings();
             darner_hle::modules::gameinput::monitor_pads(seconds);
             Ok(())
+        }
+        #[cfg(windows)]
+        Command::Repack { input, output, requests, limit_gb, runtime } => {
+            repack::run(&input, &output, &requests, limit_gb, runtime.as_deref())
         }
         #[cfg(windows)]
         Command::PlayDefaults => {
