@@ -203,6 +203,7 @@ Runs: `pmc-f8`, `pmc-r6`, `mv-ram-1440-nc`, the user's drive of 2026-12-06 eveni
 
 - **P1 (done, off by default):** `DARNER_PROCESS_CORES=reserve`: whole performance cores for the list threads. 8 free threads 13.8 us a draw, 6 on reserved cores 10.6, 4 on reserved cores 9.6; with 6 reserved the rest of the process is squeezed (submitting thread elapsed 8.7 -> 11.2 ms, 8 frames over 40 ms against 1).
 - **P2:** counts from the performance cores inside the affinity mask for list, wide, landing and recording threads (today: total processors; a 2P+8E laptop gets 6 list threads). Gimzzy's `cpus.rs` is the shape; the constants come from P1's runs.
+- **Out of scope (the user, 2026-12-06):** machines with 2 or 4 cores and no efficiency cores get the merged thread-count rule and nothing further from us; improvements for them are left to others, through pull requests.
 - **P3:** the whole policy on a hybrid machine: the submitting thread and the game's main and recording threads on performance cores, the list threads on whole performance cores, each of the game's workers on an efficiency core of its own (no moving), everything else free. Overrides for each.
 - **P4:** tune P1-P3 on the route (a scene the CPU limits): needs the bench exe at current `rebar`.
 - **P5 (larger, not designed):** the game's events and semaphores served by the layer with a short wait in user mode before the kernel wait, so that jobs 170 us apart do not each cost a sleep and a wake.
