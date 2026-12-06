@@ -1009,12 +1009,6 @@ pub(crate) fn dropped_all() -> u64 {
 /// shader failing).
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-/// See [`SKIPPED`].
-#[allow(dead_code)]
-pub(crate) fn skipped_all() -> u64 {
-    SKIPPED.load(Ordering::Relaxed)
-}
-
 /// Counts a draw or dispatch of `pipeline` that did not run: [`SKIPPED`] when that was on
 /// purpose, else [`DROPPED`].
 fn not_run(pipeline: This) {

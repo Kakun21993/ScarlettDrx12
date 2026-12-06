@@ -288,6 +288,7 @@ impl Ledger {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn add(&self, kind: Kind, bytes: u64) {
         self.add_asked(kind, bytes, bytes);
     }
@@ -301,6 +302,7 @@ impl Ledger {
         row.asked.fetch_add(asked, Relaxed);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn sub(&self, kind: Kind, bytes: u64) {
         self.sub_asked(kind, bytes, bytes);
     }
@@ -672,24 +674,6 @@ pub(crate) fn on_card() -> Option<Vec<(Kind, u64, u64)>> {
             })
             .collect()
     })
-}
-
-/// One resource of `bytes` of kind `kind` was made. (For what has no object of
-/// the host to hang the count on; nothing needs it yet.)
-#[allow(dead_code)]
-pub(crate) fn add(kind: Kind, bytes: u64) {
-    if counting() {
-        LEDGER.add(kind, bytes);
-    }
-}
-
-/// One resource of `bytes` of kind `kind` is gone. (For what has no object of
-/// the host to hang the count on; nothing needs it yet.)
-#[allow(dead_code)]
-pub(crate) fn sub(kind: Kind, bytes: u64) {
-    if counting() {
-        LEDGER.sub(kind, bytes);
-    }
 }
 
 /// A resource cut from a pooled block took `bytes` of it: they move from

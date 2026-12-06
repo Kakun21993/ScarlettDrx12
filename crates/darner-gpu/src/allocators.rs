@@ -52,8 +52,6 @@ pub(crate) fn on() -> bool {
 
 /// The kinds of allocator: for direct lists and for copy lists.
 pub(crate) const DIRECT: usize = 0;
-#[allow(dead_code)]
-pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
 /// One allocator and what it is used for.
