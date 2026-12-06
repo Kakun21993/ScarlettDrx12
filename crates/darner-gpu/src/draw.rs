@@ -226,6 +226,56 @@ static REFS: [AtomicU64; REF_KINDS * 4] = [const { AtomicU64::new(0) }; REF_KIND
 /// 8 constant buffers' bytes elsewhere.
 static REF_GROUPS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
+/// Table groups at a bind against the last bind of the same table in the list
+/// ([`State::note_table_refs`]): by class (own for constant buffers, own as past
+/// the host's copy, mirrored in place) times [`RecordsSeen`]; then, both binds
+/// with a fill version, [`FillSeen`] at 12 and 13.
+static TABLE_RECORDS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// A group's records at a bind against those at the table's last bind: the
+/// hashes of its constant buffer entries' records and of its other entries'.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RecordsSeen {
+    First = 0,
+    Same = 1,
+    Constants = 2,
+    Others = 3,
+}
+
+/// Fill versions against records, both binds described (`DARNER_TABLEFILL`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FillSeen {
+    /// The same version with other records: a write the fills did not see.
+    SameVersionOtherRecords = 12,
+    /// Another version with the same records.
+    OtherVersionSameRecords = 13,
+}
+
+/// The compare of [`State::note_table_refs`]: `stored` and `now` as (constant
+/// records' hash, other records' hash, fill version; 0 not described).
+fn records_between(stored: Option<(u64, u64, u64)>, now: (u64, u64, u64)) -> (RecordsSeen, Option<FillSeen>) {
+    let Some((constants, others, version)) = stored else {
+        return (RecordsSeen::First, None);
+    };
+    let seen = if others != now.1 {
+        RecordsSeen::Others
+    } else if constants != now.0 {
+        RecordsSeen::Constants
+    } else {
+        RecordsSeen::Same
+    };
+    let fill = if version == 0 || now.2 == 0 {
+        None
+    } else if version == now.2 && seen != RecordsSeen::Same {
+        Some(FillSeen::SameVersionOtherRecords)
+    } else if version != now.2 && seen == RecordsSeen::Same {
+        Some(FillSeen::OtherVersionSameRecords)
+    } else {
+        None
+    };
+    (seen, fill)
+}
+
 /// Table groups by the 65,536-slot chunk of the title's view heap their table
 /// begins in (the last: that chunk and above).
 static REF_CHUNKS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
@@ -299,6 +349,15 @@ fn ref_line(frames: f64) {
     tracing::info!(
         "tables of their own per frame: {:.0} for constant buffers ({:.0} with all in the twin, {:.0} of them all on 16 bytes), {:.0} for another reason; {:.0} groups' tables in the twin; constant buffers in the twin {:.0} on 256 bytes, {:.0} not; constant buffer bytes {:.0} KB in the twin, {:.0} KB elsewhere",
         g[0], g[2], g[3], g[1], g[4], g[5], g[6], g[7] / 1024.0, g[8] / 1024.0
+    );
+    let t: Vec<f64> = TABLE_RECORDS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    let c = |class: usize| {
+        let t = &t[class * 4..class * 4 + 4];
+        format!("{:.0} first, {:.0} same, {:.0} constants differ, {:.0} others differ", t[0], t[1], t[2], t[3])
+    };
+    tracing::info!(
+        "table records between binds per frame (DARNER_REF_STATS): own for constants: {}; past the host's copy: {}; in place: {}; fill versions: same version other records {:.0}, other version same records {:.0}",
+        c(0), c(1), c(2), t[12], t[13]
     );
     let c: Vec<String> = REF_CHUNKS
         .iter()
@@ -972,6 +1031,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// `DARNER_REF_STATS`: the tables bound in this list → their group's
+    /// constant records' hash, other records' hash and fill version at the
+    /// last bind ([`records_between`]).
+    table_records: std::collections::HashMap<u64, (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -1114,6 +1177,7 @@ impl State {
         }
         self.let_go_staged();
         self.fresh_tables.trim();
+        self.table_records.trim();
         self.recording = 0;
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
@@ -3021,6 +3085,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.trim();
+        self.table_records.trim();
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
         self.root_views.trim();
@@ -7370,8 +7435,10 @@ impl State {
 
     /// [`ref_stats`]: what the table entries of `plan` hold and where it lies;
     /// `fresh` the slots of tables of their own, `cbv_own` those of them made
-    /// for their constant buffers. Only counts: reads the title's slots.
-    fn note_table_refs(&self, plan: &TablePlan, compute: bool, fresh: &[u64; 4], cbv_own: &[u64; 4]) {
+    /// for their constant buffers. Only counts: reads the title's slots. Also
+    /// whether the records changed since the table's last bind in the list
+    /// ([`TABLE_RECORDS`]).
+    fn note_table_refs(&mut self, plan: &TablePlan, compute: bool, fresh: &[u64; 4], cbv_own: &[u64; 4]) {
         let bit = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
@@ -7396,8 +7463,16 @@ impl State {
                 }
             }
             let (mut all_twin, mut all16) = (true, true);
+            let (mut constants, mut others) = (RecordHash::default(), RecordHash::default());
             for u in &group.entries {
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
+                // SAFETY: the descriptor slot `view` reads below, in title memory.
+                let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                if u.kind == ResourceType::Cbv {
+                    constants.add(record);
+                } else {
+                    others.add(record);
+                }
                 match crate::descriptor::view(handle) {
                     Some(View::Constant(address, size)) => {
                         let len = u64::from(size);
@@ -7439,6 +7514,14 @@ impl State {
                 }
             } else if own {
                 REF_GROUPS[1].fetch_add(1, Ordering::Relaxed);
+            }
+            let class = if bit(cbv_own, group.slot) { 0 } else if own { 1 } else { 2 };
+            let version = if crate::tablefill::active() { self.tablefill.version(compute, group.slot) } else { 0 };
+            let now = (constants.0, others.0, version);
+            let (seen, fill) = records_between(self.table_records.insert(table, now), now);
+            TABLE_RECORDS[class * 4 + seen as usize].fetch_add(1, Ordering::Relaxed);
+            if let Some(fill) = fill {
+                TABLE_RECORDS[fill as usize].fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -11487,6 +11570,33 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+
+    #[test]
+    fn table_records_between_binds_are_told_apart() {
+        use super::{FillSeen, RecordsSeen, records_between};
+        assert_eq!(records_between(None, (1, 2, 5)), (RecordsSeen::First, None));
+        // Not described (version 0): no fill count.
+        assert_eq!(records_between(Some((1, 2, 0)), (1, 2, 0)), (RecordsSeen::Same, None));
+        assert_eq!(records_between(Some((1, 2, 0)), (9, 2, 3)), (RecordsSeen::Constants, None));
+        assert_eq!(records_between(Some((1, 2, 3)), (1, 9, 0)), (RecordsSeen::Others, None));
+        // Both differ: the other records count.
+        assert_eq!(records_between(Some((1, 2, 0)), (9, 9, 0)), (RecordsSeen::Others, None));
+        // Fill versions.
+        assert_eq!(records_between(Some((1, 2, 5)), (1, 2, 5)), (RecordsSeen::Same, None));
+        assert_eq!(
+            records_between(Some((1, 2, 5)), (1, 9, 5)),
+            (RecordsSeen::Others, Some(FillSeen::SameVersionOtherRecords))
+        );
+        assert_eq!(
+            records_between(Some((1, 2, 5)), (9, 2, 5)),
+            (RecordsSeen::Constants, Some(FillSeen::SameVersionOtherRecords))
+        );
+        assert_eq!(
+            records_between(Some((1, 2, 5)), (1, 2, 6)),
+            (RecordsSeen::Same, Some(FillSeen::OtherVersionSameRecords))
+        );
+        assert_eq!(records_between(Some((1, 2, 5)), (1, 9, 6)), (RecordsSeen::Others, None));
     }
 
     #[test]
