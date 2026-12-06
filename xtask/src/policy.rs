@@ -52,6 +52,11 @@ const EXCEPTIONS: &[(&str, &[Rule], &str)] = &[
         "larp v1.1.0 kept as a read-only reference for the roadmap, its decompiled replacement shaders included (owner's decision, 2026-12-06; docs/asset-policy.md). Never built or run; binary files are still refused",
     ),
     (
+        "tools/bench-kit/save/bench-base/",
+        &[Rule::Type, Rule::Binary],
+        "the owner's own save that every bench-kit run starts from (plus its empty `seated` marker), unedited, checked for personal data (owner's decision, 2026-12-06; docs/asset-policy.md). Only save files; never game data",
+    ),
+    (
         "crates/darner-formats/src/bcpack-tables.bin",
         &[Rule::Type, Rule::Binary],
         "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",

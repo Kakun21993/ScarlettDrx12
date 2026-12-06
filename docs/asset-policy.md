@@ -48,6 +48,16 @@ owner's decision (2026-12-06), entered as a folder exception in
 folder is built, run or shipped, and nothing outside it may copy from those
 shaders except through the roadmap's shader tasks.
 
+## The bench save
+
+`tools/bench-kit/save/bench-base/` holds the owner's own save, the one every
+bench-kit run starts from so everyone's results start from the same place.
+It is here by the project owner's decision (2026-12-06), entered as a folder
+exception in `xtask/src/policy.rs`. The files are the title's save format,
+unedited, and were checked for profile names and other personal data before
+they were added. A save is a player's progress, not the title's data; no
+other save and nothing else of that kind is accepted.
+
 ## Where data lives
 
 Outside the repository, configured in `darner.toml`: `game_dir` (the
