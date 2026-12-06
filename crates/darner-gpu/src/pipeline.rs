@@ -173,7 +173,7 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
-                let done = translate(&self.container, self.masked);
+                let mut done = translate(&self.container, self.masked);
                 let ms = began.elapsed().as_millis() as u64;
                 // `DARNER_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -185,6 +185,15 @@ impl Shader {
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
+                }
+                // `DARNER_SHADER_REPLACE=<dir>`: our own code for the program in place of the
+                // translation's, with the translation's bindings (`replace`). After the save, so
+                // the save keeps the translator's output. A masked twin keeps its translation: a
+                // replacement does not read the sample mask the twin is translated for.
+                if !self.masked
+                    && let Ok(t) = &mut done
+                {
+                    replace::apply(&self.hash, self.stage, &mut t.host);
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1282,6 +1291,8 @@ mod make;
 pub(crate) mod samplers;
 #[cfg(windows)]
 pub(crate) mod refused;
+#[cfg(windows)]
+mod replace;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
