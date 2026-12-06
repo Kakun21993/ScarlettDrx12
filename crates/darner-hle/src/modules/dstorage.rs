@@ -1614,10 +1614,13 @@ impl Lanes {
                 destinations = DESTINED_NOW.load(Ordering::Relaxed),
                 destinations_most = DESTINED_MOST.load(Ordering::Relaxed),
                 destinations_stray = DESTINED_STRAY.load(Ordering::Relaxed),
+                inflate_libdeflate_total = inflate_fast::DONE.load(Ordering::Relaxed),
+                inflate_fallbacks_total = inflate_fast::FELL_BACK.load(Ordering::Relaxed),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
             side::report(elapsed.as_secs_f64());
+            inflate_fast::report(elapsed.as_secs_f64());
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -2739,10 +2742,25 @@ impl Replay {
     }
 }
 
+mod inflate_fast;
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
+/// nothing says that is required. `DARNER_INFLATE=libdeflate` tries
+/// libdeflate first ([`inflate_fast`]); anything it does not take whole goes
+/// through zlib-rs as before.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if inflate_fast::on()
+        && let Some(n) = inflate_fast::inflate(source, out)
+    {
+        return Ok(n);
+    }
+    inflate_zlib_rs(source, out)
+}
+
+/// [`inflate`] through zlib-rs: the decoder every chunk ends in when
+/// libdeflate is off or does not take it.
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
