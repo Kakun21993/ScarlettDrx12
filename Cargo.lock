@@ -190,6 +190,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "darner-convert"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "darner-core"
 version = "0.1.0"
 dependencies = [
