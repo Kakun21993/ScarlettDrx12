@@ -8,26 +8,47 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+darner-core.workspace = true
 darner-gpu.workspace = true
 darner-loader.workspace = true
 darner-pe.workspace = true
+darner-formats.workspace = true
+darner-game.workspace = true
+opus-pure.workspace = true
+zlib-rs.workspace = true
+blake3.workspace = true
 tracing.workspace = true
-
-[target.'cfg(windows)'.dependencies]
+darner-tracy.workspace = true
 windows-sys = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[dev-dependencies]
-tempfile.workspace = true
+[features]
+# Debugging switches (scripted keys and the like).
+diagnostics = ["darner-gpu/diagnostics", "darner-loader/diagnostics"]
+# NVIDIA's Aftermath (`darner-gpu` `aftermath.rs`).
+aftermath = ["darner-gpu/aftermath"]
 
 [lints]
 workspace = true

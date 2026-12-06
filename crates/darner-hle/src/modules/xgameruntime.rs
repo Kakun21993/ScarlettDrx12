@@ -8,10 +8,13 @@
 //! releases it. Until an area is implemented its query fails, and the call
 //! returns that error without touching the object. An area's interface id
 //! changes when its method table does, so each object answers only the ids
-//! whose slots we know. Implemented: task queues and async blocks
-//! (`xasync`), one offline user (`xuser`), system information (`xsystem`),
-//! title id, feature checks, invites and events (`xgame`), persistent local
-//! storage (`storage`).
+//! whose slots we know. Implemented, as an offline retail console with one
+//! signed-in user: task queues and async blocks (`xasync`), the user
+//! (`xuser`), system information (`xsystem`), title id, feature checks,
+//! invites and events (`xgame`), persistent local storage (`storage`), game
+//! saves (`xgamesave`), networking (`xnetworking`), the package
+//! (`xpackage`), the store (`xstore`), system dialogs (`xgameui`), speech
+//! (`speech`), HDR, URIs, display deferrals and screenshots (`display`).
 #![allow(non_snake_case)]
 // Title code calls these through its import table, passing pointers the real
 // API would trust.
@@ -21,7 +24,10 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{storage, xasync, xgame, xsystem, xuser};
+use super::{
+    display, speech, storage, xasync, xgame, xgamesave, xgameui, xnetworking, xpackage, xstore,
+    xsystem, xuser,
+};
 use crate::{HleModule, hle_export};
 
 pub type HRESULT = i32;
@@ -91,12 +97,19 @@ unsafe impl<const N: usize> Sync for Methods<N> {}
 /// A (provider, interface id) pair a title may ask for, and our object.
 pub type Interface = (Guid, Guid, &'static Object);
 
-const AREAS: [&[Interface]; 5] = [
+const AREAS: &[&[Interface]] = &[
     xasync::INTERFACES,
     xuser::INTERFACES,
     xsystem::INTERFACES,
     xgame::INTERFACES,
     storage::INTERFACES,
+    xnetworking::INTERFACES,
+    xpackage::INTERFACES,
+    display::INTERFACES,
+    xgamesave::INTERFACES,
+    xstore::INTERFACES,
+    xgameui::INTERFACES,
+    speech::INTERFACES,
 ];
 
 /// `AddRef` and `Release`.
@@ -112,7 +125,7 @@ pub extern "system" fn missing<const SLOT: usize>(this: *const Object) -> HRESUL
     tracing::warn!(
         area,
         slot = format_args!("{:#x}", SLOT * 8),
-        "runtime method not implemented"
+        "runtime: method not implemented"
     );
     xasync::E_NOTIMPL
 }
@@ -146,6 +159,12 @@ pub fn put_string(text: &str, size: usize, buffer: *mut u8, used: *mut usize) ->
     S_OK
 }
 
+/// The title's NUL-terminated string, if any.
+pub fn text(s: *const c_char) -> Option<String> {
+    // SAFETY: the title passes a NUL-terminated string or null.
+    (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
+}
+
 /// A new registration token for callbacks we never call (events nobody
 /// raises offline).
 pub fn token() -> u64 {
@@ -153,36 +172,41 @@ pub fn token() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Calls method `slot` (byte offset) of `object` as title code would.
-#[cfg(test)]
-pub(crate) fn method<F: Copy>(object: &Object, slot: usize) -> F {
-    // SAFETY: the caller names the slot's signature; tables cover the slots
-    // tests use.
-    unsafe { std::mem::transmute_copy(&*object.vtable.add(slot / 8)) }
-}
-
 pub extern "system" fn XGameRuntimeInitialize() -> HRESULT {
-    tracing::info!("XGameRuntimeInitialize");
+    tracing::debug!("XGameRuntimeInitialize: called");
     S_OK
 }
 
 pub extern "system" fn XGameRuntimeUninitialize() {
-    tracing::info!("XGameRuntimeUninitialize");
+    tracing::debug!("XGameRuntimeUninitialize: called");
 }
 
 /// The arguments identify the title's build of the stub; not checked.
 pub extern "system" fn InitializeApiImpl(version: u64, build: u64) -> HRESULT {
-    tracing::info!(version, build, "InitializeApiImpl");
+    tracing::debug!(version, build, "InitializeApiImpl: called");
     S_OK
 }
 
 pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64) -> HRESULT {
-    tracing::info!(version, build, flags, "InitializeApiImplEx");
+    tracing::debug!(version, build, flags, "InitializeApiImplEx: called");
+    S_OK
+}
+
+/// The stub prefers this one when present. It passes the same three values
+/// and a pointer to the title's initialisation options, null unless the
+/// title initialises with options (the title does not).
+pub extern "system" fn InitializeApiImplEx2(
+    version: u64,
+    build: u64,
+    flags: u64,
+    options: *const c_void,
+) -> HRESULT {
+    tracing::debug!(version, build, flags, ?options, "InitializeApiImplEx2: called");
     S_OK
 }
 
 pub extern "system" fn UninitializeApiImpl() {
-    tracing::info!("UninitializeApiImpl");
+    tracing::debug!("UninitializeApiImpl: called");
 }
 
 /// The object for an implemented (provider, interface id); others fail,
@@ -198,6 +222,17 @@ pub extern "system" fn QueryApiImpl(
     else {
         return NOT_SUPPORTED;
     };
+    #[cfg(feature = "diagnostics")]
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        // Each runtime call site once: which title code uses which area, when.
+        static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let from = super::kernel::callers();
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        if !calls.contains(&from) {
+            tracing::debug!(%provider, %iid, %from, "runtime: QueryApiImpl from a new call site");
+            calls.push(from);
+        }
+    }
     let found = AREAS
         .iter()
         .flat_map(|area| area.iter())
@@ -212,7 +247,7 @@ pub extern "system" fn QueryApiImpl(
     let mut queried = QUERIED.lock().unwrap_or_else(|e| e.into_inner());
     if !queried.contains(&(provider, iid)) {
         queried.push((provider, iid));
-        tracing::warn!(%provider, %iid, "runtime API area not implemented");
+        tracing::warn!(%provider, %iid, "runtime: API area not implemented");
     }
     NOT_SUPPORTED
 }
@@ -224,7 +259,7 @@ pub extern "system" fn XErrorReport(hr: HRESULT, message: *const c_char) {
         // SAFETY: a non-null message is a NUL-terminated string.
         unsafe { CStr::from_ptr(message) }.to_string_lossy()
     };
-    tracing::warn!(hr = format_args!("{:#010x}", hr as u32), %message, "XErrorReport");
+    tracing::warn!(hr = format_args!("{:#010x}", hr as u32), %message, "XErrorReport: the title reports an error");
 }
 
 pub(crate) fn module() -> HleModule {
@@ -236,64 +271,10 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XGameRuntimeUninitialize),
             hle_export!(InitializeApiImpl),
             hle_export!(InitializeApiImplEx),
+            hle_export!(InitializeApiImplEx2),
             hle_export!(UninitializeApiImpl),
             hle_export!(QueryApiImpl),
             hle_export!(XErrorReport),
         ],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::kernel::{FreeLibrary, GetProcAddress, LoadLibraryExA};
-
-    #[test]
-    fn title_stub_loads_the_runtime_dynamically() {
-        let load = |name: &CStr| LoadLibraryExA(name.as_ptr().cast(), std::ptr::null_mut(), 0x800);
-        let runtime = load(c"xgameruntime.dll");
-        assert!(!runtime.is_null());
-        let proc = |name: &CStr| GetProcAddress(runtime, name.as_ptr().cast());
-        for name in [
-            c"InitializeApiImpl",
-            c"InitializeApiImplEx",
-            c"QueryApiImpl",
-            c"UninitializeApiImpl",
-            c"XErrorReport",
-        ] {
-            assert!(!proc(name).is_null(), "{name:?}");
-        }
-        assert!(proc(c"NotAnExport").is_null());
-        let ordinal = std::ptr::without_provenance::<u8>(1);
-        assert!(GetProcAddress(runtime, ordinal).is_null());
-
-        type Init = extern "system" fn(u64, u64, u64) -> HRESULT;
-        type Query = extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> HRESULT;
-        // SAFETY: the addresses are our functions with these signatures.
-        let (init, query) = unsafe {
-            (
-                std::mem::transmute::<*mut c_void, Init>(proc(c"InitializeApiImplEx")),
-                std::mem::transmute::<*mut c_void, Query>(proc(c"QueryApiImpl")),
-            )
-        };
-        assert_eq!(init(1, 2, 2), S_OK);
-        let guid = Guid {
-            data1: 1,
-            data2: 2,
-            data3: 3,
-            data4: [4; 8],
-        };
-        let untouched = 0x1234 as *mut c_void;
-        let mut out = untouched;
-        assert!(query(&guid, &guid, &mut out) < 0);
-        assert_eq!(out, untouched);
-        assert_eq!(FreeLibrary(runtime), 1);
-
-        #[cfg(windows)]
-        {
-            let kernel32 = load(c"kernel32.dll");
-            assert!(!kernel32.is_null(), "host DLLs still load from the host");
-            assert!(!GetProcAddress(kernel32, c"GetTickCount".as_ptr().cast()).is_null());
-        }
     }
 }

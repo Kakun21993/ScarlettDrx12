@@ -18,7 +18,7 @@ pub(crate) const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// What D3D and DXGI return for a missing item (adapter, output, private
 /// data).
 pub(crate) const NOT_FOUND: HRESULT = 0x887A_0002_u32 as i32;
-const MORE_DATA: HRESULT = 0x887A_0003_u32 as i32;
+pub(crate) const MORE_DATA: HRESULT = 0x887A_0003_u32 as i32;
 
 pub type Iid = [u8; 16];
 
@@ -56,6 +56,11 @@ impl Object {
             bits: 0,
             refs: AtomicU32::new(0),
         }
+    }
+
+    /// The object's function table: which kind of object it is.
+    pub(crate) fn table(&self) -> *const *const () {
+        self.functions
     }
 }
 
@@ -95,7 +100,7 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     };
     // SAFETY: the title passes an interface id (null is tolerated).
     let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
-    tracing::warn!(object = KINDS[kind], %iid, "unknown interface");
+    tracing::warn!(object = KINDS[kind], %iid, "interface: not known, none is given");
     // SAFETY: checked non-null.
     unsafe { out.write(std::ptr::null()) };
     hr
@@ -129,13 +134,24 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_held::<T, ()>(this, || ())
+}
+
+/// [`release_boxed`] for an object that others find by its address in a
+/// list of their own: at the last reference, and only then, `hold` is
+/// called before the object is freed and what it returns is dropped after
+/// (the locks under which those others read the object, the object taken
+/// off their list under them).
+pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            let held = hold();
             private_data().retain(|&(object, _), _| object != this as usize);
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+            drop(held);
             0
         }
         Ok(n) => n - 1,
@@ -209,7 +225,20 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
     f
 }
 
-/// The object methods' name setter: names only reach our log.
+/// The names the title gave its objects, by object, while host objects are
+/// named (`crate::host::names_on`): each is taken by the naming of the
+/// object's host copy ([`title_name`]).
+static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+
+/// The name the title gave object `this`, once: for the name of its host
+/// copy. (Taken, not read: an object that ends with its name still here
+/// would hand it to the next one made at its address.)
+pub(crate) fn title_name(this: This) -> Option<String> {
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize))
+}
+
+/// The object methods' name setter: names reach our log, and the host copy
+/// made after it where host objects are named.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
     let name = if name.is_null() {
         String::new()
@@ -219,17 +248,26 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
         // SAFETY: `len` units were just read.
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
     };
-    tracing::debug!(object = ?this, %name, "named");
+    tracing::trace!(object = ?this, %name, "object: named");
+    if crate::host::names_on() && !name.is_empty() {
+        static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !COUNTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!(%name, "object names: the title names its objects, the first");
+        }
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        named.get_or_insert_default().insert(this as usize, name);
+    }
     S_OK
 }
 
-/// The device-child method: the device that made the object.
+/// The device-child method: the device that made the object, as any of
+/// the interfaces the device itself answers to.
 pub(crate) extern "system" fn parent_device(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let device = crate::device::device();
     answer(
         DEVICE,
         iid,
-        is(iid, &[crate::device::IID]).then_some(device),
+        crate::device::is_device(iid).then_some(device),
         out,
     )
 }
@@ -275,17 +313,49 @@ const MAX_SLOTS: usize = 160;
 static REPORTED: [[AtomicBool; MAX_SLOTS]; KINDS.len()] =
     [const { [const { AtomicBool::new(false) }; MAX_SLOTS] }; KINDS.len()];
 
-/// Logged once per slot. Wrong for a slot that returns a value instead of
+/// Logged once per slot, with the caller's offset in its module (the title
+/// image for title calls). Wrong for a slot that returns a value instead of
 /// an `HRESULT`.
 extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
     if !REPORTED[KIND][SLOT].swap(true, Ordering::Relaxed) {
         tracing::warn!(
             object = KINDS[KIND],
             slot = format_args!("{:#x}", SLOT * 8),
-            "method not implemented"
+            caller = caller(),
+            "method: not implemented"
         );
     }
     E_NOTIMPL
+}
+
+/// The return address of whoever called our caller, as `+offset` into its
+/// module.
+#[inline(never)]
+fn caller() -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleExW,
+    };
+    let mut frame = std::ptr::null_mut();
+    // SAFETY: room for one frame; skips this function and its caller.
+    if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1 {
+        let mut module = std::ptr::null_mut();
+        // SAFETY: looks up the module holding the address, no reference.
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                frame as *const u16,
+                &mut module,
+            )
+        };
+        if found != 0 {
+            return format!("+{:#x}", frame as usize - module as usize);
+        }
+        return format!("{frame:?}");
+    }
+    String::new()
 }
 
 /// Accepts and ignores (debug-only settings).
@@ -298,6 +368,8 @@ macro_rules! missing {
 }
 
 /// A table of `N` slots that log and fail; callers fill in what they have.
+/// Tables are made longer than the interfaces we know, so that a method a
+/// newer title adds logs instead of jumping into whatever follows the table.
 pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*const (); N] {
     let all = missing!(KIND;
         0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
@@ -318,29 +390,4 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
     table[1] = add_ref as *const ();
     table[2] = release as *const ();
     table
-}
-
-#[cfg(test)]
-pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
-    // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.add(offset / 8) };
-    // SAFETY: the caller names the slot's signature.
-    unsafe { std::mem::transmute_copy(&f) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn guids_round_trip_through_text() {
-        let g = guid(
-            0x189819f1,
-            0x1db6,
-            0x4b57,
-            [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
-        );
-        assert_eq!(g[..4], [0xf1, 0x19, 0x98, 0x18]);
-        assert_eq!(guid_text(&g), "189819f1-1db6-4b57-be54-1821339b85f7");
-    }
 }

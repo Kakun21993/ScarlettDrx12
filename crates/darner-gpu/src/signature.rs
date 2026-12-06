@@ -56,13 +56,24 @@ pub(crate) extern "system" fn create(
         // SAFETY: the title passes `count` argument descriptions.
         unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }.to_vec()
     };
-    tracing::debug!(stride = desc.stride, ?arguments, "command signature");
+    tracing::debug!(stride = desc.stride, ?arguments, "command signature: created");
     let signature = Box::new(Signature {
         object: Object::new(&FUNCTIONS),
         stride: desc.stride,
         arguments,
     });
     object::hand_out(COMMAND_SIGNATURE, signature, iid, &SIGNATURE_IIDS, out)
+}
+
+/// A signature's record stride and arguments (type, then up to three
+/// fields each).
+pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our signatures.
+    let s = unsafe { &*this.cast::<Signature>() };
+    Some((s.stride, &s.arguments))
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -74,8 +85,8 @@ extern "system" fn release(this: This) -> u32 {
 }
 
 /// IUnknown 3, object 4, device child 1.
-static FUNCTIONS: Table<8> = {
-    let mut f = object::d3d12_object(object::missing_table::<COMMAND_SIGNATURE, 8>());
+static FUNCTIONS: Table<24> = {
+    let mut f = object::d3d12_object(object::missing_table::<COMMAND_SIGNATURE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38

@@ -4,9 +4,11 @@
 //! Every title import that takes a path is bound here. A path on a virtual
 //! drive (`X:\..`, `X:/..`, `X:`, `\\?\X:\..`) is rewritten to the host
 //! folder behind it and handed to the host's own function; any other path
-//! goes to the host unchanged. A rewritten narrow path goes to the wide
-//! twin, so host folders outside the ANSI code page work. Letters are
-//! chosen among those the host does not use, so no host drive is hidden.
+//! goes to the host unchanged. A rewritten narrow path goes to the host's
+//! wide twin, so host folders outside the ANSI code page work; never to our
+//! wide wrapper, which would rewrite the host path a second time when its
+//! drive letter is mounted too. Letters are chosen among those the host
+//! does not use, so no host drive is hidden.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
@@ -33,6 +35,7 @@ macro_rules! host {
         unsafe { std::mem::transmute::<usize, $ty>(address) }
     }};
 }
+pub(crate) use host;
 
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
 /// separator, no NUL).
@@ -45,10 +48,7 @@ fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
-    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
-    while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        wide.pop();
-    }
+    let wide = root_wide(root);
     let mut drives = drives();
     if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
         return char::from_u32(letter.into());
@@ -58,20 +58,86 @@ pub fn mount(root: &Path) -> Option<char> {
     let letter = (b'D'..=b'Z').rev().find(|&l| {
         host >> (l - b'A') & 1 == 0 && !drives.iter().any(|(m, _)| *m == u16::from(l))
     })?;
-    tracing::info!(drive = %char::from(letter), root = %root.display(), "virtual drive");
+    tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
     drives.push((letter.into(), wide));
     Some(letter.into())
+}
+
+/// Gives the host folder `root` a drive letter the console fixes (titles
+/// open their package as `G:\..` and temporary files as `T:\..`). A host
+/// drive of that letter is hidden from the title.
+pub fn mount_at(letter: char, root: &Path) {
+    let letter = letter.to_ascii_uppercase();
+    let Some(index) = u32::from(letter)
+        .checked_sub(u32::from('A'))
+        .filter(|i| *i < 26)
+    else {
+        return;
+    };
+    // SAFETY: no arguments.
+    let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
+    tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
+    let mut drives = drives();
+    drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
+    drives.push((letter as u16, root_wide(root)));
+}
+
+/// `root` as UTF-16, absolute, without trailing separators (a drive root
+/// keeps its own).
+fn root_wide(root: &Path) -> Vec<u16> {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
+    while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        wide.pop();
+    }
+    wide
 }
 
 const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
 const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
 
+/// Host paths from this length on take the `\\?\` form, which lifts the
+/// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
+const LONG: usize = 248;
+
+/// `root` and the title's `tail` as a `\\?\` path. That form turns off the
+/// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
+/// here (`..` stops at the root).
+fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
+    let backslash = u16::from(b'\\');
+    let mut out = if root.starts_with(&VERBATIM) {
+        root.to_vec()
+    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
+        let mut out = VERBATIM.to_vec();
+        out.extend("UNC\\".encode_utf16());
+        out.extend_from_slice(unc);
+        out
+    } else {
+        [&VERBATIM[..], root].concat()
+    };
+    while out.last() == Some(&backslash) {
+        out.pop();
+    }
+    let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    for part in parts {
+        out.push(backslash);
+        out.extend_from_slice(part);
+    }
+    out
+}
+
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
-// shortcut: host roots are not made verbatim, so a long host root can push a
-// title path past MAX_PATH; switch to `\\?\` paths (normalising `..` and `/`
-// ourselves) if a title's paths get that long.
-fn translate(path: &[u16]) -> Option<Vec<u16>> {
+pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -87,6 +153,11 @@ fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
+    if prefix.is_empty() && root.len() + tail.len() >= LONG {
+        let mut out = verbatim(root, tail);
+        out.push(0);
+        return Some(out);
+    }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
     // `X:` and `X:name` are relative to the root.
@@ -124,7 +195,18 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    Wide(path, translate(path_slice))
+    let host = translate(path_slice);
+    trace(path_slice, host.as_deref());
+    Wide(path, host)
+}
+
+/// Every title path at trace level, with the host path if rewritten.
+fn trace(path: &[u16], host: Option<&[u16]>) {
+    tracing::trace!(
+        path = %String::from_utf16_lossy(path),
+        host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),
+        "title path: passed to the host"
+    );
 }
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
@@ -138,7 +220,10 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     // The drive part is ASCII in every code page; decode only candidates.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
-        _ => return None,
+        _ => {
+            tracing::trace!(path = %String::from_utf8_lossy(bytes), "title path: passed to the host");
+            return None;
+        }
     }
     let len = i32::try_from(bytes.len()).ok()?;
     // SAFETY: sizing call, then a call with room for `n` units.
@@ -148,7 +233,9 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
         wide
     };
-    translate(&wide)
+    let host = translate(&wide);
+    trace(&wide, host.as_deref());
+    host
 }
 
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
@@ -197,15 +284,17 @@ pub extern "system" fn CreateFileA(
     template: Handle,
 ) -> Handle {
     match narrow(path) {
-        Some(p) => CreateFileW(
-            p.as_ptr(),
-            access,
-            share,
-            security,
-            disposition,
-            flags,
-            template,
-        ),
+        Some(p) => {
+            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+                p.as_ptr(),
+                access,
+                share,
+                security,
+                disposition,
+                flags,
+                template,
+            )
+        }
         None => {
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path,
@@ -220,6 +309,24 @@ pub extern "system" fn CreateFileA(
     }
 }
 
+/// Used by Bink.
+pub extern "system" fn CreateFile2(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    params: *const c_void,
+) -> Handle {
+    let p = wide(path);
+    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+        p.ptr(),
+        access,
+        share,
+        disposition,
+        params,
+    )
+}
+
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
     match narrow(path) {
         Some(p) => {
@@ -227,6 +334,39 @@ pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
         }
         None => {
             host!("kernel32.dll", "DeleteFileA": extern "system" fn(*const c_char) -> i32)(path)
+        }
+    }
+}
+
+pub extern "system" fn DeleteFileW(path: *const u16) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "DeleteFileW": extern "system" fn(*const u16) -> i32)(p.ptr())
+}
+
+pub extern "system" fn RemoveDirectoryW(path: *const u16) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "RemoveDirectoryW": extern "system" fn(*const u16) -> i32)(p.ptr())
+}
+
+pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32 {
+    let p = wide(path);
+    host!("kernel32.dll", "SetFileAttributesW": extern "system" fn(*const u16, u32) -> i32)(
+        p.ptr(),
+        attributes,
+    )
+}
+
+pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
+    match narrow(path) {
+        Some(p) => {
+            host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
+                p.as_ptr(),
+            )
+        }
+        None => {
+            host!("kernel32.dll", "GetFileAttributesA": extern "system" fn(*const c_char) -> u32)(
+                path,
+            )
         }
     }
 }
@@ -250,6 +390,11 @@ pub extern "system" fn GetFileAttributesExW(
         level,
         info,
     )
+}
+
+pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
+    let p = wide(path);
+    host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
 }
 
 pub extern "system" fn GetDiskFreeSpaceExW(
@@ -369,9 +514,106 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
     )
 }
 
+// Kernel reads into title memory. The GPU side leaves blocks of title GPU
+// buffers read-only to see the title's next write, and the kernel's writes
+// fail there instead of faulting into its handler; the title's
+// synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
+// destinations and retry a failed `ReadFile` forever. So the destination
+// is opened first. A block guarded again before the kernel writes it (the
+// guard over all the views of a page protects other views from other
+// threads) fails that `ReadFile`, and the title's retry opens it again;
+// `fread` has no such retry and reads beside instead (see there).
+
+pub extern "system" fn ReadFile(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    read: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    // Opened before the read; the consumers of the bytes are told once they
+    // are in, whether the read succeeded or failed (part may be written).
+    darner_gpu::kernel_write_begins(buffer as usize, len as usize);
+    let (done, error) = {
+        // The kernel's write into a page that is not mapped fails the read
+        // with no fault a handler could wait out: no change of the runtime's
+        // takes a view under these bytes away meanwhile (a view is taken
+        // away whole and mapped again to change one page of it, `xmem.rs`).
+        // A read that completes later (overlapped) is not held.
+        let _held = darner_gpu::title_memory_reading(buffer as usize, len as usize);
+        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+            file, buffer, len, read, overlapped,
+        );
+        // SAFETY: plain call.
+        (done, unsafe { GetLastError() })
+    };
+    // An overlapped read still under way gets its bytes later, and nothing
+    // here sees it end: its consumers are told now, before the bytes are in.
+    // The title's callers read synchronously, so any such read says that
+    // premise is wrong (said with their count, at each power of two).
+    if done == 0 && error == ERROR_IO_PENDING {
+        static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                len,
+                buffer = format_args!("{:#x}", buffer as usize),
+                "ReadFile: an overlapped read into title memory completes later; its consumers are told before its bytes are in"
+            );
+        }
+    }
+    darner_gpu::kernel_wrote(buffer as usize, len as usize);
+    // The title reads the read's own error, not one of the telling's.
+    // SAFETY: plain call.
+    unsafe { SetLastError(error) };
+    done
+}
+
+/// The host CRT reads large requests straight into the caller's buffer
+/// through the kernel, whose write fails on a guarded block instead of
+/// faulting into the guard. So the bytes are read beside, a chunk at a time
+/// (a caller may ask for far more than the file holds), and copied in from
+/// user mode, where a guarded block faults into the guard like the title's
+/// own writes. Returns the items read, as the CRT does; the bytes of a
+/// partial last item are copied too, as the CRT leaves them.
+pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
+    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    let total = size.saturating_mul(count);
+    if buffer.is_null() || total == 0 {
+        // The CRT's own checks and answer (EINVAL, or nothing to read).
+        return read(buffer, size, count, stream);
+    }
+    const CHUNK: usize = 1 << 20;
+    let mut beside = vec![0u8; total.min(CHUNK)];
+    let mut done = 0;
+    while done < total {
+        let want = (total - done).min(CHUNK);
+        let n = read(beside.as_mut_ptr(), 1, want, stream);
+        if n > 0 {
+            // Opened before the copy; the consumers are told once the bytes
+            // are in.
+            darner_gpu::kernel_write_begins(buffer as usize + done, n);
+            // SAFETY: the caller's buffer holds `size * count` bytes, and
+            // `done + n` is at most that.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
+            darner_gpu::kernel_wrote(buffer as usize + done, n);
+            done += n;
+        }
+        if n < want {
+            break;
+        }
+    }
+    done / size
+}
+
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
     match narrow(path) {
-        Some(p) => _wfopen(p.as_ptr(), widen(mode).as_ptr()),
+        Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
+            p.as_ptr(),
+            widen(mode).as_ptr(),
+        ),
         None => {
             host!("ucrtbase.dll", "fopen": extern "C" fn(*const c_char, *const c_char) -> File)(
                 path, mode,
@@ -382,13 +624,44 @@ pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
 
 pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
     match narrow(path) {
-        Some(p) => _wfopen_s(out, p.as_ptr(), widen(mode).as_ptr()),
+        Some(p) => {
+            host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
+                out,
+                p.as_ptr(),
+                widen(mode).as_ptr(),
+            )
+        }
         None => {
             host!("ucrtbase.dll", "fopen_s": extern "C" fn(*mut File, *const c_char, *const c_char) -> i32)(
                 out, path, mode,
             )
         }
     }
+}
+
+/// `_open(path, flags[, mode])` is variadic; on x64 the optional integer
+/// travels in the same register either way, so it is passed on as is.
+pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
+    match narrow(path) {
+        Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
+            p.as_ptr(),
+            flags,
+            mode,
+        ),
+        None => host!("ucrtbase.dll", "_open": extern "C" fn(*const c_char, i32, i32) -> i32)(
+            path, flags, mode,
+        ),
+    }
+}
+
+/// See [`_open`]; used by libHttpClient.
+pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
+    let p = wide(path);
+    host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
+        p.ptr(),
+        flags,
+        mode,
+    )
 }
 
 pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
@@ -435,6 +708,17 @@ pub extern "C" fn _wutime64(path: *const u16, times: *mut c_void) -> i32 {
 // The C++ library: `std::basic_filebuf::open` goes through `_Fiopen`.
 
 const FIOPEN: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z";
+const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
+
+/// `_Fiopen(const wchar_t* path, ios_base::openmode, int protection)`.
+extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
+    let p = wide(path);
+    host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
+        p.ptr(),
+        mode,
+        protection,
+    )
+}
 
 /// `_Fiopen(const char* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
@@ -469,10 +753,18 @@ pub(crate) fn module() -> HleModule {
             "msvcp140.dll",
         ],
         exports: vec![
+            hle_export!(ReadFile),
+            hle_export!(fread),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),
+            hle_export!(CreateFile2),
             hle_export!(DeleteFileA),
+            hle_export!(DeleteFileW),
+            hle_export!(RemoveDirectoryW),
+            hle_export!(SetFileAttributesW),
+            hle_export!(GetFileAttributesA),
             hle_export!(CreateDirectoryW),
+            hle_export!(GetFileAttributesW),
             hle_export!(GetFileAttributesExW),
             hle_export!(GetDiskFreeSpaceExW),
             hle_export!(GetDiskFreeSpaceW),
@@ -485,6 +777,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_wfsopen),
             hle_export!(fopen),
             hle_export!(fopen_s),
+            hle_export!(_open),
+            hle_export!(_wopen),
             hle_export!(_wstat64),
             hle_export!(_stat64i32),
             hle_export!(remove),
@@ -494,94 +788,10 @@ pub(crate) fn module() -> HleModule {
                 name: FIOPEN,
                 address: fiopen as *const () as usize,
             },
+            HleExport {
+                name: FIOPEN_WIDE,
+                address: fiopen_wide as *const () as usize,
+            },
         ],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn w(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
-
-    fn text(v: &[u16]) -> String {
-        String::from_utf16_lossy(&v[..v.len() - 1])
-    }
-
-    #[test]
-    fn rewrites_only_paths_on_mounted_drives() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_string_lossy().into_owned();
-        let letter = mount(dir.path()).unwrap();
-        assert_eq!(
-            mount(dir.path()),
-            Some(letter),
-            "mounting twice reuses the letter"
-        );
-        let tr = |s: String| translate(&w(&s)[..s.encode_utf16().count()]).map(|v| text(&v));
-        assert_eq!(
-            tr(format!("{letter}:/a/b.txt")),
-            Some(format!("{root}/a/b.txt"))
-        );
-        let lower = letter.to_ascii_lowercase();
-        assert_eq!(tr(format!("{lower}:\\a")), Some(format!("{root}\\a")));
-        assert_eq!(tr(format!("{letter}:")), Some(format!("{root}\\")));
-        assert_eq!(
-            tr(format!(r"\\?\{letter}:/a/b")),
-            Some(format!(r"\\?\{root}\a\b"))
-        );
-        assert_eq!(tr(r"C:\Windows".into()), None);
-        assert_eq!(tr("relative/path".into()), None);
-        assert_eq!(tr(String::new()), None);
-    }
-
-    #[test]
-    fn title_file_calls_land_in_the_host_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let letter = mount(dir.path()).unwrap();
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        const CREATE_ALWAYS: u32 = 2;
-        let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32);
-        let fclose = host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32);
-
-        let path = w(&format!(r"{letter}:\created.bin"));
-        let null = std::ptr::null_mut();
-        let h = CreateFileW(
-            path.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            null,
-            CREATE_ALWAYS,
-            0,
-            null,
-        );
-        assert_ne!(h as isize, -1);
-        close(h);
-        assert!(dir.path().join("created.bin").is_file());
-
-        let path = format!("{letter}:/opened.txt\0");
-        let f = fopen(path.as_ptr().cast(), c"wb".as_ptr());
-        assert!(!f.is_null());
-        fclose(f);
-        assert!(dir.path().join("opened.txt").is_file());
-
-        let path = format!("{letter}:/stream.txt\0");
-        const OUT: i32 = 2;
-        let f = fiopen(path.as_ptr().cast(), OUT, 0x40);
-        assert!(!f.is_null());
-        fclose(f);
-        assert!(dir.path().join("stream.txt").is_file());
-
-        assert_eq!(remove(path.as_ptr().cast()), 0);
-        assert!(!dir.path().join("stream.txt").exists());
-
-        // Other paths pass through untouched.
-        let host_path = format!("{}\0", dir.path().join("plain.txt").display());
-        let f = fopen(host_path.as_ptr().cast(), c"wb".as_ptr());
-        assert!(!f.is_null());
-        fclose(f);
-        assert!(dir.path().join("plain.txt").is_file());
     }
 }

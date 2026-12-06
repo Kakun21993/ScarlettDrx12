@@ -12,13 +12,34 @@ darner-core.workspace = true
 darner-pe.workspace = true
 darner-loader.workspace = true
 darner-hle.workspace = true
-darner-shader.workspace = true
+darner-shader = { workspace = true, features = ["host"] }
 darner-game.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+iced-x86.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
+darner-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "darner-core/diagnostics",
+    "darner-hle/diagnostics",
+    "darner-loader/diagnostics",
+    "darner-shader/diagnostics",
+]
+# A Tracy profiler client (`darner-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["darner-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`darner-gpu` `aftermath.rs`, `DARNER_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["darner-hle/aftermath"]
 
 [lints]
 workspace = true

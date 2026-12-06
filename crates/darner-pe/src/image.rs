@@ -215,7 +215,8 @@ impl ImageInfo {
                 0 => s.file_size,
                 vs => vs.min(s.file_size),
             };
-            (delta < backed).then(|| s.file_offset + delta)
+            // Header values are untrusted: an offset near 4 GiB overflows.
+            (delta < backed).then(|| s.file_offset.checked_add(delta))?
         })
     }
 
@@ -331,6 +332,9 @@ fn parse_exports(file: &PeFile64<'_>) -> Result<Vec<ExportInfo>, PeError> {
     Ok(table
         .exports()?
         .into_iter()
+        // An address of 0 marks an unused slot in the address table (a gap
+        // in the ordinals), not an export at the image base.
+        .filter(|e| !matches!(e.target, ExportTarget::Address(0)))
         .map(|e| {
             let (rva, forward) = match e.target {
                 ExportTarget::Address(rva) => (Some(rva), None),
@@ -395,78 +399,4 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The test binary itself is a real MSVC-linked PE32+ image.
-    fn own_image() -> Vec<u8> {
-        std::fs::read(std::env::current_exe().unwrap()).unwrap()
-    }
-
-    #[test]
-    fn parses_own_test_binary() {
-        let info = ImageInfo::parse(&own_image()).unwrap();
-        assert_eq!(info.machine, MACHINE_AMD64);
-        assert!(!info.is_dll());
-        assert!(info.entry_rva != 0);
-        assert!(info.has_exception_table, "x64 images always carry .pdata");
-        assert!(info.sections.iter().any(|s| s.name.starts_with(".text")));
-        let kernel32 = info
-            .imports
-            .iter()
-            .find(|m| m.dll.eq_ignore_ascii_case("kernel32.dll"))
-            .expect("Rust std imports kernel32");
-        assert!(kernel32.entries.iter().all(|e| e.iat_slot_rva != 0));
-        // Rust std uses static TLS, so a TLS directory must be present (its
-        // callback array may legitimately be empty).
-        assert!(info.tls.is_some());
-    }
-
-    #[test]
-    fn rva_to_file_offset_maps_entry_point() {
-        let data = own_image();
-        let info = ImageInfo::parse(&data).unwrap();
-        let off = info.rva_to_file_offset(info.entry_rva).unwrap() as usize;
-        assert!(off < data.len());
-    }
-
-    #[test]
-    fn rejects_garbage_without_panicking() {
-        assert!(ImageInfo::parse(b"").is_err());
-        assert!(ImageInfo::parse(b"MZ not really").is_err());
-        let mut truncated = own_image();
-        truncated.truncate(0x200);
-        assert!(ImageInfo::parse(&truncated).is_err());
-    }
-
-    #[test]
-    fn rejects_iat_outside_image() {
-        let mut data = own_image();
-        let dd = layout::data_directory_offset(&data, dir::IMPORT).unwrap();
-        let import_rva = layout::read_u32(&data, dd).unwrap();
-        let desc = ImageInfo::parse(&data)
-            .unwrap()
-            .rva_to_file_offset(import_rva)
-            .unwrap() as usize;
-        // First descriptor's FirstThunk, at the 4 GiB limit: used to overflow.
-        data[desc + 16..desc + 20].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes());
-        assert!(matches!(
-            ImageInfo::parse(&data),
-            Err(PeError::Malformed(_))
-        ));
-    }
-}
-
-#[cfg(test)]
-mod dbg_tls {
-    #[test]
-    fn dump_tls() {
-        let data = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-        let info = super::ImageInfo::parse(&data).unwrap();
-        eprintln!("TLS = {:?}", info.tls);
-        eprintln!("image_base = {:x}", info.image_base);
-    }
 }

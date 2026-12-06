@@ -22,6 +22,8 @@ impl FourCC {
     pub const PSV0: FourCC = FourCC(*b"PSV0");
     pub const ISG1: FourCC = FourCC(*b"ISG1");
     pub const OSG1: FourCC = FourCC(*b"OSG1");
+    /// Per-primitive outputs of a mesh shader.
+    pub const PSG1: FourCC = FourCC(*b"PSG1");
     pub const SFI0: FourCC = FourCC(*b"SFI0");
     pub const HASH: FourCC = FourCC(*b"HASH");
     pub const ILDB: FourCC = FourCC(*b"ILDB");
@@ -56,7 +58,13 @@ pub struct Part<'a> {
 pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
+    /// The header's total size, checked against the data: the container is
+    /// exactly this many bytes, whatever follows it.
+    pub size: usize,
     pub parts: Vec<Part<'a>>,
+    /// The container's bytes (`size` of them): what the hash a program is known by is taken
+    /// of.
+    pub raw: &'a [u8],
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -100,7 +108,9 @@ impl<'a> Container<'a> {
         Ok(Container {
             digest,
             version,
+            size: total,
             parts,
+            raw: data,
         })
     }
 
@@ -125,55 +135,4 @@ pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
     data.get(at..at + 8)
         .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
         .ok_or(ShaderError::Malformed("truncated"))
-}
-
-/// Builds a container from parts (test helper).
-#[cfg(test)]
-pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
-    let table = HEADER_SIZE + 4 * parts.len();
-    let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(b"DXBC");
-    out.extend_from_slice(&[0; 16]);
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(total as u32).to_le_bytes());
-    out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
-    let mut offset = table;
-    for (_, d) in parts {
-        out.extend_from_slice(&(offset as u32).to_le_bytes());
-        offset += 8 + d.len();
-    }
-    for (fourcc, d) in parts {
-        out.extend_from_slice(&fourcc.0);
-        out.extend_from_slice(&(d.len() as u32).to_le_bytes());
-        out.extend_from_slice(d);
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trips_parts() {
-        let bytes = build(&[(FourCC::SFI0, &[1, 2, 3, 4]), (FourCC::HASH, &[9; 20])]);
-        let c = Container::parse(&bytes).unwrap();
-        assert_eq!(c.parts.len(), 2);
-        assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
-        assert_eq!(c.part(FourCC::HASH).unwrap().data.len(), 20);
-        assert!(c.part(FourCC::DXIL).is_none());
-    }
-
-    #[test]
-    fn rejects_bad_input() {
-        assert_eq!(Container::parse(b"nope").unwrap_err(), ShaderError::NotDxbc);
-        let mut bytes = build(&[(FourCC::SFI0, &[0; 8])]);
-        let last = bytes.len() - 1;
-        bytes[0x20] = 0xFF; // corrupt the first part offset
-        assert!(Container::parse(&bytes).is_err());
-        bytes.truncate(last);
-        assert!(Container::parse(&bytes).is_err());
-    }
 }

@@ -8,15 +8,20 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3.workspace = true
+zlib-rs.workspace = true
 tracing.workspace = true
-
-[lints]
-workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+darner-core.workspace = true
+darner-tracy.workspace = true
+anyhow.workspace = true
+darner-formats.workspace = true
+darner-pipeline.workspace = true
+darner-shader.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
+    "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
@@ -24,5 +29,22 @@ windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+darner-shader = { workspace = true, features = ["host"] }
+
+[features]
+# Debugging switches (frame capture, the host debug layer, per-draw data).
+diagnostics = []
+# NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
+aftermath = []
+
+[lints]
+workspace = true

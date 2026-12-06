@@ -1,6 +1,6 @@
 [package]
 name = "darner-core"
-description = "Shared plumbing: configuration, paths, the asset-policy guard, logging."
+description = "Shared plumbing: paths, the guard that keeps game data out of the source tree, logging."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,11 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
-serde.workspace = true
-toml.workspace = true
 tracing-subscriber.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
+[features]
+# Lets `DARNER_LOG` enable debug and trace output.
+diagnostics = []
 
 [lints]
 workspace = true

@@ -3,11 +3,25 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod advisor;
+mod agility;
 mod census;
+mod copyback;
+mod heap_events;
+mod hooks;
+mod host_name;
+mod hud_virtual;
 mod inspect;
+mod mips;
+mod mods;
+#[cfg(windows)]
+mod nvprofile;
+mod pieces;
 mod run;
 mod shader;
+mod subrender;
 mod translate;
+mod ziplogs;
 
 use std::path::PathBuf;
 
@@ -21,6 +35,9 @@ use clap::{Parser, Subcommand, ValueEnum};
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
+    /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
+    #[arg(long, global = true, value_name = "TAG")]
+    lang: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -38,8 +55,8 @@ enum Command {
         exports: bool,
     },
     /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the configured
-    /// game and test-title directories.
+    /// show which ones our runtime covers. Defaults to the game directory
+    /// (`DARNER_GAME_DIR`).
     Census {
         paths: Vec<PathBuf>,
         /// Do not count host pass-through as covered.
@@ -69,7 +86,22 @@ enum Command {
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
-    Translate { paths: Vec<PathBuf> },
+    Translate {
+        paths: Vec<PathBuf>,
+        /// Check emitted DXIL with dxil.dll's validator (`DARNER_DXIL`,
+        /// else the newest Windows SDK's).
+        #[arg(long)]
+        validate: bool,
+        /// Also create a host D3D12 pipeline for each emitted shader.
+        #[arg(long)]
+        pipelines: bool,
+        /// Print one line per program and outcome.
+        #[arg(long)]
+        list: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -82,9 +114,46 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// The console model the title sees (device type, memory). Without
+        /// it, the one chosen in the settings menu, else Series X.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+        /// The title's budget for streamed memory (texture levels and
+        /// geometry) in MB, in place of the one it sets for the console it
+        /// sees: for a card with less memory than that console. Lower
+        /// only; the title drops levels to fit.
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        stream_budget: Option<u64>,
+        /// The budget of the card's memory the layer goes by, in MB, in
+        /// place of the system's where it is lower: for a card other
+        /// programs share, or to run as a smaller card.
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        card_budget: Option<u64>,
+        /// Arguments for the title, after `--` (it reads the whole command
+        /// line; a title that relaunches itself passes some).
+        #[arg(last = true)]
+        title_args: Vec<String>,
     },
-    /// Show the resolved configuration and check it.
+    /// Show the paths the environment gives (`DARNER_GAME_DIR`,
+    /// `DARNER_CACHE_DIR`, `DARNER_DATA_DIR`) and check them.
     Config,
+    /// Bundle the latest logs and settings into a `.zip` with the Windows
+    /// username stripped out for safe bug reports.
+    ZipLogs,
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the "Darner (shader heap)" profile (requires Administrator).
+        #[arg(long)]
+        remove: bool,
+        /// Extra executable names to include alongside `darner.exe`.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -93,9 +162,34 @@ enum Unimplemented {
     Zero,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Console {
+    SeriesX,
+    SeriesS,
+}
+
+const MAX_BUDGET_MB: u64 = 1_048_576;
+
+fn parse_budget_mb(value: &str) -> Result<u64, String> {
+    let mb = value
+        .parse::<u64>()
+        .map_err(|_| format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))?;
+    if (1..=MAX_BUDGET_MB).contains(&mb) {
+        Ok(mb)
+    } else {
+        Err(format!(
+            "budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"
+        ))
+    }
+}
+
 fn main() -> Result<()> {
-    darner_core::logging::init("info");
+    agility::choose();
+    darner_core::logging::init();
+    darner_tracy::thread_name("darner-main");
+    darner_tracy::wait_for_profiler();
     let cli = Cli::parse();
+    darner_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
             file,
@@ -113,41 +207,118 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
-        Command::Translate { paths } => translate::run(paths),
+        Command::Translate {
+            paths,
+            validate,
+            pipelines,
+            list,
+            jobs,
+        } => {
+            // `DARNER_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            // there, with the end of the title's slots that follows from it.
+            if let Some(n) = view_limit_from_env(std::env::var("DARNER_VIEW_LIMIT").ok().as_deref()) {
+                darner_hle::translate_as_host(n);
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
+        }
         Command::Run {
             exe,
             unimplemented,
             strict,
             execute,
-        } => run::run(&exe, unimplemented, strict, execute),
+            console,
+            stream_budget,
+            card_budget,
+            title_args,
+        } => {
+            // The start options chosen in the settings menu, where the
+            // environment and the command line leave them.
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if execute {
+                // Before anything that can pull a mod in (see `host_name::apply`).
+                let host = host_name::apply();
+                advisor::check();
+                mods::load_all(host);
+            }
+            run::run(
+                &exe,
+                unimplemented,
+                strict,
+                execute,
+                console,
+                stream_budget,
+                card_budget,
+                &title_args,
+            )
+        }
         Command::Config => show_config(),
+        Command::ZipLogs => ziplogs::run(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            let own = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let names = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&names)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_budget_mb, Cli};
+    use clap::Parser;
+
+    #[test]
+    fn budget_parser_accepts_positive_values_without_shift_overflow() {
+        assert_eq!(parse_budget_mb("1").unwrap(), 1);
+        assert_eq!(parse_budget_mb("1048576").unwrap(), 1_048_576);
+        assert!(parse_budget_mb("0").is_err());
+        assert!(parse_budget_mb("1048577").is_err());
+        assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn run_budgets_reject_zero_and_values_above_one_tib() {
+        for option in ["--stream-budget", "--card-budget"] {
+            for value in ["0", "1048577"] {
+                let parsed = Cli::try_parse_from(["darner", "run", "game.exe", option, value]);
+                assert!(parsed.is_err(), "{option} {value} should be rejected");
+            }
+        }
+        assert!(Cli::try_parse_from([
+            "darner",
+            "run",
+            "game.exe",
+            "--stream-budget",
+            "1048576",
+            "--card-budget",
+            "1"
+        ])
+        .is_ok());
     }
 }
 
 fn show_config() -> Result<()> {
     let cfg = darner_core::Config::load()?;
-    let status = |p: &Option<PathBuf>| match p {
+    let game = match &cfg.game_dir {
         Some(p) if p.exists() => format!("{}", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     };
-    println!(
-        "config file : {}",
-        cfg.source
-            .as_ref()
-            .map_or("(none)".into(), |p| p.display().to_string())
-    );
-    println!("game_dir    : {}", status(&cfg.game_dir));
+    let tag = darner_core::i18n::language();
+    let lang_name = darner_core::i18n::language_name(tag).unwrap_or(tag);
+    println!("language    : {tag} ({lang_name})");
+    println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
-    for t in &cfg.test_titles {
-        println!("test_title  : {}", status(&Some(t.clone())));
-    }
-    for p in cfg
-        .game_dir
-        .iter()
-        .chain(&cfg.test_titles)
-        .chain([&cfg.cache_dir])
-    {
+    println!("data_dir    : {}", cfg.data_dir.display());
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
         if let Err(e) = darner_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
@@ -155,16 +326,36 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
-/// Paths given on the command line, or the configured game + test titles.
+/// Paths given on the command line, or the game directory (`DARNER_GAME_DIR`).
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !paths.is_empty() {
         return Ok(paths);
     }
-    let cfg = darner_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
-    anyhow::ensure!(
-        !all.is_empty(),
-        "no paths given and none configured (see darner.example.toml)"
-    );
-    Ok(all)
+    let game = darner_core::Config::load()?.game_dir;
+    anyhow::ensure!(game.is_some(), "no paths given and DARNER_GAME_DIR is not set");
+    Ok(game.into_iter().collect())
+}
+
+/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other DARNER switches do.
+fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::view_limit_from_env;
+
+    #[test]
+    fn view_limit_accepts_shell_whitespace() {
+        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    }
+
+    #[test]
+    fn view_limit_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(view_limit_from_env(value), None, "{value:?}");
+        }
+    }
 }

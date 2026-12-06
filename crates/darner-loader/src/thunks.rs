@@ -43,29 +43,22 @@ pub struct ImportSite {
     pub calls: AtomicU64,
 }
 
-static UNIMPLEMENTED_CALLS: AtomicU64 = AtomicU64::new(0);
-
-/// Total number of calls that reached an unimplemented-import stub.
-pub fn unimplemented_call_count() -> u64 {
-    UNIMPLEMENTED_CALLS.load(Ordering::Relaxed)
-}
-
 extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
-    UNIMPLEMENTED_CALLS.fetch_add(1, Ordering::Relaxed);
     let previous = site.calls.fetch_add(1, Ordering::Relaxed);
     match site.policy {
         UnimplementedPolicy::ReturnZero => {
             if previous == 0 {
-                tracing::warn!(dll = %site.dll, symbol = %site.symbol, "unimplemented import called, returning 0");
+                tracing::warn!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called, returning 0");
             }
             0
         }
         UnimplementedPolicy::Trap => {
-            tracing::error!(dll = %site.dll, symbol = %site.symbol, "unimplemented import called");
-            eprintln!(
-                "Darner: unimplemented import {}!{} called",
-                site.dll, site.symbol
-            );
+            tracing::error!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called");
+            // Into the crash log too: `abort` ends the process without
+            // running the handlers that write it.
+            let (dll, symbol) = (&site.dll, &site.symbol);
+            let text = format!("darner: unimplemented import {dll}!{symbol} called");
+            crate::log_crash(&text);
             // SAFETY: plain Win32 calls without preconditions.
             unsafe {
                 if IsDebuggerPresent() != 0 {

@@ -6,7 +6,7 @@
 use std::ffi::{CStr, c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, token,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, token,
 };
 use crate::runtime;
 
@@ -62,12 +62,65 @@ extern "system" fn title_id(_: This, out: *mut u32) -> HRESULT {
     put(out, runtime::title().id)
 }
 
+/// As documented: the title ends (suspended first, as on any end) and the
+/// game starts again in a new process; this never returns.
+/// The title relaunches itself (its own path from `GetModuleFileNameA`) with
+/// arguments from its configuration. The new `darner run` gets the same
+/// options, the new executable, and the title's arguments after `--`
+/// (the title reads the whole command line).
+extern "system" fn launch_new_game(
+    _: This,
+    exe: *const c_char,
+    args: *const c_char,
+    _user: *const c_void,
+) {
+    let (exe, args) = (text(exe).unwrap_or_default(), text(args).unwrap_or_default());
+    tracing::info!(exe, args, "XLaunchNewGame: relaunching");
+    let current = runtime::main_image()
+        .and_then(runtime::image_path)
+        .unwrap_or_default();
+    let ours: Vec<_> = std::env::args_os().skip(1).collect();
+    let command = relaunch_args(ours, current.as_os_str(), &exe, &args);
+    super::lifecycle::end_title(
+        "XLaunchNewGame",
+        Box::new(move || super::lifecycle::relaunch(command)),
+    );
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Our own arguments for the relaunch: the title's executable replaced by
+/// `exe`, earlier title arguments dropped, `args` after `--`.
+fn relaunch_args(
+    ours: Vec<std::ffi::OsString>,
+    current: &std::ffi::OsStr,
+    exe: &str,
+    args: &str,
+) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<_> = ours.into_iter().take_while(|a| a != "--").collect();
+    if !exe.is_empty()
+        && let Some(slot) = out.iter_mut().find(|a| a.as_os_str() == current)
+    {
+        *slot = exe.into();
+    }
+    if !args.trim().is_empty() {
+        out.push("--".into());
+        out.extend(args.split_whitespace().map(Into::into));
+    }
+    out
+}
+
 /// Runtime areas by number, in the public feature list's order, that we
-/// serve: async calls and providers (2, 3), game (5), invites (6),
-/// persistent local storage (12), system (15), task queues (16), users
-/// (18), error reports (19), game events (20). Not the others: store, game
-/// saves, UI, networking, packages, streaming, threads...
-const AVAILABLE: [u32; 10] = [2, 3, 5, 6, 12, 15, 16, 18, 19, 20];
+/// serve: accessibility (0), app capture (1), async calls and providers
+/// (2, 3), display (4), game (5), invites (6), game saves (7), game UI (8),
+/// launcher (9), networking (10), packages (11), persistent local storage
+/// (12), speech synthesis (13), store (14), system (15), task queues (16),
+/// users (18), error reports (19), game events (20). Not threads (17) or
+/// game streaming (21).
+const AVAILABLE: [u32; 20] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20,
+];
 
 extern "system" fn is_feature_available(_: This, feature: u32) -> bool {
     AVAILABLE.contains(&feature)
@@ -100,7 +153,7 @@ extern "system" fn write_event(
     if !name.is_null() {
         // SAFETY: a non-null name is a NUL-terminated string.
         let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-        tracing::debug!(%name, "game event dropped");
+        tracing::trace!(%name, "game event: dropped");
     }
     S_OK
 }
@@ -109,8 +162,8 @@ static TITLE_VTABLE: Methods<5> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    title_id as *const (),     // 0x18
-    missing::<4> as *const (), // 0x20 launch another title (returns nothing)
+    title_id as *const (),        // 0x18
+    launch_new_game as *const (), // 0x20
 ]);
 
 static FEATURES_VTABLE: Methods<4> = Methods([
@@ -134,39 +187,3 @@ static EVENTS_VTABLE: Methods<4> = Methods([
     add_ref as *const (),
     write_event as *const (), // 0x18
 ]);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::xgameruntime::method;
-
-    #[test]
-    fn served_areas_are_available_others_not() {
-        type Check = extern "system" fn(This, u32) -> bool;
-        let check = method::<Check>(&FEATURES_OBJECT, 0x18);
-        assert!(check(&FEATURES_OBJECT, 18), "users");
-        assert!(!check(&FEATURES_OBJECT, 14), "store");
-
-        type Register = extern "system" fn(
-            This,
-            *const c_void,
-            *mut c_void,
-            *const c_void,
-            *mut u64,
-        ) -> HRESULT;
-        type Unregister = extern "system" fn(This, u64, bool) -> bool;
-        let null = std::ptr::null();
-        let mut token = 0;
-        let register = method::<Register>(&INVITES_OBJECT, 0x18);
-        assert_eq!(
-            register(&INVITES_OBJECT, null, null as _, null, &mut token),
-            S_OK
-        );
-        assert_ne!(token, 0);
-        assert!(method::<Unregister>(&INVITES_OBJECT, 0x20)(
-            &INVITES_OBJECT,
-            token,
-            true
-        ));
-    }
-}

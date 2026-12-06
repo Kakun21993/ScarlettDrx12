@@ -236,7 +236,7 @@ pub(super) const SOPP: &[(u16, &str)] = &[
     (0x023, "s_waitcnt_depctr"),
     (0x024, "s_round_mode"),
     (0x025, "s_denorm_mode"),
-    (0x026, "s_ttracedata_imm"),
+    (0x028, "s_ttracedata_imm"),
 ];
 
 pub(super) const SMEM: &[(u16, &str)] = &[

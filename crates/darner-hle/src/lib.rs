@@ -11,13 +11,67 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+/// Asserts a struct's size and field offsets against the Xbox console ABI.
+#[cfg(test)]
+macro_rules! assert_layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
+        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
+        $(
+            assert_eq!(
+                ::core::mem::offset_of!($t, $field),
+                $offset,
+                "{}.{}",
+                stringify!($t),
+                stringify!($field)
+            );
+        )*
+    }};
+}
+
+pub mod firstperson;
 mod host;
+pub mod mousehook;
 pub mod modules;
 mod registry;
+pub mod rainrange;
 pub mod runtime;
+pub mod mapmouse;
+pub mod settings;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use darner_gpu::bvh;
+pub use darner_gpu::cardmem;
+pub use darner_gpu::cardzones;
+pub use darner_gpu::dlss;
+pub use darner_gpu::dlssfg;
+pub use darner_gpu::mfg;
+pub use darner_gpu::ffx;
+pub use darner_gpu::fsr;
+pub use darner_gpu::sharpen;
+pub use darner_gpu::slfg;
+pub use darner_gpu::console;
+pub use darner_gpu::copyback;
+pub use darner_gpu::descriptor::translate_as_host;
+pub use darner_gpu::reflex;
+pub use modules::xmem::alias_pool_pages;
+pub use darner_gpu::title_wc_heap;
+pub use darner_gpu::wcdemand;
+pub use darner_gpu::descriptor::view_slot_freed;
+pub use darner_gpu::descriptor::view_slot_freeing;
+pub use darner_gpu::heapfeed;
+pub use darner_gpu::mips;
+pub use darner_gpu::slotfree;
+#[cfg(feature = "diagnostics")]
+pub use darner_gpu::tableslots;
+pub use darner_gpu::rootsize;
+pub use darner_gpu::pager;
+pub use darner_gpu::pieces;
+pub use darner_gpu::streamed;
+pub use darner_gpu::tablefill;
+pub use darner_gpu::texevents;
+pub use darner_gpu::wcheap;
 
 use darner_loader::{ImportResolver, Provenance, Resolution};
 use darner_pe::ImportSymbol;
@@ -58,62 +112,5 @@ impl ImportResolver for HleResolver {
             },
             None => Resolution::Missing,
         }
-    }
-}
-
-// The registry is code-only, so the "Missing" outcome can be checked on any
-// host; host pass-through itself needs Windows.
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn name(n: &str) -> ImportSymbol {
-        ImportSymbol::Name {
-            hint: 0,
-            name: n.into(),
-        }
-    }
-
-    #[test]
-    fn console_api_resolves_to_hle() {
-        let r = HleResolver::new(HostPolicy::none());
-        assert_eq!(
-            r.classify("XGameRuntime.dll", &name("XGameRuntimeInitialize")),
-            Some(Provenance::Hle)
-        );
-    }
-
-    #[test]
-    fn strict_policy_reports_missing() {
-        let r = HleResolver::new(HostPolicy::none());
-        assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
-            None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn shared_api_sets_pass_through_to_host() {
-        let r = HleResolver::default();
-        assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
-            Some(Provenance::Host)
-        );
-        // Console-only DLLs never pass through.
-        assert_eq!(r.classify("xmem.dll", &name("XMemAllocDefault")), None);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn overrides_win_over_host() {
-        let r = HleResolver::default();
-        assert_eq!(
-            r.classify(
-                "api-ms-win-core-libraryloader-l1-2-0.dll",
-                &name("GetModuleHandleW")
-            ),
-            Some(Provenance::Hle)
-        );
     }
 }

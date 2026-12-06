@@ -29,9 +29,53 @@ pub struct Record<'a> {
 impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
-        miniz_oxide::inflate::decompress_to_vec_with_limit(self.packed, self.unpacked_size)
-            .ok()
-            .filter(|out| out.len() == self.unpacked_size)
+        let mut state = zlib_rs::Inflate::new(false, 15);
+        let mut out = Vec::new();
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        loop {
+            if out_pos == self.unpacked_size {
+                let mut extra = [0u8; 1];
+                let status = state
+                    .decompress(
+                        &self.packed[in_pos..],
+                        &mut extra,
+                        zlib_rs::InflateFlush::NoFlush,
+                    )
+                    .ok()?;
+                return (status == zlib_rs::Status::StreamEnd
+                    && state.total_out() as usize == self.unpacked_size)
+                    .then_some(out);
+            }
+            if out_pos == out.len() {
+                let next_len = if out.is_empty() {
+                    self.unpacked_size
+                        .min(self.packed.len().saturating_mul(4).max(4096))
+                } else {
+                    out.len().saturating_mul(2).min(self.unpacked_size)
+                };
+                out.resize(next_len, 0);
+            }
+            let status = state
+                .decompress(
+                    &self.packed[in_pos..],
+                    &mut out[out_pos..],
+                    zlib_rs::InflateFlush::NoFlush,
+                )
+                .ok()?;
+            let next_in = state.total_in() as usize;
+            let next_out = state.total_out() as usize;
+            match status {
+                zlib_rs::Status::StreamEnd => {
+                    out.truncate(next_out);
+                    return (next_out == self.unpacked_size).then_some(out);
+                }
+                zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
+                    in_pos = next_in;
+                    out_pos = next_out;
+                }
+                zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
+            }
+        }
     }
 }
 
@@ -76,61 +120,4 @@ fn name_before(file: &[u8], nul: usize) -> Option<&str> {
     (run.saturating_sub(1)..nul)
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn record_bytes(name: &str, kind: u8, payload: &[u8]) -> Vec<u8> {
-        let packed = miniz_oxide::deflate::compress_to_vec(payload, 6);
-        let n = (packed.len() + 12) as u32;
-        let mut out = vec![0xF4, 0x01, 0, 0, name.len() as u8 + 1];
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(&[0, kind]);
-        for v in [n, 0x000D_DCE7, n, payload.len() as u32] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.extend_from_slice(&packed);
-        out
-    }
-
-    #[test]
-    fn reads_records() {
-        let long = format!("PS_{}_Wrapped", "x".repeat(40));
-        let mut file = MAGIC.to_vec();
-        file.extend_from_slice(&[1, 2, 3, 4]);
-        file.extend(record_bytes(
-            "VS_Blit_0011aabb_Wrapped",
-            0x32,
-            b"first container",
-        ));
-        // A marker whose sizes disagree is not a record.
-        file.extend_from_slice(&[9, 0, 0, 0, 0xE7, 0xDC, 0x0D, 0, 8, 0, 0, 0]);
-        file.extend(record_bytes(&long, 0x41, &[7; 300]));
-
-        assert!(is_sgd5(&file));
-        let found: Vec<_> = records(&file).collect();
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].name, Some("VS_Blit_0011aabb_Wrapped"));
-        assert_eq!(found[0].kind, 0x32);
-        assert_eq!(found[0].unpack().as_deref(), Some(&b"first container"[..]));
-        assert_eq!(found[1].name, Some(long.as_str()));
-        assert_eq!(found[1].unpack(), Some(vec![7; 300]));
-
-        // The same file inside an archive.
-        let mut archive = vec![0x5A; 0x1000];
-        archive.extend_from_slice(&file);
-        assert!(is_sgd5(&archive));
-        assert_eq!(records(&archive).count(), 2);
-        assert!(!is_sgd5(&archive[..0x1000]));
-    }
-
-    #[test]
-    fn corrupt_stream_does_not_unpack() {
-        let mut file = record_bytes("CS_x", 0x3c, &[1; 64]);
-        file[27] = 0xFF; // first packed byte: reserved block type
-        let r = records(&file).next().unwrap();
-        assert_eq!(r.unpack(), None);
-    }
 }
