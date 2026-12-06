@@ -1231,11 +1231,19 @@ impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at` (for
     /// [`Written::From`], `bytes` bytes from there).
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        // A piece's address (`crate::pieces`) has no memory behind it: refused (as CNF-Larp's
+        // list writes are); one into a live piece's system copy is counted.
+        #[cfg(windows)]
+        if crate::pieces::holds(at as u64, bytes as u64) {
+            crate::pieces::refused(crate::pieces::Refused::ListWrite, at as u64, bytes as u64);
+            return;
+        }
         // (Into the graphics heap's twin's range: as if the title announced it,
         // `DARNER_HEAP_ANNOUNCE`; a copy's through `copy_mapped`.)
         #[cfg(windows)]
         if !matches!(self, Written::From(_)) {
             crate::heap_announce::layer_wrote(at as usize, bytes);
+            crate::pieces::ours(at as usize, bytes, crate::pieces::Ours::BottomOfPipe);
         }
         let value = match self {
             Written::From(src) => {

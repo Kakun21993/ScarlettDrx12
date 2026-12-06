@@ -10,6 +10,8 @@ mod inspect;
 #[cfg(windows)]
 mod nvprofile;
 #[cfg(windows)]
+mod pieces;
+#[cfg(windows)]
 mod play;
 mod preload_gate;
 #[cfg(windows)]

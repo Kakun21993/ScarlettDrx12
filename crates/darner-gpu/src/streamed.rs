@@ -461,6 +461,16 @@ pub fn taken_back(at: usize, kind: Option<ChunkKind>) {
     CHUNKS.write().unwrap_or_else(|e| e.into_inner()).remove(a, kind);
 }
 
+/// For `crate::ramcensus`: the windows, and the parts of the CPU window by
+/// live chunk (start, end, kind; `None`: in no live chunk). Empty before
+/// [`set_windows`]; the chunks are known only with `DARNER_STREAMED_FINAL=1`.
+pub(crate) fn window_parts() -> Option<(Windows, Vec<(usize, usize, Option<ChunkKind>)>)> {
+    let w = windows()?;
+    let mut parts = Vec::new();
+    CHUNKS.read().unwrap_or_else(|e| e.into_inner()).each(w.cpu, w.cpu + w.size, |a, b, kind| parts.push((a, b, kind)));
+    Some((w, parts))
+}
+
 /// Where bytes refreshed outside any final range lie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
@@ -1022,4 +1032,11 @@ mod tests {
         let top = top_ranges(m, 2);
         assert_eq!(top, vec![(0x10000, 0x30000, Place::Window as u8, copy.0, copy.1, 300), (0x30000, 0x40000, Place::Elsewhere as u8, copy.0, copy.1, 50)]);
     }
+}
+
+/// Whether `[at, at + len)` lies in the pager's CPU window (window A), once the
+/// windows are told ([`set_windows`]). Where streamed memory is, for
+/// `crate::pieces`, with the title's own pager in place.
+pub(crate) fn in_cpu_window(at: usize, len: usize) -> bool {
+    windows().is_some_and(|w| at >= w.cpu && at.checked_add(len).is_some_and(|end| end <= w.cpu + w.size))
 }

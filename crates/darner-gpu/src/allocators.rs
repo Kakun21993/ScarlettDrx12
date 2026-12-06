@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_SHARED_ALLOCATORS").is_some_and(|v| v == "1");
+        let on = std::env::var_os("DARNER_SHARED_ALLOCATORS").is_none_or(|v| v != "0");
         if on {
             tracing::info!(
                 "host lists record on per-thread shared command allocators; landed lists are reset on a thread of their own (DARNER_SHARED_ALLOCATORS)"

@@ -67,8 +67,13 @@ mod copystat {
 /// mimalloc instead of the Windows heap: our threads make and free many
 /// small blocks a frame (lists, steps, tables). Diagnostics builds count
 /// every block over it (`copystat`'s `Counting`). After HotScarlett (GPL-3.0),
-/// which measured it with fat LTO; mimalloc is MIT.
-#[cfg(not(all(windows, feature = "diagnostics")))]
+/// which measured it with fat LTO; mimalloc is MIT. On Windows through
+/// `ramcensus::Heap`, which forwards to it and keeps a sampled profile of
+/// live blocks by allocation site once the census starts it.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: ramcensus::Heap = ramcensus::Heap;
+#[cfg(not(windows))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -297,6 +302,9 @@ pub mod poolcensus;
 mod popwatch;
 #[cfg(windows)]
 pub mod procmem;
+/// What holds the process's RAM, by owner (`DARNER_RAM_CENSUS=1`).
+#[cfg(windows)]
+pub mod ramcensus;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
@@ -353,6 +361,11 @@ mod pagebuf;
 pub mod page_backing;
 #[cfg(windows)]
 pub mod pager;
+#[cfg(windows)]
+pub mod pieces;
+pub mod rootsize;
+#[cfg(windows)]
+mod sparse;
 #[cfg(windows)]
 pub(crate) mod pagenotes;
 #[cfg(windows)]

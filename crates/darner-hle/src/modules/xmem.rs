@@ -832,7 +832,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // The pool census (`DARNER_POOL_CENSUS`): a reservation is a pool; a
     // commit or a replaced placeholder is a part of one.
-    if !at.is_null() && darner_gpu::poolcensus::on() {
+    if !at.is_null() && darner_gpu::poolcensus::registering() {
         if asked_kind & MEM_REPLACE_PLACEHOLDER != 0 || !base.is_null() && asked_kind & MEM_RESERVE == 0 {
             darner_gpu::poolcensus::part(at as usize, size, asked);
         } else {
@@ -5303,7 +5303,7 @@ pub(crate) fn module() -> HleModule {
     let asks = [crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize }];
     // How the pool census lists the views, to find pages shown twice
     // (`DARNER_POOL_CENSUS`).
-    if darner_gpu::poolcensus::on() || darner_gpu::page_backing::on() {
+    if darner_gpu::poolcensus::registering() || darner_gpu::page_backing::on() {
         darner_gpu::poolcensus::set_views(census_views);
     }
     HleModule {

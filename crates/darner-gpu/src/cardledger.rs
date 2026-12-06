@@ -87,6 +87,12 @@ pub(crate) enum Kind {
     PagedTiles,
     /// What no such tile holds of the heaps on the card they come from.
     PagedSpare,
+    /// Card memory streamed buffers' pieces hold (`crate::pieces`): chunks
+    /// of their reserved buffers and buffers of their own.
+    PieceChunks,
+    /// What no chunk holds of the heaps the pieces' chunks come from
+    /// (`crate::sparse`).
+    PieceSpare,
     /// Acceleration structures of hardware ray tracing.
     AccelStructure,
     /// Scratch, instance and sanitised-copy pieces that a list holds.
@@ -117,7 +123,7 @@ pub(crate) enum Kind {
     Shared,
 }
 
-const KINDS: usize = 32;
+const KINDS: usize = 34;
 
 const NAMES: [(Kind, &str); KINDS] = [
     (Kind::BufferCopy, "buffer-copy"),
@@ -139,6 +145,8 @@ const NAMES: [(Kind, &str); KINDS] = [
     (Kind::AliasHeap, "alias-heaps"),
     (Kind::PagedTiles, "paged-tiles"),
     (Kind::PagedSpare, "paged-heap-spare"),
+    (Kind::PieceChunks, "piece-chunks"),
+    (Kind::PieceSpare, "piece-heap-spare"),
     (Kind::AccelStructure, "accel"),
     (Kind::RtScratch, "rt-scratch"),
     (Kind::RtLeaseSpare, "rt-lease-spare"),

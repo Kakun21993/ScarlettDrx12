@@ -59,6 +59,20 @@ pub fn on() -> bool {
     crate::asked_for!("DARNER_POOL_CENSUS")
 }
 
+/// Whether pools are noted at all: for the census, or for the RAM census
+/// (`crate::ramcensus`), which reads the pool list only. The counting hooks
+/// stay with [`on`].
+#[inline]
+pub fn registering() -> bool {
+    on() || crate::ramcensus::on()
+}
+
+/// The pools noted now: base, bytes, how each was made (for
+/// `crate::ramcensus`).
+pub(crate) fn pool_list() -> Vec<(usize, usize, How)> {
+    registry().iter().map(|p| (p.base, p.size, p.origin.how)).collect()
+}
+
 /// How a pool was made.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum How {
@@ -371,7 +385,7 @@ fn with_pool(at: usize, f: impl FnOnce(&Counts, Option<&Pool>)) {
 
 /// A pool was made at `base`, `size` bytes.
 pub fn allocated(base: usize, size: usize, origin: Origin) {
-    if !on() || base == 0 || size == 0 {
+    if !registering() || base == 0 || size == 0 {
         return;
     }
     let gone = insert(&mut REGISTRY.write().unwrap_or_else(|e| e.into_inner()), Arc::new(Pool::new(base, size, origin)));
@@ -381,7 +395,7 @@ pub fn allocated(base: usize, size: usize, origin: Origin) {
 /// The pool at `base` is released (`size` 0), or those in `[base, base +
 /// size)`. Told before the memory is: its address may be another's at once.
 pub fn freed(base: usize, size: usize) {
-    if !on() {
+    if !registering() {
         return;
     }
     let gone = remove(&mut REGISTRY.write().unwrap_or_else(|e| e.into_inner()), base, size);
@@ -393,7 +407,7 @@ pub fn freed(base: usize, size: usize) {
 
 /// `XMemAllocDefault`'s attributes of the block at `base`.
 pub fn tag_xalloc(base: usize, attributes: u64) {
-    if !on() {
+    if !registering() {
         return;
     }
     let pools = registry();
@@ -405,7 +419,7 @@ pub fn tag_xalloc(base: usize, attributes: u64) {
 /// A part of a pool, `[at, at + size)`, was given protection `protect`
 /// (replacing a placeholder, or committing).
 pub fn part(at: usize, size: usize, protect: u32) {
-    if !on() {
+    if !registering() {
         return;
     }
     let pools = registry();

@@ -66,7 +66,8 @@ fn look(kind: CardKind) -> (&'static str, &'static str, Rgb) {
         K::AliasHeap => ("ALI", "panel.vram.alias_heap", (235, 130, 180)),
         K::SwapChain => ("SWP", "panel.vram.swap_chain", (170, 155, 255)),
         K::Streamline => ("SL", "panel.vram.streamline", (150, 215, 60)),
-        K::BufferCopy | K::BufferCopyMapped => ("BUF", "panel.vram.buffer_copy", theme::AMBER),
+        // (Streamed buffers' pieces stand in for their copies.)
+        K::BufferCopy | K::BufferCopyMapped | K::PieceChunks => ("BUF", "panel.vram.buffer_copy", theme::AMBER),
         K::BeforeTwin => ("BTW", "panel.vram.before_twin", (215, 165, 110)),
         K::Window | K::WindowMapped => ("WIN", "panel.vram.window", (255, 140, 70)),
         K::PagedTiles => ("PGT", "panel.vram.paged_tiles", (245, 215, 120)),
@@ -81,7 +82,7 @@ fn look(kind: CardKind) -> (&'static str, &'static str, Rgb) {
         K::Indirect => ("IND", "panel.vram.indirect", (255, 200, 165)),
         K::DescriptorHeap => ("DSC", "panel.vram.descriptor_heap", (200, 190, 160)),
         K::External => ("EXT", "panel.vram.external", theme::LABEL),
-        K::OtherMapped | K::OtherLocal | K::Shared => (OTHER, OTHER_NAME, theme::MUTED),
+        K::OtherMapped | K::OtherLocal | K::Shared | K::PieceSpare => (OTHER, OTHER_NAME, theme::MUTED),
     }
 }
 

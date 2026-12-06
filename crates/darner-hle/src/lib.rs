@@ -68,6 +68,10 @@ pub use darner_gpu::pipeline::running_calls_at_crash;
 /// The PC's card, memory and monitor, and the F1 settings picked from them (`darner rig`).
 #[cfg(windows)]
 pub use darner_gpu::rig;
+/// What holds the process's RAM (`DARNER_RAM_CENSUS=1`): the launcher places
+/// its allocation hook.
+#[cfg(windows)]
+pub use darner_gpu::ramcensus;
 /// The F1 menu's rows, presets and settings file, for a launcher.
 #[cfg(windows)]
 pub use darner_gpu::settings;
@@ -91,6 +95,10 @@ pub use darner_gpu::heap_announce;
 /// `stream_pager` detours tell it).
 #[cfg(windows)]
 pub use darner_gpu::streamed;
+/// Streamed buffers as pieces (`DARNER_PIECES`) and the root views' sizes;
+/// `apps/darner`'s `pieces` replacements tell them.
+#[cfg(windows)]
+pub use darner_gpu::{pieces, rootsize};
 /// `DARNER_CBV_ALIGN`'s level (0 without `DARNER_HEAP_TWIN=1`).
 #[cfg(windows)]
 pub use darner_gpu::cbv_align_level;

@@ -202,6 +202,8 @@ pub(crate) struct Shadow {
     /// The card owns it ([`Shadow::owned_copy`], `DARNER_POOL_OWNED=1`): no CPU side, never
     /// refreshed from title memory, and what the card writes to it never lands.
     owned: bool,
+    /// A buffer of pieces (`crate::pieces`, [`Shadow::piece_copy`]); owned as well.
+    piece: bool,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -7116,7 +7118,7 @@ impl Drop for Shadow {
         if self.in_pool {
             crate::poolheap::copy_made(self.len, false);
         }
-        if self.owned {
+        if self.owned && !self.piece {
             crate::poolheap::owned_made(self.len, false);
         }
         if let Some(place) = &self.place {
@@ -8359,7 +8361,9 @@ impl Shadow {
         // The card's own (`crate::poolheap`): title memory has nothing newer than it.
         // Its buffer is kept alive with the list all the same, as a refresh would keep the copy.
         if self.owned {
-            crate::poolheap::refresh_left_out(len.min(self.left(address)));
+            if !self.piece {
+                crate::poolheap::refresh_left_out(len.min(self.left(address)));
+            }
             if list.first_use(windows::core::Interface::as_raw(&self.buffer) as usize | 4) {
                 list.keep(&self.buffer);
             }
@@ -8631,6 +8635,7 @@ impl Shadow {
                 in_pool
             },
             owned: false,
+            piece: false,
         }
     }
 
@@ -8654,9 +8659,34 @@ impl Shadow {
         Some(shadow)
     }
 
-    /// Whether the card owns the copy ([`Shadow::owned_copy`]).
+    /// The host copy of a buffer of pieces over the addresses `[start, start + len)`
+    /// (`crate::pieces`; CNF-Larp's `Shadow::pieces`): `buffer` is the card's, as an owned copy's
+    /// ([`Shadow::owned_copy`]), but handed in, and its bytes go up as `crate::pieces` queues them.
+    fn piece_copy(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
+        shadow.piece = true;
+        shadow
+    }
+
+    /// Whether the card owns the copy ([`Shadow::owned_copy`], [`Shadow::piece_copy`]).
     pub(crate) fn owned(&self) -> bool {
         self.owned
+    }
+
+    /// Whether it is a buffer of pieces ([`Shadow::piece_copy`]).
+    #[cfg(test)]
+    pub(crate) fn pieces_buffer(&self) -> bool {
+        self.piece
+    }
+
+    /// [`Shadow::copies_nothing`], for tests elsewhere.
+    #[cfg(test)]
+    pub(crate) fn copies_nothing_for_test(&self) -> bool {
+        self.copies_nothing() && self.data.is_null()
     }
 
     /// A landing of the copy put `bytes` into title memory: counted if the copy is in the title's
@@ -8862,7 +8892,12 @@ impl Shadow {
             return false;
         }
         let len = len.min(self.left(address));
-        crate::poolheap::declared(len);
+        if self.piece {
+            // The piece is the card's from now on (`crate::pieces`).
+            crate::pieces::gpu_written(address, len);
+        } else {
+            crate::poolheap::declared(len);
+        }
         if !self.owned {
             return false;
         }
@@ -12790,6 +12825,85 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// For the RAM census (`crate::ramcensus`): the CPU-side bytes of every copy,
+/// as (address, bytes, form): form 0 a registered title buffer's copy, 1 a
+/// window outside buffers, 2 a piece buffer's copy, 3 a copy's before-image
+/// (`before`, in our heap). `data` with the copy's length (a placed copy's
+/// `data` is title memory: the census gives such bytes to the pool). A
+/// before-image whose lock is held is skipped rather than waited for (the
+/// count of those is returned). A copy may be listed twice (a window under
+/// two keys): the census counts each byte once.
+pub(crate) fn ram_ranges(mut f: impl FnMut(usize, usize, u8)) -> u64 {
+    let mut skipped = 0u64;
+    let mut one = |s: &Shadow, form: u8, f: &mut dyn FnMut(usize, usize, u8)| {
+        if !s.data.is_null() && s.len != 0 {
+            f(s.data as usize, s.len as usize, form);
+        }
+        match s.before.try_lock() {
+            Ok(b) => {
+                if let Some(v) = b.as_ref().filter(|v| v.capacity() != 0) {
+                    f(v.as_ptr() as usize, v.capacity(), 3);
+                }
+            }
+            Err(_) => skipped += 1,
+        }
+    };
+    for entry in buffers_read().map.values() {
+        if let Some(s) = &entry.shadow {
+            one(s, 0, &mut f);
+        }
+    }
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        one(s, 1, &mut f);
+    }
+    for s in PIECE_COPIES.read().unwrap_or_else(|e| e.into_inner()).values() {
+        one(s, 2, &mut f);
+    }
+    skipped
+}
+
+/// The copies of the buffers of pieces (`crate::pieces`), by the first address of their slots.
+/// Taken for writing only by [`piece_made`] and [`piece_ended`], which `crate::pieces` calls with
+/// its own lock held (that lock, then this one); nothing calls into `crate::pieces` with this one
+/// held.
+static PIECE_COPIES: RwLock<BTreeMap<u64, Arc<Shadow>>> = RwLock::new(BTreeMap::new());
+
+/// Tells `crate::pieces` how its buffers are found: once, as its range opens.
+pub(crate) fn wire_pieces() {
+    crate::pieces::set_hooks(crate::pieces::Hooks { made: Some(piece_made), ended: Some(piece_ended), left: None });
+}
+
+/// A buffer of pieces was made over `[start, start + size)`: its copy answers those addresses.
+fn piece_made(start: u64, size: u64, resource: &ID3D12Resource) {
+    let copy = Arc::new(Shadow::piece_copy(resource.clone(), start, size));
+    PIECE_COPIES.write().unwrap_or_else(|e| e.into_inner()).insert(start, copy);
+}
+
+/// A buffer of pieces of its own ended: its copy answers no more, and goes once every
+/// submission that may use it has finished (lists that hold it keep it longer).
+fn piece_ended(start: u64, _size: u64) {
+    let gone = PIECE_COPIES.write().unwrap_or_else(|e| e.into_inner()).remove(&start);
+    if let Some(copy) = gone {
+        crate::host::retire(copy);
+    }
+}
+
+/// The copy of the buffer of pieces whose slots hold `address`; none (counted) where no buffer
+/// is there: such an address is answered as a missing buffer, and nothing is made for it.
+fn piece_copy_at(address: u64) -> Option<Arc<Shadow>> {
+    let found = PIECE_COPIES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=address)
+        .next_back()
+        .filter(|(_, s)| address < s.start + s.len)
+        .map(|(_, s)| s.clone());
+    if found.is_none() {
+        crate::pieces::no_buffer_asked();
+    }
+    found
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
@@ -12845,6 +12959,9 @@ fn take_longer() -> bool {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::pieces::holds(address, len) {
+        return piece_copy_at(address);
+    }
     let end = address.checked_add(len.max(1))?;
     let state = buffers_read();
     let key = state.find(address, end)?;
@@ -13014,6 +13131,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 }
 
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
+    // A piece's address: the buffer of pieces there, never a window or a copy of title memory.
+    if crate::pieces::holds(address, len) {
+        return BufferHit::Found(piece_copy_at(address));
+    }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return BufferHit::Found(Some(shadow));

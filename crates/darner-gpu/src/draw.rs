@@ -8465,12 +8465,35 @@ impl State {
                 once!(slot, "rectangle vertices outside their buffer");
                 return false;
             };
+            // A piece's address is not memory: its system copy is read (`crate::pieces`, as
+            // CNF-Larp does); with no live piece there, nothing is drawn.
+            let address = from;
+            let from = crate::pieces::readable(from, src_bytes, crate::pieces::Reader::Rects);
+            if crate::pieces::holds(from, 1) {
+                once!(slot, "rectangle vertices at a piece's address with no piece, not drawn");
+                return false;
+            }
+            let system_copy = from != address;
             let Some((gpu, to)) = list.scratch(u64::from(dst_bytes)) else {
                 return false;
             };
             let (from, to, stride) = (from as usize, to as usize, v.stride as usize);
             let (src_len, dst_len) = (src_bytes as usize, dst_bytes as usize);
             list.defer_host_read(from, src_len, move || {
+                if system_copy {
+                    // The system copy may be gone by submission (the streaming allocator gives
+                    // its pages back unordered with it): zeros then, triangles of no area.
+                    let mut read = vec![0u8; src_len];
+                    // SAFETY: the list's scratch memory, `dst_len` bytes.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, dst_len) };
+                    if crate::host::read_into(from as *const u8, &mut read) {
+                        crate::primitive::expand_rects(&read, dst, stride, &elements);
+                    } else {
+                        dst.fill(0);
+                        crate::pieces::rects_gone();
+                    }
+                    return;
+                }
                 // The vertices are read through the kernel, at submission; in
                 // place only if that fails, with no change of mapping under
                 // the read (see `crate::watch::title_memory_reading`): while

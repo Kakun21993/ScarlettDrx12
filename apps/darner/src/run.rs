@@ -365,6 +365,28 @@ pub fn run(
         };
         darner_hle::cpu_mirror_files(folder)?;
     }
+    // `DARNER_RAM_CENSUS=1` (off by default, a measurement): who reserves
+    // large regions, seen at ntdll's two allocation entries
+    // (`darner_gpu::ramcensus`), and the layer's heap by allocation site
+    // from here on. After the settings (which may ask for it), before
+    // Streamline, the host device and the title load.
+    #[cfg(windows)]
+    if execute && darner_hle::ramcensus::on() {
+        darner_hle::ramcensus::heap_profile_start();
+        let (hooks, refused) = darner_hle::ramcensus::alloc_hooks();
+        for h in hooks {
+            // SAFETY: an ntdll system-call stub whose first eight bytes are
+            // its two moves (checked), no relative operand among them; the
+            // hook has its signature and does only what the census needs.
+            match unsafe { darner_loader::detour::detour(h.target, &h.entry, &[], h.hook, h.original) } {
+                Ok(()) => darner_hle::ramcensus::alloc_hook_placed(),
+                Err(e) => println!("ram census     {}: not hooked ({e})", h.name),
+            }
+        }
+        for r in refused {
+            println!("ram census     not hooked: {r}");
+        }
+    }
     // DLSS and frame generation (`DARNER_DLSS`, `DARNER_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
@@ -866,6 +888,23 @@ pub fn run(
         // while ours above is asked for.
         crate::subrender_up::recording_threads(hash.as_str(), image.base());
     }
+    // `DARNER_PIECES=1` (off by default): streamed buffers as pieces of our
+    // card buffers (`pieces`, from CNF-Larp): six functions replaced, thirteen
+    // loads rewritten. Where Larp places it: after the moved arrays above
+    // (none of its sites is theirs) and before every other hook and patch, so
+    // its compares see the build's own bytes. The stream pager's detours
+    // below tell it the releases.
+    #[cfg(windows)]
+    if execute && darner_hle::pieces::on() {
+        match build.and_then(|b| b.hooks()) {
+            Some(hooks) => {
+                if let Err(e) = crate::pieces::install(hooks, image.base()) {
+                    darner_hle::heap_announce::say(true, format_args!("DARNER_PIECES=1: {e}; nothing is placed"));
+                }
+            }
+            None => darner_hle::heap_announce::say(true, format_args!("DARNER_PIECES=1: no hook table for this build; nothing is placed")),
+        }
+    }
     // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
     // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
     // or DARNER_PROMPTS is playstation, or a PlayStation pad is connected at
@@ -894,9 +933,14 @@ pub fn run(
     }
     // `DARNER_STREAM_PAGER=count` or `DARNER_STREAMED_FINAL=1` (both off by
     // default): detours on the title's streaming pager (`stream_pager`, from
-    // CNF-Larp's hook tables) that count its calls or tell `streamed`.
+    // CNF-Larp's hook tables) that count its calls or tell `streamed`; with
+    // `DARNER_PIECES=1` they also tell the pieces.
     #[cfg(windows)]
-    if execute && (std::env::var("DARNER_STREAM_PAGER").as_deref() == Ok("count") || darner_hle::streamed::on()) {
+    if execute
+        && (std::env::var("DARNER_STREAM_PAGER").as_deref() == Ok("count")
+            || darner_hle::streamed::on()
+            || crate::pieces::told())
+    {
         match build.and_then(|b| b.hooks()) {
             Some(hooks) => crate::stream_pager::stream_pager(hooks, image.base()),
             None => darner_hle::heap_announce::say(true, format_args!("DARNER_STREAM_PAGER, DARNER_STREAMED_FINAL: no hook table for this build; nothing is placed")),

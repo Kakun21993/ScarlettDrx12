@@ -482,6 +482,83 @@ mod tests {
         assert!(checked > 0, "no build has stream pager hooks");
     }
 
+    /// The most a five-byte jump displaces (4 bytes and one 15-byte
+    /// instruction), and one instruction.
+    #[cfg(windows)]
+    const ENTRY: usize = 19;
+    #[cfg(windows)]
+    const INSN: usize = 15;
+
+    /// What `subrender` rewrites, calls after or detours, and the moved
+    /// tables' named instructions: (name, offset, bytes).
+    #[cfg(windows)]
+    fn subrender_sites(s: &subrender::Subrender) -> Vec<(String, usize, usize)> {
+        let mut ours: Vec<(String, usize, usize)> = Vec::new();
+        let mut site = |name: &str, x: &subrender::Site| ours.push((name.to_owned(), x.rva, x.old.len()));
+        site("count", &s.count);
+        site("index_store", &s.index_store);
+        site("tag_index", &s.tag_index);
+        site("async_compute", &s.async_compute);
+        site("context_slots", &s.context_slots);
+        site("async_queue.alloc", &s.async_queue.alloc);
+        site("async_queue.free", &s.async_queue.free);
+        site("particles.alloc", &s.particles.alloc);
+        site("particles.free", &s.particles.free);
+        for x in s.rank_bounds.iter().chain(&s.track_slots).chain(&s.shadow_views).chain(s.grown.iter().map(|(x, _)| x)) {
+            site("site", x);
+        }
+        ours.extend(s.particles.uses.iter().map(|&(rva, _)| ("particle offset".to_owned(), rva, 4)));
+        let calls = [&s.async_queue.construct, &s.track_made].into_iter().chain(s.built.iter().map(|b| &b.call));
+        ours.extend(calls.map(|c| (format!("call {:#x}", c.rva), c.rva, 5)));
+        let entries = s.replay.iter().map(|&(rva, _)| rva).chain([
+            s.particles.constructor,
+            s.slot_viewports.create,
+            s.slot_viewports.refresh,
+            s.reset.0,
+            s.run_phases,
+        ]);
+        ours.extend(entries.map(|rva| (format!("detour {rva:#x}"), rva, ENTRY)));
+        for t in s.tables {
+            ours.extend(t.extra.iter().map(|&rva| (format!("table {:#x} extra", t.rva), rva as usize, INSN)));
+            ours.extend(t.fields.iter().map(|&(rva, _)| (format!("table {:#x} field", t.rva), rva as usize, 4)));
+            ours.push((format!("table {:#x}", t.rva), t.rva, t.len));
+        }
+        ours
+    }
+
+    /// Every other change to title code the tables know, but `subrender`'s
+    /// and the pieces': (name, offset, bytes).
+    #[cfg(windows)]
+    fn other_code_changes(build: &KnownBuild, hooks: &hooks::Hooks) -> Vec<(String, usize, usize)> {
+        let mut changed: Vec<(String, usize, usize)> =
+            build.patches.iter().map(|p| (p.name.to_owned(), p.rva as usize, p.expect.len())).collect();
+        if let Some(cbv) = build.cbv_align {
+            changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name.to_owned(), p.rva as usize, p.expect.len())));
+            changed.extend(cbv.heap_rounds.iter().map(|d| (d.name.to_owned(), d.rva as usize, d.expect.len())));
+        }
+        changed.extend(build.write_sites.iter().map(|&rva| ("write site".to_owned(), rva as usize, INSN)));
+        if let Some(e) = hooks.heap_events {
+            let events = [
+                &e.writeback, &e.flip, &e.enqueue_lists, &e.enqueue_batch, &e.discard_batch, &e.kick, &e.kick_async,
+                &e.end_phase_submit, &e.material_create, &e.material_set_param, &e.material_copy_param,
+                &e.material_set_texture, &e.material_rebuild_textures, &e.material_bind, &e.hit_record,
+                &e.record_rebuild, &e.drawpacket_build, &e.view_finish,
+            ];
+            changed.extend(events.iter().map(|f| ("heap event hook".to_owned(), f.rva, f.entry.len())));
+        }
+        if let (Some(p), Some(st)) = (hooks.stream_pager, hooks.streamed) {
+            let hooked = [
+                &p.init, &p.alloc_map, &p.free_map, &p.span_encode, &p.readback_dest, &st.place, &st.release,
+                &st.release_map, &st.vertex_copy_fills[0], &st.vertex_copy_fills[1], &st.vertex_copy_fills[2],
+            ];
+            changed.extend(hooked.iter().map(|f| ("stream pager hook".to_owned(), f.rva, f.entry.len())));
+        }
+        changed.push(("key prompts' hook".to_owned(), build.key_prompts.string_assign.0 as usize, ENTRY));
+        changed.extend(darner_loader::frame_rate::SITES.iter().map(|x| ("frame rate site".to_owned(), x.at, x.len)));
+        changed.extend(darner_loader::heap_sites::sites().iter().map(|x| (format!("heap hook site {}", x.name), x.window, x.len as usize)));
+        changed
+    }
+
     /// More recording threads (`DARNER_RECORDING_THREADS`, apps/darner
     /// `subrender.rs`): every place it rewrites, calls after or detours, and
     /// the moved tables' named instructions, apart from every other change to
@@ -490,71 +567,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn subrender_sites_touch_no_other_code_change() {
-        // The most a five-byte jump displaces (4 bytes and one 15-byte
-        // instruction), and one instruction.
-        const ENTRY: usize = 19;
-        const INSN: usize = 15;
         let mut checked = 0;
         for build in KNOWN_BUILDS {
             let Some(hooks) = build.hooks() else { continue };
             let Some(s) = hooks.subrender else { continue };
-            let mut ours: Vec<(String, usize, usize)> = Vec::new();
-            let mut site = |name: &str, x: &subrender::Site| ours.push((name.to_owned(), x.rva, x.old.len()));
-            site("count", &s.count);
-            site("index_store", &s.index_store);
-            site("tag_index", &s.tag_index);
-            site("async_compute", &s.async_compute);
-            site("context_slots", &s.context_slots);
-            site("async_queue.alloc", &s.async_queue.alloc);
-            site("async_queue.free", &s.async_queue.free);
-            site("particles.alloc", &s.particles.alloc);
-            site("particles.free", &s.particles.free);
-            for x in s.rank_bounds.iter().chain(&s.track_slots).chain(&s.shadow_views).chain(s.grown.iter().map(|(x, _)| x)) {
-                site("site", x);
-            }
-            ours.extend(s.particles.uses.iter().map(|&(rva, _)| ("particle offset".to_owned(), rva, 4)));
-            let calls = [&s.async_queue.construct, &s.track_made].into_iter().chain(s.built.iter().map(|b| &b.call));
-            ours.extend(calls.map(|c| (format!("call {:#x}", c.rva), c.rva, 5)));
-            let entries = s.replay.iter().map(|&(rva, _)| rva).chain([
-                s.particles.constructor,
-                s.slot_viewports.create,
-                s.slot_viewports.refresh,
-                s.reset.0,
-                s.run_phases,
-            ]);
-            ours.extend(entries.map(|rva| (format!("detour {rva:#x}"), rva, ENTRY)));
-            for t in s.tables {
-                ours.extend(t.extra.iter().map(|&rva| (format!("table {:#x} extra", t.rva), rva as usize, INSN)));
-                ours.extend(t.fields.iter().map(|&(rva, _)| (format!("table {:#x} field", t.rva), rva as usize, 4)));
-                ours.push((format!("table {:#x}", t.rva), t.rva, t.len));
-            }
-
-            let mut changed: Vec<(String, usize, usize)> =
-                build.patches.iter().map(|p| (p.name.to_owned(), p.rva as usize, p.expect.len())).collect();
-            if let Some(cbv) = build.cbv_align {
-                changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name.to_owned(), p.rva as usize, p.expect.len())));
-                changed.extend(cbv.heap_rounds.iter().map(|d| (d.name.to_owned(), d.rva as usize, d.expect.len())));
-            }
-            changed.extend(build.write_sites.iter().map(|&rva| ("write site".to_owned(), rva as usize, INSN)));
-            if let Some(e) = hooks.heap_events {
-                let events = [
-                    &e.writeback, &e.flip, &e.enqueue_lists, &e.enqueue_batch, &e.discard_batch, &e.kick, &e.kick_async,
-                    &e.end_phase_submit, &e.material_create, &e.material_set_param, &e.material_copy_param,
-                    &e.material_set_texture, &e.material_rebuild_textures, &e.material_bind, &e.hit_record,
-                    &e.record_rebuild, &e.drawpacket_build, &e.view_finish,
-                ];
-                changed.extend(events.iter().map(|f| ("heap event hook".to_owned(), f.rva, f.entry.len())));
-            }
-            if let (Some(p), Some(st)) = (hooks.stream_pager, hooks.streamed) {
-                let hooked = [
-                    &p.init, &p.alloc_map, &p.free_map, &p.span_encode, &p.readback_dest, &st.place, &st.release,
-                    &st.release_map, &st.vertex_copy_fills[0], &st.vertex_copy_fills[1], &st.vertex_copy_fills[2],
-                ];
-                changed.extend(hooked.iter().map(|f| ("stream pager hook".to_owned(), f.rva, f.entry.len())));
-            }
-            changed.push(("key prompts' hook".to_owned(), build.key_prompts.string_assign.0 as usize, ENTRY));
-            changed.extend(darner_loader::frame_rate::SITES.iter().map(|x| ("frame rate site".to_owned(), x.at, x.len)));
-            changed.extend(darner_loader::heap_sites::sites().iter().map(|x| (format!("heap hook site {}", x.name), x.window, x.len as usize)));
+            let ours = subrender_sites(s);
+            let changed = other_code_changes(build, hooks);
 
             for (i, (name, rva, len)) in ours.iter().enumerate() {
                 for (other, o_rva, o_len) in &changed {
@@ -569,6 +587,74 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no build has a subrender table");
+    }
+
+    /// Streamed buffers as pieces (`DARNER_PIECES`, apps/darner `pieces.rs`):
+    /// the six replaced functions (their entries, and for the known build
+    /// their whole bodies, which no longer run: ends from the image's unwind
+    /// table, the leaf `cctx_set_root_srv` to its `ret`), the thirteen
+    /// rewritten loads and the detour of `gbuf_release`, apart from every
+    /// other change to title code the tables know (`subrender`'s too), and
+    /// from one another.
+    #[cfg(windows)]
+    #[test]
+    fn pieces_sites_touch_no_other_code_change() {
+        const BODIES: &[(&str, &[(usize, usize)])] = &[(
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+            &[
+                (0x006_DC20, 0x006_DE5E),
+                (0x512_1690, 0x512_1973),
+                (0x4F8_0240, 0x4F8_02BC),
+                (0x248_FF90, 0x248_FFCE),
+                (0x4EE_0430, 0x4EE_0564),
+                (0x06E_B570, 0x06E_B6B0),
+            ],
+        )];
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let Some(p) = hooks.pieces else { continue };
+            let bodies = BODIES.iter().find(|(hash, _)| hash.eq_ignore_ascii_case(build.blake3)).map_or(&[][..], |b| b.1);
+            let mut ours: Vec<(String, usize, usize)> = Vec::new();
+            let replaced = [
+                ("gbuf_create_resource", &p.create),
+                ("tex_lock", &p.lock),
+                ("gctx_set_root_srv", &p.graphics_root_view),
+                ("cctx_set_root_srv", &p.compute_root_view),
+                ("xmem_bvh_title_geometry_from_drawable_q", &p.bvh_geometry),
+                ("gbuf_uav_alias_slot_create_q", &p.uav_alias),
+            ];
+            for (name, f) in replaced {
+                assert!(f.entry.len() >= 5, "{}: {name} at {:#x} is shorter than a jump", build.label, f.rva);
+                let len = bodies.iter().find(|&&(at, _)| at == f.rva).map_or(f.entry.len(), |&(at, end)| end - at);
+                ours.push((name.to_owned(), f.rva, len));
+            }
+            for l in p.loads {
+                assert_eq!(l.old.len(), l.new.len(), "{}: the load at {:#x}", build.label, l.rva);
+                ours.push((format!("load {:#x}", l.rva), l.rva, l.old.len()));
+            }
+            if let Some(w) = hooks.wcheap {
+                ours.push(("gbuf_release".to_owned(), w.buffer_release.rva, w.buffer_release.entry.len()));
+            }
+            let mut changed = other_code_changes(build, hooks);
+            if let Some(s) = hooks.subrender {
+                changed.extend(subrender_sites(s));
+            }
+            changed.extend(darner_loader::descriptor_sites::SITES.iter().map(|x| ("descriptor site".to_owned(), x.window, x.len as usize)));
+
+            for (i, (name, rva, len)) in ours.iter().enumerate() {
+                for (other, o_rva, o_len) in &changed {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: pieces {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+                for (other, o_rva, o_len) in &ours[i + 1..] {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: pieces {name} at {rva:#x} overlaps pieces {other} at {o_rva:#x}", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has a pieces table");
     }
 
     #[test]

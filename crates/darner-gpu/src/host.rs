@@ -949,9 +949,13 @@ fn sweep() {
     crate::inplace::tick();
     // The pool census, if asked for (`DARNER_POOL_CENSUS`).
     crate::poolcensus::tick();
+    // The RAM census, if asked for (`DARNER_RAM_CENSUS`).
+    crate::ramcensus::tick();
     crate::page_backing::tick();
     // The alias pool's line (`DARNER_POOL_OWNED`), once the title reserved it.
     crate::poolheap::tick();
+    // The pieces' lines (`DARNER_PIECES`).
+    crate::pieces::tick();
     // Windows' named ranges, if asked for (`DARNER_WINDOW_USED`).
     crate::winused::tick();
     // Texture copies by site and cause, if asked for (`DARNER_TEXCOPY_STATS`).
@@ -6029,7 +6033,7 @@ fn trimmed_room(len: usize, room: usize) -> Option<usize> {
 fn list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_LIST_REUSE").is_some_and(|v| v == "1");
+        let on = std::env::var_os("DARNER_LIST_REUSE").is_none_or(|v| v != "0");
         if on {
             tracing::info!("host list tables keep up to 256 KiB of room each over a reset (DARNER_LIST_REUSE)");
         }
@@ -12181,6 +12185,76 @@ impl Host {
         crate::askline::fresh(false);
     }
 
+    /// Ahead of submission `number`'s lists, under the submission lock
+    /// (`DARNER_PIECES=1`; nothing without): the tile mappings of the pieces'
+    /// buffers (`crate::sparse::send`), then the pieces' bytes waiting to go
+    /// up (`crate::pieces::take`), on the queue the lists run on. From
+    /// CNF-Larp's `Host::pieces_send`, which uses a copy queue and a fence;
+    /// here one queue keeps the order, as the host's other sends do, and
+    /// `compute_queue::to_queue` puts a compute submission behind it.
+    ///
+    /// Why a list translated ahead cannot run before its piece's bytes: the
+    /// title names a piece only after its making queued the copy, so it
+    /// submits the list after that, and this submission's take (or an
+    /// earlier one's) holds the copy. Sent here, before the lists of this
+    /// submission are sent (here or by the sender thread), on the same queue.
+    fn pieces_send(&self, number: u64) {
+        if !crate::pieces::on() {
+            return;
+        }
+        // (On one queue nothing waits for the mappings: its bool is for a copy queue.)
+        let _ = crate::sparse::send(&self.queue);
+        let copies = crate::pieces::take();
+        if copies.is_empty() {
+            return;
+        }
+        // A list of ours that ran before a finished submission is free again.
+        static LISTS: Mutex<Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>> = Mutex::new(Vec::new());
+        let finished = FINISHED.load(Ordering::Acquire);
+        let free = {
+            let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            lists.iter().position(|l| l.0 <= finished).map(|i| lists.swap_remove(i))
+        };
+        // SAFETY: an allocator no list of the card's uses any more, or a new one;
+        // live buffers, the ranges inside them (cut by `crate::pieces`).
+        let made = unsafe {
+            (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+                let (allocator, list) = match free {
+                    Some((_, allocator, list)) => {
+                        allocator.Reset()?;
+                        list.Reset(&allocator, None)?;
+                        (allocator, list)
+                    }
+                    None => {
+                        let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let list: ID3D12GraphicsCommandList =
+                            self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        name(&list, || "the pieces' copies up".into());
+                        (allocator, list)
+                    }
+                };
+                for c in &copies {
+                    list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len);
+                }
+                list.Close()?;
+                before_send(&self.queue);
+                let _cq = compute_queue::to_queue(&self.queue);
+                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok((allocator, list))
+            })()
+        };
+        match made {
+            Ok((allocator, list)) => {
+                self.card_sent();
+                crate::pieces::sent(&copies);
+                LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, allocator, list));
+            }
+            Err(e) => fail(format_args!("the pieces' copies up could not be sent ({e})")),
+        }
+        // Sources and destinations until this submission, behind the copies, has finished.
+        retire(copies);
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent, and what is
     /// to be done once they have run comes back with the submission lock
@@ -12490,6 +12564,8 @@ impl Host {
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        // The pieces' mappings and bytes up, ahead of anything of this submission (`DARNER_PIECES`).
+        self.pieces_send(this_submission);
         let started = std::time::Instant::now();
         if crate::bench::on() {
             let before = started.saturating_duration_since(called).as_micros() as u64;
@@ -18261,7 +18337,19 @@ fn flush_sift() -> bool {
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    // A piece's address (`crate::pieces`) has no memory behind it: a read goes to the piece's
+    // system copy; a copy into title memory to or from a piece is refused (as CNF-Larp does).
+    let src = if crate::pieces::holds(src as u64, len as u64) || title_dst && crate::pieces::holds(dst as u64, len as u64) {
+        if title_dst {
+            crate::pieces::refused(crate::pieces::Refused::TitleCopy, dst as u64, len as u64);
+            return;
+        }
+        crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8
+    } else {
+        src
+    };
     if title_dst {
+        crate::pieces::ours(dst as usize, len, crate::pieces::Ours::TitleCopy);
         // Final streamed ranges there end before the write (`DARNER_STREAMED_FINAL`).
         crate::streamed::write_seen(crate::streamed::Site::Ours, dst as usize, len, false);
     }

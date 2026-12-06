@@ -1024,7 +1024,7 @@ pub(crate) fn casting_support() -> (bool, bool) {
 pub(crate) fn alias_share() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("DARNER_ALIAS_SHARE").unwrap_or_default();
+        let asked = std::env::var("DARNER_ALIAS_SHARE").unwrap_or_else(|_| "1".to_owned());
         let on = match asked.as_str() {
             "force" => true,
             "1" => {
@@ -7617,7 +7617,9 @@ fn hand_out_resource(
         }
     }
     #[cfg(windows)]
-    if desc.dimension == BUFFER {
+    // A buffer at a piece's address (`crate::pieces`) is no title buffer: binds there are the
+    // piece's buffer's (as CNF-Larp).
+    if desc.dimension == BUFFER && !crate::pieces::holds(resource.data() as u64, desc.width) {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         let allow_uav = (desc.flags & 0x4) != 0;
         crate::shadow::register_with_flags(at, resource.data() as u64, desc.width, allow_uav);
