@@ -926,6 +926,17 @@ pub fn run(
             "prompts        gamepad pictures: CONTROLS is not KEYBOARD or DUALSENSE, MOUSE AND KEYBOARD is off, DARNER_PROMPTS is not playstation and no PlayStation pad is connected (or DARNER_PROMPTS is xbox)"
         );
     }
+    // `DARNER_VIEW_FINISH_GUARD=0` (on by default): the view-finish job's
+    // endless probe of the frame's instance map kept from turning for ever
+    // (`heap_events::view_finish_guard`, from CNF-Larp via Gimzzy-Larp).
+    // Before the heap-event detours, which then leave its detour in place.
+    #[cfg(windows)]
+    if execute {
+        match build.and_then(|b| b.hooks()) {
+            Some(hooks) => crate::heap_events::view_finish_guard(hooks, image.base()),
+            None => darner_hle::heap_announce::say(true, format_args!("hook: no hook table for this build (view finish guard); nothing is placed")),
+        }
+    }
     // `DARNER_HEAP_ANNOUNCE=check|replace` with `DARNER_HEAP_TWIN=1` (both off by
     // default): the detours that hear the title's statements of graphics heap
     // writes (`heap_events`, from CNF-Larp), placed before the title runs.
