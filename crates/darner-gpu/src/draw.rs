@@ -238,6 +238,7 @@ pub(crate) fn table_line(frames: f64) {
         );
     }
     ref_line(frames);
+    crate::descriptor::host::skip_line(frames);
 }
 
 /// `DARNER_REF_STATS=1` (off by default): where the buffer references draws and

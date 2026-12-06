@@ -70,6 +70,117 @@ mod strides_wb_tests {
     }
 }
 
+/// `DARNER_STRIDE_SKIP=1` (off by default): a view heap keeps, in plain memory, the word
+/// each slot of its stride table holds ([`StrideShadow`]), and a write of the word the slot
+/// holds already is left out. The table is write-combined memory (or the card's): every
+/// write of it is a write over the bus, and most writes of a slot repeat its word. Read once
+/// (a heap made without the shadow never has one).
+///
+/// After CNF-Larp as carried by Gimzzy-Larp 2.0.0 (GPL-3.0-or-later): `LARP_OPT_VIEW_MIRROR`'s
+/// `strides_held` (`descriptor/host.rs`, `note_buffer`).
+fn stride_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_STRIDE_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// [`stride_skip`], since the last [`skip_line`]: stride words written, writes left out as
+/// the slot held the word already.
+static STRIDE_WORDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the frame-rate line (`crate::draw::table_line`), with a switch of the work left
+/// out on: what it left out per frame.
+pub(crate) fn skip_line(frames: f64) {
+    let per = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
+    if stride_skip() {
+        let [written, skipped] = STRIDE_WORDS.each_ref().map(per);
+        tracing::info!("stride words per frame (DARNER_STRIDE_SKIP): {written:.0} written, {skipped:.0} left out as the slot held them");
+    }
+}
+
+/// The word each slot of a view heap's stride table holds ([`stride_skip`]); empty: none
+/// kept. Every write of the table goes through [`HostHeap::write_stride`]; the table starts
+/// zeroed, as this does.
+struct StrideShadow(Box<[std::sync::atomic::AtomicU32]>);
+
+impl StrideShadow {
+    fn new(len: usize) -> Self {
+        Self((0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether slot `index` must be written with `word`, noted as the slot's word: false
+    /// only for a slot kept here that holds `word` already.
+    #[inline]
+    fn wants(&self, index: u32, word: u32) -> bool {
+        let Some(seen) = self.0.get(index as usize) else { return true };
+        if seen.load(Ordering::Relaxed) == word {
+            return false;
+        }
+        seen.store(word, Ordering::SeqCst);
+        true
+    }
+
+    /// After `written` went to slot `index`: the word another writer noted since, which the
+    /// slot must be given too (`None`: it holds the word noted last). Two writers of one slot
+    /// at once may land in either order; the last to look writes what was noted last.
+    #[inline]
+    fn since(&self, index: u32, written: u32) -> Option<u32> {
+        let now = self.0.get(index as usize)?.load(Ordering::SeqCst);
+        (now != written).then_some(now)
+    }
+}
+
+#[cfg(test)]
+mod stride_shadow_tests {
+    use super::StrideShadow;
+
+    #[test]
+    fn a_word_the_slot_holds_is_not_written_again() {
+        let shadow = StrideShadow::new(4);
+        // The table starts zeroed.
+        assert!(!shadow.wants(1, 0));
+        assert!(shadow.wants(1, 16));
+        assert_eq!(shadow.since(1, 16), None);
+        assert!(!shadow.wants(1, 16));
+        // Other slots are their own.
+        assert!(shadow.wants(2, 16));
+    }
+
+    #[test]
+    fn a_slot_cleared_and_given_its_word_again_is_written() {
+        let shadow = StrideShadow::new(4);
+        assert!(shadow.wants(3, 8));
+        // Made null: the word goes to 0, then back.
+        assert!(shadow.wants(3, 0));
+        assert!(shadow.wants(3, 8));
+        assert!(!shadow.wants(3, 8));
+    }
+
+    #[test]
+    fn a_racing_writer_s_word_is_written_last() {
+        let shadow = StrideShadow::new(2);
+        // Two writers note 4 and 8; the one that wrote 4 last finds 8 noted.
+        assert!(shadow.wants(0, 4));
+        assert!(shadow.wants(0, 8));
+        assert_eq!(shadow.since(0, 4), Some(8));
+        assert_eq!(shadow.since(0, 8), None);
+    }
+
+    #[test]
+    fn slots_not_kept_are_always_written() {
+        let none = StrideShadow::new(0);
+        assert!(none.is_empty());
+        assert!(none.wants(0, 0));
+        assert!(none.wants(0, 0));
+        assert_eq!(none.since(0, 5), None);
+        let short = StrideShadow::new(2);
+        assert!(short.wants(2, 0));
+    }
+}
+
 /// Bound dynamic raw views to their host buffer. Set DARNER_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -292,6 +403,8 @@ pub(crate) struct HostHeap {
     strides: Option<(ID3D12Resource, u64, usize)>,
     /// Persistent slots already published, for the remainder rewrite census.
     published_strides: Slots,
+    /// What each slot of `strides` holds (`DARNER_STRIDE_SKIP=1`; else empty).
+    stride_shadow: StrideShadow,
     strides_wb: bool,
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
@@ -3670,6 +3783,11 @@ impl HostHeap {
             .flatten()
             .map_or((None, false), |(s, wb)| (Some(s), wb));
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        let stride_shadow = StrideShadow::new(if strides.is_some() && stride_skip() {
+            (count + extra).min(darner_shader::emit::SLOT_STRIDES_COUNT) as usize
+        } else {
+            0
+        });
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
@@ -3701,6 +3819,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
             published_strides: Slots::new(if sampler || !darner_shader::emit::view_start_remainder() { 0 } else { count as usize }),
+            stride_shadow,
             strides_wb,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
@@ -5883,6 +6002,11 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < darner_shader::emit::SLOT_STRIDES_COUNT
         {
+            // (`DARNER_STRIDE_SKIP=1`: the word the slot holds already.)
+            if !self.stride_shadow.wants(index, word) {
+                crate::tally::add(&STRIDE_WORDS[1], 1);
+                return;
+            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
@@ -5900,6 +6024,14 @@ impl HostHeap {
                     }
                 }
                 entry.write_volatile(word);
+                if !self.stride_shadow.is_empty() {
+                    crate::tally::add(&STRIDE_WORDS[0], 1);
+                    let mut written = word;
+                    while let Some(now) = self.stride_shadow.since(index, written) {
+                        entry.write_volatile(now);
+                        written = now;
+                    }
+                }
             }
         }
     }
