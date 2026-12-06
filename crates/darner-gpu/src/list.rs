@@ -4370,12 +4370,21 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    barrier_groups_known(this, count, groups, None);
+}
+
+/// [`barrier_groups`] with what the groups say of unordered access already
+/// read (`known`): a thin list reads it at the title's call, while the groups
+/// are live, and replays the call without them.
+pub(crate) fn barrier_groups_known(this: This, count: u32, groups: *const u8, known: Option<GroupWrites>) {
     // The groups are read only where what they say is used: in diagnostics
     // builds, or with `DARNER_GROUP_WAITS` set (or turned on and off by
     // `DARNER_AB`). Else every call waits, as before, and nothing of them is
     // looked at.
     #[cfg(windows)]
-    let writes = if group_writes_read() {
+    let writes = if let Some(known) = known {
+        known
+    } else if group_writes_read() {
         // SAFETY: the title's groups, for this call.
         unsafe { group_writes(groups, count) }
     } else {
@@ -4449,7 +4458,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
     }
     #[cfg(not(windows))]
-    let _ = (this, count, groups);
+    let _ = (this, count, groups, known);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

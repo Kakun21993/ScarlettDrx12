@@ -1034,7 +1034,20 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             super::PackedGroups::Global => {}
         }
     }
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+    // What the groups say of unordered access (`DARNER_GROUP_WAITS`), read
+    // now while they are live: bits 60-61 (0: not read), for the replay,
+    // which has no groups to read.
+    let said = if count > 0 && super::group_writes_read() {
+        // SAFETY: the title's groups, for this call.
+        match unsafe { super::group_writes(groups, count) } {
+            super::GroupWrites::Ended => 1u64,
+            super::GroupWrites::Begun => 2,
+            super::GroupWrites::Other => 3,
+        }
+    } else {
+        0
+    };
+    front(this).put(BARRIER_GROUPS, &[u64::from(count) | said << 60]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -1278,7 +1291,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 } else if w[0] & (1u64 << 63) != 0 {
                     super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
                 } else {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
+                    let known = match (w[0] >> 60) & 3 {
+                        1 => Some(super::GroupWrites::Ended),
+                        2 => Some(super::GroupWrites::Begun),
+                        3 => Some(super::GroupWrites::Other),
+                        _ => None,
+                    };
+                    super::barrier_groups_known(list, n as u32, std::ptr::null(), known);
                 }
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
