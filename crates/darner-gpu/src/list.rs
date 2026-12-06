@@ -1211,9 +1211,13 @@ fn wait_shared(list: &crate::host::HostList) -> bool {
 /// [`barrier`]), and none is kept when nothing that writes was recorded in
 /// the list since our last full wait (as `DARNER_QUIET_WAITS` for the
 /// title's own). Off by default; the census is counted either way.
+///
+/// With `DARNER_AB` naming it: a call decides on its own. Writes clear the
+/// list's "nothing written since a wait" in either way and only a wait
+/// recorded sets it, so a list that changes way in the middle keeps a wait
+/// too many at most.
 pub(crate) fn uav_fold() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DARNER_UAV_FOLD").as_deref() == Ok("1"))
+    crate::asked_for!("DARNER_UAV_FOLD")
 }
 
 /// Leaves out the unordered access barriers of `host` that `wrote` (a
@@ -3765,15 +3769,14 @@ unsafe fn group_writes(groups: *const u8, count: u32) -> GroupWrites {
 /// shader write (`DARNER_GROUP_WAITS`): `all` of them (unset: as it was),
 /// `named` (the groups that name unordered access, before or after), or
 /// `ended` (only the groups that end one). With `DARNER_AB` naming the
-/// switch (diagnostics builds): `all` in its phases on, `ended` in the others.
+/// switch plainly (diagnostics or `ab` builds): `all` in its phases on,
+/// `ended` in the others; as `DARNER_GROUP_WAITS=named|ended` (or any two
+/// values), each value in its phases. A call decides on its own.
 #[cfg(windows)]
 fn group_waits(writes: GroupWrites) -> bool {
-    #[cfg(feature = "diagnostics")]
-    {
-        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("DARNER_GROUP_WAITS")) {
-            return crate::ab::on(bit) || writes == GroupWrites::Ended;
-        }
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(bit) = group_waits_plain() {
+        return crate::ab::on(bit) || writes == GroupWrites::Ended;
     }
     match group_waits_set() {
         0 => true,
@@ -3782,13 +3785,31 @@ fn group_waits(writes: GroupWrites) -> bool {
     }
 }
 
+/// The bit of `DARNER_GROUP_WAITS` when `DARNER_AB` names it plainly.
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+fn group_waits_plain() -> Option<u32> {
+    static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BIT.get_or_init(|| crate::ab::plain("DARNER_GROUP_WAITS"))
+}
+
+/// Whether a call's groups are read for what they say of unordered access
+/// ([`group_waits`]): in diagnostics builds, with `DARNER_GROUP_WAITS` set,
+/// or with `DARNER_AB` naming it plainly.
+#[cfg(windows)]
+fn group_writes_read() -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if group_waits_plain().is_some() {
+        return true;
+    }
+    cfg!(feature = "diagnostics") || group_waits_set() != 0
+}
+
 /// `DARNER_GROUP_WAITS`: 0 unset (`all`), 1 `named`, 2 `ended`.
 #[cfg(windows)]
 fn group_waits_set() -> u8 {
-    static SET: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| match std::env::var("DARNER_GROUP_WAITS").as_deref() {
-        Ok("named") => 1,
-        Ok("ended") => 2,
+    crate::valued!("DARNER_GROUP_WAITS", u8, |v| match v {
+        Some("named") => 1,
+        Some("ended") => 2,
         _ => 0,
     })
 }
@@ -4350,10 +4371,11 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // The groups are read only where what they say is used: in diagnostics
-    // builds, or with `DARNER_GROUP_WAITS` set. Else every call waits, as
-    // before, and nothing of them is looked at.
+    // builds, or with `DARNER_GROUP_WAITS` set (or turned on and off by
+    // `DARNER_AB`). Else every call waits, as before, and nothing of them is
+    // looked at.
     #[cfg(windows)]
-    let writes = if cfg!(feature = "diagnostics") || group_waits_set() != 0 {
+    let writes = if group_writes_read() {
         // SAFETY: the title's groups, for this call.
         unsafe { group_writes(groups, count) }
     } else {

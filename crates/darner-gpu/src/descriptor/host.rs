@@ -6511,9 +6511,13 @@ impl Drop for CopyBatch {
 
 /// Whether `ListViews` persists across command-list switches within the same
 /// frame (`DARNER_LIST_VIEWS_FRAME=1`; off by default until a run checks it, #311).
+///
+/// This, [`list_views_keep`] and [`fast_list_views`] may change while the
+/// title runs (`DARNER_AB`): a thread's views are kept for the way they were
+/// made in ([`ListViews::way`]) and cleared when another is asked for, so no
+/// view outlives the checks of the way that made it.
 fn list_views_frame() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_LIST_VIEWS_FRAME"))
+    crate::on_if_set!("DARNER_LIST_VIEWS_FRAME")
 }
 
 /// Whether a thread's `ListViews` are kept from frame to frame, until half its slots
@@ -6523,8 +6527,7 @@ fn list_views_frame() -> bool {
 /// generation) name one view: made through the driver once, not every frame by every
 /// thread (about 13,000 a frame).
 fn list_views_keep() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LIST_VIEWS_KEEP").is_some_and(|v| v == "1"))
+    crate::asked_for!("DARNER_LIST_VIEWS_KEEP")
 }
 
 /// Whether dynamic-slot CBVs (`index >= self.count`, exclusively owned by the
@@ -6541,9 +6544,14 @@ fn direct_dynamic_cbv() -> bool {
 /// per-list dynamic slab) are enabled (`DARNER_FAST_LIST_VIEWS=1`; off by default until a run
 /// checks it, #311: a texture entry is not checked again when shadows change, and a dynamic
 /// slot's old resource is dropped at once rather than retired).
+///
+/// A caller that settles ahead for it reads it once and passes it on
+/// ([`HostHeap::make_listed_batched`]), so both agree when `DARNER_AB`
+/// changes it between. A dynamic slot is given back only after its flight
+/// landed in either way, so dropping its old resource at once holds for
+/// slots made in the other way too.
 pub(crate) fn fast_list_views() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_FAST_LIST_VIEWS"))
+    crate::on_if_set!("DARNER_FAST_LIST_VIEWS")
 }
 
 pub(crate) type CachedBufCopy = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
@@ -6551,6 +6559,8 @@ pub(crate) type CachedBufCopy = (std::sync::Arc<crate::shadow::Shadow>, u64, u64
 impl HostHeap {
     /// Batched variant of [`HostHeap::make_listed`]: enqueues descriptor copies
     /// into `batch` so a table's views copy in one `CopyDescriptors` call.
+    /// `fast`: [`fast_list_views`] as the caller read it (and settled for).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_listed_batched(
         &self,
         recording: u64,
@@ -6559,8 +6569,9 @@ impl HostHeap {
         words: [u32; 3],
         index: u32,
         batch: &mut CopyBatch,
+        fast: bool,
     ) -> Option<(Listed, Option<CachedBufCopy>)> {
-        self.make_listed_inner(recording, list_epoch, tested_depth, words, index, Some(batch))
+        self.make_listed_inner(recording, list_epoch, tested_depth, words, index, Some(batch), fast)
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -6570,9 +6581,10 @@ impl HostHeap {
     /// `None` (the slot is not made): not a view kept so.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
-        self.make_listed_inner(recording, 0, 0, words, index, None).map(|(l, _)| l)
+        self.make_listed_inner(recording, 0, 0, words, index, None, fast_list_views()).map(|(l, _)| l)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_listed_inner(
         &self,
         recording: u64,
@@ -6581,6 +6593,7 @@ impl HostHeap {
         words: [u32; 3],
         index: u32,
         mut batch: Option<&mut CopyBatch>,
+        fast: bool,
     ) -> Option<(Listed, Option<CachedBufCopy>)> {
         if self.sampler {
             return None;
@@ -6591,21 +6604,30 @@ impl HostHeap {
         if words[2] >> super::KIND_SHIFT == super::CONSTANT {
             return None;
         }
-        let fast = fast_list_views();
         // The staging cache is shared across destination heaps. Use the
         // process-wide setting. A view can be reused by a different destination.
         let stage_raw_twins = raw_twins();
+        let way = ListViews::way_now(fast);
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
-                *views = Some(ListViews::new()?);
+                *views = Some(ListViews::new(way)?);
             }
             let views = views.as_mut()?;
+            // Made in another way (`DARNER_AB` changed one of its switches):
+            // none of them is used again.
+            if views.way != way {
+                if let Some(b) = batch.as_deref_mut() {
+                    b.flush();
+                }
+                views.made.clear();
+                (views.way, views.recording, views.frame) = (way, 0, u64::MAX);
+            }
             let shadow_gen = crate::shadow::changes();
-            if list_views_frame() {
+            if way & ListViews::FRAME != 0 {
                 let frame = crate::frame::current();
                 let need_clear = if fast {
-                    (views.frame != frame && !list_views_keep()) || (2 * views.made.len() as u32) >= ListViews::SLOTS
+                    (views.frame != frame && way & ListViews::KEEP == 0) || (2 * views.made.len() as u32) >= ListViews::SLOTS
                 } else {
                     views.frame != frame
                         || views.shadow_gen != shadow_gen
@@ -10859,7 +10881,7 @@ void main() {
     /// a heap the card sees, are not.
     #[test]
     fn a_list_views_twin_slot_may_be_moved() {
-        let Some(views) = ListViews::new() else {
+        let Some(views) = ListViews::new(0) else {
             return; // no host GPU here
         };
         assert!(beside(views.slot(1)), "a twin of the list's views");
@@ -10876,7 +10898,7 @@ void main() {
     /// null, on a card whose descriptors [`move_raw`] knows.
     #[test]
     fn a_list_views_unaligned_twin_is_moved() {
-        let (Some(host), Some(views)) = (host(), ListViews::new()) else {
+        let (Some(host), Some(views)) = (host(), ListViews::new(0)) else {
             return; // no host GPU here
         };
         let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
@@ -13828,6 +13850,8 @@ struct ListViews {
     recording: u64,
     frame: u64,
     shadow_gen: u64,
+    /// The way the views were made in ([`ListViews::way_now`]).
+    way: u8,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -13836,8 +13860,20 @@ struct ListViews {
 
 impl ListViews {
     const SLOTS: u32 = 32768;
+    /// Bits of [`ListViews::way`]: [`fast_list_views`], [`list_views_frame`],
+    /// [`list_views_keep`].
+    const FAST: u8 = 1;
+    const FRAME: u8 = 2;
+    const KEEP: u8 = 4;
 
-    fn new() -> Option<ListViews> {
+    /// The way views are made now, with `fast` as the caller read it.
+    fn way_now(fast: bool) -> u8 {
+        (u8::from(fast) * Self::FAST)
+            | (u8::from(list_views_frame()) * Self::FRAME)
+            | (u8::from(list_views_keep()) * Self::KEEP)
+    }
+
+    fn new(way: u8) -> Option<ListViews> {
         let host = host()?;
         // SAFETY: plain object creation.
         unsafe {
@@ -13852,7 +13888,7 @@ impl ListViews {
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             LIST_VIEW_SLOTS.with(|range| range.set((start, start + Self::SLOTS as usize * step)));
-            Some(ListViews { recording: 0, frame: u64::MAX, shadow_gen: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, frame: u64::MAX, shadow_gen: 0, way, heap, step, start, made: Default::default() })
         }
     }
 
@@ -13873,7 +13909,7 @@ thread_local! {
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
-        let views = views.as_ref().filter(|v| list_views_frame() || v.recording == recording)?;
+        let views = views.as_ref().filter(|v| v.way & ListViews::FRAME != 0 || v.recording == recording)?;
         views.made.get(&words).map(|m| m.view.clone())
     })
 }
@@ -13881,7 +13917,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| list_views_frame() || v.recording == recording)
+        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.way & ListViews::FRAME != 0 || v.recording == recording)
             && let Some(made) = views.made.get_mut(&words)
         {
             made.listed = listed;

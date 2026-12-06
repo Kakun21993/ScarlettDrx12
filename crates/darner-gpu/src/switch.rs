@@ -68,6 +68,33 @@ macro_rules! asked_for {
     }};
 }
 
+/// A switch that is on when its variable is set and is not `0` ([`on`]),
+/// read once; with `DARNER_AB` naming it (diagnostics or `ab` builds,
+/// `crate::ab`), on and off while the title runs. Inside this crate only.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! on_if_set {
+    ($name:literal) => {{
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok($crate::switch::on($name)),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::ab::on(*bit),
+            }
+        }
+        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| $crate::switch::on($name))
+        }
+    }};
+}
+
 /// A switch with values, read once into a `$t` by `$parse` (a function of
 /// the variable's text, `None` when it is unset or not Unicode); with
 /// `DARNER_AB` naming it as `NAME=a|b` (diagnostics or `ab` builds,

@@ -1091,12 +1091,18 @@ fn windows() -> bool {
 /// were declared to write since the pass ([`HostList::batch_written`])
 /// opens a new one. After a shader that stores by address (it may write
 /// anywhere) the batch ends as with 2.
+///
+/// With `DARNER_AB` (`DARNER_INDIRECT_BATCH=2|3`): a batch opened in one
+/// phase may go on in the next, each step deciding by the value then; the
+/// log of what shaders wrote ([`HostList::batch_written`]) is begun with 2
+/// and 3 alike, answers "written" where none was begun in the list, and one
+/// begun at an earlier batch holds every write since, so no way leaves a
+/// record clamped before a write it reads.
 pub(crate) fn batches() -> u8 {
-    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("DARNER_INDIRECT_BATCH").as_deref() {
-        Ok("0") => 0,
-        Ok("2") => 2,
-        Ok("3") => 3,
+    crate::valued!("DARNER_INDIRECT_BATCH", u8, |v| match v {
+        Some("0") => 0,
+        Some("2") => 2,
+        Some("3") => 3,
         _ => 1,
     })
 }
@@ -8067,6 +8073,10 @@ impl State {
         let mut listable = [0u64; 4];
         let mut staged = [0u64; 4];
         self.table_lists_gpu = 0;
+        // Once for the call (`DARNER_AB` may change them meanwhile): whether
+        // tables are shared, and the list views' way (its slab of slots).
+        let shared = shared_tables();
+        let fast_lv = crate::descriptor::host::fast_list_views();
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         crate::tally::add(&TABLES[0], plan.groups.len() as u64);
         crate::tally::add(&TABLES[2], plan.direct.len() as u64);
@@ -8209,7 +8219,7 @@ impl State {
                 depth: false,
             };
             let heap_key = (std::ptr::from_ref(heap) as usize, key);
-            if shared_tables()
+            if shared
                 && !self.fresh_tables.contains_key(&key)
                 && let Some(first) = SharedTables::find(heap_key, host.id())
             {
@@ -8274,8 +8284,7 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TableMisses, 1);
-            let fast_lv = crate::descriptor::host::fast_list_views();
-            let use_slab = fast_lv && !shared_tables();
+            let use_slab = fast_lv && !shared;
             let mut from_slab = false;
             let first_opt = if use_slab
                 && self.dyn_slab.0 == heap_key.0
@@ -8315,7 +8324,7 @@ impl State {
                 // records this frame at another table: the draw reads that
                 // run, and this table's title slots are marked a table's as
                 // a made one's are.
-                if shared_tables()
+                if shared
                     && same_tables()
                     && let Some(first) = SharedTables::find_same(heap_key.0, host.id(), n, key.2)
                 {
@@ -8448,6 +8457,7 @@ impl State {
                             words,
                             index,
                             &mut copy_batch,
+                            fast_lv,
                         )
                     })
                 {
@@ -8571,7 +8581,7 @@ impl State {
                 crate::copystat::fill_end(fill_ns);
                 crate::copystat::add(crate::copystat::C::FillSlots, u64::from(n));
             }
-            if shared_tables() && !constants {
+            if shared && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
             } else if !from_slab {
@@ -10004,9 +10014,13 @@ fn ready_once() -> bool {
 /// Whether a table made afresh with no constant views in it is used as it
 /// is by the frame's other lists that ask for the same one
 /// (`DARNER_SHARED_TABLES=1`; off, each list makes its own, as before).
+///
+/// With `DARNER_AB` naming it: read once per [`State::tables`] call, so a
+/// table cut from a list's slab (only when off) is never handed to others.
+/// A shared run is held by the lists that use it and goes back as before
+/// whatever the switch is then; while it is off nothing is looked up.
 fn shared_tables() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_SHARED_TABLES"))
+    crate::on_if_set!("DARNER_SHARED_TABLES")
 }
 
 /// Whether a shared table whose last list has run is kept for the frame's
@@ -10016,9 +10030,11 @@ fn shared_tables() -> bool {
 /// frame with no constant views, of 656 million made, and found none of
 /// them shared: the first list had run and given them back before the next
 /// one asked.
+///
+/// With `DARNER_AB` naming it: each run's last release decides; runs parked
+/// go back at the next frame (or when room is short) either way.
 fn park_tables() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_PARK_TABLES"))
+    crate::on_if_set!("DARNER_PARK_TABLES")
 }
 
 /// Whether a table that finds no dynamic slots reads a run another list
@@ -10201,9 +10217,25 @@ static SHARED_TABLES: std::sync::Mutex<Option<SharedTables>> = std::sync::Mutex:
 /// title slots, whose records the title wrote once and binds every frame
 /// (runs `rs-chunks-1`, `rs-sync-1`). A run goes back once no list uses it, as
 /// with [`park_tables`], so a slot is never written while a list reads it.
+///
+/// Read once, also where `DARNER_AB` turns [`shared_tables`] on and off: then
+/// it goes by the variable alone (a run made while it was off would have no
+/// epoch to go stale by).
 fn keep_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| shared_tables() && crate::switch::on("DARNER_KEEP_TABLES"))
+    *ON.get_or_init(|| (shared_tables() || shared_tables_flip()) && crate::switch::on("DARNER_KEEP_TABLES"))
+}
+
+/// Whether `DARNER_AB` turns [`shared_tables`] on and off.
+fn shared_tables_flip() -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        crate::ab::bit("DARNER_SHARED_TABLES").is_some()
+    }
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+    {
+        false
+    }
 }
 
 /// What a kept table's host descriptors depend on: buffer copies
@@ -10903,14 +10935,12 @@ static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
 /// What changes for the picture: a texture picked by index may show a frame
 /// or more later in such a burst (its slot shows what it showed until then,
 /// `DARNER_SHOW_NEW_LATER`).
+///
+/// With `DARNER_AB` (`DARNER_TEXSPK_PASS_MS=8|16`): each run takes the cap of
+/// the moment; slots left wait for the next run either way.
 fn texspk_pass_ms() -> Option<u64> {
-    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        std::env::var("DARNER_TEXSPK_PASS_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&ms| ms > 0)
-            .map(|ms| ms.min(1000))
+    crate::valued!("DARNER_TEXSPK_PASS_MS", Option<u64>, |v| {
+        v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).map(|ms| ms.min(1000))
     })
 }
 

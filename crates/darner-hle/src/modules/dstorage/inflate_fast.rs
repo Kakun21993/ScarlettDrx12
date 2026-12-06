@@ -17,7 +17,6 @@
 
 use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Chunks libdeflate decoded.
@@ -33,14 +32,16 @@ enum Codec {
     Libdeflate,
 }
 
-/// `DARNER_INFLATE`, read once: `libdeflate` (unset) or `zlib-rs`.
+/// `DARNER_INFLATE`, read once: `libdeflate` (unset) or `zlib-rs`. With
+/// `DARNER_AB` (`DARNER_INFLATE=zlib-rs|libdeflate`, `ab` or diagnostics
+/// builds) by phase: each chunk is decoded whole by one or the other, with
+/// the same result.
 fn codec() -> Codec {
-    static CODEC: OnceLock<Codec> = OnceLock::new();
-    *CODEC.get_or_init(|| {
-        let codec = match std::env::var("DARNER_INFLATE").as_deref().map(str::trim) {
-            Err(_) | Ok("" | "libdeflate") => Codec::Libdeflate,
-            Ok("zlib-rs") => Codec::ZlibRs,
-            Ok(other) => {
+    darner_gpu::valued!("DARNER_INFLATE", Codec, |v| {
+        let codec = match v.map(str::trim) {
+            None | Some("" | "libdeflate") => Codec::Libdeflate,
+            Some("zlib-rs") => Codec::ZlibRs,
+            Some(other) => {
                 tracing::warn!(value = other, "dstorage: DARNER_INFLATE is libdeflate or zlib-rs; using libdeflate");
                 Codec::Libdeflate
             }

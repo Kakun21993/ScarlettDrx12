@@ -4228,12 +4228,15 @@ impl Budget {
 /// list's indirect scratch buffers back to common. Each of these buffers
 /// is the list's own and decays to common when the submission finishes,
 /// as every buffer does, so the next recording finds it there anyway.
+///
+/// With `DARNER_AB` (`DARNER_CLOSE_LEAN=notes|2`): each close decides on its
+/// own, and every way leaves the list's buffers as a submission's end leaves
+/// them (common), so lists of either phase may be in flight together.
 fn close_lean() -> u8 {
-    static LEAN: OnceLock<u8> = OnceLock::new();
-    *LEAN.get_or_init(|| match std::env::var("DARNER_CLOSE_LEAN").as_deref() {
-        Err(_) | Ok("0") => 0,
-        Ok("notes") => 1,
-        Ok(_) => 2,
+    crate::valued!("DARNER_CLOSE_LEAN", u8, |v| match v {
+        None | Some("0") => 0,
+        Some("notes") => 1,
+        Some(_) => 2,
     })
 }
 

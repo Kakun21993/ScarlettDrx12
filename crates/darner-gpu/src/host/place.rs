@@ -132,13 +132,12 @@ fn parse_narrow_barriers(raw: Option<&str>) -> u8 {
     mask
 }
 
-/// Active sub-mode bitmask for `DARNER_NARROW_BARRIERS`.
+/// Active sub-mode bitmask for `DARNER_NARROW_BARRIERS`. With `DARNER_AB`
+/// (`DARNER_NARROW_BARRIERS=0|place+groups`; `+` between sub-modes there):
+/// each barrier call decides on its own, and a group written down narrowed
+/// on the title's thread is replayed narrowed whatever the mask is then.
 pub(crate) fn narrow_mask() -> u8 {
-    static MASK: OnceLock<u8> = OnceLock::new();
-    *MASK.get_or_init(|| {
-        let raw = std::env::var("DARNER_NARROW_BARRIERS").ok();
-        parse_narrow_barriers(raw.as_deref())
-    })
+    crate::valued!("DARNER_NARROW_BARRIERS", u8, parse_narrow_barriers)
 }
 
 /// Whether placed-copy barriers in `place.rs` are narrowed (`place` sub-mode).
