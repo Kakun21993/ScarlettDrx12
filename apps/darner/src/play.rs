@@ -2829,16 +2829,33 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside darner.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
+    // `DARNER_...` variables set before this start are cleared below, so a launcher that passes
+    // switches that way would be ignored without a word (#298): one line names them. Not on a
+    // restart, whose variables are the start before it's.
+    let (leftover, lost) = leftovers(
+        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned()))),
+        &s,
+    );
+    let lost_line = if lost.is_empty() || relaunched() {
+        String::new()
+    } else {
+        let line = format!(
+            "Not passed to the game, set in the environment before this start: {}. Give switches with --set NAME=VALUE or in {}.",
+            lost.join(", "),
+            menu_file.display()
+        );
+        println!("{line}");
+        format!("# {line}\n")
+    };
     let note_lines: String = no_dlss_note.lines().map(|l| format!("# {l}\n")).collect();
     for l in no_dlss_note.lines() {
         println!("{l}");
     }
-    std::fs::write(&log, format!("# console={console} build=release version={} switches: {}\n{mods_line}{note_lines}", darner_hle::start_notice::BUILD, line.join(" ")))
+    std::fs::write(&log, format!("# console={console} build=release version={} switches: {}\n{mods_line}{lost_line}{note_lines}", darner_hle::start_notice::BUILD, line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("DARNER_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
-    let leftover = leftovers(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
     // SAFETY: the first thing this process does: no other thread of ours runs yet.
     unsafe {
         for k in leftover {
@@ -2956,9 +2973,21 @@ fn restart_args(o: &Play) -> String {
 /// The `DARNER_...` variables to clear: every one but the kept paths.
 /// Names compare without case, as Windows reads them: a differently cased
 /// leftover would survive the clearing and still answer the settings'
-/// lookups.
-fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
-    names.filter(|k| stale_switch(k)).collect()
+/// lookups. With them, the ones the game will not see as they were given
+/// (#298): not among `settings` (this start's switches, `--set` and
+/// darner-settings.txt included), or set there to another value, which is
+/// named.
+fn leftovers(vars: impl Iterator<Item = (String, String)>, settings: &BTreeMap<String, String>) -> (Vec<String>, Vec<String>) {
+    let (mut clear, mut lost) = (Vec::new(), Vec::new());
+    for (name, value) in vars.filter(|(k, _)| stale_switch(k)) {
+        match settings.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+            None => lost.push(name.clone()),
+            Some((_, v)) if *v != value => lost.push(format!("{name} (this start sets {v})")),
+            Some(_) => {}
+        }
+        clear.push(name);
+    }
+    (clear, lost)
 }
 
 /// Whether the console window is this start's own: no other process is in it (a double
@@ -3536,11 +3565,31 @@ mod tests {
             "OTHER_DARNER",
             "darner_lowercase",
         ];
-        let gone = leftovers(names.into_iter().map(String::from));
+        let (gone, _) = leftovers(names.into_iter().map(|n| (n.to_owned(), "1".to_owned())), &BTreeMap::new());
         assert_eq!(
             gone,
             ["darner_framegen", "Darner_Fps", "darner_lowercase"]
         );
+    }
+
+    /// #298: a switch set in the environment that this start does not set, or sets to
+    /// another value, is named; one it sets alike, a kept path and other names are not.
+    #[test]
+    fn switches_from_the_environment_the_game_will_not_see_are_named() {
+        let vars = [
+            ("DARNER_HW_RT", "1"),
+            ("darner_fps", "60"),
+            ("DARNER_DLSS", "quality"),
+            ("DARNER_GAME_DIR", r"D:\game"),
+            ("PATH", "x"),
+        ];
+        let settings = BTreeMap::from([
+            ("DARNER_FPS".to_owned(), "0".to_owned()),
+            ("DARNER_DLSS".to_owned(), "quality".to_owned()),
+        ]);
+        let (clear, lost) = leftovers(vars.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())), &settings);
+        assert_eq!(clear, ["DARNER_HW_RT", "darner_fps", "DARNER_DLSS"]);
+        assert_eq!(lost, ["DARNER_HW_RT", "darner_fps (this start sets 0)"]);
     }
 
     #[test]
