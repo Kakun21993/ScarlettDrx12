@@ -95,6 +95,10 @@ pub(crate) fn skip_line(frames: f64) {
         let [written, skipped] = STRIDE_WORDS.each_ref().map(per);
         tracing::info!("stride words per frame (DARNER_STRIDE_SKIP): {written:.0} written, {skipped:.0} left out as the slot held them");
     }
+    if null_keep() {
+        let [made, kept] = NULLS_KEPT.each_ref().map(per);
+        tracing::info!("null views of title slots per frame (DARNER_NULL_KEEP): {made:.0} made, {kept:.0} left as the slot showed one of their kind");
+    }
 }
 
 /// The word each slot of a view heap's stride table holds ([`stride_skip`]); empty: none
@@ -130,6 +134,133 @@ impl StrideShadow {
     fn since(&self, index: u32, written: u32) -> Option<u32> {
         let now = self.0.get(index as usize)?.load(Ordering::SeqCst);
         (now != written).then_some(now)
+    }
+}
+
+/// `DARNER_NULL_KEEP=1` (off by default): a title slot that is to show a null view and shows
+/// one of that kind already ([`NullShown`]) is not made null again ([`HostHeap::mirror_inner`]).
+/// Read once (a heap made without the record never has one).
+///
+/// After CNF-Larp as carried by Gimzzy-Larp 2.0.0 (GPL-3.0-or-later): `LARP_OPT_VIEW_MIRROR`'s
+/// `null_kind` (`descriptor/host.rs`, `mirror_inner`).
+fn null_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_NULL_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// [`null_keep`], since the last [`skip_line`]: null views made, null views left as the slot
+/// showed one of their kind.
+static NULLS_KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What [`NullShown`] knows a slot shows: nothing known (or not null), or the null view
+/// [`null_for`] writes for a constant buffer view, a buffer's shader view, a buffer's
+/// unordered view. Those three are fixed descriptors whatever the view; the null views of
+/// textures depend on the view's description and are not kept.
+const NULL_NONE: u8 = 0;
+const NULL_CBV: u8 = 1;
+const NULL_BUFFER_SRV: u8 = 2;
+const NULL_BUFFER_UAV: u8 = 3;
+
+/// The null view [`neutral_for`] writes for `view` when the host makes nothing of it, as
+/// [`NullShown`] keeps it: [`NULL_NONE`] for any it may write otherwise (a stand-in texture,
+/// a null view shaped by the view's description). The arms follow [`null_for`]'s.
+fn null_kind(view: &View) -> u8 {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_BUFFER_UAV,
+        View::Placed(true, resource, _) if resource[0] == 1 => NULL_BUFFER_UAV,
+        // (A description of a texture's dimension gets a stand-in from `neutral_for`.)
+        View::Shader(r, desc) if desc.is_some_and(|d| d[1] == 1) || (desc.is_none() && is_buffer(r)) => NULL_BUFFER_SRV,
+        View::Placed(false, resource, _) if resource[0] == 1 => NULL_BUFFER_SRV,
+        View::Constant(..) => NULL_CBV,
+        _ => NULL_NONE,
+    }
+}
+
+/// Of each title slot of a view heap, the null view it shows ([`null_keep`]; empty: none
+/// kept). Forgotten by every write of the slot ([`HostHeap::cpu_unsettled`], through which
+/// each handle to it is had), set only after [`HostHeap::mirror_inner`] wrote that null
+/// view, under the slot's lock. It stands as [`HostHeap::made`] does: a writer of the slot
+/// that races one holding the slot's lock may leave either's descriptor, and both records.
+struct NullShown(Box<[std::sync::atomic::AtomicU8]>);
+
+impl NullShown {
+    fn new(len: usize) -> Self {
+        Self((0..len).map(|_| std::sync::atomic::AtomicU8::new(NULL_NONE)).collect())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether slot `index` shows the null view `kind` (never for [`NULL_NONE`]).
+    #[inline]
+    fn shows(&self, index: u32, kind: u8) -> bool {
+        kind != NULL_NONE && self.0.get(index as usize).is_some_and(|k| k.load(Ordering::Relaxed) == kind)
+    }
+
+    /// Slot `index` was written with the null view `kind` ([`NULL_NONE`]: something else).
+    #[inline]
+    fn set(&self, index: u32, kind: u8) {
+        if let Some(k) = self.0.get(index as usize) {
+            k.store(kind, Ordering::Relaxed);
+        }
+    }
+
+    /// Slot `index` is about to be written: what it shows is not known.
+    #[inline]
+    fn forget(&self, index: u32) {
+        if let Some(k) = self.0.get(index as usize)
+            && k.load(Ordering::Relaxed) != NULL_NONE
+        {
+            k.store(NULL_NONE, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod null_shown_tests {
+    use super::*;
+
+    #[test]
+    fn null_views_of_fixed_kinds_are_told_apart() {
+        assert_eq!(null_kind(&View::Constant(0x1000, 256)), NULL_CBV);
+        let mut buffer = [0u32; 14];
+        buffer[0] = 1;
+        assert_eq!(null_kind(&View::Placed(false, buffer, [0; 16])), NULL_BUFFER_SRV);
+        assert_eq!(null_kind(&View::Placed(true, buffer, [0; 16])), NULL_BUFFER_UAV);
+        let mut desc = [0u32; 10];
+        desc[1] = 1;
+        assert_eq!(null_kind(&View::Shader(0, Some(desc))), NULL_BUFFER_SRV);
+        assert_eq!(null_kind(&View::Unordered(0, 0, Some(desc))), NULL_BUFFER_UAV);
+        // Textures: their null view (or stand-in) depends on the description.
+        let texture = [0u32; 14];
+        assert_eq!(null_kind(&View::Placed(false, texture, [0; 16])), NULL_NONE);
+        assert_eq!(null_kind(&View::Placed(true, texture, [0; 16])), NULL_NONE);
+        desc[1] = 4;
+        assert_eq!(null_kind(&View::Shader(0, Some(desc))), NULL_NONE);
+        assert_eq!(null_kind(&View::Unordered(0, 0, Some(desc))), NULL_NONE);
+        assert_eq!(null_kind(&View::Shader(0, None)), NULL_NONE);
+    }
+
+    #[test]
+    fn a_slot_shows_a_null_kind_until_written() {
+        let shown = NullShown::new(4);
+        assert!(!shown.shows(1, NULL_CBV));
+        shown.set(1, NULL_CBV);
+        assert!(shown.shows(1, NULL_CBV));
+        assert!(!shown.shows(1, NULL_BUFFER_SRV));
+        assert!(!shown.shows(2, NULL_CBV));
+        shown.forget(1);
+        assert!(!shown.shows(1, NULL_CBV));
+        // Nothing known never matches.
+        shown.set(3, NULL_NONE);
+        assert!(!shown.shows(3, NULL_NONE));
+        // Not kept: never shown.
+        let none = NullShown::new(0);
+        none.set(0, NULL_CBV);
+        assert!(!none.shows(0, NULL_CBV));
+        none.forget(0);
     }
 }
 
@@ -405,6 +536,8 @@ pub(crate) struct HostHeap {
     published_strides: Slots,
     /// What each slot of `strides` holds (`DARNER_STRIDE_SKIP=1`; else empty).
     stride_shadow: StrideShadow,
+    /// The null view each title slot shows (`DARNER_NULL_KEEP=1`; else empty).
+    null_shown: NullShown,
     strides_wb: bool,
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
@@ -3820,6 +3953,7 @@ impl HostHeap {
             strides,
             published_strides: Slots::new(if sampler || !darner_shader::emit::view_start_remainder() { 0 } else { count as usize }),
             stride_shadow,
+            null_shown: NullShown::new(if sampler || !null_keep() { 0 } else { count as usize }),
             strides_wb,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
@@ -7032,6 +7166,8 @@ impl HostHeap {
 
     #[inline]
     fn cpu_unsettled(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // (Every handle to a slot is had here: one may write it.)
+        self.null_shown.forget(index);
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
@@ -7399,14 +7535,28 @@ impl HostHeap {
                     self.stand_ended(index, key, &view, route);
                 }
             }
-            let stand_in = if kept.is_none() && !self.sampler {
-                neutral_for(&view, self.at(index))
-            } else {
+            // (`DARNER_NULL_KEEP=1`: the slot shows the null view of this kind
+            // already, and nothing has had a handle to it since: left so.)
+            let null = if kept.is_none() && !self.null_shown.is_empty() { null_kind(&view) } else { NULL_NONE };
+            let stand_in = if self.null_shown.shows(index, null) {
+                crate::tally::add(&NULLS_KEPT[1], 1);
                 None
+            } else {
+                let stand_in = if kept.is_none() && !self.sampler {
+                    neutral_for(&view, self.at(index))
+                } else {
+                    None
+                };
+                if kept.is_some() || !self.sampler {
+                    self.put(index);
+                }
+                if !self.null_shown.is_empty() {
+                    // (After the writes above, which forgot what the slot showed.)
+                    self.null_shown.set(index, null);
+                    crate::tally::add(&NULLS_KEPT[0], u64::from(null != NULL_NONE));
+                }
+                stand_in
             };
-            if kept.is_some() || !self.sampler {
-                self.put(index);
-            }
             self.twin_made(index, kept.is_some() && twinned(&view));
             if darner_shader::emit::view_start_remainder() {
                 // Publication on title slots is still volatile. Keep the
