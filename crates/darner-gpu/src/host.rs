@@ -3046,6 +3046,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Another number at each reset ([`HostList::recording`]); no two lists have the same.
+    recorded: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// When the title last submitted the list, as `crate::heap_twin` counts
@@ -9720,6 +9722,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                recorded: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 twin_seq: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -14198,6 +14201,7 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        self.recorded.store(next_epoch(), Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -14352,6 +14356,12 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// The list's number since its last reset: what [`HostList::first_use`] and
+    /// [`HostList::keep`] hold is the same while it is.
+    pub(crate) fn recording(&self) -> u64 {
+        self.recorded.load(Ordering::Relaxed)
     }
 
     /// A title call that may record into the list (all but indirect

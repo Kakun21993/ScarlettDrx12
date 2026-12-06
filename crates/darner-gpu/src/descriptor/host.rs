@@ -9341,6 +9341,12 @@ fn hurry_on() -> bool {
     keep_shown() == 3
 }
 
+/// Whether [`HostHeap::hurry_pass`] can ever find something to do (with neither switch it
+/// answers `None` at once).
+pub(crate) fn hurry_possible() -> bool {
+    hurry_on() || crate::resource::tex_residency_on()
+}
+
 /// What a texture slot written with a view of another texture does until
 /// that one is made and uploaded: goes on showing what it showed (`kept`),
 /// and whether its upload is hurried (`hurry`, [`HostHeap::hurry_pass`]).

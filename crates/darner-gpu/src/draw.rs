@@ -239,6 +239,66 @@ pub(crate) fn table_line(frames: f64) {
     }
     ref_line(frames);
     crate::descriptor::host::skip_line(frames);
+    if heap_memo() {
+        let [hits, misses] = HEAP_MEMO.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+        tracing::info!("view heap tables per frame (DARNER_HEAP_MEMO): {hits:.0} answers given again, {misses:.0} looked up");
+    }
+}
+
+/// `DARNER_HEAP_MEMO=1` (off by default): [`State::heap_buffers`] and
+/// [`State::heap_strides`] remember their last answer with the host list's recording
+/// ([`HostList::recording`]) and the heaps set ([`State::heap_memo`]), and give it again
+/// while both are the same, without looking up the heap, its table, or asking the list
+/// ([`HostList::first_use`], a lock and a set) again. Forgotten when the heaps are set,
+/// and when the state is reset or cleared. Read once.
+///
+/// After CNF-Larp as carried by Gimzzy-Larp 2.0.0 (GPL-3.0-or-later):
+/// `LARP_FAST_HEAP_TABLES` (`draw.rs`, `heap_tables`).
+fn heap_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HEAP_MEMO").is_some_and(|v| v == "1"))
+}
+
+/// [`heap_memo`], since the last [`table_line`]: answers given again, answers looked up.
+static HEAP_MEMO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The answer `memo` holds for the list's recording `recording` and the heaps `heaps`.
+fn memo_hit(memo: &(u64, [usize; 2], u64), recording: u64, heaps: [usize; 2]) -> Option<u64> {
+    (memo.0 == recording && memo.1 == heaps && memo.2 != 0).then_some(memo.2)
+}
+
+#[cfg(test)]
+mod heap_memo_tests {
+    use super::{State, memo_hit};
+
+    #[test]
+    fn the_memo_answers_only_for_its_recording_and_heaps() {
+        let memo = (7, [0x100, 0x200], 0x9000);
+        assert_eq!(memo_hit(&memo, 7, [0x100, 0x200]), Some(0x9000));
+        // Another recording of the list (reset since), or another list.
+        assert_eq!(memo_hit(&memo, 8, [0x100, 0x200]), None);
+        // Other heaps.
+        assert_eq!(memo_hit(&memo, 7, [0x300, 0x200]), None);
+        assert_eq!(memo_hit(&memo, 7, [0x100, 0]), None);
+        // Nothing remembered (or no answer then).
+        assert_eq!(memo_hit(&(7, [0x100, 0x200], 0), 7, [0x100, 0x200]), None);
+        assert_eq!(memo_hit(&Default::default(), 0, [0; 2]), None);
+    }
+
+    #[test]
+    fn setting_heaps_clearing_or_resetting_forgets_the_memo() {
+        let remembered = [(7, [0x100, 0x200], 0x9000); 2];
+        let mut state = State::default();
+        state.heap_memo = remembered;
+        state.set_heaps(&[]);
+        assert_eq!(state.heap_memo, [Default::default(); 2]);
+        state.heap_memo = remembered;
+        state.clear_state(std::ptr::null_mut());
+        assert_eq!(state.heap_memo, [Default::default(); 2]);
+        state.heap_memo = remembered;
+        state.reset(std::ptr::null_mut());
+        assert_eq!(state.heap_memo, [Default::default(); 2]);
+    }
 }
 
 /// `DARNER_REF_STATS=1` (off by default): where the buffer references draws and
@@ -1073,6 +1133,10 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// [`heap_memo`]: what [`State::heap_buffers`] and [`State::heap_strides`] last
+    /// answered, with the host list's [`HostList::recording`] and the heaps they answered
+    /// for (0: nothing).
+    heap_memo: [(u64, [usize; 2], u64); 2],
     /// The host list (its address) and its epoch the tracking above is valid
     /// for. Another list, or the same list once its `HostList::reset` gave it
     /// a new epoch, has none of what the tracking says bound: a change here
@@ -3142,6 +3206,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.heap_memo = Default::default();
         self.fresh_tables.trim();
         self.table_records.trim();
         self.root_srv_slots.trim();
@@ -3191,6 +3256,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.heap_memo = Default::default();
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -3251,6 +3317,7 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         let was = std::mem::take(&mut self.heaps);
+        self.heap_memo = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -4712,7 +4779,26 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        // (`DARNER_HEAP_MEMO=1`: asked again in the same recording of the list
+        // with the same heaps, the answer is the same and the list has asked
+        // already. Not while `HostHeap::hurry_pass` may find work at any ask.)
+        if !heap_memo() || crate::descriptor::host::hurry_possible() {
+            return self.heap_buffers_looked(list);
+        }
+        let recording = list.recording();
+        if let Some(gpu) = memo_hit(&self.heap_memo[0], recording, self.heaps) {
+            crate::tally::add(&HEAP_MEMO[0], 1);
+            return Some(gpu);
+        }
+        crate::tally::add(&HEAP_MEMO[1], 1);
+        let gpu = self.heap_buffers_looked(list);
+        self.heap_memo[0] = (recording, self.heaps, gpu.unwrap_or(0));
+        gpu
+    }
+
+    /// [`State::heap_buffers`], looked up.
+    fn heap_buffers_looked(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -4807,7 +4893,24 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&mut self, list: &HostList) -> Option<u64> {
+        // (`DARNER_HEAP_MEMO=1`, as `heap_buffers`.)
+        if !heap_memo() {
+            return self.heap_strides_looked(list);
+        }
+        let recording = list.recording();
+        if let Some(gpu) = memo_hit(&self.heap_memo[1], recording, self.heaps) {
+            crate::tally::add(&HEAP_MEMO[0], 1);
+            return Some(gpu);
+        }
+        crate::tally::add(&HEAP_MEMO[1], 1);
+        let gpu = self.heap_strides_looked(list);
+        self.heap_memo[1] = (recording, self.heaps, gpu.unwrap_or(0));
+        gpu
+    }
+
+    /// [`State::heap_strides`], looked up.
+    fn heap_strides_looked(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
