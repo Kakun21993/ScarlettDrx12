@@ -2446,6 +2446,12 @@ fn stage_served(
     }
 }
 
+/// `DARNER_STREAM_STAGES`: what the pass found of slot `index`, for a slot
+/// that shows a stand-in (`crate::stagetimes::standwait::saw`).
+fn stage_saw(host: &crate::descriptor::host::HostHeap, index: u32, what: u16) {
+    crate::stagetimes::standwait::saw(std::ptr::from_ref(host) as usize, index, what);
+}
+
 /// Of [`HEAP_TEXTURE_REST`]' place 4 (slots shown after their upload,
 /// flipped or made at once), since the last 5-second line: nanoseconds and
 /// calls of slots made at once (`HostHeap::mirror` by the pass), of slots
@@ -5768,6 +5774,11 @@ impl State {
             let is_urgent = !urgent.is_empty() && urgent.contains(&index);
             if (at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most) && !is_urgent {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
+                if crate::stagetimes::on() {
+                    for &(index, _) in &due[pos..] {
+                        stage_saw(host, index, crate::stagetimes::standwait::BUDGET);
+                    }
+                }
                 served = false;
                 break;
             }
@@ -5932,6 +5943,7 @@ impl State {
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::AWAY);
+                    stage_saw(host, index, crate::stagetimes::standwait::UNMAPPED);
                     // Streamed out: what the slot showed is let go.
                     rest(0, || host.texture_slot_gone(index));
                     tells.tell(index, write, Told::Later(frame, most));
@@ -5943,6 +5955,7 @@ impl State {
                     if mapped <= rest(0, || host.texture_slot_mapped(index)) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::NO_MORE);
+                        stage_saw(host, index, crate::stagetimes::standwait::PARTLY);
                         tells.tell(index, write, Told::Later(frame, most));
                         continue;
                     }
@@ -6007,6 +6020,7 @@ impl State {
                             WindowAdmission::Admitted => first_upload = true,
                             WindowAdmission::Full => {}
                             WindowAdmission::CommitDeferred => {
+                                stage_saw(host, index, crate::stagetimes::standwait::STAGING);
                                 served = false;
                                 break;
                             }
@@ -6107,11 +6121,13 @@ impl State {
                     } else if pass_full {
                         // Not held back for seconds: due again at the next
                         // pass, which lets the next bytes be made.
+                        stage_saw(host, index, crate::stagetimes::standwait::BUDGET);
                         break;
                     } else if !first_upload && !tiny && !parked {
                         refused += 1;
                         SLOTS_HELD.fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::HELD);
+                        stage_saw(host, index, crate::stagetimes::standwait::NO_ROOM);
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
                             // (`most`), or until the card has room; the pass
@@ -6149,6 +6165,7 @@ impl State {
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
             if !first_upload && !rest(6, || crate::residency::admit_texture_pass(required)) {
+                stage_saw(host, index, crate::stagetimes::standwait::STAGING);
                 served = false;
                 break;
             }
@@ -6211,6 +6228,7 @@ impl State {
             };
             let placed = timed(6, || view.as_ref().and_then(crate::descriptor::host::placed_texture));
             if crate::residency::upload_refused() {
+                stage_saw(host, index, crate::stagetimes::standwait::STAGING);
                 served = false;
                 break;
             }
@@ -6233,10 +6251,12 @@ impl State {
             // from it first (`crate::texture::seed_later`).
             crate::texture::seed_pending(list, resource);
             let Ok(texture) = timed(5, || crate::resource::host_resource_for_upload(resource)) else {
+                stage_saw(host, index, crate::stagetimes::standwait::STAGING);
                 served = false;
                 break;
             };
             if crate::residency::upload_refused() {
+                stage_saw(host, index, crate::stagetimes::standwait::STAGING);
                 served = false;
                 break;
             }
@@ -6262,6 +6282,7 @@ impl State {
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
+                stage_saw(host, index, crate::stagetimes::standwait::SAME);
                 stage_served(host, index, checked.is_some(), || stage_memory.or_else(|| crate::texture::title_span(resource, first)));
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
@@ -6319,6 +6340,7 @@ impl State {
                 });
             }
             if ahead.is_none() && crate::residency::upload_refused() {
+                stage_saw(host, index, crate::stagetimes::standwait::STAGING);
                 served = false;
                 break;
             }
@@ -6339,6 +6361,7 @@ impl State {
             if ahead.is_none()
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
+                stage_saw(host, index, crate::stagetimes::standwait::STAGING);
                 served = false;
                 break;
             }
@@ -6413,6 +6436,7 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
+            stage_saw(host, index, crate::stagetimes::standwait::HANDED);
             stage_served(host, index, checked.is_some(), || stage_memory.or_else(|| crate::texture::title_span(resource, first)));
             // Run when the submission carrying the list has (an upload ahead: `texture::ahead`).
             if ahead.is_none()

@@ -4620,6 +4620,7 @@ impl HostHeap {
                 LATE[3].fetch_add(u64::from(way == noneutral::Way::Neutral), Relaxed);
             } else {
                 noneutral::count(noneutral::Site::ShowAfter, noneutral::class(&view), noneutral::Way::Kept, None, false);
+                self.stand_noted(noneutral::Site::ShowAfter, index, key, &view);
             }
             stale
         };
@@ -4670,6 +4671,7 @@ impl HostHeap {
         if site == noneutral::Site::AtOnce {
             noneutral::unmade(unmade_why(view));
         }
+        self.stand_noted(site, index, key, view);
         let mut tiny = None;
         let mut zero = None;
         let way = if mode == 0 {
@@ -4752,6 +4754,40 @@ impl HostHeap {
         self.keep(index, kept);
         self.note_stand(index, key, way);
         way
+    }
+
+    /// `DARNER_STREAM_STAGES`: title slot `index` was written at `site` with
+    /// the record `key` (`view`), whose texture is not ready: noted until it
+    /// is made ([`crate::stagetimes::standwait`]). Texture slots alone, as
+    /// [`noneutral::count`] counts them.
+    fn stand_noted(&self, site: noneutral::Site, index: u32, key: u64, view: &View) {
+        use crate::stagetimes::standwait::{self, Began};
+        use noneutral::{Site, Unmade};
+        if !crate::stagetimes::on() || noneutral::class(view) != noneutral::Class::Texture {
+            return;
+        }
+        let began = match site {
+            Site::Later if matches!(view, View::Placed(..)) => Began::Placed,
+            Site::Later => Began::NoCopy,
+            Site::AtOnce => match unmade_why(view) {
+                Unmade::Refused => Began::Refused,
+                Unmade::PlacedNotMade => Began::PlacedNotMade,
+                _ => Began::NotAllowed,
+            },
+            Site::ShowAfter => Began::Upload,
+            Site::NewLater => Began::ListsBefore,
+            Site::Table => return,
+        };
+        standwait::written(std::ptr::from_ref(self) as usize, index, key, began);
+    }
+
+    /// `DARNER_STREAM_STAGES`: title slot `index` is made from the record
+    /// `key` (`view`) by `route` ([`crate::stagetimes::standwait::ready`]).
+    fn stand_ended(&self, index: u32, key: u64, view: &View, route: crate::stagetimes::standwait::Route) {
+        if crate::stagetimes::on() {
+            let heap = std::ptr::from_ref(self) as usize;
+            crate::stagetimes::standwait::ready(heap, index, key, route, || crate::stagetimes::standwait::view_memory(view));
+        }
     }
 
     /// What title slot `index`'s stand-in for the record `key` is, if it
@@ -5027,6 +5063,7 @@ impl HostHeap {
                 }
                 self.made.set(index, key);
                 self.keep(index, kept);
+                self.stand_ended(index, key, &view, crate::stagetimes::standwait::Route::Bake);
                 (true, stale)
             } else {
                 (false, stale)
@@ -5107,6 +5144,7 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                self.stand_ended(f.index, f.key, &view, crate::stagetimes::standwait::Route::Flip);
                 // A moved copy is shown, its upload run: later slots of it
                 // may be made at once.
                 if f.force
@@ -7029,6 +7067,7 @@ impl HostHeap {
         let Some((view, _)) = record else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
+            crate::stagetimes::standwait::gone(std::ptr::from_ref(self) as usize, index);
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
@@ -7103,6 +7142,7 @@ impl HostHeap {
                             } else {
                                 let class = noneutral::class(&view);
                                 noneutral::count(noneutral::Site::Later, class, noneutral::Way::Kept, None, false);
+                                self.stand_noted(noneutral::Site::Later, index, key, &view);
                             }
                         }
                         if !self.sampler && meanwhile(keep_shown(), kin_shown, is_texture_view(&view)).hurry {
@@ -7160,6 +7200,7 @@ impl HostHeap {
                 } else {
                     let class = noneutral::class(&view);
                     noneutral::count(noneutral::Site::NewLater, class, noneutral::Way::Kept, None, false);
+                    self.stand_noted(noneutral::Site::NewLater, index, key, &view);
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, force: false };
@@ -7221,6 +7262,10 @@ impl HostHeap {
             if kept.is_some() && !self.sampler && is_texture_view(&view) {
                 let class = noneutral::class(&view);
                 noneutral::count(noneutral::Site::AtOnce, class, noneutral::Way::Ready, None, false);
+                if crate::stagetimes::on() {
+                    let route = crate::stagetimes::standwait::route(super::IN_TEXTURE_PASS.get(), for_draw);
+                    self.stand_ended(index, key, &view, route);
+                }
             }
             let stand_in = if kept.is_none() && !self.sampler {
                 neutral_for(&view, self.at(index))

@@ -2312,6 +2312,8 @@ pub(crate) fn make_waiting() {
         HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut *guard)
     };
+    // (`DARNER_STREAM_STAGES`: the slots made here were waiting for a host copy.)
+    let _host_copy = crate::stagetimes::standwait::host_copying();
     for resource in made {
         let handles = WAITING
             .lock()

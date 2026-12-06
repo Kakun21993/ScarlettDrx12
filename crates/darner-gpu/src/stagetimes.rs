@@ -34,7 +34,8 @@
 //! Every 5 s (at the title's Present) one line, `stream stages
 //! (DARNER_STREAM_STAGES):`, and the same figures as the last columns of
 //! the benchmark record (`crate::bench`, `stage_*`; filled on the row after
-//! each line, empty on the others).
+//! each line, empty on the others). After it, how long texture slots showed
+//! a stand-in and for what ([`standwait`]: two lines).
 //!
 //! Cost: with the switch off a relaxed load of a `OnceLock` and a branch at
 //! each place; nothing is timed or kept. With it on: atomics only on the
@@ -51,6 +52,8 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+pub(crate) mod standwait;
 
 /// Whether it is on (`DARNER_STREAM_STAGES=1`; read once).
 #[inline]
@@ -549,6 +552,7 @@ pub(crate) fn frame() {
         backlog_most: BACKLOG_MOST.swap(0, Relaxed),
     };
     tracing::info!("{}", summary.line((now - since) as f64 / 1e6));
+    standwait::line((now - since) as f64 / 1e6);
     *FRESH.lock().unwrap_or_else(|e| e.into_inner()) = Some(summary.columns());
 }
 
