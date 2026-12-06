@@ -597,6 +597,11 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// `DARNER_STAND_LANDED=1`: the title slots that show a stand-in for a
+    /// placed texture view ([`Standing`]); empty with the switch off. A leaf
+    /// lock: taken under a slot's lock where it is written, and by the pass
+    /// with no other lock held.
+    standing: Mutex<Standing>,
     /// Last remap processed by this heap. The lock also serializes its passes.
     remap_cursor: Mutex<u64>,
     /// Hardware ray tracing (`DARNER_HW_RT=1`): the title's slots holding a
@@ -1366,6 +1371,111 @@ impl Spans {
             .filter(|&slot| self.reaches(slot, start))
             .collect()
     }
+}
+
+/// `DARNER_STAND_LANDED=1` (off): the title slots of a host heap that show
+/// a stand-in for a placed texture view, each with the memory the view
+/// reads (from its first level, as the pass takes it) and the record noted
+/// ([`HostHeap::standing`]). Stream bytes that land there bring the slot
+/// back to the texture pass ([`HostHeap::texture_slots_remapped`]), where
+/// [`Spans`] cannot: a slot a draw's table read lately is never put there,
+/// and its overlap query takes only the last span that starts before a
+/// range. A slot is put here under its own lock where its stand-in is noted,
+/// and taken out where it is made from its record. A leaf lock.
+#[derive(Default)]
+pub(crate) struct Standing {
+    by_start: std::collections::BTreeMap<u64, std::collections::BTreeSet<u32>>,
+    /// Each slot's `(start, end, key)`.
+    by_slot: std::collections::HashMap<u32, (u64, u64, u64)>,
+    /// The longest span put here so far: how far before a range a span
+    /// that reaches into it may start.
+    longest: u64,
+}
+
+impl Standing {
+    /// Slot `index` shows a stand-in for the record `key`, whose view reads
+    /// `[start, end)`; it takes the place of what the slot had here.
+    fn insert(&mut self, index: u32, start: u64, end: u64, key: u64) {
+        if self.by_slot.get(&index) == Some(&(start, end, key)) {
+            return;
+        }
+        self.remove(index);
+        if end <= start || start == 0 {
+            return;
+        }
+        self.by_start.entry(start).or_default().insert(index);
+        self.by_slot.insert(index, (start, end, key));
+        self.longest = self.longest.max(end - start);
+    }
+
+    /// Slot `index` shows no stand-in here any more.
+    fn remove(&mut self, index: u32) {
+        let Some((start, _, _)) = self.by_slot.remove(&index) else {
+            return;
+        };
+        if let Some(slots) = self.by_start.get_mut(&start) {
+            slots.remove(&index);
+            if slots.is_empty() {
+                self.by_start.remove(&start);
+            }
+        }
+    }
+
+    /// The record slot `index` was put here with.
+    fn key(&self, index: u32) -> Option<u64> {
+        self.by_slot.get(&index).map(|s| s.2)
+    }
+
+    /// The slots whose span overlaps one of `ranges` (each `[start, end)`),
+    /// in order, once each.
+    fn overlapping(&self, ranges: &[(u64, u64)]) -> Vec<u32> {
+        let mut slots: Vec<u32> = ranges
+            .iter()
+            .filter(|&&(start, end)| end > start)
+            .flat_map(|&(start, end)| {
+                self.by_start
+                    .range(start.saturating_sub(self.longest)..end)
+                    .flat_map(|(_, slots)| slots.iter().copied())
+                    .filter(move |slot| self.by_slot.get(slot).is_some_and(|s| s.1 > start))
+            })
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    /// Every slot here, in order.
+    fn all(&self) -> Vec<u32> {
+        let mut slots: Vec<u32> = self.by_slot.keys().copied().collect();
+        slots.sort_unstable();
+        slots
+    }
+}
+
+/// Whether stream bytes landing over a slot that shows a stand-in bring it
+/// back to the texture pass ([`Standing`]; `DARNER_STAND_LANDED=1`, off).
+fn stand_landed() -> bool {
+    crate::asked_for!("DARNER_STAND_LANDED")
+}
+
+/// Since the start (`DARNER_STAND_LANDED`): slots made due by landed
+/// ranges over their stand-in's memory; of them not in [`Spans`]; of them a
+/// draw table's lately; of them made from their record but showing the
+/// neutral texture, made again.
+pub(crate) static STAND_LANDED: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The words the texture queue's line adds for [`STAND_LANDED`] (none with
+/// the switch off).
+pub(crate) fn stand_landed_words() -> String {
+    if !stand_landed() {
+        return String::new();
+    }
+    let [due, unspanned, tabled, remade] = STAND_LANDED.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+    format!(
+        " (and {due} slots showing a stand-in made due by stream bytes landing over them, DARNER_STAND_LANDED: \
+         {unspanned} of them not in the spans, {tabled} a draw table's lately, {remade} made again from the neutral texture)"
+    )
 }
 
 /// Title memory written behind the guards' back whose bytes are there
@@ -3982,6 +4092,7 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            standing: Mutex::default(),
             remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).cursor()),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
@@ -4474,8 +4585,8 @@ impl HostHeap {
         }
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ranges) = ranges {
-                ranges.into_iter().flat_map(|(start, end)| placed.slots_in(start, end)).collect()
+            if let Some(ranges) = ranges.as_ref() {
+                ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
             } else {
                 placed.by_slot.keys().copied().collect()
             }
@@ -4484,7 +4595,24 @@ impl HostHeap {
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         *cursor = latest;
-        if slots.is_empty() {
+        // `DARNER_STAND_LANDED=1`: the slots that show a stand-in whose
+        // memory the ranges touch (all of them for a heap that lags),
+        // tables' slots and those outside the spans too; those a draw's
+        // table made this frame are up to date.
+        let standing: Vec<u32> = if stand_landed() && !self.sampler {
+            let mut standing = {
+                let standing = self.standing.lock().unwrap_or_else(|e| e.into_inner());
+                match ranges.as_ref() {
+                    Some(ranges) => standing.overlapping(ranges),
+                    None => standing.all(),
+                }
+            };
+            standing.retain(|&slot| !self.table_read_now(slot, frame));
+            standing
+        } else {
+            Vec::new()
+        };
+        if slots.is_empty() && standing.is_empty() {
             return 0;
         }
         let mut gone = self.gone_slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -4497,9 +4625,67 @@ impl HostHeap {
                 textures.changed(slot, frame, frame + 1);
             }
         }
+        // (Due at `frame + 1`: the note before a stream write precedes its
+        // bytes, the one after follows them. A pass at work on the slot
+        // tells nothing for its old write number.)
+        for &slot in &standing {
+            textures.changed(slot, frame, frame + 1);
+        }
+        drop(textures);
         drop(gone);
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
-        slots.len()
+        if standing.is_empty() {
+            return slots.len();
+        }
+        drop(cursor);
+        let also = standing.iter().filter(|slot| slots.binary_search(slot).is_err()).count();
+        self.stand_landed_made_due(&standing, frame);
+        slots.len() + also
+    }
+
+    /// `DARNER_STAND_LANDED=1`: counts the slots showing a stand-in that
+    /// [`HostHeap::refresh_remapped`] made due, and makes again those made
+    /// from their record that show the neutral texture (a make that failed,
+    /// counted as made: nothing else makes them again). A slot made from its
+    /// record otherwise shows no stand-in, and leaves [`Standing`]. Each
+    /// slot's lock alone, [`Standing`]'s under it.
+    fn stand_landed_made_due(&self, slots: &[u32], frame: u64) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        STAND_LANDED[0].fetch_add(slots.len() as u64, Relaxed);
+        for &slot in slots {
+            let bit = 1u64 << (slot % 64);
+            let spanned = self.spanned.0.get(slot as usize / 64).is_some_and(|w| w.load(Acquire) & bit != 0);
+            STAND_LANDED[1].fetch_add(u64::from(!spanned), Relaxed);
+            STAND_LANDED[2].fetch_add(u64::from(self.tabled_lately(slot, frame)), Relaxed);
+            let neutral = {
+                let _held = self.made.lock(slot);
+                let made = self.made.get(slot).unwrap_or(0);
+                let standing = self.standing.lock().unwrap_or_else(|e| e.into_inner());
+                match standing.key(slot) {
+                    Some(key) if key == made => {
+                        drop(standing);
+                        let neutral = self.raw_in(slot).is_some_and(is_neutral);
+                        if !neutral {
+                            self.standing.lock().unwrap_or_else(|e| e.into_inner()).remove(slot);
+                        }
+                        neutral
+                    }
+                    _ => false,
+                }
+            };
+            if neutral {
+                STAND_LANDED[3].fetch_add(1, Relaxed);
+                self.make_again(slot);
+            }
+        }
+    }
+
+    /// Whether a draw made title slot `index` this frame from what it held,
+    /// having read it through a table (as [`HostHeap::queue_texture_inner`]
+    /// tells it).
+    fn table_read_now(&self, index: u32, frame: u64) -> bool {
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        tabled_out() && self.tabled_stamp(index) == now | TABLED_READ
     }
 
     /// Makes the slots of the textures filled with less than was mapped
@@ -5016,6 +5202,9 @@ impl HostHeap {
     fn stand_noted(&self, site: noneutral::Site, index: u32, key: u64, view: &View) {
         use crate::stagetimes::standwait::{self, Began};
         use noneutral::{Site, Unmade};
+        if site != Site::Table {
+            self.stand_index(index, key, view);
+        }
         if !crate::stagetimes::on() || noneutral::class(view) != noneutral::Class::Texture {
             return;
         }
@@ -5032,6 +5221,35 @@ impl HostHeap {
             Site::Table => return,
         };
         standwait::written(std::ptr::from_ref(self) as usize, index, key, began, || standwait::what_of(view));
+    }
+
+    /// `DARNER_STAND_LANDED=1`: title slot `index` shows a stand-in for the
+    /// record `key`; a placed texture view's slot is put in [`Standing`]
+    /// with the memory it reads from its first level (as [`Spans::shows`]
+    /// takes it), in place of what it had there. Under the slot's lock.
+    fn stand_index(&self, index: u32, key: u64, view: &View) {
+        if !stand_landed() || self.sampler {
+            return;
+        }
+        let View::Placed(false, resource, desc) = view else {
+            return;
+        };
+        if resource[0] == 1 {
+            return;
+        }
+        let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        let Some(held) = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc)) else {
+            return;
+        };
+        self.standing.lock().unwrap_or_else(|e| e.into_inner()).insert(index, at, at.saturating_add(held), key);
+    }
+
+    /// `DARNER_STAND_LANDED=1`: title slot `index` shows no stand-in any
+    /// more (made from its record, or no view). Under the slot's lock.
+    fn stand_unindex(&self, index: u32) {
+        if stand_landed() && !self.sampler {
+            self.standing.lock().unwrap_or_else(|e| e.into_inner()).remove(index);
+        }
     }
 
     /// `DARNER_STREAM_STAGES`: title slot `index` is made from the record
@@ -5369,6 +5587,7 @@ impl HostHeap {
                 }
                 self.made.set(index, key);
                 self.keep(index, kept);
+                self.stand_unindex(index);
                 self.stand_ended(index, key, &view, crate::stagetimes::standwait::Route::Bake);
                 (true, stale)
             } else {
@@ -5450,6 +5669,7 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                self.stand_unindex(f.index);
                 self.stand_ended(f.index, f.key, &view, crate::stagetimes::standwait::Route::Flip);
                 // A moved copy is shown, its upload run: later slots of it
                 // may be made at once.
@@ -7411,6 +7631,7 @@ impl HostHeap {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             crate::stagetimes::standwait::gone(std::ptr::from_ref(self) as usize, index);
+            self.stand_unindex(index);
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
@@ -7606,6 +7827,9 @@ impl HostHeap {
                 drop(held);
                 self.unmake_stale(index, stale);
                 return Some((view, already_tabled));
+            }
+            if kept.is_some() {
+                self.stand_unindex(index);
             }
             if kept.is_some() && !self.sampler && is_texture_view(&view) {
                 let class = noneutral::class(&view);
@@ -10324,6 +10548,48 @@ mod tests {
         // The view from level 1 goes: the texture is viewed from level 3.
         spans.forget(2);
         assert_eq!(spans.first_viewed(0x1_0000), Some(3));
+    }
+
+    /// `DARNER_STAND_LANDED`: the slots showing a stand-in are found by the
+    /// ranges that land over their memory, at the edges and from far
+    /// before a range, put in again with another record, taken out.
+    #[test]
+    fn standing_slots_are_found_by_what_lands_over_them() {
+        let mut standing = Standing::default();
+        // A long texture, and two short ones inside its span (`Spans`
+        // finds only the last that starts before a range).
+        standing.insert(1, 0x1_0000, 0x9_0000, 0xa);
+        standing.insert(2, 0x2_0000, 0x2_1000, 0xb);
+        standing.insert(3, 0x3_0000, 0x3_1000, 0xc);
+        // No memory: not put in.
+        standing.insert(4, 0, 0x1000, 0xd);
+        standing.insert(5, 0x5000, 0x5000, 0xe);
+        assert_eq!(standing.all(), [1, 2, 3]);
+        assert_eq!(standing.overlapping(&[(0x8_0000, 0x8_1000)]), [1]);
+        assert_eq!(standing.overlapping(&[(0x3_0800, 0x3_0900)]), [1, 3]);
+        // The edges: a range that ends where a span starts, or starts where
+        // it ends, does not touch it.
+        assert_eq!(standing.overlapping(&[(0x2_1000, 0x3_0000)]), [1]);
+        assert_eq!(standing.overlapping(&[(0x9_0000, 0xa_0000), (0x8000, 0x1_0000)]), Vec::<u32>::new());
+        assert_eq!(standing.overlapping(&[(0x8fff, 0x1_0001), (0x2_0fff, 0x2_1000)]), [1, 2]);
+        // An empty range touches nothing.
+        assert_eq!(standing.overlapping(&[(0x2_0800, 0x2_0800)]), Vec::<u32>::new());
+        // Another record, elsewhere: the old span is gone.
+        standing.insert(2, 0x6_0000_0000, 0x6_0000_2000, 0xf);
+        assert_eq!(standing.key(2), Some(0xf));
+        assert_eq!(standing.overlapping(&[(0x2_0000, 0x2_1000)]), [1]);
+        assert_eq!(standing.overlapping(&[(0x6_0000_1000, 0x6_0000_1001)]), [2]);
+        // The same again: nothing changes.
+        standing.insert(2, 0x6_0000_0000, 0x6_0000_2000, 0xf);
+        assert_eq!(standing.all(), [1, 2, 3]);
+        standing.remove(1);
+        standing.remove(1);
+        assert_eq!(standing.key(1), None);
+        assert_eq!(standing.overlapping(&[(0x8_0000, 0x8_1000)]), Vec::<u32>::new());
+        assert_eq!(standing.all(), [2, 3]);
+        standing.remove(2);
+        standing.remove(3);
+        assert!(standing.by_start.is_empty() && standing.by_slot.is_empty());
     }
 
     /// Views of one placed texture are told from views of others by the
