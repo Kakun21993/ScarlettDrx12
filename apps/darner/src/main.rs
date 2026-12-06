@@ -484,8 +484,9 @@ enum Command {
         #[arg(long = "exe", value_name = "NAME")]
         exes: Vec<String>,
     },
-    /// Re-encode the decoded streaming ranges a streaming log (DARNER_DSTORAGE_LOG)
-    /// names as GDeflate side stores in another folder; the input is only read.
+    /// Re-encode the game's compressed streaming ranges (from texture packs' tables,
+    /// an entry table, a streaming log) as GDeflate side stores in another folder;
+    /// the input is only read.
     #[cfg(windows)]
     Repack {
         /// The game's folder.
@@ -494,9 +495,12 @@ enum Command {
         /// Where the side stores go (`<archive>.gdeflate` folders).
         #[arg(long)]
         output: PathBuf,
-        /// A streaming log of the game's requests.
+        /// A streaming log of the game's requests (DARNER_DSTORAGE_LOG; else requests.log in or beside the output).
         #[arg(long)]
-        requests: PathBuf,
+        requests: Option<PathBuf>,
+        /// An entry table of the archives' chunks (else entries.tsv in or beside the output).
+        #[arg(long)]
+        entries: Option<PathBuf>,
         /// Stop after this many GB of GDeflate streams written in this run.
         #[arg(long)]
         limit_gb: Option<f64>,
@@ -904,8 +908,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Command::Repack { input, output, requests, limit_gb, runtime } => {
-            repack::run(&input, &output, &requests, limit_gb, runtime.as_deref())
+        Command::Repack { input, output, requests, entries, limit_gb, runtime } => {
+            repack::run(&input, &output, requests.as_deref(), entries.as_deref(), limit_gb, runtime.as_deref())
         }
         #[cfg(windows)]
         Command::PlayDefaults => {

@@ -182,6 +182,7 @@ dependencies = [
  "darner-hle",
  "darner-loader",
  "darner-pe",
+ "darner-repack",
  "darner-shader",
  "memchr",
  "tempfile",
@@ -300,6 +301,18 @@ dependencies = [
  "darner-core",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "darner-repack"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "darner-hle",
+ "tempfile",
+ "walkdir",
+ "windows-sys",
 ]
 
 [[package]]
