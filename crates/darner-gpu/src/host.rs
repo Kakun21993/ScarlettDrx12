@@ -3049,14 +3049,6 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
-    /// For the table entries a draw found visited (`DARNER_TABLE_VISITED`,
-    /// [`HostList::visit_marks`]): a number of its own since its last reset
-    /// (no two lists' recordings have the same), and counts of the changes a
-    /// texture's visit depends on (a state, an alias, a twin) and of the
-    /// steps that write title memory (what a buffer copy's visit depends on).
-    born: std::sync::atomic::AtomicU64,
-    states_moved: std::sync::atomic::AtomicU64,
-    writes_moved: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// When the title last submitted the list, as `crate::heap_twin` counts
@@ -9720,9 +9712,6 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
-                born: std::sync::atomic::AtomicU64::new(next_epoch()),
-                states_moved: std::sync::atomic::AtomicU64::new(0),
-                writes_moved: std::sync::atomic::AtomicU64::new(0),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 twin_seq: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -14161,7 +14150,6 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
-        self.born.store(next_epoch(), Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -14314,29 +14302,6 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
-    /// A texture's state, an alias or a twin changed in this list: a
-    /// texture's table entry visited before is gone through again
-    /// (`DARNER_TABLE_VISITED`).
-    pub(crate) fn states_moved(&self) {
-        self.states_moved.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// A step that writes title memory was recorded (`Deferred::title_written`):
-    /// a buffer copy's table entry visited before is gone through again.
-    pub(crate) fn writes_moved(&self) {
-        self.writes_moved.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The list's recording, and its counts of [`HostList::states_moved`]
-    /// and [`HostList::writes_moved`].
-    pub(crate) fn visit_marks(&self) -> (u64, u64, u64) {
-        (
-            self.born.load(Ordering::Relaxed),
-            self.states_moved.load(Ordering::Relaxed),
-            self.writes_moved.load(Ordering::Relaxed),
-        )
-    }
-
     /// A title call that may record into the list (all but indirect
     /// executions and calls that only change what the next draw or dispatch
     /// binds, `crate::list`): the indirect execution held back, if one is,
@@ -14450,18 +14415,12 @@ impl HostList {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
-                // (A first use records nothing, but an aliased texture's
-                // is tracked below.)
-                if aliased.is_some() {
-                    self.states_moved();
-                }
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
-                    self.states_moved();
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -14606,7 +14565,6 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
-        self.states_moved();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -14694,7 +14652,6 @@ impl HostList {
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
-            self.states_moved();
         }
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
@@ -14891,7 +14848,6 @@ impl HostList {
                 depth_planes |= u.twin.plane.is_some();
                 aliased |= u.depth.aliased_rt.is_some();
                 self.changed_something();
-                self.states_moved();
             }
         }
         // Mode 2: an aliased depth texture gets what the shaders wrote into
@@ -15420,7 +15376,6 @@ impl HostList {
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
         self.changed_something();
-        self.writes_moved();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -16131,7 +16086,6 @@ impl HostList {
         deferred.title_written();
         drop(deferred);
         self.changed_something();
-        self.writes_moved();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.

@@ -211,9 +211,8 @@ fn table_lists() -> bool {
 pub(crate) fn table_line(frames: f64) {
     let t: Vec<f64> = TABLES.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
     tracing::info!(
-        "descriptor tables per frame: {:.0} groups, {:.0} needing their own table; {:.0} entries mirrored at their place; tables of their own: {:.0} found ready, {:.0} known and checked again ({:.0} entries), {:.0} made ({:.0} of more than 64) with {:.0} entries, of which {:.0} from the list's views, {:.0} made; {:.0} entries visited already in their list (DARNER_TABLE_VISITED)",
-        t[0], t[1], t[2], t[3], t[4], t[10], t[5], t[9], t[6], t[7], t[8],
-        VISITED_HITS.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)
+        "descriptor tables per frame: {:.0} groups, {:.0} needing their own table; {:.0} entries mirrored at their place; tables of their own: {:.0} found ready, {:.0} known and checked again ({:.0} entries), {:.0} made ({:.0} of more than 64) with {:.0} entries, of which {:.0} from the list's views, {:.0} made",
+        t[0], t[1], t[2], t[3], t[4], t[10], t[5], t[9], t[6], t[7], t[8]
     );
     if darner_shader::emit::table_cbv_root() {
         let r: Vec<f64> = TABLE_CBV_ROOTS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
@@ -525,242 +524,6 @@ thread_local! {
     /// tested depth target ([`table_same`]).
     static SAME_ENTRIES: std::cell::RefCell<SameEntryCache> =
         const { std::cell::RefCell::new(SameEntryCache::new()) };
-    /// Table entries the lists recorded on this thread brought up to date
-    /// (`DARNER_TABLE_VISITED`, [`Visited`]).
-    static VISITED: std::cell::RefCell<Visited> = const { std::cell::RefCell::new(Visited::new()) };
-}
-
-/// Entries found visited ([`table_visited`]) since the last [`table_line`].
-static VISITED_HITS: AtomicU64 = AtomicU64::new(0);
-
-/// What a table entry's visit depends on besides its record and its host
-/// slot ([`Visit::class`], bits): a buffer copy brought up to date (the list's
-/// steps that write title memory), a texture (the list's states, aliases and
-/// twins), a record naming a view object (releases, `crate::descriptor::FORGOTTEN`).
-/// None of them: a constant read in place, or a copy with nothing to bring up
-/// to date ([`crate::shadow::Shadow::refresh_free`]).
-const VISIT_WRITES: u8 = 1;
-const VISIT_STATES: u8 = 2;
-const VISIT_OBJECT: u8 = 4;
-/// Not kept: read as unordered access, or a texture while aliased targets
-/// are on (each read is tracked, `crate::alias_rt`).
-const VISIT_NEVER: u8 = 0x80;
-
-/// A table entry a list brought up to date ([`State::table_entry`]): its
-/// handle, the record there, read as what, with which depth target only
-/// tested, whether it read that target, [`VISIT_WRITES`] and the like; the
-/// list's recording ([`HostList::visit_marks`]), the frame, and the counts
-/// it depends on as they were after it.
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct Visit {
-    handle: u64,
-    born: u64,
-    tested: usize,
-    record: [u32; 3],
-    frame: u32,
-    states: u32,
-    writes: u32,
-    forgotten: u32,
-    kind: ResourceType,
-    class: u8,
-    depth: bool,
-}
-
-/// What a table entry is now, to be found among the [`Visit`]s: as there,
-/// and the counts now.
-#[derive(Clone, Copy)]
-struct VisitNow {
-    handle: u64,
-    record: [u32; 3],
-    kind: ResourceType,
-    tested: usize,
-    born: u64,
-    frame: u32,
-    states: u32,
-    writes: u32,
-    forgotten: u32,
-}
-
-impl Visit {
-    /// Whether this visit stands for `now`: the same entry, record, reader
-    /// and tested depth target, in the same recording and frame, with nothing
-    /// its class depends on changed since. (Whether the host slot still
-    /// shows that record is asked apart: `HostHeap::quick_shows`.)
-    fn holds(&self, now: &VisitNow) -> bool {
-        self.class & VISIT_NEVER == 0
-            && self.handle == now.handle
-            && self.born == now.born
-            && self.record == now.record
-            && self.kind == now.kind
-            && self.tested == now.tested
-            && self.frame == now.frame
-            && (self.class & VISIT_WRITES == 0 || self.writes == now.writes)
-            && (self.class & VISIT_STATES == 0 || self.states == now.states)
-            && (self.class & VISIT_OBJECT == 0 || self.forgotten == now.forgotten)
-    }
-}
-
-/// [`Visit`]s by handle, direct-mapped, never cleared: one of another
-/// recording ([`HostList::visit_marks`]) never holds.
-struct Visited {
-    slots: Vec<Visit>,
-}
-
-impl Visited {
-    const SIZE: usize = 8192;
-
-    const fn new() -> Self {
-        Self { slots: Vec::new() }
-    }
-
-    fn at(handle: u64) -> usize {
-        (handle.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::SIZE.trailing_zeros())) as usize
-    }
-
-    /// The visit that stands for `now`, if one does.
-    fn find(&self, now: &VisitNow) -> Option<&Visit> {
-        self.slots.get(Self::at(now.handle)).filter(|v| v.holds(now))
-    }
-
-    fn put(&mut self, visit: Visit) {
-        if self.slots.is_empty() {
-            let empty = Visit {
-                handle: 0,
-                born: 0,
-                tested: 0,
-                record: [0; 3],
-                frame: 0,
-                states: 0,
-                writes: 0,
-                forgotten: 0,
-                kind: ResourceType::Srv,
-                class: VISIT_NEVER,
-                depth: false,
-            };
-            self.slots.resize(Self::SIZE, empty);
-        }
-        let at = Self::at(visit.handle);
-        self.slots[at] = visit;
-    }
-}
-
-/// Whether a table entry this list brought up to date already, with the same
-/// record, for the same reader, is not gone through again
-/// (`DARNER_TABLE_VISITED=1`; off by default). Unlike `DARNER_TABLE_SAME`,
-/// which any change in the list undid ([`HostList::epoch`]: about every draw),
-/// a visit holds until what it depends on changes ([`Visit::holds`]). Not
-/// entries read as unordered access.
-fn table_visited() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("DARNER_TABLE_VISITED") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_TABLE_VISITED"))
-}
-
-#[cfg(test)]
-mod visited_tests {
-    use super::{ResourceType, VISIT_NEVER, VISIT_OBJECT, VISIT_STATES, VISIT_WRITES, Visit, VisitNow, Visited};
-
-    fn now() -> VisitNow {
-        VisitNow {
-            handle: 0x1_0000_0040,
-            record: [7, 8, 9],
-            kind: ResourceType::Srv,
-            tested: 0,
-            born: 5,
-            frame: 100,
-            states: 10,
-            writes: 20,
-            forgotten: 30,
-        }
-    }
-
-    fn visit(class: u8) -> Visit {
-        let n = now();
-        Visit {
-            handle: n.handle,
-            born: n.born,
-            tested: n.tested,
-            record: n.record,
-            frame: n.frame,
-            states: n.states,
-            writes: n.writes,
-            forgotten: n.forgotten,
-            kind: n.kind,
-            class,
-            depth: false,
-        }
-    }
-
-    #[test]
-    fn a_visit_with_nothing_changed_holds_in_every_class() {
-        for class in [0, VISIT_WRITES, VISIT_STATES, VISIT_OBJECT, VISIT_WRITES | VISIT_STATES | VISIT_OBJECT] {
-            assert!(visit(class).holds(&now()), "class {class}");
-        }
-    }
-
-    #[test]
-    fn a_direct_visit_holds_past_writes_states_and_releases() {
-        let moved = VisitNow { states: 11, writes: 21, forgotten: 31, ..now() };
-        assert!(visit(0).holds(&moved));
-    }
-
-    #[test]
-    fn a_buffer_visit_ends_at_a_title_write_step_only() {
-        let v = visit(VISIT_WRITES);
-        assert!(!v.holds(&VisitNow { writes: 21, ..now() }));
-        assert!(v.holds(&VisitNow { states: 11, ..now() }));
-        assert!(v.holds(&VisitNow { forgotten: 31, ..now() }));
-    }
-
-    #[test]
-    fn a_texture_visit_ends_at_a_state_change_only() {
-        let v = visit(VISIT_STATES);
-        assert!(!v.holds(&VisitNow { states: 11, ..now() }));
-        assert!(v.holds(&VisitNow { writes: 21, ..now() }));
-    }
-
-    #[test]
-    fn a_view_object_visit_ends_at_a_release() {
-        let v = visit(VISIT_STATES | VISIT_OBJECT);
-        assert!(!v.holds(&VisitNow { forgotten: 31, ..now() }));
-        assert!(visit(VISIT_STATES).holds(&VisitNow { forgotten: 31, ..now() }));
-    }
-
-    #[test]
-    fn a_visit_of_another_recording_or_frame_never_holds() {
-        for class in [0, VISIT_WRITES, VISIT_STATES] {
-            assert!(!visit(class).holds(&VisitNow { born: 6, ..now() }));
-            assert!(!visit(class).holds(&VisitNow { frame: 101, ..now() }));
-        }
-    }
-
-    #[test]
-    fn a_visit_of_another_record_reader_or_depth_never_holds() {
-        let v = visit(0);
-        assert!(!v.holds(&VisitNow { record: [7, 8, 10], ..now() }));
-        assert!(!v.holds(&VisitNow { kind: ResourceType::Cbv, ..now() }));
-        assert!(!v.holds(&VisitNow { tested: 0x2000, ..now() }));
-        assert!(!v.holds(&VisitNow { handle: now().handle + 32, ..now() }));
-    }
-
-    #[test]
-    fn visits_are_found_by_handle_and_replaced() {
-        let mut visited = Visited::new();
-        assert!(visited.find(&now()).is_none());
-        visited.put(visit(VISIT_STATES));
-        assert_eq!(visited.find(&now()), Some(&visit(VISIT_STATES)));
-        // An empty slot holds for no entry, not even one that looks like it.
-        let empty = VisitNow { handle: 0, record: [0; 3], born: 0, frame: 0, states: 0, writes: 0, forgotten: 0, ..now() };
-        let at = Visited::at(0);
-        assert_eq!(visited.slots[at].class, VISIT_NEVER);
-        assert!(!visited.slots[at].holds(&empty));
-        assert!(!Visit { class: VISIT_NEVER, ..visit(0) }.holds(&now()));
-        visited.put(Visit { born: 6, ..visit(VISIT_STATES) });
-        assert!(visited.find(&now()).is_none());
-    }
 }
 
 /// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
@@ -7753,43 +7516,9 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TableEntries, 1);
-        // `DARNER_TABLE_VISITED`: the same entry brought up to date in this
-        // list for the same reader, its host slot made from the same record
-        // since, nothing it depends on changed since ([`Visit::holds`]):
-        // done already. (Not with windows that grow: a slot on a window
-        // taken over is made again at a draw.)
-        let visit_now = (table_visited() && u.kind != ResourceType::Uav).then(|| {
-            // SAFETY: a descriptor slot in title memory.
-            let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            let (born, states, writes) = list.visit_marks();
-            VisitNow {
-                handle,
-                record,
-                kind: u.kind,
-                tested: TESTED_DEPTH.get().0,
-                born,
-                frame: crate::frame::current() as u32,
-                states: states as u32,
-                writes: writes as u32,
-                // (Read before the slot is mirrored: a release after it
-                // moves it.)
-                forgotten: crate::descriptor::FORGOTTEN.load(Ordering::Acquire) as u32,
-            }
-        });
-        if let Some(now) = &visit_now
-            && let Some(depth) = VISITED.with_borrow(|visited| visited.find(now).map(|v| v.depth))
-            && !(crate::shadow::grow() && crate::shadow::any_taken_over())
-            && host.quick_shows(index, u64::from(now.record[2]) << 32 | u64::from(now.record[1]))
-        {
-            if depth {
-                TESTED_DEPTH.set((now.tested, true));
-            }
-            crate::tally::add(&VISITED_HITS, 1);
-            return;
-        }
         // The same entry brought up to date in this list for the same
         // reader, with nothing changed in the list since: done already.
-        let key: Option<SameEntry> = (visit_now.is_none() && table_same() && u.kind != ResourceType::Uav).then(|| {
+        let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav).then(|| {
             // SAFETY: a descriptor slot in title memory.
             let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
             (handle, std::ptr::from_ref(heap) as usize, u.kind, record, TESTED_DEPTH.get().0)
@@ -7807,9 +7536,7 @@ impl State {
             }
         }
         let depth_before = TESTED_DEPTH.get();
-        // (Whether this entry reads the tested depth target, apart.)
-        let tracked = key.is_some() || visit_now.is_some();
-        if tracked {
+        if key.is_some() {
             TESTED_DEPTH.set((depth_before.0, false));
         }
         if !flusher.as_ref().is_some_and(|f| f.same_host(host)) {
@@ -7839,7 +7566,7 @@ impl State {
             // Read through slot `index` of the title's heap: with the
             // sampled marks on, a slot no shader sampled lately is no read
             // (`crate::alias_rt::Via::Idle`).
-            let mut class = crate::alias_rt::in_slot(index, || readable_visit(list, u.kind, &view));
+            crate::alias_rt::in_slot(index, || readable(list, u.kind, &view));
             // Up to date by this draw: not the texture pass's to make.
             if !already_tabled {
                 if crate::descriptor::host::is_texture_view(&view) {
@@ -7848,11 +7575,9 @@ impl State {
                     host.slot_tabled(index);
                 }
             }
-            let depth = TESTED_DEPTH.get().1;
-            if tracked {
-                TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-            }
             if let Some(key) = key {
+                let depth = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                 // (The epoch as it is now: what this entry changed itself it
                 // need not do again.)
                 let epoch = list.epoch();
@@ -7860,31 +7585,7 @@ impl State {
                     cache.insert(epoch, key, depth);
                 });
             }
-            if let Some(now) = visit_now {
-                if crate::descriptor::names_object(now.record[2]) {
-                    class |= VISIT_OBJECT;
-                }
-                if class & VISIT_NEVER == 0 {
-                    // (The counts as they are now: what this entry changed
-                    // itself it need not do again.)
-                    let (_, states, writes) = list.visit_marks();
-                    let visit = Visit {
-                        handle,
-                        born: now.born,
-                        tested: now.tested,
-                        record: now.record,
-                        frame: now.frame,
-                        states: states as u32,
-                        writes: writes as u32,
-                        forgotten: now.forgotten,
-                        kind: u.kind,
-                        class,
-                        depth,
-                    };
-                    VISITED.with_borrow_mut(|visited| visited.put(visit));
-                }
-            }
-        } else if tracked {
+        } else if key.is_some() {
             TESTED_DEPTH.set(depth_before);
         }
     }
@@ -10569,16 +10270,9 @@ fn cbvs_direct(group: &TableGroup, table: u64) -> bool {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
-    readable_visit(list, kind, view);
-}
-
-/// [`readable`], and what bringing the view up to date depends on, for its
-/// [`Visit`]: [`VISIT_WRITES`], [`VISIT_STATES`] or [`VISIT_NEVER`] (0: nothing).
-fn readable_visit(list: &HostList, kind: ResourceType, view: &View) -> u8 {
     if kind == ResourceType::Cbv && crate::heap_twin::cbv_direct() && constant_direct(view) {
-        return 0;
+        return;
     }
-    let mut class = if kind == ResourceType::Uav { VISIT_NEVER } else { 0 };
     #[cfg(feature = "diagnostics")]
     let mut mark = crate::copystat::stage_mark();
     const UNORDERED_ACCESS: u32 = 0x8;
@@ -10589,9 +10283,6 @@ fn readable_visit(list: &HostList, kind: ResourceType, view: &View) -> u8 {
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         let _naming = crate::winused::naming(crate::winused::Namer::Table);
         shadow.refresh(list, address, len);
-        if !shadow.refresh_free() {
-            class |= VISIT_WRITES;
-        }
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
@@ -10610,8 +10301,6 @@ fn readable_visit(list: &HostList, kind: ResourceType, view: &View) -> u8 {
     crate::copystat::stage("rd.buffer", &mut mark);
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
-            // (With aliased targets, each read is tracked: never kept.)
-            class |= if crate::alias_rt::on() { VISIT_NEVER } else { VISIT_STATES };
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
@@ -10702,7 +10391,6 @@ fn readable_visit(list: &HostList, kind: ResourceType, view: &View) -> u8 {
         }
         _ => {}
     }
-    class
 }
 
 /// The pixel shaders whose draws get their slots listed
