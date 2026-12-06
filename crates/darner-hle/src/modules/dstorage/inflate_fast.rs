@@ -1,4 +1,6 @@
-//! `DARNER_INFLATE=libdeflate` (off by default: zlib-rs): the requests' zlib
+//! `DARNER_INFLATE` (`libdeflate`, the default since a route pass measured 580
+//! against 456 MB a second of worker time with no chunk refused; `zlib-rs`: as
+//! before): the requests' zlib
 //! chunks decoded by libdeflate (through `libdeflater`), which takes a whole
 //! stream into a whole buffer in one call and is usually two to three times
 //! faster than a streaming inflate. A chunk it does not take whole (bad data,
@@ -31,16 +33,16 @@ enum Codec {
     Libdeflate,
 }
 
-/// `DARNER_INFLATE`, read once: `libdeflate` or `zlib-rs` (unset).
+/// `DARNER_INFLATE`, read once: `libdeflate` (unset) or `zlib-rs`.
 fn codec() -> Codec {
     static CODEC: OnceLock<Codec> = OnceLock::new();
     *CODEC.get_or_init(|| {
         let codec = match std::env::var("DARNER_INFLATE").as_deref().map(str::trim) {
-            Ok("libdeflate") => Codec::Libdeflate,
-            Err(_) | Ok("" | "zlib-rs") => Codec::ZlibRs,
+            Err(_) | Ok("" | "libdeflate") => Codec::Libdeflate,
+            Ok("zlib-rs") => Codec::ZlibRs,
             Ok(other) => {
-                tracing::warn!(value = other, "dstorage: DARNER_INFLATE is libdeflate or zlib-rs; using zlib-rs");
-                Codec::ZlibRs
+                tracing::warn!(value = other, "dstorage: DARNER_INFLATE is libdeflate or zlib-rs; using libdeflate");
+                Codec::Libdeflate
             }
         };
         let name = if codec == Codec::Libdeflate { "libdeflate, zlib-rs when it refuses a chunk" } else { "zlib-rs" };
