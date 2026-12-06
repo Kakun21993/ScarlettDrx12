@@ -228,6 +228,16 @@ Runs: `pmc-f8`, `pmc-r6`, `mv-ram-1440-nc`, the user's drive of 2026-12-06 eveni
 - **S5:** shader accesses to the game's memory that cross a 64 KiB page (a translator fix of about 100 lines: all shaders retranslate once).
 - **S6:** the one driver abort at load under `reserve` with 8 threads (`dumpwho.exe` reads the dump): watch for a repeat.
 
+### Later, behind the card track: decoding on the card, textures stored for the PC (the user's design, 2026-12-06 night)
+
+The converter would store each texture of a texture pack detiled, in the PC's layout, per mip, GDeflate-compressed, with the texture's description in the index; at run time the card decodes straight into the final host texture. Against the earlier design this needs no landing buffer and no detiling at run time, and bytes the game's CPU never reads need not exist in PC memory at all.
+
+What it takes, and what bounds it:
+- The converter knows 16 KiB chunks today (the pack's `RDS5` table), not textures: it has to read the pack's texture directory (`ETPF`) for format, size and mips; the detiling code is in `darner-formats` (`texture.rs`, `detile_params`, `detile`) and can run in the tool, checked by tiling back and comparing, as every range is checked now.
+- The game asks for console-layout chunks into its own memory: such a request may complete without writing bytes only for textures its CPU never reads (the touch audit: 64-66 % of streamed texture bytes); the rest keep today's path. The host texture is made at request time from the index and claimed when the game places its texture over those pages.
+- Texture packs are a small share of what is streamed: the counting run had 294 MB of requests hit them against 7.4 GB from the other archives, and on the route BCPack output is 37-59 MB per 5 s against 1.1-1.7 GB of zlib. The other archives (`.rpf`) need their own reader before this path can cover them.
+- First, with track M: a census of what the stream pool holds by kind (texture, buffer, other) and by archive type, to know what share this can remove.
+
 ### Fixes learned, with their state (so that none is forgotten)
 
 From our own measurements (ours), Gimzzy-Larp 2.0.0 (GZ) and DelusionFix 1.3.4 (DF). "Merged" means on `rebar`, local.
