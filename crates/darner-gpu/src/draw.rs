@@ -8275,17 +8275,30 @@ impl State {
                 depth: false,
             };
             let heap_key = (std::ptr::from_ref(heap) as usize, key);
-            // `DARNER_TABLE_KEPT`: a table kept from before is held by this list now and
-            // known to it as one it made (brought up to date for the draw below).
-            let keep = selected_slot(&keepable, slot);
-            let kept_key = (heap_key.0, host.id(), table, n, key.2);
-            if keep
-                && !self.fresh_tables.contains_key(&key)
-                && let Some((shard, first)) =
-                    crate::table_keep::find(&kept_key, |k| crate::descriptor::view(table + u64::from(k) * 32))
-            {
-                self.kept.push((shard, heap_key.0, host.id(), first));
-                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            // `DARNER_TABLE_KEPT`: a table kept from before (by its records, wherever
+            // they lie) is held by this list now and known to it as one it made (brought
+            // up to date for the draw below); else made to be kept, at its second sight,
+            // or made for the list as before.
+            let mut keep = false;
+            let kept_key = (heap_key.0, host.id(), n, key.2);
+            let mut kept_records: Vec<crate::table_keep::Record> = Vec::new();
+            if selected_slot(&keepable, slot) && !self.fresh_tables.contains_key(&key) {
+                kept_records.extend((0..n).map(|k| {
+                    // SAFETY: a descriptor slot in title memory.
+                    unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
+                }));
+                kept_records.extend(group.rooted.iter().map(|&k| [k, u32::MAX, 0x726f_6f74]));
+                let rooted = &group.rooted;
+                match crate::table_keep::look(&kept_key, &kept_records, table, |k| {
+                    (rooted.binary_search(&k).is_err()).then(|| crate::descriptor::view(table + u64::from(k) * 32)).flatten()
+                }) {
+                    crate::table_keep::Look::Kept(shard, first) => {
+                        self.kept.push((shard, heap_key.0, host.id(), first));
+                        self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                    }
+                    crate::table_keep::Look::Make => keep = true,
+                    crate::table_keep::Look::Pass => {}
+                }
             }
             if shared_tables()
                 && !self.fresh_tables.contains_key(&key)
@@ -8505,6 +8518,9 @@ impl State {
                 // (`DARNER_TABLE_CBV_ROOT`): nothing reads it here.
                 if group.rooted.binary_search(&k).is_ok() {
                     host.make_null(index);
+                    if keep {
+                        backing.push(0);
+                    }
                     continue;
                 }
                 let used = group.entry(k);
@@ -8669,11 +8685,14 @@ impl State {
                 crate::copystat::fill_end(fill_ns);
                 crate::copystat::add(crate::copystat::C::FillSlots, u64::from(n));
             }
+            let whole = whole && !constants && backing.len() == n as usize;
+            if keep && !whole {
+                crate::table_keep::not_whole();
+            }
             if keep
                 && whole
-                && !constants
-                && backing.len() == n as usize
-                && let Some(shard) = crate::table_keep::add(kept_key, first, kept_at, backing.into_boxed_slice())
+                && let Some(shard) =
+                    crate::table_keep::add(kept_key, &kept_records, first, kept_at, backing.into_boxed_slice())
             {
                 self.kept.push((shard, heap_key.0, host.id(), first));
             } else if shared_tables() && !constants {

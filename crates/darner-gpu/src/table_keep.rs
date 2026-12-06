@@ -3,11 +3,19 @@
 //!
 //! A table that runs past the slots the host heap mirrors (`crate::draw`'s
 //! `TableGroup::needs_snapshot`) is a table of its own: made afresh in dynamic slots by
-//! every list that binds it, every frame (about 9,000 a frame at standstill, 2.9 us each),
-//! though the title wrote most of them once and binds them every frame. Here such a table,
-//! once made whole (every entry made, no constant view, no copy of the list's), keeps its
-//! slots: a list that binds the same table with the same records uses them, as it uses a
-//! table it made earlier itself, and brings what they show up to date for its draws.
+//! every list that binds it, every frame (about 9,000 a frame at standstill, 2.9 us each).
+//! Here such a table, once made whole (every entry made, no constant view, no copy of the
+//! list's), keeps its slots: a bind of the same records uses them, as a list uses a table
+//! it made earlier itself, and brings what they show up to date for its draws.
+//!
+//! Kept by content, not by place: what a slot of such a table shows is decided by its
+//! record's words alone (`crate::descriptor::view` reads nothing else), so a table is known
+//! by its host heap, its slot count and its records, wherever the title put them (it lays
+//! many down afresh every frame: a first table, keyed by place too, was found again 11
+//! times a frame of 6,900 kept). Its slots left null for constant buffers read as root
+//! views (`DARNER_TABLE_CBV_ROOT`) are part of its records. A key is kept only at its
+//! second sight within [`SEEN_FRAMES`] frames ([`Seen`]): a table bound once costs nothing
+//! more than before.
 //!
 //! What a record's host descriptor is may change without its words changing: a texture's
 //! host copy made late or let go, slots evicted, a resource released
@@ -22,15 +30,21 @@
 //! is kept, and while any list that used it has not run (each list holds it, as its dynamic
 //! slots, until its submission has run or the list is reset). A dropped table's slots go
 //! back once no list holds it. Tables no list holds go back after [`IDLE_FRAMES`] frames
-//! unused, the least recently used first when more than [`MOST`] slots would be held, and
-//! all of a heap's when it has no free slot.
+//! unused, after [`BUSY_IDLE_FRAMES`] when more than three quarters of [`MOST`] are held,
+//! the least recently used first when more than [`MOST`] would be held, and all of a heap's
+//! when it has no free slot. With no room under [`MOST`] a table is not kept (made for its
+//! list as before): nothing ever waits for kept slots.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 
-/// Title heap, host heap id, the table, its slot count, a hash of its records.
-pub(crate) type Key = (usize, u64, u64, u32, u64);
+/// A title descriptor slot's words (tag, view, generation), or a marker of a slot left null
+/// for a root view.
+pub(crate) type Record = [u32; 3];
+
+/// Title heap, host heap id, slot count, a hash of the records.
+pub(crate) type Key = (usize, u64, u32, u64);
 
 /// The counts a kept table was last found right at: `VIEW_EPOCH`, buffer copy changes,
 /// [`MOVED`].
@@ -42,11 +56,24 @@ type Run = (usize, u64, u32, u32);
 /// A list's hold on a kept table: shard, title heap, host heap id, first slot.
 pub(crate) type Held = (u8, usize, u64, u32);
 
-/// The slots kept tables hold at most.
-const MOST: u64 = 131_072;
+/// The slots kept tables hold at most: a quarter of a view heap's dynamic slots
+/// (`crate::descriptor::host::DYNAMIC`); the rest stays for tables made per list.
+const MOST: u64 = 65_536;
 
 /// Frames a table no list holds is kept unused.
 const IDLE_FRAMES: u64 = 120;
+
+/// ... with more than three quarters of [`MOST`] held.
+const BUSY_IDLE_FRAMES: u64 = 2;
+
+/// A key seen once is kept when seen again within this many frames.
+const SEEN_FRAMES: u64 = 2;
+
+/// Keys seen once, at most (direct-mapped).
+const SEEN_SLOTS: usize = 1 << 14;
+
+/// Table addresses remembered for the counts (direct-mapped).
+const PLACES: usize = 1 << 13;
 
 const SHARDS: usize = 8;
 
@@ -71,13 +98,20 @@ pub(crate) fn stamp() -> Stamp {
 
 struct Kept {
     first: u32,
-    n: u32,
+    /// Its records: the hash in the key is not trusted alone.
+    records: Box<[Record]>,
     /// Lists that used it and have not run.
     users: AtomicU32,
     stamp: Stamp,
-    /// What each entry rested on when made ([`crate::descriptor::host::backing_of`]).
+    /// What each slot rested on when made ([`crate::descriptor::host::backing_of`]).
     backing: Box<[usize]>,
     last_frame: AtomicU64,
+}
+
+impl Kept {
+    fn n(&self) -> u32 {
+        self.backing.len() as u32
+    }
 }
 
 #[derive(Default)]
@@ -100,29 +134,76 @@ impl Shard {
                 return true;
             }
             by_first.remove(&(key.0, key.1, kept.first));
-            runs.push((key.0, key.1, kept.first, kept.n));
+            runs.push((key.0, key.1, kept.first, kept.n()));
             false
         });
         runs
     }
 }
 
-/// What [`Keep::find`] found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Found {
-    /// Kept, the counts as they were: its first slot.
-    Ready(u32),
-    /// Kept, looked at again and right: its first slot.
-    Checked(u32),
-    /// Kept, but no longer right: dropped.
-    Dropped,
-    Missing,
+/// Keys seen once lately: a fingerprint and the frame, per slot.
+struct Seen {
+    slots: Box<[(AtomicU64, AtomicU64)]>,
 }
+
+impl Seen {
+    fn new() -> Self {
+        Self { slots: (0..SEEN_SLOTS).map(|_| (AtomicU64::new(0), AtomicU64::new(0))).collect() }
+    }
+
+    /// `key` is seen at `frame`: whether it was seen once before within [`SEEN_FRAMES`]
+    /// frames (then forgotten), else noted. (Two keys on one slot: the later one stays.)
+    fn again(&self, key: &Key, frame: u64) -> bool {
+        let print = fingerprint(key);
+        let (at, when) = &self.slots[(print >> 32) as usize % SEEN_SLOTS];
+        if at.load(Relaxed) == print && frame.saturating_sub(when.load(Relaxed)) <= SEEN_FRAMES {
+            at.store(0, Relaxed);
+            return true;
+        }
+        at.store(print, Relaxed);
+        when.store(frame, Relaxed);
+        false
+    }
+}
+
+fn fingerprint(key: &Key) -> u64 {
+    let h = (key.3 ^ (key.0 as u64).rotate_left(17) ^ key.1.rotate_left(41) ^ u64::from(key.2))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h | 1
+}
+
+/// What [`Keep::look`] decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Kept: held by the caller's list now (shard, first slot).
+    Kept(u8, u32),
+    /// Make it to be kept ([`Keep::add`]).
+    Make,
+    /// Make it for the list alone, as before.
+    Pass,
+}
+
+/// Counts: eligible tables, found kept, looked at again and right, dropped, first sights,
+/// of them at a place of the frame before with other records, kept at a second sight, not
+/// kept as not whole, not kept for want of room.
+const ELIGIBLE: usize = 0;
+const FOUND: usize = 1;
+const CHECKED: usize = 2;
+const DROPPED: usize = 3;
+const FIRST: usize = 4;
+const PLACE_REUSED: usize = 5;
+const ADDED: usize = 6;
+const NOT_WHOLE: usize = 7;
+const FULL: usize = 8;
 
 pub(crate) struct Keep {
     shards: [RwLock<Shard>; SHARDS],
     /// Slots held by live and dropped tables.
     held: AtomicU64,
+    seen: Seen,
+    /// Table addresses bound lately: address, frame, records hash.
+    places: Box<[[AtomicU64; 3]]>,
+    counts: [AtomicU64; 9],
 }
 
 fn read(shard: &RwLock<Shard>) -> std::sync::RwLockReadGuard<'_, Shard> {
@@ -134,19 +215,100 @@ fn write(shard: &RwLock<Shard>) -> std::sync::RwLockWriteGuard<'_, Shard> {
 }
 
 fn shard_of(key: &Key) -> usize {
-    let h = (key.4 ^ key.2.rotate_left(29) ^ u64::from(key.3)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (h >> 61) as usize % SHARDS
+    (fingerprint(key) >> 61) as usize % SHARDS
 }
 
 impl Keep {
     fn new() -> Self {
-        Self { shards: std::array::from_fn(|_| RwLock::new(Shard::default())), held: AtomicU64::new(0) }
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(Shard::default())),
+            held: AtomicU64::new(0),
+            seen: Seen::new(),
+            places: (0..PLACES).map(|_| [const { AtomicU64::new(0) }; 3]).collect(),
+            counts: [const { AtomicU64::new(0) }; 9],
+        }
     }
 
-    /// The kept table of `key`, held once more if found; `backing_now(k)` tells what entry
-    /// `k` rests on now, asked only if the counts moved since it was last found right
-    /// (`now`, read before). Also the runs to give back.
-    fn find(&self, key: &Key, now: Stamp, frame: u64, mut backing_now: impl FnMut(u32) -> Option<usize>) -> (u8, Found, Vec<Run>) {
+    fn count(&self, what: usize) {
+        self.counts[what].fetch_add(1, Relaxed);
+    }
+
+    /// The table at `table` of `key` with `records` is bound at `frame`: kept and held once
+    /// more, to be made and kept, or made as before. `backing_now(k)` tells what slot `k`
+    /// rests on now, asked only if the counts moved since it was last found right (`now`,
+    /// read before). Also the runs to give back.
+    fn look(
+        &self,
+        key: &Key,
+        records: &[Record],
+        table: u64,
+        now: Stamp,
+        frame: u64,
+        backing_now: impl FnMut(u32) -> Option<usize>,
+    ) -> (Look, Vec<Run>) {
+        self.count(ELIGIBLE);
+        let reused = self.place(table, frame, key.3);
+        let (at, found, mut runs) = self.find(key, records, now, frame, backing_now);
+        match found {
+            Found::Ready(first) => {
+                self.count(FOUND);
+                return (Look::Kept(at, first), runs);
+            }
+            Found::Checked(first) => {
+                self.count(FOUND);
+                self.count(CHECKED);
+                return (Look::Kept(at, first), runs);
+            }
+            Found::Other => return (Look::Pass, runs),
+            // (Seen before: made again to be kept.)
+            Found::Dropped => self.count(DROPPED),
+            Found::Missing => {
+                if !self.seen.again(key, frame) {
+                    self.count(FIRST);
+                    if reused {
+                        self.count(PLACE_REUSED);
+                    }
+                    return (Look::Pass, runs);
+                }
+            }
+        }
+        if !self.room(u64::from(key.2), &mut runs) {
+            self.count(FULL);
+            return (Look::Pass, runs);
+        }
+        (Look::Make, runs)
+    }
+
+    /// Notes `table` bound at `frame` with records `hash`: whether it was bound in the frame
+    /// before with other records.
+    fn place(&self, table: u64, frame: u64, hash: u64) -> bool {
+        let i = ((table >> 5).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 51) as usize % PLACES;
+        let [at, when, was] = &self.places[i];
+        let reused = at.load(Relaxed) == table && when.load(Relaxed) + 1 == frame && was.load(Relaxed) != hash;
+        at.store(table, Relaxed);
+        when.store(frame, Relaxed);
+        was.store(hash, Relaxed);
+        reused
+    }
+
+    /// Whether `n` more slots fit under [`MOST`], once the least recently used tables no list
+    /// holds are taken out if needed (their runs onto `runs`).
+    fn room(&self, n: u64, runs: &mut Vec<Run>) -> bool {
+        if self.held.load(Relaxed) + n <= MOST {
+            return true;
+        }
+        runs.extend(self.least_used(n));
+        self.held.load(Relaxed) + n <= MOST
+    }
+
+    fn find(
+        &self,
+        key: &Key,
+        records: &[Record],
+        now: Stamp,
+        frame: u64,
+        mut backing_now: impl FnMut(u32) -> Option<usize>,
+    ) -> (u8, Found, Vec<Run>) {
         let at = shard_of(key);
         let shard = &self.shards[at];
         let (first, backing) = {
@@ -154,6 +316,9 @@ impl Keep {
             let Some(kept) = s.live.get(key) else {
                 return (at as u8, Found::Missing, Vec::new());
             };
+            if *kept.records != *records {
+                return (at as u8, Found::Other, Vec::new());
+            }
             if kept.stamp == now {
                 kept.users.fetch_add(1, Relaxed);
                 kept.last_frame.store(frame, Relaxed);
@@ -173,7 +338,7 @@ impl Keep {
             kept.last_frame.store(frame, Relaxed);
             return (at as u8, Found::Checked(first), Vec::new());
         }
-        let n = kept.n;
+        let n = kept.n();
         let users = kept.users.load(Relaxed);
         s.live.remove(key);
         s.by_first.remove(&(key.0, key.1, first));
@@ -185,18 +350,16 @@ impl Keep {
         (at as u8, Found::Dropped, Vec::new())
     }
 
-    /// The table of `key`, made at `first` from the counts `at` (read before it was made),
-    /// its entries resting on `backing`, is kept, held once by its list: its shard. `None`
-    /// (the list keeps the slots as its own): another list kept it first, or no room. Also
-    /// the runs to give back.
-    fn add(&self, key: Key, first: u32, at: Stamp, backing: Box<[usize]>, frame: u64) -> (Option<u8>, Vec<Run>) {
-        let n = key.3;
+    /// The table of `key` with `records`, made at `first` from the counts `at` (read before
+    /// it was made), its slots resting on `backing`, is kept, held once by its list: its
+    /// shard. `None` (the list keeps the slots as its own): another list kept it first, or
+    /// no room. Also the runs to give back.
+    fn add(&self, key: Key, records: &[Record], first: u32, at: Stamp, backing: Box<[usize]>, frame: u64) -> (Option<u8>, Vec<Run>) {
+        let n = u64::from(key.2);
         let mut runs = Vec::new();
-        if self.held.load(Relaxed) + u64::from(n) > MOST {
-            runs = self.least_used(u64::from(n));
-            if self.held.load(Relaxed) + u64::from(n) > MOST {
-                return (None, runs);
-            }
+        if !self.room(n, &mut runs) {
+            self.count(FULL);
+            return (None, runs);
         }
         let i = shard_of(&key);
         let mut s = write(&self.shards[i]);
@@ -206,9 +369,17 @@ impl Keep {
         s.by_first.insert((key.0, key.1, first), key);
         s.live.insert(
             key,
-            Kept { first, n, users: AtomicU32::new(1), stamp: at, backing, last_frame: AtomicU64::new(frame) },
+            Kept {
+                first,
+                records: records.into(),
+                users: AtomicU32::new(1),
+                stamp: at,
+                backing,
+                last_frame: AtomicU64::new(frame),
+            },
         );
-        self.held.fetch_add(u64::from(n), Relaxed);
+        self.held.fetch_add(n, Relaxed);
+        self.count(ADDED);
         (Some(i as u8), runs)
     }
 
@@ -251,6 +422,13 @@ impl Keep {
         runs
     }
 
+    /// Once a frame: the tables no list holds that were unused for [`IDLE_FRAMES`] frames,
+    /// or for [`BUSY_IDLE_FRAMES`] with more than three quarters of [`MOST`] held.
+    fn sweep(&self, frame: u64) -> Vec<Run> {
+        let idle = if self.held.load(Relaxed) > MOST / 4 * 3 { BUSY_IDLE_FRAMES } else { IDLE_FRAMES };
+        self.evict(|_, kept| frame.saturating_sub(kept.last_frame.load(Relaxed)) > idle)
+    }
+
     /// Tables no list holds, the least recently used first, until `room` more slots fit.
     fn least_used(&self, room: u64) -> Vec<Run> {
         let mut idle: Vec<(u64, Key)> = Vec::new();
@@ -282,11 +460,21 @@ impl Keep {
     }
 }
 
-static KEEP: std::sync::LazyLock<Keep> = std::sync::LazyLock::new(Keep::new);
+/// What [`Keep::find`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    /// Kept, the counts as they were: its first slot.
+    Ready(u32),
+    /// Kept, looked at again and right: its first slot.
+    Checked(u32),
+    /// Kept, but no longer right: dropped.
+    Dropped,
+    /// Another table with the key's hash is kept.
+    Other,
+    Missing,
+}
 
-/// Since the last line: kept tables used (found ready or right), made, looked at again
-/// and right, dropped.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static KEEP: std::sync::LazyLock<Keep> = std::sync::LazyLock::new(Keep::new);
 
 /// The frame tables were last let go unused at.
 static SWEPT: AtomicU64 = AtomicU64::new(0);
@@ -296,53 +484,48 @@ fn give_back(runs: &[Run]) {
     crate::descriptor::release_dynamic_batch(runs, true);
 }
 
-/// The kept table of `key`, held once more by the caller's list until [`let_go`]: its
-/// shard and first slot. `view_at(k)`: the view entry `k` names now (`None`: none).
-pub(crate) fn find(key: &Key, mut view_at: impl FnMut(u32) -> Option<crate::descriptor::View>) -> Option<(u8, u32)> {
+/// The table at `table` of `key` with `records` is bound: [`Look::Kept`] (held by the
+/// caller's list until [`let_go`]), [`Look::Make`] or [`Look::Pass`]. `view_at(k)`: the
+/// view slot `k` names now (`None`: none, or a slot left null for a root view).
+pub(crate) fn look(
+    key: &Key,
+    records: &[Record],
+    table: u64,
+    mut view_at: impl FnMut(u32) -> Option<crate::descriptor::View>,
+) -> Look {
     let now = stamp();
-    let (at, found, runs) = KEEP.find(key, now, crate::frame::current(), |k| match view_at(k) {
+    let (look, runs) = KEEP.look(key, records, table, now, crate::frame::current(), |k| match view_at(k) {
         Some(view) => crate::descriptor::host::backing_of(&view),
         None => Some(0),
     });
     give_back(&runs);
-    match found {
-        Found::Ready(first) => {
-            COUNTS[0].fetch_add(1, Relaxed);
-            Some((at, first))
-        }
-        Found::Checked(first) => {
-            COUNTS[0].fetch_add(1, Relaxed);
-            COUNTS[2].fetch_add(1, Relaxed);
-            Some((at, first))
-        }
-        Found::Dropped => {
-            COUNTS[3].fetch_add(1, Relaxed);
-            None
-        }
-        Found::Missing => None,
-    }
+    look
 }
 
-/// The table of `key`, made in dynamic slots from `first` on from the counts `at` (read
-/// before it was made), with its entries resting on `backing`, is kept, held once by the
-/// caller's list until [`let_go`]: its shard. `None`: the list keeps the slots as its own.
-pub(crate) fn add(key: Key, first: u32, at: Stamp, backing: Box<[usize]>) -> Option<u8> {
-    let (kept, runs) = KEEP.add(key, first, at, backing, crate::frame::current());
+/// The table of `key` with `records`, made in dynamic slots from `first` on from the counts
+/// `at` (read before it was made), with its slots resting on `backing`, is kept, held once
+/// by the caller's list until [`let_go`]: its shard. `None`: the list keeps the slots as
+/// its own.
+pub(crate) fn add(key: Key, records: &[Record], first: u32, at: Stamp, backing: Box<[usize]>) -> Option<u8> {
+    let (kept, runs) = KEEP.add(key, records, first, at, backing, crate::frame::current());
     give_back(&runs);
-    if kept.is_some() {
-        COUNTS[1].fetch_add(1, Relaxed);
-    }
     kept
 }
 
+/// A table [`look`] said to make was not whole (an entry not made, or told otherwise after
+/// it was made than before, a constant view, a copy of the list's): not kept.
+pub(crate) fn not_whole() {
+    KEEP.count(NOT_WHOLE);
+}
+
 /// The caller's list has run, or is reset or let go: its holds on kept tables end. Once
-/// a frame, the tables no list held for [`IDLE_FRAMES`] frames go back.
+/// a frame, the tables no list held for long go back ([`Keep::sweep`]).
 pub(crate) fn let_go(held: &mut Vec<Held>) {
     let mut runs: Vec<Run> = held.drain(..).filter_map(|h| KEEP.let_go(h)).collect();
     let frame = crate::frame::current();
     let swept = SWEPT.load(Relaxed);
     if swept != frame && SWEPT.compare_exchange(swept, frame, Relaxed, Relaxed).is_ok() {
-        runs.extend(KEEP.evict(|_, kept| frame.saturating_sub(kept.last_frame.load(Relaxed)) > IDLE_FRAMES));
+        runs.extend(KEEP.sweep(frame));
     }
     give_back(&runs);
 }
@@ -363,13 +546,18 @@ pub(crate) fn line(frames: f64) -> String {
     if !on() {
         return String::new();
     }
-    let c = COUNTS.each_ref().map(|a| a.swap(0, Relaxed) as f64 / frames.max(1.0));
+    let c = KEEP.counts.each_ref().map(|a| a.swap(0, Relaxed) as f64 / frames.max(1.0));
     format!(
-        "; kept (DARNER_TABLE_KEPT): {:.0} used, {:.0} made, {:.0} looked at again, {:.0} dropped, {} slots held",
-        c[0],
-        c[1],
-        c[2],
-        c[3],
+        "; kept (DARNER_TABLE_KEPT): {:.0} eligible, {:.0} found kept ({:.0} looked at again), {:.0} dropped, {:.0} first sights ({:.0} at a place of the frame before with other records), {:.0} kept at a second sight, not kept {:.0} as not whole and {:.0} for want of room, {} slots held",
+        c[ELIGIBLE],
+        c[FOUND],
+        c[CHECKED],
+        c[DROPPED],
+        c[FIRST],
+        c[PLACE_REUSED],
+        c[ADDED],
+        c[NOT_WHOLE],
+        c[FULL],
         KEEP.held()
     )
 }
@@ -380,113 +568,123 @@ mod tests {
 
     const HEAP: usize = 0x1000;
     const ID: u64 = 7;
+    const S: Stamp = (1, 1, 1);
 
-    fn key(table: u64, n: u32) -> Key {
-        (HEAP, ID, table, n, table.wrapping_mul(31))
+    fn records(seed: u32, n: u32) -> Vec<Record> {
+        (0..n).map(|k| [0x7a, seed + k, 1]).collect()
+    }
+
+    fn key(seed: u32, n: u32) -> Key {
+        (HEAP, ID, n, u64::from(seed).wrapping_mul(0x1234_5678_9abc_def1))
     }
 
     fn held(shard: u8, first: u32) -> Held {
         (shard, HEAP, ID, first)
     }
 
-    /// Found while the counts stay; let go by its lists, kept; held by none, it goes back
-    /// once unused long enough.
+    fn look(keep: &Keep, seed: u32, n: u32, table: u64, frame: u64) -> Look {
+        keep.look(&key(seed, n), &records(seed, n), table, S, frame, |_| Some(0)).0
+    }
+
+    fn make(keep: &Keep, seed: u32, n: u32, first: u32, frame: u64) -> u8 {
+        keep.add(key(seed, n), &records(seed, n), first, S, vec![0; n as usize].into(), frame).0.expect("kept")
+    }
+
+    /// A key is made to be kept only at its second sight within the frames allowed; a
+    /// first sight holds nothing.
     #[test]
-    fn kept_found_let_go_and_aged() {
+    fn kept_at_second_sight() {
         let keep = Keep::new();
-        let a = key(0x100, 4);
-        let s0 = (1, 1, 0);
-        assert_eq!(keep.find(&a, s0, 1, |_| Some(0)).1, Found::Missing);
-        let (shard, runs) = keep.add(a, 500, s0, vec![1, 2, 3, 4].into(), 1);
-        let shard = shard.expect("kept");
-        assert!(runs.is_empty());
-        assert_eq!(keep.add(a, 600, s0, vec![1, 2, 3, 4].into(), 1).0, None, "kept first by another list");
-        assert_eq!(keep.held(), 4);
-        // Ready: nothing is asked about its entries.
-        assert_eq!(keep.find(&a, s0, 2, |_| panic!("asked")).1, Found::Ready(500));
-        assert_eq!(keep.let_go(held(shard, 500)), None);
-        assert_eq!(keep.let_go(held(shard, 500)), None);
-        // Held by none now: aged out after the idle frames, not before.
-        assert!(keep.evict(|_, k| 100u64.saturating_sub(k.last_frame.load(Relaxed)) > IDLE_FRAMES).is_empty());
-        let runs = keep.evict(|_, k| 200u64.saturating_sub(k.last_frame.load(Relaxed)) > IDLE_FRAMES);
-        assert_eq!(runs, vec![(HEAP, ID, 500, 4)]);
+        assert_eq!(look(&keep, 1, 4, 0x100, 10), Look::Pass);
         assert_eq!(keep.held(), 0);
-        assert_eq!(keep.find(&a, s0, 201, |_| Some(0)).1, Found::Missing);
+        assert_eq!(look(&keep, 1, 4, 0x100, 11), Look::Make);
+        // Seen once, then not again for too long: a first sight again.
+        assert_eq!(look(&keep, 2, 4, 0x200, 10), Look::Pass);
+        assert_eq!(look(&keep, 2, 4, 0x200, 10 + SEEN_FRAMES + 1), Look::Pass);
+        assert_eq!(look(&keep, 2, 4, 0x200, 10 + SEEN_FRAMES + 2), Look::Make);
+        assert_eq!(keep.counts[FIRST].load(Relaxed), 3);
     }
 
-    /// A table a list holds is never taken back, by age, by room or by the cap.
+    /// Kept by content: the same records at another address find the kept table; other
+    /// records with the same hash do not.
     #[test]
-    fn held_tables_stay() {
+    fn content_key_ignores_the_place() {
         let keep = Keep::new();
-        let a = key(0x200, 2);
-        let shard = keep.add(a, 10, (0, 0, 0), vec![0, 0].into(), 1).0.unwrap();
-        assert!(keep.evict(|_, _| true).is_empty());
-        assert!(keep.least_used(MOST).is_empty());
-        assert_eq!(keep.let_go(held(shard, 10)), None);
-        assert_eq!(keep.evict(|k, _| k.0 == HEAP && k.1 == ID), vec![(HEAP, ID, 10, 2)]);
+        let shard = make(&keep, 5, 3, 40, 1);
+        assert_eq!(look(&keep, 5, 3, 0x9000, 2), Look::Kept(shard, 40));
+        assert_eq!(look(&keep, 5, 3, 0xa000, 3), Look::Kept(shard, 40));
+        let mut other = records(5, 3);
+        other[2][1] ^= 1;
+        assert_eq!(keep.look(&key(5, 3), &other, 0x9000, S, 3, |_| Some(0)).0, Look::Pass);
+        // A place of the frame before with other records is told.
+        assert_eq!(look(&keep, 6, 3, 0xa000, 4), Look::Pass);
+        assert_eq!(keep.counts[PLACE_REUSED].load(Relaxed), 1);
     }
 
-    /// Over the cap, the least recently used tables no list holds go first; with no room
-    /// left the new table is not kept.
+    /// With every slot under the cap held by lists, a table is not kept and nothing waits;
+    /// once let go, the least recently used make room.
     #[test]
-    fn cap_takes_least_used() {
+    fn full_cap_falls_back() {
         let keep = Keep::new();
         let half = (MOST / 2) as u32;
-        let (old, new) = (key(0x300, half), key(0x400, half));
-        let s = (0, 0, 0);
-        let i = keep.add(old, 0, s, vec![0; half as usize].into(), 5).0.unwrap();
-        let j = keep.add(new, half, s, vec![0; half as usize].into(), 9).0.unwrap();
-        assert_eq!(keep.let_go(held(i, 0)), None);
-        assert_eq!(keep.let_go(held(j, half)), None);
-        // 16 more slots: the older table goes.
-        let third = key(0x500, 16);
-        let (k, runs) = keep.add(third, MOST as u32, s, vec![0; 16].into(), 10);
-        assert!(k.is_some());
-        assert_eq!(runs, vec![(HEAP, ID, 0, half)]);
-        assert_eq!(keep.find(&new, s, 11, |_| Some(0)).1, Found::Ready(half));
-        // All held now: no room for more.
-        assert_eq!(keep.add(key(0x600, half), 1 << 20, s, vec![0; half as usize].into(), 12).0, None);
+        let a = make(&keep, 10, half, 0, 1);
+        let b = make(&keep, 20, half, half, 2);
+        assert_eq!(look(&keep, 30, 8, 0x100, 3), Look::Pass);
+        assert_eq!(look(&keep, 30, 8, 0x100, 3), Look::Pass, "second sight, but no room");
+        assert_eq!(keep.counts[FULL].load(Relaxed), 1);
+        assert_eq!(keep.add(key(30, 8), &records(30, 8), MOST as u32, S, vec![0; 8].into(), 3).0, None);
+        assert_eq!(keep.let_go(held(a, 0)), None);
+        assert_eq!(keep.let_go(held(b, half)), None);
+        let (kept, runs) = keep.add(key(30, 8), &records(30, 8), MOST as u32, S, vec![0; 8].into(), 4);
+        assert!(kept.is_some());
+        assert_eq!(runs, vec![(HEAP, ID, 0, half)], "the least recently used went");
     }
 
-    /// The counts moved: entries resting on the same as when made, the table is used and
-    /// noted at the new counts; one changed, it is dropped, its slots back once its last
-    /// list has run.
+    /// Unused tables go after the idle frames, sooner when most of the cap is held; held
+    /// ones never.
+    #[test]
+    fn sweep_by_age_and_load() {
+        let keep = Keep::new();
+        let a = make(&keep, 1, 16, 0, 1);
+        assert!(keep.sweep(1 + IDLE_FRAMES + 1).is_empty(), "held");
+        assert_eq!(keep.let_go(held(a, 0)), None);
+        assert!(keep.sweep(1 + IDLE_FRAMES).is_empty());
+        assert_eq!(keep.sweep(2 + IDLE_FRAMES), vec![(HEAP, ID, 0, 16)]);
+        let big = (MOST / 4 * 3) as u32;
+        let b = make(&keep, 2, big + 1, 100, 10);
+        assert_eq!(keep.let_go(held(b, 100)), None);
+        assert!(keep.sweep(10 + BUSY_IDLE_FRAMES).is_empty());
+        assert_eq!(keep.sweep(11 + BUSY_IDLE_FRAMES).len(), 1);
+        assert_eq!(keep.held(), 0);
+    }
+
+    /// The counts moved: slots resting on the same as when made, the table is used and noted
+    /// at the new counts; one changed, it is dropped, its slots back once its last list has
+    /// run, and made again at once.
     #[test]
     fn moved_counts_look_again() {
         let keep = Keep::new();
-        let a = key(0x700, 3);
-        let s0 = (1, 1, 1);
-        let shard = keep.add(a, 40, s0, vec![11, 0, 13].into(), 1).0.unwrap();
+        let k = key(7, 3);
+        let r = records(7, 3);
+        let shard = keep.add(k, &r, 40, S, vec![11, 0, 13].into(), 1).0.unwrap();
         let s1 = (2, 1, 1);
         let mut asked = 0;
         let backing = [11, 0, 13];
-        assert_eq!(
-            keep.find(&a, s1, 2, |k| {
-                asked += 1;
-                Some(backing[k as usize])
-            })
-            .1,
-            Found::Checked(40)
-        );
+        let found = keep.look(&k, &r, 0x700, s1, 2, |i| {
+            asked += 1;
+            Some(backing[i as usize])
+        });
+        assert_eq!(found.0, Look::Kept(shard, 40));
         assert_eq!(asked, 3);
-        // Noted: not asked again at the same counts.
-        assert_eq!(keep.find(&a, s1, 2, |_| panic!("asked")).1, Found::Ready(40));
-        // Three holders now. The counts move and an entry rests on another copy.
+        assert_eq!(keep.look(&k, &r, 0x700, s1, 2, |_| panic!("asked")).0, Look::Kept(shard, 40));
         let s2 = (2, 2, 1);
-        let (_, found, runs) = keep.find(&a, s2, 3, |k| Some(if k == 2 { 14 } else { backing[k as usize] }));
-        assert_eq!(found, Found::Dropped);
+        let (found, runs) = keep.look(&k, &r, 0x700, s2, 3, |i| Some(if i == 2 { 14 } else { backing[i as usize] }));
+        assert_eq!(found, Look::Make);
         assert!(runs.is_empty(), "held by lists");
-        assert_eq!(keep.find(&a, s2, 3, |_| Some(0)).1, Found::Missing);
-        // A new table of the key may be kept at other slots meanwhile.
-        assert!(keep.add(a, 80, s2, vec![11, 0, 14].into(), 3).0.is_some());
+        assert!(keep.add(k, &r, 80, s2, vec![11, 0, 14].into(), 3).0.is_some());
         assert_eq!(keep.let_go(held(shard, 40)), None);
         assert_eq!(keep.let_go(held(shard, 40)), None);
         assert_eq!(keep.let_go(held(shard, 40)), Some((HEAP, ID, 40, 3)));
         assert_eq!(keep.held(), 3);
-        // An entry that can no longer be told also drops it.
-        let s3 = (3, 2, 1);
-        let (_, found, runs) = keep.find(&a, s3, 4, |k| (k != 1).then_some([11, 0, 14][k as usize]));
-        assert_eq!(found, Found::Dropped);
-        assert!(runs.is_empty(), "its maker still holds it");
     }
 }
