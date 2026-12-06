@@ -231,6 +231,10 @@ static REF_GROUPS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// the host's copy, mirrored in place) times [`RecordsSeen`]; then, both binds
 /// with a fill version, [`FillSeen`] at 12 and 13.
 static TABLE_RECORDS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// Entries of bound tables against their last sight in the list, by heap
+/// address (`DARNER_REF_STATS`): constant same, constant rewritten, other
+/// same, other rewritten, first sight.
+static ENTRY_RECORDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// A group's records at a bind against those at the table's last bind: the
 /// hashes of its constant buffer entries' records and of its other entries'.
@@ -358,6 +362,11 @@ fn ref_line(frames: f64) {
     tracing::info!(
         "table records between binds per frame (DARNER_REF_STATS): own for constants: {}; past the host's copy: {}; in place: {}; fill versions: same version other records {:.0}, other version same records {:.0}",
         c(0), c(1), c(2), t[12], t[13]
+    );
+    let e: Vec<f64> = ENTRY_RECORDS.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    tracing::info!(
+        "table entries between binds per frame, by heap address (DARNER_REF_STATS): constant buffers {:.0} same, {:.0} rewritten; others {:.0} same, {:.0} rewritten; {:.0} first",
+        e[0], e[1], e[2], e[3], e[4]
     );
     let c: Vec<String> = REF_CHUNKS
         .iter()
@@ -7468,6 +7477,20 @@ impl State {
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
                 // SAFETY: the descriptor slot `view` reads below, in title memory.
                 let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                // Per entry, whoever names it: the record at this heap address
+                // against its last sight in this list.
+                {
+                    let mut one = RecordHash::default();
+                    one.add(record);
+                    let now = (one.0, 0, 0);
+                    let kind = usize::from(u.kind != ResourceType::Cbv) * 2;
+                    let at = match self.table_records.insert(handle ^ 0xa5a5_0000_0000_0000, now) {
+                        Some(before) if before == now => kind,
+                        Some(_) => kind + 1,
+                        None => 4,
+                    };
+                    ENTRY_RECORDS[at].fetch_add(1, Ordering::Relaxed);
+                }
                 if u.kind == ResourceType::Cbv {
                     constants.add(record);
                 } else {
@@ -7518,7 +7541,12 @@ impl State {
             let class = if bit(cbv_own, group.slot) { 0 } else if own { 1 } else { 2 };
             let version = if crate::tablefill::active() { self.tablefill.version(compute, group.slot) } else { 0 };
             let now = (constants.0, others.0, version);
-            let (seen, fill) = records_between(self.table_records.insert(table, now), now);
+            // Per plan and slot as well as per table: another shader names
+            // other entries of the same table, which is no rewrite.
+            let key = table
+                ^ (std::ptr::from_ref(plan) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ u64::from(group.slot).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+            let (seen, fill) = records_between(self.table_records.insert(key, now), now);
             TABLE_RECORDS[class * 4 + seen as usize].fetch_add(1, Ordering::Relaxed);
             if let Some(fill) = fill {
                 TABLE_RECORDS[fill as usize].fetch_add(1, Ordering::Relaxed);
