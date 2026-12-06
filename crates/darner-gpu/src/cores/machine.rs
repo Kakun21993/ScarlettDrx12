@@ -102,8 +102,9 @@ impl Machine {
     /// GPL-3.0-or-later); the rule ([`Usable::units`]) is ours.
     pub(crate) fn usable(&self, allowed: Option<(u16, usize)>) -> Usable {
         let ok = |l: &Logical| allowed.is_none_or(|(g, mask)| l.group == g && mask >> l.number & 1 != 0);
-        let mut usable = Usable { p: 0, e: 0 };
+        let mut usable = Usable { p: 0, e: 0, logical: 0 };
         for c in self.cores.iter().filter(|c| c.logical.iter().any(ok)) {
+            usable.logical += c.logical.iter().filter(|l| ok(l)).count();
             if c.class == self.best {
                 usable.p += 1;
             } else {
@@ -198,11 +199,12 @@ impl Machine {
 
 /// The cores the process may use ([`Machine::usable`]): performance cores with a usable
 /// logical processor, and usable efficiency cores (on a machine of one class every core is a
-/// performance core).
+/// performance core), and the usable logical processors on all of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Usable {
     pub(crate) p: usize,
     pub(crate) e: usize,
+    pub(crate) logical: usize,
 }
 
 impl Usable {
@@ -214,6 +216,12 @@ impl Usable {
     /// A pool's default count: the work units within the pool's `bounds`.
     pub(crate) fn threads(self, bounds: std::ops::RangeInclusive<usize>) -> usize {
         self.units().clamp(*bounds.start(), *bounds.end())
+    }
+
+    /// [`Usable::threads`], never more than `old` (a pool's rule from the logical processors,
+    /// as before the work units) gives for the usable logical processors.
+    pub(crate) fn capped(self, bounds: std::ops::RangeInclusive<usize>, old: fn(usize) -> usize) -> usize {
+        self.threads(bounds).min(old(self.logical))
     }
 
     /// The game's recording threads a rule from the machine would run: 8 from 8 work units,
@@ -249,26 +257,34 @@ pub(crate) fn usable() -> Option<Usable> {
     *USABLE.get_or_init(|| machine().map(|m| m.usable(affinity())))
 }
 
-/// A pool's default count within `bounds`, and why: from the machine's work units, or, where
-/// the machine is not known, `fallback()` (today's rule from `available_parallelism`).
-pub(crate) fn pool_default(bounds: std::ops::RangeInclusive<usize>, fallback: impl FnOnce() -> (usize, String)) -> (usize, String) {
-    match usable() {
-        Some(u) => (
-            u.threads(bounds.clone()),
-            format!(
-                "from the machine: {} performance cores + {} efficiency cores usable, {} work units, {}..={}",
-                u.p,
-                u.e,
-                u.units(),
-                bounds.start(),
-                bounds.end()
-            ),
-        ),
-        None => {
-            let (n, why) = fallback();
-            (n, format!("the machine not known: {why}"))
-        }
+/// A pool's default count within `bounds`, and why: from the machine's work units, no more
+/// than `cap` (the pool's old rule from the logical processors and its name) gives for the
+/// usable logical processors; or, where the machine is not known, `fallback()` (the old rule
+/// from `available_parallelism`).
+pub(crate) fn pool_default(
+    bounds: std::ops::RangeInclusive<usize>,
+    cap: Option<(fn(usize) -> usize, &str)>,
+    fallback: impl FnOnce() -> (usize, String),
+) -> (usize, String) {
+    let Some(u) = usable() else {
+        let (n, why) = fallback();
+        return (n, format!("the machine not known: {why}"));
+    };
+    let from_units = u.threads(bounds.clone());
+    let mut why = format!(
+        "from the machine: {} performance cores + {} efficiency cores usable, {} work units, {}..={}",
+        u.p,
+        u.e,
+        u.units(),
+        bounds.start(),
+        bounds.end()
+    );
+    let Some((old, name)) = cap else { return (from_units, why) };
+    let capped = u.capped(bounds, old);
+    if capped < from_units {
+        why += &format!(" would give {from_units}; {capped} from {name} of the {} usable logical processors, the smaller", u.logical);
     }
+    (capped, why)
 }
 
 /// What the process's default CPU sets are (`DARNER_PROCESS_CORES`): threads without a
@@ -711,7 +727,7 @@ mod tests {
         assert_eq!(m.selection(Placement::P).map(|s| s.len()), Some(96));
         let p1 = m.selection(Placement::P1).unwrap();
         assert_eq!((p1.len(), p1[32]), (48, 256 + 64));
-        assert_eq!(m.usable(None), Usable { p: 48, e: 0 });
+        assert_eq!(m.usable(None), Usable { p: 48, e: 0, logical: 96 });
         // Spread stays in the thread's own group; with none known, across all.
         assert_eq!(m.ideal(17, Some(1)), Some(Logical { group: 1, number: 2, set: 256 + 66 }));
         assert_eq!(m.ideal(33, Some(0)).map(|l| (l.group, l.number)), Some((0, 2)));
@@ -836,43 +852,46 @@ mod tests {
         machine_of(cores)
     }
 
-    /// Work units, then the list, wide and landing threads' defaults, and the recording threads a rule would give.
+    /// Work units, then the list, wide and landing threads' defaults, and the recording threads
+    /// a rule would give; checked that wide and landing never exceed their old rules.
     fn counts_of(u: Usable) -> (usize, usize, usize, usize, Option<usize>) {
         use crate::{land, list::thin, shadow};
-        (u.units(), u.threads(thin::DEFAULT_THREADS), u.threads(shadow::WIDE_DEFAULT), u.threads(land::DEFAULT_THREADS), u.recording())
+        let (wide, land) = (u.capped(shadow::WIDE_DEFAULT, shadow::wide_old), u.capped(land::DEFAULT_THREADS, land::old_threads));
+        assert!(wide <= shadow::wide_old(u.logical) && land <= land::old_threads(u.logical));
+        (u.units(), u.threads(thin::DEFAULT_THREADS), wide, land, u.recording())
     }
 
     #[test]
     fn cores_usable_and_the_pools_sized_by_them() {
         // One class: every core a performance core, its logical processors not counted.
         let one = |cores, smt| machine_of(run(0, 0, 0, cores, smt)).usable(None);
-        assert_eq!(one(2, 1), Usable { p: 2, e: 0 });
-        assert_eq!(counts_of(one(2, 1)), (2, 2, 2, 2, None));
-        assert_eq!(counts_of(one(2, 2)), (2, 2, 2, 2, None));
-        assert_eq!(counts_of(one(4, 2)), (4, 4, 4, 4, None));
-        assert_eq!(counts_of(one(6, 2)), (6, 6, 6, 4, Some(6)));
-        assert_eq!(counts_of(one(8, 2)), (8, 8, 8, 4, Some(8)));
+        assert_eq!(one(2, 1), Usable { p: 2, e: 0, logical: 2 });
+        assert_eq!(counts_of(one(2, 1)), (2, 2, 2, 1, None));
+        assert_eq!(counts_of(one(2, 2)), (2, 2, 2, 1, None));
+        assert_eq!(counts_of(one(4, 2)), (4, 4, 3, 2, None));
+        assert_eq!(counts_of(one(6, 2)), (6, 6, 4, 3, Some(6)));
+        assert_eq!(counts_of(one(8, 2)), (8, 8, 6, 4, Some(8)));
         // Hybrid: four efficiency cores count as one performance core.
-        assert_eq!(hybrid(8, 2, 16).usable(None), Usable { p: 8, e: 16 });
+        assert_eq!(hybrid(8, 2, 16).usable(None), Usable { p: 8, e: 16, logical: 32 });
         assert_eq!(counts_of(hybrid(8, 2, 16).usable(None)), (12, 8, 8, 4, Some(8)));
-        assert_eq!(counts_of(hybrid(2, 2, 8).usable(None)), (4, 4, 4, 4, None));
+        assert_eq!(counts_of(hybrid(2, 2, 8).usable(None)), (4, 4, 4, 3, None));
         assert_eq!(counts_of(hybrid(4, 2, 8).usable(None)), (6, 6, 6, 4, Some(6)));
-        assert_eq!(counts_of(hybrid(6, 2, 8).usable(None)), (8, 8, 8, 4, Some(8)));
+        assert_eq!(counts_of(hybrid(6, 2, 8).usable(None)), (8, 8, 7, 4, Some(8)));
         assert_eq!(counts_of(hybrid(8, 2, 8).usable(None)), (10, 8, 8, 4, Some(8)));
-        assert_eq!(counts_of(hybrid(2, 2, 3).usable(None)), (2, 2, 2, 2, None));
+        assert_eq!(counts_of(hybrid(2, 2, 3).usable(None)), (2, 2, 2, 1, None));
         // An affinity mask of the first 4 performance cores (logical processors 0 to 7), no efficiency core.
         let m = hybrid(8, 2, 16);
-        assert_eq!(m.usable(Some((0, 0xff))), Usable { p: 4, e: 0 });
-        assert_eq!(counts_of(m.usable(Some((0, 0xff)))), (4, 4, 4, 4, None));
+        assert_eq!(m.usable(Some((0, 0xff))), Usable { p: 4, e: 0, logical: 8 });
+        assert_eq!(counts_of(m.usable(Some((0, 0xff)))), (4, 4, 3, 2, None));
         // One logical processor of a core is enough for the core; another group's mask allows none here.
-        assert_eq!(m.usable(Some((0, 0b1 | 1 << 3 | 1 << 16 | 1 << 31))), Usable { p: 2, e: 2 });
-        assert_eq!(m.usable(Some((1, usize::MAX))), Usable { p: 0, e: 0 });
-        assert_eq!(counts_of(Usable { p: 0, e: 0 }), (0, 2, 2, 1, None));
+        assert_eq!(m.usable(Some((0, 0b1 | 1 << 3 | 1 << 16 | 1 << 31))), Usable { p: 2, e: 2, logical: 4 });
+        assert_eq!(m.usable(Some((1, usize::MAX))), Usable { p: 0, e: 0, logical: 0 });
+        assert_eq!(counts_of(Usable { p: 0, e: 0, logical: 0 }), (0, 2, 2, 1, None));
         // Across processor groups: the mask names one.
         let mut cores = run(0, 0, 0, 32, 2);
         cores.extend(run(0, 1, 0, 16, 2));
         let groups = machine_of(cores);
-        assert_eq!(groups.usable(Some((1, 0xffff_ffff))), Usable { p: 16, e: 0 });
-        assert_eq!(groups.usable(Some((0, 0xf))), Usable { p: 2, e: 0 });
+        assert_eq!(groups.usable(Some((1, 0xffff_ffff))), Usable { p: 16, e: 0, logical: 32 });
+        assert_eq!(groups.usable(Some((0, 0xf))), Usable { p: 2, e: 0, logical: 4 });
     }
 }

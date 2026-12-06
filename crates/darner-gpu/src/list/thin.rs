@@ -599,7 +599,7 @@ pub(crate) fn threads() -> (usize, &'static str) {
         if let Some(n) = asked {
             return (n.clamp(1, 32), format!("DARNER_THIN_THREADS={n}"));
         }
-        let (n, why) = crate::cores::machine::pool_default(DEFAULT_THREADS, || match std::thread::available_parallelism() {
+        let (n, why) = crate::cores::machine::pool_default(DEFAULT_THREADS, None, || match std::thread::available_parallelism() {
             Ok(n) => ((n.get() / 2).clamp(2, 8), format!("half of {n} logical processors, 2..=8")),
             Err(_) => (4, "4, the logical processors not known".to_owned()),
         });

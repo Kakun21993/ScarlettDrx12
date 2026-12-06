@@ -3925,10 +3925,15 @@ pub(crate) fn wait_spin() -> u64 {
 /// The bounds of the default count of [`wide_threads`].
 pub(crate) const WIDE_DEFAULT: std::ops::RangeInclusive<usize> = 2..=8;
 
+/// The old rule of [`wide_threads`]: three eighths of `logical` processors, 2 to 8.
+pub(crate) fn wide_old(logical: usize) -> usize {
+    (logical * 3 / 8).clamp(2, 8)
+}
+
 /// How many threads are kept for [`wide`]: the machine's work units
-/// (`crate::cores::machine::Usable::units`), 2 to 8; where the machine is not known, three
-/// eighths of the logical processors, 2 to 8 (`DARNER_WIDE_THREADS=<n>`, 1 to 32, in its
-/// place). A quarter of the logical processors, 2 to 6, until 2026-11-27: on 16 logical
+/// (`crate::cores::machine::Usable::units`), 2 to 8, never more than [`wide_old`] of the
+/// usable logical processors; where the machine is not known, [`wide_old`] of the logical
+/// processors (`DARNER_WIDE_THREADS=<n>`, 1 to 32, in its place). A quarter of the logical processors, 2 to 6, until 2026-11-27: on 16 logical
 /// processors 4 threads; with 8, the opening's cutscenes had 13 seconds of 256 at 40 ms a
 /// frame or more in place of 28, and the stretch in which a scene streams in 38.9 ms a frame
 /// in place of 41.6 (runs v5q, v6q; gameplay not measured, the title's own threads want
@@ -3941,8 +3946,9 @@ fn wide_threads() -> usize {
             tracing::info!(n, "threads kept for refreshes on several threads (DARNER_WIDE_THREADS)");
             return n;
         }
-        let (n, why) = crate::cores::machine::pool_default(WIDE_DEFAULT, || match std::thread::available_parallelism() {
-            Ok(l) => ((l.get() * 3 / 8).clamp(2, 8), format!("three eighths of {l} logical processors, 2..=8")),
+        let cap = Some((wide_old as fn(usize) -> usize, "three eighths, 2..=8,"));
+        let (n, why) = crate::cores::machine::pool_default(WIDE_DEFAULT, cap, || match std::thread::available_parallelism() {
+            Ok(l) => (wide_old(l.get()), format!("three eighths of {l} logical processors, 2..=8")),
             Err(_) => (4, "4, the logical processors not known".to_owned()),
         });
         tracing::info!(n, "threads kept for refreshes on several threads (default {why})");
