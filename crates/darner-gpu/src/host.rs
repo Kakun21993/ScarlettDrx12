@@ -20412,7 +20412,10 @@ impl Host {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
-        let (width, height) = (desc.Width as u32, desc.Height);
+        let scene_size = (desc.Width as u32, desc.Height);
+        // The scene plane's size, or the output's with `DARNER_OUTPUT_MODE=1` (`compose::output_mode`;
+        // with the switch off it returns `scene_size` and reads nothing else).
+        let (width, height) = crate::compose::output_mode::size(scene_size, overlay.map(|(over, _)| over));
         let mut placement = placement;
         let mut overlay_centered = false;
         let over = overlay.and_then(|(over, over_state)| {
@@ -20437,6 +20440,8 @@ impl Host {
         let planes = match (base_view, over) {
             (Some(base_fmt), Some(over)) => Some((base_fmt, Some(over))),
             (Some(base_fmt), None) if !placement[0].is_whole(desc.Width, desc.Height) => Some((base_fmt, None)),
+            // An output of another size than the scene (`DARNER_OUTPUT_MODE`): drawn stretched, not copied.
+            (Some(base_fmt), None) if (width, height) != scene_size => Some((base_fmt, None)),
             // DARNER_EXPOSURE: a whole plane is drawn, not copied (a linear float plane by the single-plane composer).
             (Some(base_fmt), None) if exposure_on && !crate::compose::exposure_uses_single(base_fmt) => Some((base_fmt, None)),
             _ => None,
@@ -20498,6 +20503,7 @@ impl Host {
             let made = if composer_aside_on() {
                 let Some(made) = composer_aside(format) else {
                     drop(presentation);
+                    crate::compose::output_mode::give_up();
                     return show_base_only();
                 };
                 made
@@ -20510,6 +20516,8 @@ impl Host {
                     tracing::warn!(error = %e, fallback = output_format.is_none(), "two-plane composer not made");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
+                    // (Without a composer the scene is not stretched either: the fallback keeps its size.)
+                    crate::compose::output_mode::give_up();
                     return show_base_only();
                 }
             }
@@ -20562,6 +20570,7 @@ impl Host {
                     tracing::warn!(error = %e, fallback = output_format.is_none(), "two-plane composer not made after resize");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
+                    crate::compose::output_mode::give_up();
                     return show_base_only();
                 }
             }
@@ -20674,6 +20683,7 @@ impl Host {
                             // The mutex goes back first: the fallback present locks it again.
                             drop(presentation);
                             tracing::warn!(%err, fallback = output_format.is_none(), "could not record display composite");
+                            crate::compose::output_mode::give_up();
                             return show_base_only();
                         }
                     }
