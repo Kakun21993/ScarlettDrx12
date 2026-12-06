@@ -20412,7 +20412,13 @@ impl Host {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);
-        let (width, height) = (desc.Width as u32, desc.Height);
+        let scene_size = (desc.Width as u32, desc.Height);
+        // SAFETY: a live overlay resource.
+        let over_size = overlay.map(|(over, _)| unsafe { over.GetDesc() }).map(|d| (d.Width as u32, d.Height));
+        planes_seen(scene_size, over_size);
+        // `DARNER_OUTPUT_MODE=1`: the output's size, not the scene plane's (`compose::output_mode`).
+        let framegen = crate::streamline::framegen_asked() || crate::streamline::fsr::live_swap_chain();
+        let (width, height) = crate::compose::output_mode::for_planes(scene_size, over_size, framegen);
         let mut placement = placement;
         let mut overlay_centered = false;
         let over = overlay.and_then(|(over, over_state)| {
@@ -20437,6 +20443,8 @@ impl Host {
         let planes = match (base_view, over) {
             (Some(base_fmt), Some(over)) => Some((base_fmt, Some(over))),
             (Some(base_fmt), None) if !placement[0].is_whole(desc.Width, desc.Height) => Some((base_fmt, None)),
+            // An output of another size than the scene (`DARNER_OUTPUT_MODE`): drawn stretched, not copied.
+            (Some(base_fmt), None) if (width, height) != scene_size => Some((base_fmt, None)),
             // DARNER_EXPOSURE: a whole plane is drawn, not copied (a linear float plane by the single-plane composer).
             (Some(base_fmt), None) if exposure_on && !crate::compose::exposure_uses_single(base_fmt) => Some((base_fmt, None)),
             _ => None,
@@ -20498,6 +20506,7 @@ impl Host {
             let made = if composer_aside_on() {
                 let Some(made) = composer_aside(format) else {
                     drop(presentation);
+                    crate::compose::output_mode::give_up();
                     return show_base_only();
                 };
                 made
@@ -20510,6 +20519,8 @@ impl Host {
                     tracing::warn!(error = %e, fallback = output_format.is_none(), "two-plane composer not made");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
+                    // (Without a composer the scene is not stretched either: the fallback keeps its size.)
+                    crate::compose::output_mode::give_up();
                     return show_base_only();
                 }
             }
@@ -20562,6 +20573,7 @@ impl Host {
                     tracing::warn!(error = %e, fallback = output_format.is_none(), "two-plane composer not made after resize");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
+                    crate::compose::output_mode::give_up();
                     return show_base_only();
                 }
             }
@@ -20674,6 +20686,7 @@ impl Host {
                             // The mutex goes back first: the fallback present locks it again.
                             drop(presentation);
                             tracing::warn!(%err, fallback = output_format.is_none(), "could not record display composite");
+                            crate::compose::output_mode::give_up();
                             return show_base_only();
                         }
                     }
@@ -22453,6 +22466,18 @@ fn root_with_direct_heaps(device: &ID3D12Device) -> bool {
         let Some(blob) = blob else { return false };
         let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         device.CreateRootSignature::<ID3D12RootSignature>(0, bytes).is_ok()
+    }
+}
+
+/// Logs the sizes of a present's planes (the scene's, the interface's if there is
+/// one) each time they change: which output `DARNER_OUTPUT_MODE` changes anything for.
+fn planes_seen(scene: (u32, u32), overlay: Option<(u32, u32)>) {
+    static LAST: Mutex<Option<((u32, u32), Option<(u32, u32)>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != Some((scene, overlay)) {
+        *last = Some((scene, overlay));
+        drop(last);
+        tracing::info!(?scene, ?overlay, "present: the planes' sizes (scene, interface)");
     }
 }
 

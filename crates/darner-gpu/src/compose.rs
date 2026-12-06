@@ -11,6 +11,8 @@ use windows::core::{PCSTR, s};
 
 use crate::host::Host;
 
+pub(crate) mod output_mode;
+
 /// Display-space lift of dark scene pixels, before the interface is blended.
 /// Zero preserves the title's output; the largest accepted lift is 0.3.
 /// `DARNER_MENU_SIDES`: on (the default) a full-screen menu (the map, the

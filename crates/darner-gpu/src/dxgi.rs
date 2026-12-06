@@ -235,7 +235,8 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
 /// once a title is seen to render for the mode it is given.
-fn display_size() -> (u32, u32) {
+/// (`compose::output_mode` sizes the output by it with `DARNER_OUTPUT_MODE=1`.)
+pub(crate) fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
         let asked = std::env::var("DARNER_DISPLAY_MODE").ok().and_then(|v| {
