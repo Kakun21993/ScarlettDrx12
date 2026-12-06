@@ -241,6 +241,9 @@ pub mod heap_announce;
 /// Views made once per record in host slots of their own for table lists (`DARNER_TABLE_STAGING`).
 #[cfg(windows)]
 mod table_staging;
+/// Tables of their own past the host heap's copy kept across frames (`DARNER_TABLE_KEPT`).
+#[cfg(windows)]
+mod table_keep;
 /// The title's large write-combined pool as card memory the CPU maps (`DARNER_REBAR_POOLS=1`);
 /// `xmem` asks it for the pool.
 #[cfg(windows)]

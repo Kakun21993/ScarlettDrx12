@@ -428,6 +428,8 @@ static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// its slots are made again at the next texture pass.
 pub(crate) fn levels_changed(start: u64) {
     RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
+    // (What a view of it shows: kept tables look again.)
+    crate::table_keep::moved();
 }
 
 /// [`levels_changed`] once the submissions begun so far (that of the list
@@ -435,6 +437,7 @@ pub(crate) fn levels_changed(start: u64) {
 pub(crate) fn levels_changed_after(start: u64) {
     let after = crate::host::submissions().0;
     RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
+    crate::table_keep::moved();
 }
 
 static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -4501,6 +4504,8 @@ impl HostHeap {
         if starts.is_empty() {
             return 0;
         }
+        // (Kept tables look again at what their views show now.)
+        crate::table_keep::moved();
         let slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
@@ -8740,6 +8745,111 @@ fn note_highest_slot(index: u32, count: u32) {
     let was = HIGHEST.fetch_max(index, Ordering::Relaxed);
     if index > was && index / STEP != was / STEP {
         tracing::info!(index, count, "highest title slot with a view so far");
+    }
+}
+
+/// `DARNER_TABLE_KEPT` (`crate::table_keep`): what a slot made from `view` now
+/// ([`HostHeap::make_at`]) rests on, told without making anything: a buffer view's host
+/// copy (where the view starts in it, and its width), a texture's host copy (with the
+/// first level shown and the level the copy starts at), 0 for a slot that shows nothing.
+/// The same answer twice: a slot made at the first time shows what one made at the
+/// second would. `None`: not told so (a constant view, a ray-tracing structure, a buffer
+/// view on a copy of its own bytes, unordered access to a depth texture), and a table
+/// holding it is not kept.
+pub(crate) fn backing_of(view: &View) -> Option<usize> {
+    use windows::core::Interface;
+    let mix = |a: u64, b: u64| -> usize {
+        let p = u128::from(a ^ 0x9e37_79b9_7f4a_7c15) * u128::from(b ^ 0xc2b2_ae3d_27d4_eb4f);
+        (p as u64 ^ (p >> 64) as u64 ^ a) as usize
+    };
+    let texture = |this: crate::object::This| -> Option<usize> {
+        let copy = crate::resource::made_copy(this)?;
+        let first = u64::from(crate::resource::first_shown(this).unwrap_or(0));
+        Some(mix(copy.texture.as_raw() as u64, first << 32 | u64::from(copy.base)))
+    };
+    // As `buffer_srv` and `buffer_uav` find the copy their view is made on.
+    let buffer = |address: u64, len: u64, unordered: bool, desc: &[u32; 10]| -> Option<usize> {
+        let Some(shadow) = crate::shadow::find(address, len) else {
+            return Some(0);
+        };
+        let (unit, first, count, kind, width, writable) = if unordered {
+            let desc = uav_desc(desc);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { desc.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+            let unit = if b.StructureByteStride > 0 {
+                u64::from(b.StructureByteStride)
+            } else if raw {
+                4
+            } else {
+                crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+            };
+            // SAFETY: a live buffer.
+            let own = unsafe { shadow.buffer.GetDesc() };
+            let writable = own.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+            (unit, b.FirstElement, b.NumElements, (b.StructureByteStride, raw, desc.Format.0 as u32), own.Width, writable)
+        } else {
+            let desc = srv_desc(desc);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { desc.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+            (element_size(&desc), b.FirstElement, b.NumElements, (b.StructureByteStride, raw, desc.Format.0 as u32), shadow.width(), true)
+        };
+        if unordered && !writable {
+            return Some(0);
+        }
+        let Some(start) = first.checked_mul(unit).and_then(|bytes| address.checked_add(bytes)) else {
+            return Some(0);
+        };
+        let shifted = (kind.0 > 0 && kind.2 == 0)
+            .then(|| {
+                let view = viewstart::Geometry { offset: shadow.offset(address), first, count, stride: kind.0, width };
+                viewstart::window(view, unordered, true, writable)
+            })
+            .flatten();
+        let home = view_home(shadow.clone(), start, u64::from(count) * unit, kind, shifted.is_some());
+        if !std::sync::Arc::ptr_eq(&home, &shadow) {
+            return None;
+        }
+        Some(mix(shadow.gpu(address), shadow.width()))
+    };
+    match view {
+        View::Constant(..) => None,
+        View::Sampler(_) | View::ConsoleSampler(_) => Some(0),
+        View::Shader(resource, desc) => {
+            let this = *resource as crate::object::This;
+            if tlas_view_va(view).is_some() && crate::hwrt::active() {
+                return None;
+            }
+            if crate::resource::made_copy(this).is_some() {
+                return texture(this);
+            }
+            match (crate::resource::buffer_bytes(this), desc) {
+                (Some((data, len)), Some(desc)) => buffer(data as u64, len, false, desc),
+                _ => Some(0),
+            }
+        }
+        View::Unordered(resource, _, desc) => {
+            let this = *resource as crate::object::This;
+            if crate::resource::made_copy(this).is_some() {
+                return (!crate::resource::depth_and_unordered(this)).then(|| texture(this)).flatten();
+            }
+            match (crate::resource::buffer_bytes(this), desc) {
+                (Some((data, len)), Some(desc)) => buffer(data as u64, len, true, desc),
+                _ => Some(0),
+            }
+        }
+        View::Placed(unordered, resource, desc) => {
+            if let Some(view) = placed_texture(view) {
+                return backing_of(&view);
+            }
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if resource[0] != 1 || len == 0 {
+                return Some(0);
+            }
+            buffer(address, len, *unordered, desc[..10].try_into().unwrap_or(&[0; 10]))
+        }
     }
 }
 
