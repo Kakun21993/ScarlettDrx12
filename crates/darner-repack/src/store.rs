@@ -1,130 +1,31 @@
 //! A side store's files (`index.tsv`, `streams.bin`) and the output's
-//! `stats.tsv`; the format is described in the crate's documentation.
+//! `stats.tsv`; the format is described in the crate's documentation. The
+//! index's lines and its reading live in `darner-hle` (`dstorage::side`),
+//! which reads the stores too.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::Range;
+pub(crate) use darner_hle::modules::dstorage::side::{Entry, Header, VERSION, dir, read_index};
 
-/// The format of `index.tsv` and `streams.bin`.
-const VERSION: u32 = 1;
-const MAGIC: &str = "darner-gdeflate";
 const STATS_MAGIC: &str = "darner-gdeflate-stats";
 
-/// One line of `index.tsv`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Entry {
-    pub(crate) range: Range,
-    pub(crate) intermediate: u32,
-    pub(crate) decoded: u32,
-    pub(crate) at: u64,
-    pub(crate) len: u32,
-    pub(crate) sum: u64,
-}
-
-impl Entry {
-    pub(crate) fn line(&self) -> String {
-        let r = &self.range;
-        format!(
-            "{}\t{}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{:016x}\n",
-            r.offset, r.source, self.intermediate, r.destination, self.decoded, r.options, self.at, self.len, self.sum
-        )
-    }
-
-    pub(crate) fn parse(line: &str) -> Option<Entry> {
-        let f: Vec<&str> = line.split('\t').collect();
-        let [offset, source, intermediate, destination, decoded, options, at, len, sum] = f.as_slice() else {
-            return None;
-        };
-        Some(Entry {
-            range: Range {
-                offset: offset.parse().ok()?,
-                source: source.parse().ok()?,
-                destination: destination.parse().ok()?,
-                options: u64::from_str_radix(options, 16).ok()?,
-            },
-            intermediate: intermediate.parse().ok()?,
-            decoded: decoded.parse().ok()?,
-            at: at.parse().ok()?,
-            len: len.parse().ok()?,
-            sum: u64::from_str_radix(sum, 16).ok()?,
-        })
-    }
-
-    pub(crate) fn end(&self) -> u64 {
-        self.at + u64::from(self.len)
-    }
-}
-
-/// The archive a store belongs to.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Header {
-    pub(crate) size: u64,
-    pub(crate) time: u64,
-    pub(crate) path: String,
-}
-
-impl Header {
-    /// The header of the archive `rel` under `input`, and the archive opened.
-    pub(crate) fn of(input: &Path, rel: &Path) -> Result<(Header, File)> {
-        use std::os::windows::fs::MetadataExt;
-        let archive = File::open(input.join(rel)).with_context(|| format!("opening {}", rel.display()))?;
-        let meta = archive.metadata()?;
-        let header = Header { size: meta.file_size(), time: meta.last_write_time(), path: rel.to_string_lossy().into_owned() };
-        Ok((header, archive))
-    }
-
-    pub(crate) fn line(&self) -> String {
-        format!("{MAGIC}\t{VERSION}\t{}\t{}\t{}\n", self.size, self.time, self.path)
-    }
-
-    pub(crate) fn parse(line: &str) -> Option<Header> {
-        let mut f = line.splitn(5, '\t');
-        (f.next()? == MAGIC).then_some(())?;
-        (f.next()?.parse::<u32>().ok()? == VERSION).then_some(())?;
-        Some(Header {
-            size: f.next()?.parse().ok()?,
-            time: f.next()?.parse().ok()?,
-            path: f.next()?.to_string(),
-        })
-    }
+/// The header of the archive `rel` under `input`, and the archive opened.
+pub(crate) fn header_of(input: &Path, rel: &Path) -> Result<(Header, File)> {
+    use std::os::windows::fs::MetadataExt;
+    let archive = File::open(input.join(rel)).with_context(|| format!("opening {}", rel.display()))?;
+    let meta = archive.metadata()?;
+    let header = Header { size: meta.file_size(), time: meta.last_write_time(), path: rel.to_string_lossy().into_owned() };
+    Ok((header, archive))
 }
 
 /// The checksum of decoded bytes kept in the index.
 pub(crate) fn checksum(bytes: &[u8]) -> u64 {
     let hash = blake3::hash(bytes);
     u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
-}
-
-/// The store folder of the archive `rel` under `output`.
-pub(crate) fn dir(output: &Path, rel: &Path) -> PathBuf {
-    let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    output.join(rel.parent().unwrap_or(Path::new(""))).join(format!("{name}.gdeflate"))
-}
-
-/// The lines of a store's index that are whole, belong to `header` and name
-/// bytes inside a `streams.bin` of `streams_len`; `None` when the header
-/// differs (or there is none): the store starts over.
-pub(crate) fn read_index(text: &str, header: &Header, streams_len: u64) -> Option<Vec<Entry>> {
-    let mut lines = text.split_inclusive('\n');
-    let first = lines.next()?;
-    let first = first.strip_suffix('\n')?;
-    if Header::parse(first.trim_end_matches('\r'))? != *header {
-        return None;
-    }
-    let mut kept = Vec::new();
-    for line in lines {
-        // A line without its end was torn by a stop while writing.
-        let Some(line) = line.strip_suffix('\n') else { break };
-        match Entry::parse(line.trim_end_matches('\r')) {
-            Some(e) if e.end() <= streams_len => kept.push(e),
-            _ => break,
-        }
-    }
-    Some(kept)
 }
 
 /// The kept lines of the store in `dir` for `header` (`None`: none, or it

@@ -766,7 +766,9 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     darner_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    // DARNER_GDEFLATE=count: the GDeflate side stores of the game's archives, counted.
+    darner_hle::modules::dstorage::use_side_stores(title_dir);
+    let temp =cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     darner_hle::modules::files::mount_at('T', &temp);
     // The F1 menu's save sharing, and an import it staged put in place before the title runs.
     if let Some(data) = storage.parent()

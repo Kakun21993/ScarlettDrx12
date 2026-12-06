@@ -70,7 +70,7 @@ mod store;
 mod table;
 mod trace;
 
-use store::Header;
+use store::header_of;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -94,24 +94,8 @@ const GAME: &str = "game_scarlett_master.exe";
 /// The extensions of the game's archives, case ignored.
 const ARCHIVES: [&str; 2] = ["rpf", "ttpf"];
 
-/// A request's bytes as the store keys them.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct Range {
-    offset: u64,
-    source: u32,
-    destination: u32,
-    options: u64,
-}
-
-impl std::fmt::Display for Range {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "offset {} source {} destination {} options {:#x}",
-            self.offset, self.source, self.destination, self.options
-        )
-    }
-}
+// A request's bytes as the store keys them.
+use darner_hle::modules::dstorage::side::Range;
 
 fn is_archive(path: &Path) -> bool {
     path.extension().is_some_and(|e| ARCHIVES.iter().any(|a| e.eq_ignore_ascii_case(a)))
@@ -287,7 +271,7 @@ pub fn scan(input: &Path, output: &Path, requests: Option<&Path>, entries: Optio
             continue;
         }
         let list: Vec<(Range, u32)> = ranges.into_iter().collect();
-        let done: BTreeSet<Range> = match Header::of(&input, rel) {
+        let done: BTreeSet<Range> = match header_of(&input, rel) {
             Ok((header, _)) if !list.is_empty() => {
                 store::kept(&store::dir(output, rel), &header).into_iter().flatten().map(|e| e.range).collect()
             }
@@ -500,7 +484,7 @@ fn convert_files(
         }
         let rel = &item.relative_path;
         progress.file_started(index, files.len(), rel, item.archive_bytes);
-        let (header, archive) = Header::of(&input, rel)?;
+        let (header, archive) = header_of(&input, rel)?;
         let dir = store::dir(&output, rel);
         let mut entries = store::kept(&dir, &header).unwrap_or_default();
         let done: BTreeSet<Range> = entries.iter().map(|e| e.range).collect();

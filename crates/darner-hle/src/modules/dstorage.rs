@@ -205,7 +205,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let id = store::global().and_then(|_| store::FileId::of(&kept, &file));
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone(), id };
+    // Only with `DARNER_GDEFLATE=count`; its index loads on a thread of its own.
+    let side = side::opened(&kept, &files.first);
+    let file = File { files, path, name: kept.clone(), id, side };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -425,6 +427,27 @@ struct File {
     /// or the file's size and time could not be read; nothing of it is
     /// stored or served).
     id: Option<store::FileId>,
+    /// Its archive's GDeflate side store (`None`: `DARNER_GDEFLATE` is off).
+    side: Option<side::Side>,
+}
+
+/// The GDeflate side store of a request's file (none for a memory source).
+fn side_of(request: &Request) -> Option<&side::Side> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.side.as_ref()
+}
+
+pub mod side;
+
+/// `DARNER_GDEFLATE=count` (off by default): finds the GDeflate side stores
+/// of the game in `game` and counts which requests they would serve
+/// ([`side`]). Called once at start, after the game's drive is mounted.
+pub fn use_side_stores(game: &std::path::Path) {
+    side::use_stores(game);
 }
 
 /// The decoded-result store's name for a request's file (none for a memory
@@ -1580,6 +1603,7 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            side::report(elapsed.as_secs_f64());
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -2541,6 +2565,8 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         );
         return Ok(());
     }
+    // `DARNER_GDEFLATE=count`: which side store would serve it; only counted.
+    side::count(request, side_of(request));
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
     // The console's order: zlib first, then BCPack.
@@ -3497,6 +3523,63 @@ mod tests {
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
+        void(queue, 0x40);
+    }
+
+    /// `DARNER_GDEFLATE=count`: a request from an archive with a side store
+    /// (opened by a path of other letter case) reads the same bytes as one
+    /// from a file without, and counts one hit.
+    #[test]
+    fn a_side_store_only_counts() {
+        use std::os::windows::fs::MetadataExt;
+        let plain = pattern(100_000);
+        let packed = compress_zlib(&plain);
+        let mut contents = vec![0u8; 512];
+        contents.extend_from_slice(&packed);
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("Game");
+        std::fs::create_dir_all(game.join("Data")).unwrap();
+        let archive = game.join("Data").join("one.rpf");
+        std::fs::write(&archive, &contents).unwrap();
+        let elsewhere = root.path().join("other.rpf");
+        std::fs::write(&elsewhere, &contents).unwrap();
+
+        let stores = root.path().join("Game-GDeflate");
+        let store = side::dir(&stores, std::path::Path::new(r"Data\one.rpf"));
+        std::fs::create_dir_all(&store).unwrap();
+        let meta = std::fs::metadata(&archive).unwrap();
+        let header = side::Header { size: meta.file_size(), time: meta.last_write_time(), path: r"Data\one.rpf".into() };
+        let range = side::Range { offset: 512, source: packed.len() as u32, destination: plain.len() as u32, options: ZLIB };
+        let entry = side::Entry { range, intermediate: 0, decoded: plain.len() as u32, at: 0, len: 16, sum: 0 };
+        std::fs::write(store.join("index.tsv"), header.line() + &entry.line()).unwrap();
+        std::fs::write(store.join("streams.bin"), [0u8; 16]).unwrap();
+        std::fs::write(stores.join("stats.tsv"), "").unwrap();
+        side::install_for_test(std::path::absolute(&game).unwrap(), stores);
+
+        let file = open(&root.path().join("GAME").join("data").join("ONE.RPF"));
+        let other = open(&elsewhere);
+        // SAFETY: a file object `open` made.
+        let held = unsafe { &*file.cast::<Instance<File>>() }.state.side.clone().unwrap();
+        let start = Instant::now();
+        while held.get().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never loaded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(held.get(), Some(side::State::Ready(slots)) if slots.len() == 1));
+
+        let hits = side::hits();
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut with = vec![0u8; plain.len()];
+        let mut without = vec![0u8; plain.len()];
+        let at = |b: &mut Vec<u8>| b.as_mut_ptr().cast();
+        enqueue(queue, &request(ZLIB, at(&mut with), plain.len(), file, 512, packed.len()));
+        enqueue(queue, &request(ZLIB, at(&mut without), plain.len(), other, 512, packed.len()));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(with, plain);
+        assert_eq!(without, plain);
+        assert_eq!(side::hits() - hits, 1);
         void(queue, 0x40);
     }
 

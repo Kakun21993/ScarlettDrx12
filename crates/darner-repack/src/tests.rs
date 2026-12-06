@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 
 use super::*;
-use store::{Entry, Stat};
+use store::{Entry, Header, Stat};
 
 fn entry(offset: u64, at: u64, len: u32) -> Entry {
     Entry {
@@ -222,7 +222,7 @@ fn conversion_tells_progress_stops_when_asked_and_resumes() {
 
     // The store holds both, and the stats a ratio for the next scan.
     let dir = output.join("data\\one.rpf.gdeflate");
-    let (header, _) = Header::of(&input.canonicalize().unwrap(), Path::new("data\\one.rpf")).unwrap();
+    let (header, _) = header_of(&input.canonicalize().unwrap(), Path::new("data\\one.rpf")).unwrap();
     let kept = store::kept(&dir, &header).unwrap();
     assert_eq!(kept.iter().map(|e| e.decoded as usize).collect::<Vec<_>>(), decoded.iter().map(Vec::len).collect::<Vec<_>>());
     let again = super::scan(&input, &output, None, None).unwrap();
@@ -344,7 +344,7 @@ fn a_worker_error_stops_with_the_range_named_after_what_came_before() {
     let text = format!("{error:#}");
     assert!(text.contains(&bad.to_string()) && text.contains("past the archive's end"), "{text}");
     // The ranges before it are in the store (one of them refused), none after.
-    let (header, _) = Header::of(&input.canonicalize().unwrap(), Path::new("many.rpf")).unwrap();
+    let (header, _) = header_of(&input.canonicalize().unwrap(), Path::new("many.rpf")).unwrap();
     let kept = store::kept(&output.join("many.rpf.gdeflate"), &header).unwrap();
     assert_eq!(kept.len(), 9);
     assert!(kept.iter().all(|e| e.range.offset < bad.offset));
