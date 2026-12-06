@@ -307,7 +307,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 drop(state);
                                 // One with no host pipeline was left out (a
                                 // pipeline the run's switches leave out, such as
-                                // `CS_RaytracingResolve` without the structure
+                                // the programs that shade what rays hit, without the structure
                                 // builder) or refused: not done, so that a warm
                                 // with other switches still makes it.
                                 // Shared: marked once the library has it (`fill_library`).

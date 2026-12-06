@@ -22,11 +22,11 @@ Measured on the opening cutscene (RTX 5070 Ti, 2026-11-27), shadow programs:
 
 | program | form |
 |---|---|
-| `CS_GenerateShadowMasks` (bc76c37f) | APPROXIMATE (blocky character shadows) |
-| `CS_GenerateShadowMasks_HairOnly`, `_Raytraced` | APPROXIMATE |
-| `CS_TraceShadowRays_Fullres`, `_ScreenSpaceOnlyFullRes` | APPROXIMATE |
-| `CS_ShadowRenderTiledCascades*PPPC/CB`, `TiledMisc*PPPC` | APPROXIMATE |
-| `CS_GenerateShadowMasks_SampleHairScreenSpace` (2889c213, 888af37a) | refused |
+| shadow masks (bc76c37f) | APPROXIMATE (blocky character shadows) |
+| shadow masks of hair alone; ray-traced shadow masks | APPROXIMATE |
+| full-resolution shadow rays, traced and screen-space only | APPROXIMATE |
+| tiled shadow rendering of the cascades and of other lights (several variants) | APPROXIMATE |
+| shadow masks that sample hair in screen space (2889c213, 888af37a) | refused |
 
 The reasons the exact form fails (`DARNER_WAVE_WHY=1`): LDS shared by a
 group of more than 32 lanes, an LDS read and write in one lane-branch region,
@@ -146,7 +146,7 @@ shader cache keys on the switch).
   cutscene's lights went dark and parts of a scene were missing; widening only
   the branches around barriers was not enough.
 - `DARNER_WAVE_FOLDED_ONLY=<text>,...` (debugging) folds only containers
-  holding one of the texts (program names such as `CS_ShadowRender`).
+  holding one of the texts (text from a program's name).
 
 In game (opening cutscene, RTX 5070 Ti, Series S profile, 2026-11-27): the
 staircase shadow edges on characters are gone; the card's busy share in the
@@ -173,8 +173,8 @@ text.
 ## Fixes from the beard (2026-11-28)
 
 The boat man's beard and the interviewer's curly hair came out in rectangular patches with
-folding on, whole with it off. Leaving `CS_HairTileClassify` (`bfad8c6743ac5977`) out of
-folding (`DARNER_WAVE_FOLDED_SKIP=CS_HairTileClassify`) made the beard whole: the folded form
+folding on, whole with it off. Leaving the hair tile classifier (`bfad8c6743ac5977`) out of
+folding (`DARNER_WAVE_FOLDED_SKIP=` with a text from its name) made the beard whole: the folded form
 of that program classified the hair tiles wrongly. Two faults, both general:
 
 - **A copy writing what the other copy reads.** `v_cmp_eq_i32 s[0:1], s0, v0` (the pick of the
@@ -202,9 +202,10 @@ Title: 175 programs folded (173 before), the same 25,781 translated.
 A folded group is one host warp of 32 threads, so the lowering gives its LDS accesses no
 barrier (`split_lds` is for groups of more than 32). The console's wave64 runs each LDS
 instruction on all 64 lanes before the next, and the reflections' programs exchange through
-LDS with no `s_barrier` at all (one wave a group): `CS_TemporalResolve1_Alpha` and
-`CS_TemporalResolve2_Opaque` load a tile with a halo into LDS in a lane loop and read their
-neighbours' texels right after it; `CS_RayPrePass_Opaque_SSR` zeroes a counter from lane 0, adds
+LDS with no `s_barrier` at all (one wave a group): the temporal resolves of the see-through
+and the opaque layer load a tile with a halo into LDS in a lane loop and read their
+neighbours' texels right after it; the screen-space reflections' pre-pass of opaque
+surfaces zeroes a counter from lane 0, adds
 to it from every lane and reads it back. Neither DXIL nor the driver orders one thread's
 groupshared store before another thread's load without a barrier: NVIDIA's independent thread
 scheduling may run the lanes of a warp apart past divergent code, and the compiler may keep or

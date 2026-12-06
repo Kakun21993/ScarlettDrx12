@@ -57,7 +57,7 @@ const FSR_UPSCALER_FILE: &str = "amd_fidelityfx_upscaler_dx12.dll";
 /// `DARNER_EXACT64` without ray tracing: the two programs CodeFloe issue 267 found right with it off.
 const EXACT64_NO_RT: &str = "71883e40620a567a+7168dd781ca7efb9";
 /// `DARNER_EXACT64` with ray tracing (F1 RAY TRACING software or hardware): all three. Left out,
-/// 34992f2b65a789a5 (the census names it CS_TemporalResolve1_Alpha) takes the ray-traced
+/// 34992f2b65a789a5 (the temporal resolve of the see-through layer) takes the ray-traced
 /// reflections off windows and other see-through surfaces (RTX 2080 Ti, hardware ray tracing,
 /// 2026-12-03: none on the house's windows without it, there again with it).
 const EXACT64_RT: &str = "1";

@@ -572,8 +572,8 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static PROGRAMS: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
 
 /// The title's own name of the program in a shader container: the text
-/// before `_<8 hex digits>_Wrapped` (`CS_ShadowRenderTiledCascades`,
-/// `PS_HeatHaze`, ...), if it holds one.
+/// before `_<8 hex digits>_Wrapped`, if it holds one (shown in this
+/// report only, read from the title at run time).
 fn program_name(bytes: &[u8]) -> Option<String> {
     const END: &[u8] = b"_Wrapped";
     let at = bytes.windows(END.len()).position(|w| w == END)?;
@@ -969,31 +969,31 @@ mod tests {
 
     #[test]
     fn a_program_is_named_as_the_title_wrapped_it() {
-        let mut bytes = b"\0junk\0CS_ShadowRenderTiledCascades_1a2b3c4d_Wrapped\0more".to_vec();
-        assert_eq!(program_name(&bytes).as_deref(), Some("CS_ShadowRenderTiledCascades"));
-        bytes = b"x PS_HeatHaze_Wrapped".to_vec();
-        assert_eq!(program_name(&bytes).as_deref(), Some("PS_HeatHaze"));
+        let mut bytes = b"\0junk\0ExTiledShadows_1a2b3c4d_Wrapped\0more".to_vec();
+        assert_eq!(program_name(&bytes).as_deref(), Some("ExTiledShadows"));
+        bytes = b"x ExHeatShimmer_Wrapped".to_vec();
+        assert_eq!(program_name(&bytes).as_deref(), Some("ExHeatShimmer"));
         assert_eq!(program_name(b"no name here"), None);
         let programs: std::collections::HashMap<String, String> = [
-            ("aa".to_string(), "MS_VS_TransformD".to_string()),
-            ("bb".to_string(), "PS_DeferredTextured".to_string()),
-            ("cc".to_string(), "CS_SkyView".to_string()),
+            ("aa".to_string(), "ExMeshTransform".to_string()),
+            ("bb".to_string(), "ExDeferredSurface".to_string()),
+            ("cc".to_string(), "ExSkyView".to_string()),
         ]
         .into();
         assert_eq!(
             named_pipeline("[mesh aa, pixel bb-mask]", &programs),
-            ("PS_DeferredTextured".to_string(), "PS_DeferredTextured + MS_VS_TransformD".to_string())
+            ("ExDeferredSurface".to_string(), "ExDeferredSurface + ExMeshTransform".to_string())
         );
-        assert_eq!(named_pipeline("[compute cc]", &programs), ("CS_SkyView".to_string(), "CS_SkyView".to_string()));
+        assert_eq!(named_pipeline("[compute cc]", &programs), ("ExSkyView".to_string(), "ExSkyView".to_string()));
         assert_eq!(named_pipeline("[vertex dd]", &programs).0, "?");
     }
 
     #[test]
     fn pixels_are_summed_by_the_lead_program() {
         let programs: std::collections::HashMap<String, String> = [
-            ("aa".to_string(), "MS_VS_TransformD".to_string()),
-            ("bb".to_string(), "PS_DeferredTextured".to_string()),
-            ("cc".to_string(), "PS_AlphaPrepass".to_string()),
+            ("aa".to_string(), "ExMeshTransform".to_string()),
+            ("bb".to_string(), "ExDeferredSurface".to_string()),
+            ("cc".to_string(), "ExAlphaPrepass".to_string()),
         ]
         .into();
         let table: std::collections::HashMap<String, (u64, u64)> = [
@@ -1004,7 +1004,7 @@ mod tests {
         .into();
         assert_eq!(
             pixels_by_program(table, &programs),
-            vec![("PS_DeferredTextured".to_string(), (150, 15)), ("PS_AlphaPrepass".to_string(), (120, 7))]
+            vec![("ExDeferredSurface".to_string(), (150, 15)), ("ExAlphaPrepass".to_string(), (120, 7))]
         );
         let s = D3D12_QUERY_DATA_PIPELINE_STATISTICS { PSInvocations: 9, CPrimitives: 4, CInvocations: 6, ..Default::default() };
         assert_eq!(pixel_counts(&s), (9, 4));
@@ -1015,11 +1015,11 @@ mod tests {
     fn a_list_is_named_by_the_pipelines_it_binds() {
         let mut names = std::collections::BTreeSet::new();
         assert_eq!(name_of(&names), "no pipeline (copies, clears, barriers)");
-        names.insert("compute CS_Blur".to_string());
-        assert_eq!(name_of(&names), "1 pipeline: compute CS_Blur");
+        names.insert("compute ExBlur".to_string());
+        assert_eq!(name_of(&names), "1 pipeline: compute ExBlur");
         names.insert("mesh VS_A, pixel PS_B".to_string());
         names.insert("a".repeat(100));
-        assert_eq!(name_of(&names), format!("3 pipelines: {} / compute CS_Blur", "a".repeat(60)));
+        assert_eq!(name_of(&names), format!("3 pipelines: {} / compute ExBlur", "a".repeat(60)));
     }
 
     #[test]

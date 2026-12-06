@@ -61,7 +61,7 @@ pub(in crate::emit) fn note_program(container: &[u8]) {
     OCCLUSION.set(occlusion_program(container));
 }
 
-/// Whether a program's rays are shadow rays: `CS_RaytraceShadows_*` (the
+/// Whether a program's rays are shadow rays: the ray-traced shadow programs (the
 /// `_Mixed` variant, `0873f80dd84a3c5c`, among them). Such a program marks a
 /// ray occluded only when its walk ends on a triangle (it writes the ray's
 /// entry, with bit 15 set, on a hit and leaves it as it was otherwise), so

@@ -341,7 +341,7 @@ thread_local! {
 /// a linear and a trilinear sampler, stored, then loaded in a process that
 /// made ten other static samplers before its own, sampled a 3D table
 /// through the linear one unfiltered (every result a table entry); made in
-/// that process instead, filtered. In the title, PS_CompositeNMB loaded so
+/// that process instead, filtered. In the title, the final composite pass loaded so
 /// read its colour-grading tables unfiltered: posterized light in steps of
 /// 0.44 stops with green and magenta fringes (2026-11-26 runs; made in the
 /// run, the image was smooth). Every loaded pipeline with static samplers

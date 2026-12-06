@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::Shader;
+use crate::program_text::Text;
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -106,54 +107,87 @@ pub(crate) struct Pending {
     was_sibling: AtomicBool,
 }
 
-fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
-    shaders
-        .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+/// A compute program whose container holds `text` ([`crate::program_text`]).
+fn named(shaders: &[Arc<Shader>], text: Text) -> bool {
+    shaders.iter().any(|s| s.stage == "compute" && text.is_in(&s.container))
 }
+
+/// The programs that shade what rays hit (some 58-79 KB each; ~1,000 of them).
+const HIT_SHADING: Text = Text::new(20, 0x901D_76A3_176C_F96D);
+/// The pass that gathers the ray-marched light of local lamps.
+const MARCHED_LAMP_LIGHT: Text = Text::new(30, 0x5031_1146_E29A_9246);
+/// The screen probes' ray activation.
+const PROBE_RAY_ACTIVATION: Text = Text::new(28, 0xED72_F412_E6DB_6AB1);
 
 /// The compute programs that take 7 to 30 s each to make on a cold cache,
 /// before the slow list knows any of them ([`compute_first`]).
 fn long_compute(shaders: &[Arc<Shader>]) -> bool {
-    named(shaders, b"CS_RaytracingResolve") || named(shaders, b"CS_GatherRaymarchedLocalLights")
+    named(shaders, HIT_SHADING) || named(shaders, MARCHED_LAMP_LIGHT)
 }
 
 /// Compute shader classes that only feed or walk ray-tracing structures and
 /// produce unused work when the structure builder is off and every ray misses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeadRtKind {
-    /// `CSComputeSkinning*`: poses animated meshes solely for BVH input.
-    /// Non-RT skinning (`CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*`,
-    /// `computeclothSkinning`) uses different names and never matches.
+    /// The skinning passes that pose animated meshes solely for BVH input.
+    /// The raster and cloth skinning passes hold other texts and never match.
     Skin,
-    /// `CSGenerateHairVB`: generates hair geometry for BVH input.
+    /// The pass that generates hair geometry for BVH input.
     Hair,
-    /// `CS_ScreenProbes_TraceRays*_BVH*`: traces screen probes against BVH
-    /// (voxel and fallback forms do not walk BVH and must keep running).
+    /// The screen probes' traces against BVH (their voxel and fallback forms
+    /// do not walk BVH and must keep running).
     ProbeTraceBvh,
-    /// `CS_RaytraceVBuffer*` (non-Voxels, non-Fallback): traces reflections
-    /// against BVH.
+    /// The reflections' traces against BVH (not the voxel or fallback forms).
     RaytraceVBuffer,
-    /// `CS_Primary_GatherCopy`: primary probe gather/copy (opt-in skip via
+    /// The primary probes' gather and copy (opt-in skip via
     /// `DARNER_RT_SKIP_GATHER_COPY=1`).
     PrimaryGatherCopy,
 }
 
+/// The texts [`dead_rt_kind`] looks for in a container, one per kind
+/// ([`crate::program_text`]); `voxels`, `fallback` and `_BVH` are plain words.
+struct DeadRtTexts {
+    skin: Text,
+    hair: Text,
+    probe_trace: Text,
+    reflection_trace: Text,
+    gather_copy: Text,
+}
+
+const DEAD_RT: DeadRtTexts = DeadRtTexts {
+    skin: Text::new(17, 0x53E0_D9FF_AE24_F480),
+    hair: Text::new(16, 0x4073_5B63_03FD_A4FF),
+    probe_trace: Text::new(25, 0x7784_407A_A78E_5175),
+    reflection_trace: Text::new(18, 0x6FE8_3DC4_9526_9E74),
+    gather_copy: Text::new(21, 0x2283_B1F3_1FA8_1770),
+};
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own texts for [`dead_rt_kind`], for its thread only.
+    static TEST_DEAD_RT: std::cell::Cell<Option<&'static DeadRtTexts>> = const { std::cell::Cell::new(None) };
+}
+
 fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
+    #[cfg(test)]
+    if let Some(texts) = TEST_DEAD_RT.get() {
+        return dead_rt_kind_in(container, texts);
+    }
+    dead_rt_kind_in(container, &DEAD_RT)
+}
+
+fn dead_rt_kind_in(container: &[u8], t: &DeadRtTexts) -> Option<DeadRtKind> {
     let has = |needle: &[u8]| container.windows(needle.len()).any(|w| w == needle);
-    if has(b"CSComputeSkinning") {
+    let holds = |text: Text| text.is_in(container);
+    if holds(t.skin) {
         Some(DeadRtKind::Skin)
-    } else if has(b"CSGenerateHairVB") {
+    } else if holds(t.hair) {
         Some(DeadRtKind::Hair)
-    } else if has(b"CS_ScreenProbes_TraceRays")
-        && has(b"_BVH")
-        && !has(b"Voxels")
-        && !has(b"Fallback")
-    {
+    } else if holds(t.probe_trace) && has(b"_BVH") && !has(b"Voxels") && !has(b"Fallback") {
         Some(DeadRtKind::ProbeTraceBvh)
-    } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback") {
+    } else if holds(t.reflection_trace) && !has(b"Voxels") && !has(b"Fallback") {
         Some(DeadRtKind::RaytraceVBuffer)
-    } else if has(b"CS_Primary_GatherCopy") {
+    } else if holds(t.gather_copy) {
         Some(DeadRtKind::PrimaryGatherCopy)
     } else {
         None
@@ -240,7 +274,7 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
 /// Shader hashes whose pipelines are left out in every build
 /// (`DARNER_LEAVE_OUT=<16 hex digits>[,..]`; `DARNER_SKIP_PIPELINES` does
 /// the same in diagnostics builds only). The decal heap's
-/// `CS_DefragHeap_ComputeRelocations` (02384a60fda6f2d0), translatable for
+/// relocation pass of its defragmentation (02384a60fda6f2d0), translatable for
 /// 32-lane hosts through host waves that meet by spinning, took 11.85 ms of
 /// the card a frame in the first gameplay area (timing run, 2026-11-26).
 fn leave_out() -> &'static [String] {
@@ -255,8 +289,8 @@ fn leave_out() -> &'static [String] {
     })
 }
 
-/// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
-/// and `_Tiled_LocalLights`, the title, 1.0.2.1): programs of one 64-lane wave a group, which a
+/// The light in the water's volume, in tiles (the water's tiled light and its local-lights
+/// form, the title, 1.0.2.1): programs of one 64-lane wave a group, which a
 /// host of 32-lane waves gets in the wave-wide form only (`darner_shader::emit`, 4 and 7
 /// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
@@ -287,11 +321,11 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
         if builder {
             return false;
         }
-        // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
+        // Without BVH, ~1,000 hit-shading programs shade no hits while
         // clogging the cold compiler queue; skip unless DARNER_RT_RESOLVE=1.
         std::env::var_os("DARNER_RT_RESOLVE").is_none_or(|v| v == "0")
     });
-    if skip_rt && named(shaders, b"CS_RaytracingResolve") {
+    if skip_rt && named(shaders, HIT_SHADING) {
         return Some("shades ray-tracing hits without BVH, left out");
     }
     // The screen probes' ray activation runs without the structure builder
@@ -303,7 +337,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate =
         *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("DARNER_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
-    if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
+    if skip_activate && named(shaders, PROBE_RAY_ACTIVATION) {
         return Some("ray activation shader without BVH, left out");
     }
     if let Some(reason) = dead_rt_left_out(shaders, dead_rt) {
@@ -781,7 +815,7 @@ fn first_use(p: &Arc<Pending>) {
 
 /// `DARNER_RT_BIG_ASIDE=<bytes>` (off unless given), with hardware ray tracing: dispatches of
 /// compute programs at least that big are dropped until their pipeline is made, the frames go on.
-/// The title's programs that shade what rays hit (`CS_RaytracingResolve`, some 58-79 KB each) took
+/// The title's programs that shade what rays hit ([`HIT_SHADING`], some 58-79 KB each) took
 /// the driver 2-5 s apiece, and a frame that met one stood as long: 8-11 times in runs of one to
 /// two minutes, none in three later ones with 40000 (RTX 4080, Ryzen 7 9800X3D, 30 Nov 2026; their
 /// caches were also warmer). Programs below the size are waited for as before, which a first
@@ -1997,7 +2031,7 @@ impl Queue {
 /// soonest first (in the order asked among equals). The long ray-tracing
 /// resolves ([`long_compute`]) keep their place in the order asked. With
 /// `DARNER_PIPELINE_COMPUTE_WAIT=0` a dispatch waits only within the frame's
-/// budget, and in a cold run CS_DepthCopy (a full-screen depth copy, 1 ms to
+/// budget, and in a cold run a full-screen depth copy (1 ms to
 /// make) waited 245 s behind 7 to 25 s ray-tracing creates while the world
 /// stayed black. Off by default.
 fn compute_first() -> bool {
@@ -2147,7 +2181,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// and slow ones) take all workers but N, so that a compute one a dispatch
 /// waits for finds a worker free; at least one stays open to them. In a cold
 /// run the world stayed black for 245 s: early compute creates of 7 to 25 s
-/// held every worker while CS_DepthCopy, a 1 ms create its dispatch asked
+/// held every worker while a full-screen depth copy, a 1 ms create its dispatch asked
 /// for, waited behind them. Off (0) by default.
 fn compute_kept() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
@@ -3144,70 +3178,91 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
     }
 
+    /// `DARNER_KNOWN_SHADERS=<a local known-shaders.bin> cargo test --release -p darner-gpu --lib
+    /// -- --ignored --nocapture local_cache`: a line per shader with what this file's labels find
+    /// in it, to compare with what the texts themselves found (a check kept outside the repository).
+    #[test]
+    #[ignore = "reads a local shader cache of the title (DARNER_KNOWN_SHADERS)"]
+    fn the_local_cache_by_label_in_make() {
+        crate::program_text::each_known(|hash, c| {
+            let (hit, lamps, activation) = (HIT_SHADING.is_in(c), MARCHED_LAMP_LIGHT.is_in(c), PROBE_RAY_ACTIVATION.is_in(c));
+            println!("make {hash} {:?} {hit} {lamps} {activation}", dead_rt_kind_in(c, &DEAD_RT));
+        });
+    }
+
+    /// The tests' own texts for [`dead_rt_kind`], in place of the title's.
+    const TEST_TEXTS: DeadRtTexts = DeadRtTexts {
+        skin: Text::of(b"ExSkinForRays"),
+        hair: Text::of(b"ExHairForRays"),
+        probe_trace: Text::of(b"ExProbeTrace"),
+        reflection_trace: Text::of(b"ExReflectionTrace"),
+        gather_copy: Text::of(b"ExGatherCopy"),
+    };
+
     #[test]
     fn dead_rt_container_matcher_skips_only_rt_passes_and_never_non_rt_skinning() {
         assert_eq!(
-            dead_rt_kind(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExSkinForRaysRigid_1c34db0a_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::Skin)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CSComputeSkinningTreeAnimVelocity_a1b2c3d4_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExSkinForRaysTree_a1b2c3d4_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::Skin)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CSComputeSkinningPedSecMotionVelocity_deadbeef_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExSkinForRaysPed_deadbeef_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::Skin)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExHairForRays_c88a8f19_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::Hair)
         );
 
         // Non-RT raster/cloth skinning passes must NEVER match.
         assert_eq!(
-            dead_rt_kind(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExPedSkinning_3_00aa11bb_Wrapped\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_PosOnlyLodSkinning_01234567_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExLodSkinning_01234567_Wrapped\0..", &TEST_TEXTS),
             None
         );
-        assert_eq!(dead_rt_kind(b"..\0computeclothSkinning\0.."), None);
-        assert_eq!(dead_rt_kind(b"..\0PS_PedSkin_0001\0.."), None);
+        assert_eq!(dead_rt_kind_in(b"..\0ExClothSkinning\0..", &TEST_TEXTS), None);
+        assert_eq!(dead_rt_kind_in(b"..\0ExPedSkinPixel_0001\0..", &TEST_TEXTS), None);
 
-        // BVH trace passes match, while Voxels / Fallback / TemporalResolve NEVER match.
+        // BVH trace passes match, while the voxel and fallback forms and the probes' resolve NEVER match.
         assert_eq!(
-            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."),
+            dead_rt_kind_in(b"..\0ExProbeTrace_RayBinning_BVH_Mixed\0..", &TEST_TEXTS),
             Some(DeadRtKind::ProbeTraceBvh)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."),
+            dead_rt_kind_in(b"..\0ExProbeTrace_Voxels\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Fallback\0.."),
+            dead_rt_kind_in(b"..\0ExProbeTrace_Fallback\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExProbeResolve_a911b49c_Wrapped\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."),
+            dead_rt_kind_in(b"..\0ExReflectionTrace_ShaderBinning_WithFar\0..", &TEST_TEXTS),
             Some(DeadRtKind::RaytraceVBuffer)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."),
+            dead_rt_kind_in(b"..\0ExReflectionTrace_Voxels_RayBinning\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_RaytraceVBuffer_Fallback\0.."),
+            dead_rt_kind_in(b"..\0ExReflectionTrace_Fallback\0..", &TEST_TEXTS),
             None
         );
 
         // Primary gather-copy is classified separately (opt-in only).
         assert_eq!(
-            dead_rt_kind(b"..\0CS_Primary_GatherCopy_00112233_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExGatherCopy_00112233_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::PrimaryGatherCopy)
         );
     }
@@ -3263,6 +3318,7 @@ mod tests {
 
     #[test]
     fn dead_rt_policy_gates_pending_pipelines_by_stage_and_opt_in() {
+        TEST_DEAD_RT.set(Some(&TEST_TEXTS));
         let shader = |stage: &'static str, name: &[u8]| {
             Arc::new(Shader {
                 stage,
@@ -3289,49 +3345,49 @@ mod tests {
         };
 
         let rt_skin = Pending::new_with(
-            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            vec![shader("compute", b"ExSkinForRaysRigid_1")],
             None,
             skip_dead_only,
         );
         assert!(rt_skin.left_out.is_some());
 
         let non_compute = Pending::new_with(
-            vec![shader("vertex", b"CSComputeSkinningRigidVelocity_1")],
+            vec![shader("vertex", b"ExSkinForRaysRigid_1")],
             None,
             skip_dead_only,
         );
         assert_eq!(non_compute.left_out, None);
 
         let ped_skin = Pending::new_with(
-            vec![shader("compute", b"CS_PedStandardSkinning_3")],
+            vec![shader("compute", b"ExPedSkinning_3")],
             None,
             skip_dead_only,
         );
         assert_eq!(ped_skin.left_out, None);
 
         let gather_without_opt_in = Pending::new_with(
-            vec![shader("compute", b"CS_Primary_GatherCopy_1")],
+            vec![shader("compute", b"ExGatherCopy_1")],
             None,
             skip_dead_only,
         );
         assert_eq!(gather_without_opt_in.left_out, None);
 
         let gather_independent = Pending::new_with(
-            vec![shader("compute", b"CS_Primary_GatherCopy_1")],
+            vec![shader("compute", b"ExGatherCopy_1")],
             None,
             gather_only,
         );
         assert!(gather_independent.left_out.is_some());
 
         let rt_skin_under_gather_only = Pending::new_with(
-            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            vec![shader("compute", b"ExSkinForRaysRigid_1")],
             None,
             gather_only,
         );
         assert_eq!(rt_skin_under_gather_only.left_out, None);
 
         let rt_skin_default = Pending::new_with(
-            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            vec![shader("compute", b"ExSkinForRaysRigid_1")],
             None,
             default_off,
         );

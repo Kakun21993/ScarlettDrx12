@@ -4032,7 +4032,7 @@ mod tests {
         assert_eq!(lowered_wave(&varying, [64, 1, 1], 1), 64);
     }
 
-    /// The tile loop of `indirect_light_probes:CS_VarianceFilterAlpha`: `i = tid; while
+    /// The tile loop of the light probes' variance filter: `i = tid; while
     /// (s1 > i) { lds[4 i + 0] = x; lds[4 i + second] = x; i += step }` inside `v0 < s0`.
     fn tile_loop(init: u32, step: u8, second: u16) -> Vec<u32> {
         let mut inner = vec![v_lshlrev_k(4, 2, 2)];
