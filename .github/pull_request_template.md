@@ -1,6 +1,8 @@
+Task: <!-- ROADMAP id, e.g. A5. For a bug fix, replace this line with Fixes #N -->
+
 <!-- Thanks for the pull request. Start the title with its type (pr-fix, pr-feature, pr-performance,
 pr-diagnostics, pr-refactor, pr-docs or pr-tests) and the area tags, like [pr-fix][memory].
-A bot turns the tags into labels (see "Labels" in AGENTS.md); an agent's pull request also takes [MULDER]. For a ROADMAP task, the first line below is Task: <id>. -->
+A bot turns the tags into labels (see "Labels" in AGENTS.md); an agent's pull request also takes [MULDER]. For a ROADMAP task, keep Task: <id> as the first line and put the Research section the ROADMAP asks for under it. -->
 
 <!-- Use Fixes #N for a complete fix or Refs #N for a partial change. -->
 
