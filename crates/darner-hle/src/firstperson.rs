@@ -14,7 +14,7 @@
 //! the title's camera switch, the director's phone flags, and its class
 //! factory for the camera; only the view mode answers.
 //!
-//! `install` is to be called from `apps/darner/src/run.rs`, beside the
+//! `install` is called from `apps/darner/src/run.rs` now, beside the
 //! `DARNER_TABLEFILL` block (before the title's threads run), when
 //! [`wanted`] and the matched build has `first_person`, with that table's
 //! addresses (image base plus `select.rva` and `select.entry`, plus
