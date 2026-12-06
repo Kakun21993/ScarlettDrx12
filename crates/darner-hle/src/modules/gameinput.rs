@@ -1344,12 +1344,6 @@ pub(crate) fn pads_only() -> bool {
     false
 }
 
-/// Whether the title's prompts are to show keys: MOUSE AND KEYBOARD on in F1 or CONTROLS
-/// KEYBOARD, the opposite of [`pads_only`]. GAMEPAD and DUALSENSE never.
-#[cfg(windows)]
-pub fn key_prompts() -> bool {
-    !pads_only_for(controls(), mnk_on())
-}
 #[cfg(not(windows))]
 pub fn key_prompts() -> bool {
     false

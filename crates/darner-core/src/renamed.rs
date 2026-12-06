@@ -27,19 +27,6 @@ pub fn new_names(text: &str) -> String {
     out
 }
 
-/// The old names of this start, given their new ones:
-/// - every `VICTORY_X` in the environment is also `DARNER_X`, unless that is set;
-/// - `%LOCALAPPDATA%\victory` becomes `%LOCALAPPDATA%\darner` (moved whole, never copied, and
-///   the old name is left as a link to it so an older exe still finds its files); when the
-///   folder cannot be moved, the new name is made a link to the old folder instead;
-/// - `victory-settings.txt` is copied to `darner-settings.txt` with its names changed (the
-///   old file stays for an older exe).
-///
-/// Call before any other thread is started and before anything reads a setting.
-pub fn carry_over() {
-    carry_over_with(true);
-}
-
 /// [`carry_over`], with the folder move only when `move_folder` (codeberg #171: `--help` and
 /// `--version` moved `%LOCALAPPDATA%\victory` before the arguments were read). The old
 /// `VICTORY_` names are copied either way.

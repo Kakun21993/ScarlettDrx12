@@ -73,12 +73,6 @@ pub fn on() -> bool {
     ON.load(Relaxed)
 }
 
-/// Whether `[at, at + len)` lies in the arena (none before [`open`]).
-pub fn in_arena(at: usize, len: usize) -> bool {
-    let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
-    size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
-}
-
 /// The pager's entry points were replaced; `title` is where the title keeps
 /// its lock and counters. Call before the title runs.
 pub fn install(title: Title) {

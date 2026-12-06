@@ -1031,12 +1031,6 @@ pub mod sys {
 
     #[track_caller]
     #[inline]
-    pub unsafe fn MapViewOfFileEx(section: HANDLE, access: FILE_MAP, high: u32, low: u32, size: usize, at: *const c_void) -> MEMORY_MAPPED_VIEW_ADDRESS {
-        metered!(Api::MapViewOfFileEx, size, size, unsafe { m::MapViewOfFileEx(section, access, high, low, size, at) })
-    }
-
-    #[track_caller]
-    #[inline]
     pub unsafe fn MapViewOfFile3(
         section: HANDLE,
         process: HANDLE,
@@ -1067,12 +1061,6 @@ pub mod sys {
 
     #[track_caller]
     #[inline]
-    pub unsafe fn UnmapViewOfFileEx(at: MEMORY_MAPPED_VIEW_ADDRESS, flags: UNMAP_VIEW_OF_FILE_FLAGS) -> BOOL {
-        metered!(Api::UnmapViewOfFileEx, 0, 0, unsafe { m::UnmapViewOfFileEx(at, flags) })
-    }
-
-    #[track_caller]
-    #[inline]
     pub unsafe fn CreateFileMappingW(
         file: HANDLE,
         attributes: *const SECURITY_ATTRIBUTES,
@@ -1089,42 +1077,6 @@ pub mod sys {
     #[inline]
     pub unsafe fn DiscardVirtualMemory(at: *mut c_void, size: usize) -> u32 {
         metered!(Api::DiscardVirtualMemory, size, 0, unsafe { m::DiscardVirtualMemory(at, size) })
-    }
-
-    #[track_caller]
-    #[inline]
-    pub unsafe fn OfferVirtualMemory(at: *mut c_void, size: usize, priority: OFFER_PRIORITY) -> u32 {
-        metered!(Api::OfferVirtualMemory, size, 0, unsafe { m::OfferVirtualMemory(at, size, priority) })
-    }
-
-    #[track_caller]
-    #[inline]
-    pub unsafe fn ReclaimVirtualMemory(at: *const c_void, size: usize) -> u32 {
-        metered!(Api::ReclaimVirtualMemory, size, 0, unsafe { m::ReclaimVirtualMemory(at, size) })
-    }
-
-    #[track_caller]
-    #[inline]
-    pub unsafe fn PrefetchVirtualMemory(process: HANDLE, n: usize, ranges: *const WIN32_MEMORY_RANGE_ENTRY, flags: u32) -> BOOL {
-        let size = if ranges.is_null() {
-            0
-        } else {
-            // SAFETY: the caller passes `n` entries.
-            unsafe { std::slice::from_raw_parts(ranges, n) }.iter().map(|r| r.NumberOfBytes).sum()
-        };
-        metered!(Api::PrefetchVirtualMemory, size, 0, unsafe { m::PrefetchVirtualMemory(process, n, ranges, flags) })
-    }
-
-    #[track_caller]
-    #[inline]
-    pub unsafe fn FlushViewOfFile(at: *const c_void, size: usize) -> BOOL {
-        metered!(Api::FlushViewOfFile, size, 0, unsafe { m::FlushViewOfFile(at, size) })
-    }
-
-    #[track_caller]
-    #[inline]
-    pub unsafe fn SetProcessWorkingSetSizeEx(process: HANDLE, least: usize, most: usize, flags: SETPROCESSWORKINGSETSIZEEX_FLAGS) -> BOOL {
-        metered!(Api::SetWorkingSetSize, 0, 0, unsafe { m::SetProcessWorkingSetSizeEx(process, least, most, flags) })
     }
 
     #[track_caller]
