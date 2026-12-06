@@ -36,7 +36,8 @@ through Darner's shared remote block. Some anti-virus programs may dislike that.
 
 1. **Copy the kit out of the repository**, to a folder whose path has no spaces and no commas, from the repository's
    root: `robocopy tools\bench-kit C:\bench\darner-bench-kit /E`. Run the same line again after you update `main`;
-   it leaves your `kit-config.json`, `save\`, results and backups alone.
+   it brings the shipped save (`save\bench-base`) along and leaves your `kit-config.json`, other `save\` folders,
+   results and backups alone.
 2. Build `darner.exe` with the feature (above), run `Get-NVIDIA-DLSS.cmd` once, and on Windows 10 `Get-D3D12.cmd`.
 3. Fill in `kit-config.json` in your copy (the first run of any kit script makes it from `kit-config.example.json`):
    - `GameExe`: the full path of the title's executable
@@ -48,16 +49,15 @@ through Darner's shared remote block. Some anti-virus programs may dislike that.
    `powershell -ExecutionPolicy Bypass -File C:\bench\darner-bench-kit\tools\play.ps1 -RamGB 0`.
    Now `%LOCALAPPDATA%\darner\data\7952987A\saves` (or your `LiveSavesDir`) exists, and `CacheDir` holds the
    `darner-image-*.dll` that tells you the build.
-5. **Your fixed save.** Every run starts from the same save, and that is **your own** save: the kit ships none.
-   Load an open-world save of yours with the character on foot (not in a mission, cutscene, vehicle or interior). In
-   the pause menu, Settings > UI, turn "Bottom Right Prompts" Off (otherwise a prompt stays on screen while the
-   character is held in the air). Save, close the title, and copy the saves folder into the kit:
-   `robocopy "%LOCALAPPDATA%\darner\data\7952987A\saves" C:\bench\darner-bench-kit\save\bench-base\saves /E`.
-   Where the character stands does not matter: the tools carry him to the route (the camera flight holds him 90 m
-   above the camera from the route's first point on; `-InGame` holds him at the first point until he is there). A
-   save that loads with the character seated needs `-Taps 1` (a stand-up push at 46 s).
-   To keep saves alike anyway, save outside the first home the story gives you, on the street, on foot: every
-   player can reach that spot, so loads start from the same place.
+5. **The fixed save is already there.** Every run starts from the same save: `save\bench-base\saves`, the owner's
+   save, shipped with the kit (owner's decision, 2026-12-06; `save\README.md`). The character loads seated at the
+   beach bar and "Bottom Right Prompts" is already Off; the file `save\bench-base\seated` makes `bench.ps1` add the
+   stand-up push by itself. Nothing to copy: step 1 brought it along. Where the character starts does not matter
+   for the route: the tools carry him there (the camera flight holds him 90 m above the camera from the route's
+   first point on; `-InGame` holds him at the first point until he is there).
+   Use your own save only when a task needs another spot, in its own folder (`save\mine\saves`, run with
+   `-Base mine`), never over `bench-base`: `save\README.md` says how. Results from another save are not comparable,
+   so name the save when you post them.
 6. If PowerShell refuses to run scripts: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, or start each run
    with `powershell -ExecutionPolicy Bypass -File ...` as below.
 

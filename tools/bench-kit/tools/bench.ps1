@@ -3,8 +3,8 @@
 # for the flight only (score-run.ps1 -From/-To) and the per-frame report (bench-report.py) -> game closed, your saves put back.
 # scripts\bench.ps1 in the repository is a different tool (menu-driven walk, summary.json); this one is the route bench.
 #
-# Paths come from ..\kit-config.json (via ..\kit-config.ps1): the fixed save is <kit>\save\<Base>\saves (your own
-# open-world save, copied there once: README.md, Set-up step 5), your live saves are kept in SaveBackupDir during the run,
+# Paths come from ..\kit-config.json (via ..\kit-config.ps1): the fixed save is <kit>\save\<Base>\saves (the shipped
+# save\bench-base by default; save\README.md), your live saves are kept in SaveBackupDir during the run,
 # records and results2.csv go to ResultsDir, routes are read from <kit>\routes.
 # SAVES: every run starts from the same save, save\<Base>\saves, mirrored over the live saves folder
 # (LiveSavesDir, default %LOCALAPPDATA%\darner\data\7952987A\saves) after the game has been stopped; the user's own saves are mirrored into save-backups\before-bench\saves
@@ -77,8 +77,9 @@ $liveSaves = $cfg.LiveSavesDir
 $baseSaves = Join-Path $cfg.SaveDir "$Base\saves"
 # -Base <name>: the save in <kit>\save\<name>\saves (default bench-base). Any open-world save works: the tools carry the
 # character to the route's start. -Taps 1 adds the stand-up push at 46 s for a save that loads with the character seated;
-# the default (0) is for a save that loads on foot.
-if ($Taps -lt 0) { $Taps = 0 }
+# the default (0) is for a save that loads on foot. A file named "seated" next to the save's saves folder makes the default 1
+# (the shipped save\bench-base loads seated at the beach bar; save\README.md).
+if ($Taps -lt 0) { $Taps = if (Test-Path -LiteralPath (Join-Path $cfg.SaveDir "$Base\seated")) { 1 } else { 0 } }
 $userSaves = Join-Path $cfg.SaveBackupDir 'before-bench\saves'
 $marker = Join-Path $cfg.SaveBackupDir 'bench-in-progress.txt'
 function Get-Game { @(Get-CimInstance Win32_Process -Filter "Name='darner.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -notmatch '\s(warm|preload|shaders)(\s|$)' }) }
@@ -222,7 +223,7 @@ if (@(Get-Game).Count -gt 0) {
     Start-Sleep -Seconds 5
 }
 # Saves: nothing is changed unless the fixed save exists.
-if (-not (Test-Path -LiteralPath $baseSaves)) { Write-Output "FAILED: no fixed save at $baseSaves (copy your own open-world save there: README.md, Set-up step 5)"; exit 1 }
+if (-not (Test-Path -LiteralPath $baseSaves)) { Write-Output "FAILED: no fixed save at $baseSaves (the kit ships saveench-base: copy the kit out of the repository again, README.md Set-up step 1; or pass -Base <your folder>)"; exit 1 }
 if (-not (Test-Path -LiteralPath $marker)) {
     if (-not (Sync-Folder $liveSaves $userSaves)) { exit 1 }
     "bench started {0:yyyy-MM-dd HH:mm:ss}; the user's saves are in before-bench\saves" -f (Get-Date) | Set-Content -LiteralPath $marker
