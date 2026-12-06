@@ -14,6 +14,7 @@
 //! folder changes; the outcome of the run ended stays on the status line.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::backend::{Scan, Totals};
 
@@ -111,6 +112,10 @@ pub struct State {
     pub blocked: Option<String>,
     /// The outcome of the last run, kept on the status line across the rescan after it.
     pub last_run: Option<String>,
+    /// When this run began, and how long it took once ended: what the throughput on the
+    /// `Converted` line is measured over.
+    pub started: Option<Instant>,
+    pub took: Option<Duration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +165,8 @@ impl Default for State {
             status: "Choose the game's folder and an output folder.".into(),
             blocked: None,
             last_run: None,
+            started: None,
+            took: None,
         }
     }
 }
@@ -172,6 +179,13 @@ impl State {
         self.out_bytes = 0;
         self.current = None;
         self.cancelling = false;
+        self.started = None;
+        self.took = None;
+    }
+
+    /// The run's time ends.
+    fn end_run(&mut self) {
+        self.took = self.started.map(|t| t.elapsed());
     }
 
     /// Whether a conversion may start now.
@@ -258,6 +272,7 @@ pub fn next(mut s: State, event: Event) -> State {
         Event::Convert => {
             if s.can_convert() {
                 s.clear_run();
+                s.started = Some(Instant::now());
                 s.phase = Phase::Converting;
                 s.status = "Converting...".into();
             }
@@ -297,6 +312,7 @@ pub fn next(mut s: State, event: Event) -> State {
             }
         }
         Event::Finished(totals) => {
+            s.end_run();
             s.phase = Phase::Done;
             s.cancelling = false;
             s.in_bytes = totals.in_bytes;
@@ -316,6 +332,7 @@ pub fn next(mut s: State, event: Event) -> State {
             s.last_run = Some(s.status.clone());
         }
         Event::Failed(why) => {
+            s.end_run();
             s.phase = Phase::Failed;
             s.cancelling = false;
             s.status = format!(
@@ -326,6 +343,7 @@ pub fn next(mut s: State, event: Event) -> State {
             s.last_run = Some(s.status.clone());
         }
         Event::Cancelled => {
+            s.end_run();
             s.phase = Phase::Cancelled;
             s.cancelling = false;
             s.status = format!(
@@ -405,7 +423,8 @@ pub fn found_line(s: &State) -> String {
 }
 
 /// `Converted: ...` (files done by earlier runs included), with what this run read and
-/// wrote and their ratio.
+/// wrote, their ratio, and MB of input read a second (over the files finished while
+/// the run goes on, over the run once ended).
 pub fn converted_line(s: &State) -> String {
     let all = s.found.as_ref().map_or(0, |f| f.files);
     let done = (s.files_done + s.earlier_ahead().0).min(all);
@@ -419,6 +438,10 @@ pub fn converted_line(s: &State) -> String {
     );
     if s.in_bytes > 0 {
         line += &format!(", ratio {:.0} %", s.out_bytes as f64 * 100.0 / s.in_bytes as f64);
+        let seconds = s.took.or_else(|| s.started.map(|t| t.elapsed())).map_or(0.0, |d| d.as_secs_f64());
+        if seconds > 0.0 {
+            line += &format!(", {:.1} MB/s", s.in_bytes as f64 / 1e6 / seconds);
+        }
     }
     line
 }
@@ -539,6 +562,19 @@ mod tests {
         assert_eq!((s.needed, s.measured), (2 * GIB, true));
         assert!(space_line(&s).contains("measured"));
         assert_eq!(button(&s), ("Convert", true));
+    }
+
+    #[test]
+    fn the_converted_line_shows_input_read_a_second() {
+        let s = next(scanned(100 * GIB, 3 * GIB), Event::Convert);
+        assert!(s.started.is_some() && s.took.is_none());
+        let mut s = next(s, Event::Finished(Totals { in_bytes: 2_000_000_000, out_bytes: GIB, files: 2 }));
+        assert!(s.took.is_some());
+        s.took = Some(Duration::from_secs(4));
+        assert!(converted_line(&s).ends_with(", 500.0 MB/s"), "{}", converted_line(&s));
+        // A new run starts its own time.
+        let s = next(s, Event::Convert);
+        assert!(s.took.is_none());
     }
 
     #[test]

@@ -50,6 +50,14 @@
 //! CPU decoder refuses (damaged data) is skipped and counted, as the game's
 //! request for it fails too.
 //!
+//! Within an archive, worker threads ([`Options::threads`]) read, decode,
+//! encode and check ranges; the thread that called [`convert`] is the one
+//! writer, and takes their results strictly in the plan's order, so a store
+//! is byte for byte what one thread makes and resumes the same way. Workers
+//! run at most [`window`] ranges ahead of the writer: with ranges of
+//! destination size `D`, about `window * D` of streams waiting plus three
+//! buffers of `D` per worker (source, decode, decode back) are held at most.
+//!
 //! The GDeflate codec is Microsoft's DirectStorage runtime
 //! (`DStorageCreateCompressionCodec`, `dstorage.dll` and `dstoragecore.dll`),
 //! loaded from the folder given, else `DARNER_DSTORAGE_RUNTIME`, else the
@@ -70,6 +78,8 @@ use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -365,7 +375,7 @@ pub fn needed(scan: &Scan) -> u64 {
 }
 
 /// What a conversion tells as it goes. Calls come from the thread that runs
-/// [`convert`].
+/// [`convert`] (the writer), in the plan's order.
 pub trait Progress {
     /// File `index` (from 0) of `of` (the files with known ranges) begins;
     /// `bytes` is its size.
@@ -402,14 +412,79 @@ pub struct Totals {
     pub refused: u64,
     /// Whether [`Progress::cancelled`] stopped it.
     pub cancelled: bool,
+    /// Worker threads used.
+    pub threads: usize,
+    /// From the start to the end of the conversion.
+    pub elapsed: Duration,
+    /// The most ranges handed to workers and not yet written at one time
+    /// (never more than [`window`] of `threads`).
+    pub most_ahead: usize,
+}
+
+impl Totals {
+    /// Source bytes read a second.
+    pub fn read_per_second(&self) -> f64 {
+        let seconds = self.elapsed.as_secs_f64();
+        if seconds > 0.0 { self.read as f64 / seconds } else { 0.0 }
+    }
+}
+
+/// How [`convert_with`] runs.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Options {
+    /// Worker threads; 0 is the default of [`threads`].
+    pub threads: usize,
+}
+
+/// The worker threads for `asked`: itself, else (0) the logical processors
+/// less two; 1 to 16 either way.
+pub fn threads(asked: usize) -> usize {
+    let n = match asked {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(2),
+        n => n,
+    };
+    n.clamp(1, 16)
+}
+
+/// Ranges the workers may run ahead of the writer, for `threads` workers:
+/// two each, so one result can wait while its worker does the next.
+pub fn window(threads: usize) -> usize {
+    2 * threads
 }
 
 /// Converts what `scan` found from `input` into `output`, resuming each
 /// store. The codec is loaded from `runtime` (else `DARNER_DSTORAGE_RUNTIME`,
 /// else this program's folder) when there is a range to do. Files without
 /// known ranges are left out. After each file its row in `stats.tsv` is
-/// written.
+/// written. On the default number of threads ([`convert_with`]).
 pub fn convert(scan: &Scan, input: &Path, output: &Path, runtime: Option<&Path>, progress: &dyn Progress) -> Result<Totals> {
+    convert_with(scan, input, output, runtime, &Options::default(), progress)
+}
+
+/// [`convert`] as `options` say.
+pub fn convert_with(
+    scan: &Scan,
+    input: &Path,
+    output: &Path,
+    runtime: Option<&Path>,
+    options: &Options,
+    progress: &dyn Progress,
+) -> Result<Totals> {
+    let started = Instant::now();
+    let mut totals = Totals { threads: threads(options.threads), ..Totals::default() };
+    let result = convert_files(scan, input, output, runtime, progress, &mut totals);
+    totals.elapsed = started.elapsed();
+    result.map(|()| totals)
+}
+
+fn convert_files(
+    scan: &Scan,
+    input: &Path,
+    output: &Path,
+    runtime: Option<&Path>,
+    progress: &dyn Progress,
+    totals: &mut Totals,
+) -> Result<()> {
     let input = input.canonicalize().with_context(|| format!("the input folder {}", input.display()))?;
     std::fs::create_dir_all(output).with_context(|| format!("making {}", output.display()))?;
     let output = output.canonicalize()?;
@@ -417,10 +492,7 @@ pub fn convert(scan: &Scan, input: &Path, output: &Path, runtime: Option<&Path>,
         bail!("the input and output folders must be apart: {} and {}", input.display(), output.display());
     }
     let files: Vec<&FileItem> = scan.files.iter().filter(|f| f.known).collect();
-    let mut codec: Option<codec::Gdeflate> = None;
-    let mut totals = Totals::default();
-    let mut source = Vec::new();
-    let mut back = Vec::new();
+    let mut codecs: Option<codec::Runtime> = None;
     for (index, item) in files.iter().enumerate() {
         if progress.cancelled() {
             totals.cancelled = true;
@@ -434,64 +506,18 @@ pub fn convert(scan: &Scan, input: &Path, output: &Path, runtime: Option<&Path>,
         let done: BTreeSet<Range> = entries.iter().map(|e| e.range).collect();
         let left: Vec<(Range, u32)> = item.list.iter().copied().filter(|(r, _)| !done.contains(r)).collect();
         if !left.is_empty() {
-            if codec.is_none() {
+            if codecs.is_none() {
                 let dir = codec::runtime_dir(runtime).ok_or_else(|| {
                     anyhow!("no DirectStorage runtime (dstorage.dll and dstoragecore.dll): give its folder or DARNER_DSTORAGE_RUNTIME")
                 })?;
-                codec = Some(codec::Gdeflate::load(&dir)?);
-                progress.message(&format!("GDeflate codec loaded from {}", dir.display()));
+                codecs = Some(codec::Runtime::load(&dir)?);
+                progress.message(&format!("GDeflate codec loaded from {}; {} threads", dir.display(), totals.threads));
             }
-            let codec = codec.as_ref().unwrap();
             std::fs::create_dir_all(&dir).with_context(|| format!("making {}", dir.display()))?;
-            let (mut streams, mut index_file, mut at) = store::open(&dir, &header, &entries)?;
-            for (range, intermediate) in left {
-                if progress.cancelled() {
-                    totals.cancelled = true;
-                    break;
-                }
-                let end = range.offset + u64::from(range.source);
-                if end > header.size {
-                    bail!("{}: {range} lies past the archive's end ({} bytes)", rel.display(), header.size);
-                }
-                source.resize(range.source as usize, 0);
-                read_at(&archive, &mut source, range.offset).with_context(|| format!("{}: reading {range}", rel.display()))?;
-                let (decoded, between) = match codec::decode(&range, intermediate, &source) {
-                    Ok(d) => d,
-                    Err(why) => {
-                        progress.message(&format!("{}: {range}: the CPU decode refused it ({why}): skipped", rel.display()));
-                        totals.refused += 1;
-                        progress.file_progress(end);
-                        continue;
-                    }
-                };
-                let packed = codec.compress(&decoded).with_context(|| format!("{}: {range}", rel.display()))?;
-                back.resize(decoded.len(), 0);
-                let n = codec.decompress(&packed, &mut back).with_context(|| format!("{}: {range}", rel.display()))?;
-                if n != decoded.len() || back != decoded {
-                    bail!("{}: {range}: the GDeflate stream does not decode to the CPU's bytes", rel.display());
-                }
-                let entry = store::Entry {
-                    range,
-                    // The store keys the request's own intermediate bytes where zlib is used.
-                    intermediate: if intermediate != 0 && range.options & ZLIB != 0 { intermediate } else { between },
-                    decoded: decoded.len() as u32,
-                    at,
-                    len: packed.len() as u32,
-                    sum: store::checksum(&decoded),
-                };
-                streams.write_all(&packed)?;
-                streams.flush()?;
-                index_file.write_all(entry.line().as_bytes())?;
-                index_file.flush()?;
-                at += packed.len() as u64;
-                entries.push(entry);
-                totals.ranges += 1;
-                totals.read += u64::from(range.source);
-                totals.decoded += decoded.len() as u64;
-                totals.written += packed.len() as u64;
-                progress.range_done(u64::from(range.source), packed.len() as u64);
-                progress.file_progress(end);
-            }
+            let (streams, index_file, at) = store::open(&dir, &header, &entries)?;
+            let mut writer = Writer { streams, index_file, at, entries: &mut entries };
+            let job = Job { rel, archive: &archive, size: header.size, left: &left, runtime: codecs.unwrap() };
+            write_ranges(&job, &mut writer, progress, totals)?;
         }
         let stat = store::Stat::of(&entries);
         if !entries.is_empty() {
@@ -506,7 +532,258 @@ pub fn convert(scan: &Scan, input: &Path, output: &Path, runtime: Option<&Path>,
             break;
         }
     }
-    Ok(totals)
+    Ok(())
+}
+
+/// One archive's ranges to convert.
+struct Job<'a> {
+    rel: &'a Path,
+    archive: &'a File,
+    /// The archive's size.
+    size: u64,
+    /// The ranges not in the store yet, in the plan's order, each with the
+    /// request's zlib intermediate bytes.
+    left: &'a [(Range, u32)],
+    runtime: codec::Runtime,
+}
+
+/// The store being appended to.
+struct Writer<'a> {
+    streams: File,
+    index_file: File,
+    /// The end of `streams.bin`.
+    at: u64,
+    entries: &'a mut Vec<store::Entry>,
+}
+
+/// What a worker made of one range.
+enum Made {
+    /// Its entry (`at` still to be set) and its stream.
+    Stream(store::Entry, Vec<u8>),
+    /// The CPU decode refused it: why.
+    Refused(String),
+}
+
+/// The ranges of one archive between the workers and the writer.
+struct Line {
+    /// The next range to hand to a worker, by its place in `Job::left`.
+    next: usize,
+    /// Ranges the writer has taken; results waiting are from here on.
+    taken: usize,
+    waiting: BTreeMap<usize, Result<Made>>,
+    /// No more ranges are handed out: the writer stopped or a worker failed.
+    stop: bool,
+    /// Workers not ended.
+    running: usize,
+    /// A worker's failure that belongs to no range (its codec).
+    failed: Option<anyhow::Error>,
+    /// The most of `next - taken` seen.
+    most_ahead: usize,
+}
+
+struct Shared {
+    line: Mutex<Line>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'a>(&self, guard: MutexGuard<'a, Line>) -> MutexGuard<'a, Line> {
+        self.changed.wait(guard).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stop(&self) {
+        self.lock().stop = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Stops the workers when the writer leaves, by any path.
+struct StopOnDrop<'a>(&'a Shared);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Counts a worker ended when it leaves, by any path (a panic included), so
+/// the writer never waits for a worker that is gone.
+struct Ended<'a>(&'a Shared);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.lock().running -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+/// Converts `job`'s ranges on worker threads and appends them to the store
+/// on this thread, in order.
+fn write_ranges(job: &Job, writer: &mut Writer, progress: &dyn Progress, totals: &mut Totals) -> Result<()> {
+    let workers = totals.threads.min(job.left.len()).max(1);
+    let window = window(totals.threads);
+    let shared = Shared {
+        line: Mutex::new(Line {
+            next: 0,
+            taken: 0,
+            waiting: BTreeMap::new(),
+            stop: false,
+            running: workers,
+            failed: None,
+            most_ahead: 0,
+        }),
+        changed: Condvar::new(),
+    };
+    let result = std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&shared);
+        for n in 0..workers {
+            let shared = &shared;
+            std::thread::Builder::new()
+                .name(format!("darner-repack-{n}"))
+                .spawn_scoped(scope, move || work(job, shared, window))
+                .context("starting a worker thread")?;
+        }
+        take_results(job, writer, &shared, progress, totals)
+    });
+    totals.most_ahead = totals.most_ahead.max(shared.lock().most_ahead);
+    result
+}
+
+/// The writer: each range's result in the plan's order, written and flushed.
+fn take_results(job: &Job, writer: &mut Writer, shared: &Shared, progress: &dyn Progress, totals: &mut Totals) -> Result<()> {
+    let rel = job.rel.display();
+    for (i, (range, _)) in job.left.iter().enumerate() {
+        if progress.cancelled() {
+            totals.cancelled = true;
+            return Ok(());
+        }
+        let made = {
+            let mut line = shared.lock();
+            loop {
+                if let Some(made) = line.waiting.remove(&i) {
+                    line.taken = i + 1;
+                    break made;
+                }
+                if let Some(why) = line.failed.take() {
+                    return Err(why);
+                }
+                if line.running == 0 {
+                    bail!("{rel}: {range}: the workers ended before converting it");
+                }
+                line = shared.wait(line);
+            }
+        };
+        // A worker waiting for room may go on.
+        shared.changed.notify_all();
+        let end = range.offset + u64::from(range.source);
+        match made? {
+            Made::Refused(why) => {
+                progress.message(&format!("{rel}: {range}: the CPU decode refused it ({why}): skipped"));
+                totals.refused += 1;
+            }
+            Made::Stream(mut entry, packed) => {
+                entry.at = writer.at;
+                writer.streams.write_all(&packed)?;
+                writer.streams.flush()?;
+                writer.index_file.write_all(entry.line().as_bytes())?;
+                writer.index_file.flush()?;
+                writer.at += packed.len() as u64;
+                writer.entries.push(entry);
+                totals.ranges += 1;
+                totals.read += u64::from(range.source);
+                totals.decoded += u64::from(entry.decoded);
+                totals.written += packed.len() as u64;
+                progress.range_done(u64::from(range.source), packed.len() as u64);
+            }
+        }
+        progress.file_progress(end);
+    }
+    Ok(())
+}
+
+/// A worker: takes the next range while it is within `window` of the
+/// writer, converts it and leaves the result for the writer.
+fn work(job: &Job, shared: &Shared, window: usize) {
+    let _ended = Ended(shared);
+    let codec = match job.runtime.codec() {
+        Ok(codec) => codec,
+        Err(why) => {
+            let mut line = shared.lock();
+            line.failed.get_or_insert(why.context(format!("{}: a worker's codec", job.rel.display())));
+            line.stop = true;
+            drop(line);
+            shared.changed.notify_all();
+            return;
+        }
+    };
+    let (mut source, mut back) = (Vec::new(), Vec::new());
+    loop {
+        let i = {
+            let mut line = shared.lock();
+            while !line.stop && line.next < job.left.len() && line.next >= line.taken + window {
+                line = shared.wait(line);
+            }
+            if line.stop || line.next >= job.left.len() {
+                return;
+            }
+            let i = line.next;
+            line.next += 1;
+            line.most_ahead = line.most_ahead.max(line.next - line.taken);
+            i
+        };
+        let (range, intermediate) = job.left[i];
+        let made = convert_range(job, &codec, range, intermediate, &mut source, &mut back);
+        let mut line = shared.lock();
+        if made.is_err() {
+            // Ranges before it are handed out already and finish; none after.
+            line.stop = true;
+        }
+        line.waiting.insert(i, made);
+        drop(line);
+        shared.changed.notify_all();
+    }
+}
+
+/// One range read, decoded on the CPU, encoded and decoded back to check.
+fn convert_range(
+    job: &Job,
+    codec: &codec::Gdeflate,
+    range: Range,
+    intermediate: u32,
+    source: &mut Vec<u8>,
+    back: &mut Vec<u8>,
+) -> Result<Made> {
+    let rel = job.rel.display();
+    let end = range.offset + u64::from(range.source);
+    if end > job.size {
+        bail!("{rel}: {range} lies past the archive's end ({} bytes)", job.size);
+    }
+    source.resize(range.source as usize, 0);
+    read_at(job.archive, source, range.offset).with_context(|| format!("{rel}: reading {range}"))?;
+    let (decoded, between) = match codec::decode(&range, intermediate, source) {
+        Ok(d) => d,
+        Err(why) => return Ok(Made::Refused(why)),
+    };
+    let packed = codec.compress(&decoded).with_context(|| format!("{rel}: {range}"))?;
+    back.resize(decoded.len(), 0);
+    let n = codec.decompress(&packed, back).with_context(|| format!("{rel}: {range}"))?;
+    if n != decoded.len() || *back != decoded {
+        bail!("{rel}: {range}: the GDeflate stream does not decode to the CPU's bytes");
+    }
+    let entry = store::Entry {
+        range,
+        // The store keys the request's own intermediate bytes where zlib is used.
+        intermediate: if intermediate != 0 && range.options & ZLIB != 0 { intermediate } else { between },
+        decoded: decoded.len() as u32,
+        at: 0,
+        len: packed.len() as u32,
+        sum: store::checksum(&decoded),
+    };
+    Ok(Made::Stream(entry, packed))
 }
 
 fn read_at(file: &File, mut out: &mut [u8], mut offset: u64) -> std::io::Result<()> {

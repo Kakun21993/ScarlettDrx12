@@ -54,6 +54,7 @@ pub(crate) fn run(
     entries: Option<&Path>,
     limit_gb: Option<f64>,
     runtime: Option<&Path>,
+    threads: usize,
 ) -> Result<()> {
     let limit = limit_gb.map(|gb| (gb * 1e9) as u64).unwrap_or(u64::MAX);
     let scan = darner_repack::scan(input, output, requests, entries)?;
@@ -85,7 +86,9 @@ pub(crate) fn run(
         if scan.measured.is_some() { "by the measured ratio" } else { "at worst" }
     );
     let console = Console { limit, written: Cell::new(0), bytes: Cell::new(0), shown: Cell::new(std::time::Instant::now()) };
-    let totals = darner_repack::convert(&scan, input, output, runtime, &console)?;
+    let options = darner_repack::Options { threads };
+    println!("{} threads", darner_repack::threads(threads));
+    let totals = darner_repack::convert_with(&scan, input, output, runtime, &options, &console)?;
     if totals.cancelled {
         println!("limit reached: stopped");
     }
@@ -96,6 +99,12 @@ pub(crate) fn run(
         totals.decoded as f64 / 1e6,
         totals.written as f64 / 1e6,
         totals.refused
+    );
+    println!(
+        "{:.1} s on {} threads: {:.1} MB of input a second",
+        totals.elapsed.as_secs_f64(),
+        totals.threads,
+        totals.read_per_second() / 1e6
     );
     Ok(())
 }

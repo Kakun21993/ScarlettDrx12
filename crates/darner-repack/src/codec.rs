@@ -39,11 +39,19 @@ pub(crate) fn runtime_dir(given: Option<&Path>) -> Option<PathBuf> {
     runtime_place(given).filter(|dir| dir.join("dstorage.dll").is_file() && dir.join("dstoragecore.dll").is_file())
 }
 
-/// An `IDStorageCompressionCodec` for GDeflate.
+/// The runtime loaded: what makes codecs. It may be shared by threads; each
+/// codec it makes is used by one thread only.
+#[derive(Clone, Copy)]
+pub(crate) struct Runtime(CreateCodec);
+
+/// An `IDStorageCompressionCodec` for GDeflate. Not `Send`: it is made, used
+/// and released on one thread. Microsoft's header documents no thread safety
+/// for the interface, so each worker makes its own (as the earlier repack tool
+/// did).
 pub(crate) struct Gdeflate(*mut c_void);
 
-impl Gdeflate {
-    pub(crate) fn load(dir: &Path) -> Result<Gdeflate> {
+impl Runtime {
+    pub(crate) fn load(dir: &Path) -> Result<Runtime> {
         use anyhow::Context;
         let dir = dir.canonicalize().with_context(|| format!("the runtime folder {}", dir.display()))?;
         let mut create = std::ptr::null();
@@ -65,21 +73,29 @@ impl Gdeflate {
             bail!("dstorage.dll in {} has no DStorageCreateCompressionCodec", dir.display());
         }
         // SAFETY: the export's signature, from dstorage.h.
-        let create = unsafe { std::mem::transmute::<*const c_void, CreateCodec>(create) };
+        Ok(Runtime(unsafe { std::mem::transmute::<*const c_void, CreateCodec>(create) }))
+    }
+
+    /// A codec for the calling thread. It runs on that thread alone (one
+    /// codec thread): the workers are the parallelism, and the runtime's
+    /// default (a thread per processor in each codec) would oversubscribe.
+    pub(crate) fn codec(&self) -> Result<Gdeflate> {
         // IDStorageCompressionCodec, in GUID byte order.
         const IID: [u8; 16] = [
             0x21, 0x51, 0xef, 0x84, 0x43, 0x9b, 0x03, 0x4d, 0xb5, 0xc1, 0xcc, 0x34, 0x60, 0x6b, 0x26, 0x2d,
         ];
         let mut codec = std::ptr::null_mut();
-        // SAFETY: format 1 is GDeflate, 0 threads the runtime's default; one
-        // interface written to `codec`, owned from here.
-        let hr = unsafe { create(1, 0, IID.as_ptr(), &mut codec) };
+        // SAFETY: format 1 is GDeflate, one thread; one interface written to
+        // `codec`, owned from here.
+        let hr = unsafe { (self.0)(1, 1, IID.as_ptr(), &mut codec) };
         if hr < 0 || codec.is_null() {
             bail!("DStorageCreateCompressionCodec failed: {:#010x}", hr as u32);
         }
         Ok(Gdeflate(codec))
     }
+}
 
+impl Gdeflate {
     /// Slot `n` of the codec's table: 3 `CompressBuffer`, 4
     /// `DecompressBuffer`, 5 `CompressBufferBound` (after IUnknown's three).
     fn slot(&self, n: usize) -> *const c_void {
@@ -166,7 +182,7 @@ mod tests {
             eprintln!("skipped: no DirectStorage runtime");
             return;
         };
-        let codec = Gdeflate::load(&dir).unwrap();
+        let codec = Runtime::load(&dir).unwrap().codec().unwrap();
         let raw: Vec<u8> = (0..1_000_003u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 27) as u8 ^ (i / 4096) as u8).collect();
         let packed = codec.compress(&raw).unwrap();
         assert!(packed.len() < raw.len());

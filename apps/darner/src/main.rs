@@ -507,6 +507,9 @@ enum Command {
         /// The folder of dstorage.dll and dstoragecore.dll (else DARNER_DSTORAGE_RUNTIME, else this program's).
         #[arg(long)]
         runtime: Option<PathBuf>,
+        /// Threads that decode, encode and check ranges (0: the logical processors less two, 1 to 16).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
     },
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.pads"))]
@@ -908,8 +911,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Command::Repack { input, output, requests, entries, limit_gb, runtime } => {
-            repack::run(&input, &output, requests.as_deref(), entries.as_deref(), limit_gb, runtime.as_deref())
+        Command::Repack { input, output, requests, entries, limit_gb, runtime, threads } => {
+            repack::run(&input, &output, requests.as_deref(), entries.as_deref(), limit_gb, runtime.as_deref(), threads)
         }
         #[cfg(windows)]
         Command::PlayDefaults => {

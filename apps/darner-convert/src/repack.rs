@@ -93,6 +93,7 @@ impl Backend for Repack {
 
     fn convert(&self, scan: &Scan, input: &Path, output: &Path, progress: &dyn Progress) -> Result<Totals, String> {
         let lib = library_scan(scan).ok_or("the scan was not made by the conversion library")?;
+        progress.message(&format!("Converting on {} threads...", darner_repack::threads(0)));
         let adapter = Adapter { to: progress, read: Cell::new(0), written: Cell::new(0) };
         let totals = darner_repack::convert(lib, input, output, self.runtime.as_deref(), &adapter)
             .map_err(|e| format!("{e:#}"))?;

@@ -230,3 +230,144 @@ fn conversion_tells_progress_stops_when_asked_and_resumes() {
     assert_eq!(needed(&again), 0);
     assert!(again.measured.is_some_and(|m| m.destination == all && m.written > 0));
 }
+
+/// Ranges of the archive `many` makes.
+const MANY: usize = 40;
+
+/// A game folder with one archive of `MANY` zlib ranges of different sizes,
+/// one of them damaged (the CPU decode refuses it), and a request log naming
+/// them in `root`. Returns the input folder and the log.
+fn many(root: &Path) -> (PathBuf, PathBuf) {
+    let input = root.join("game");
+    std::fs::create_dir_all(&input).unwrap();
+    let mut archive = vec![0u8; 64];
+    let mut lines = String::from("F\t10\tQ:\\Game\\many.rpf\n");
+    for n in 0..MANY {
+        let (packed, destination) = if n == 7 {
+            (b"not a zlib stream at all".to_vec(), 4096)
+        } else {
+            let d = raw(3_000 + n * 1_700, n as u32);
+            (zlib_stored(&d), d.len())
+        };
+        lines.push_str(&format!("R\t0\t{n}\t10\t{}\t{}\t{destination}\t1\t1\t2\t3\t4\t0\t0\n", archive.len(), packed.len()));
+        archive.extend_from_slice(&packed);
+    }
+    std::fs::write(input.join("many.rpf"), &archive).unwrap();
+    let log = root.join("requests.log");
+    std::fs::write(&log, lines).unwrap();
+    (input, log)
+}
+
+/// The store and stats a conversion left in `output`.
+fn store_bytes(output: &Path) -> [Vec<u8>; 3] {
+    let dir = output.join("many.rpf.gdeflate");
+    [dir.join("streams.bin"), dir.join("index.tsv"), output.join("stats.tsv")].map(|p| std::fs::read(p).unwrap())
+}
+
+/// Counts ranges and stops after `stop_after`; `slow` holds the writer a
+/// little after each range, so that the workers run ahead as far as allowed.
+#[derive(Default)]
+struct Counter {
+    ranges: RefCell<usize>,
+    stop_after: Option<usize>,
+    slow: bool,
+}
+
+impl Progress for Counter {
+    fn file_started(&self, _: usize, _: usize, _: &Path, _: u64) {}
+    fn file_progress(&self, _: u64) {}
+    fn file_done(&self, _: u64, _: u64) {}
+    fn message(&self, _: &str) {}
+    fn cancelled(&self) -> bool {
+        self.stop_after.is_some_and(|n| *self.ranges.borrow() >= n)
+    }
+    fn range_done(&self, _: u64, _: u64) {
+        *self.ranges.borrow_mut() += 1;
+        if self.slow {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+}
+
+fn convert_on(input: &Path, log: &Path, output: &Path, threads: usize, progress: &dyn Progress) -> Result<Totals> {
+    let scan = scan(input, output, Some(log), None).unwrap();
+    convert_with(&scan, input, output, None, &Options { threads }, progress)
+}
+
+#[test]
+fn threads_write_the_same_bytes_as_one_and_resume_the_same() {
+    if codec::runtime_dir(None).is_none() {
+        eprintln!("skipped: no DirectStorage runtime");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (input, log) = many(root.path());
+
+    let one = root.path().join("one");
+    let totals = convert_on(&input, &log, &one, 1, &Counter::default()).unwrap();
+    assert_eq!((totals.threads, totals.ranges, totals.refused), (1, MANY as u64 - 1, 1));
+    assert!(totals.read_per_second() > 0.0);
+
+    let four = root.path().join("four");
+    let totals = convert_on(&input, &log, &four, 4, &Counter::default()).unwrap();
+    assert_eq!((totals.threads, totals.ranges, totals.refused), (4, MANY as u64 - 1, 1));
+    assert_eq!(store_bytes(&four), store_bytes(&one));
+
+    // Stopped in the middle, then resumed on threads: the same bytes again.
+    let resumed = root.path().join("resumed");
+    let stopped = Counter { stop_after: Some(MANY / 2), ..Counter::default() };
+    let totals = convert_on(&input, &log, &resumed, 4, &stopped).unwrap();
+    assert!(totals.cancelled);
+    assert_eq!(totals.ranges, MANY as u64 / 2);
+    let totals = convert_on(&input, &log, &resumed, 4, &Counter::default()).unwrap();
+    assert!(!totals.cancelled);
+    // The refused range lies in the first half and is tried again.
+    assert_eq!((totals.ranges, totals.refused), (MANY as u64 / 2 - 1, 1));
+    assert_eq!(store_bytes(&resumed), store_bytes(&one));
+}
+
+#[test]
+fn a_worker_error_stops_with_the_range_named_after_what_came_before() {
+    if codec::runtime_dir(None).is_none() {
+        eprintln!("skipped: no DirectStorage runtime");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (input, log) = many(root.path());
+    let output = root.path().join("out");
+    let mut scan = scan(&input, &output, Some(&log), None).unwrap();
+    // A range running past the archive's end, between the plan's 10th and 11th.
+    let list = &mut scan.files[0].list;
+    let bad = Range { offset: list[10].0.offset - 1, source: u32::MAX, destination: 100, options: ZLIB };
+    list.insert(10, (bad, 0));
+    let error = convert_with(&scan, &input, &output, None, &Options { threads: 4 }, &Counter::default()).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains(&bad.to_string()) && text.contains("past the archive's end"), "{text}");
+    // The ranges before it are in the store (one of them refused), none after.
+    let (header, _) = Header::of(&input.canonicalize().unwrap(), Path::new("many.rpf")).unwrap();
+    let kept = store::kept(&output.join("many.rpf.gdeflate"), &header).unwrap();
+    assert_eq!(kept.len(), 9);
+    assert!(kept.iter().all(|e| e.range.offset < bad.offset));
+}
+
+#[test]
+fn workers_never_run_further_ahead_than_the_window() {
+    if codec::runtime_dir(None).is_none() {
+        eprintln!("skipped: no DirectStorage runtime");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (input, log) = many(root.path());
+    let slow = Counter { slow: true, ..Counter::default() };
+    let totals = convert_on(&input, &log, &root.path().join("out"), 3, &slow).unwrap();
+    assert_eq!(totals.ranges, MANY as u64 - 1);
+    assert!(totals.most_ahead <= window(3), "{} ahead", totals.most_ahead);
+    assert!(totals.most_ahead > 3, "the slow writer let them run ahead: {}", totals.most_ahead);
+}
+
+#[test]
+fn threads_default_to_the_processors_less_two_within_bounds() {
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    assert_eq!(threads(0), logical.saturating_sub(2).clamp(1, 16));
+    assert_eq!((threads(1), threads(5), threads(64)), (1, 5, 16));
+}
