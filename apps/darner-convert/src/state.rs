@@ -6,11 +6,16 @@
 //! what the bars show, when space is short) are tested here without a window.
 //!
 //! Both bars count bytes, not files: the overall bar the summed `archive_bytes` of the
-//! files found, the second one the bytes of the file being handled.
+//! files found, the second one the bytes of the file being handled. Work an earlier run
+//! left in the output counts as done in the overall bar and the file count: a file's
+//! share is its `archive_bytes` times the part of its decoded bytes already written.
+//!
+//! The scan (and the free space with it) is redone after a conversion ends and after a
+//! folder changes; the outcome of the run ended stays on the status line.
 
 use std::path::PathBuf;
 
-use crate::backend::Totals;
+use crate::backend::{Scan, Totals};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -28,9 +33,43 @@ pub enum Phase {
 /// What the scan found, as far as the window shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Found {
+    /// Files that can be converted (their ranges are known).
     pub files: usize,
     pub total_bytes: u64,
+    /// Files left out, and the reason most of them share.
     pub skipped: usize,
+    pub skipped_why: Option<String>,
+    /// Per file that can be converted, in the order a conversion takes them: the bytes of
+    /// it counted as done by earlier runs, and whether it is done whole.
+    pub earlier: Vec<(u64, bool)>,
+}
+
+impl Found {
+    pub fn of(scan: &Scan) -> Found {
+        let earlier = (scan.files.iter().filter(|f| f.known))
+            .map(|f| {
+                let whole = f.done_ranges >= f.ranges;
+                let bytes = if whole {
+                    f.archive_bytes
+                } else if f.decoded_bytes == 0 {
+                    0
+                } else {
+                    (f.archive_bytes as u128 * f.done_bytes.min(f.decoded_bytes) as u128 / f.decoded_bytes as u128) as u64
+                };
+                (bytes, whole)
+            })
+            .collect::<Vec<_>>();
+        let mut reasons: Vec<(&str, usize)> = Vec::new();
+        for (_, why) in &scan.skipped {
+            match reasons.iter_mut().find(|(r, _)| *r == why.as_str()) {
+                Some((_, n)) => *n += 1,
+                None => reasons.push((why, 1)),
+            }
+        }
+        // The most common reason; the first of equals.
+        let skipped_why = reasons.iter().rev().max_by_key(|(_, n)| *n).map(|(r, _)| r.to_string());
+        Found { files: earlier.len(), total_bytes: scan.total_bytes, skipped: scan.skipped.len(), skipped_why, earlier }
+    }
 }
 
 /// The file being handled.
@@ -68,6 +107,10 @@ pub struct State {
     /// Cancel was pressed; the worker has not stopped yet.
     pub cancelling: bool,
     pub status: String,
+    /// Why no conversion can run (the codec is missing), from the last scan.
+    pub blocked: Option<String>,
+    /// The outcome of the last run, kept on the status line across the rescan after it.
+    pub last_run: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,8 +119,11 @@ pub enum Event {
     Detected { input: PathBuf, output: PathBuf },
     /// The folders were typed or picked; a scan of them follows.
     Folders { input: PathBuf, output: PathBuf },
-    Scanned { found: Found, free: u64, needed: u64, measured: bool },
+    /// `blocked`: why no conversion can run, if so (`Backend::ready`).
+    Scanned { found: Found, free: u64, needed: u64, measured: bool, blocked: Option<String> },
     ScanFailed(String),
+    /// The same folders are scanned again (a conversion ended).
+    Rescan,
     /// The main button while it reads "Convert".
     Convert,
     /// The main button while it reads "Cancel", or the window closed while converting.
@@ -112,6 +158,8 @@ impl Default for State {
             current: None,
             cancelling: false,
             status: "Choose the game's folder and an output folder.".into(),
+            blocked: None,
+            last_run: None,
         }
     }
 }
@@ -129,7 +177,15 @@ impl State {
     /// Whether a conversion may start now.
     pub fn can_convert(&self) -> bool {
         let ready = matches!(self.phase, Phase::Scanned | Phase::Done | Phase::Failed | Phase::Cancelled);
-        ready && self.found.as_ref().is_some_and(|f| f.files > 0) && self.needed <= self.free
+        ready && self.blocked.is_none() && self.found.as_ref().is_some_and(|f| f.files > 0) && self.needed <= self.free
+    }
+
+    /// Files and bytes earlier runs did, of the files this run has not reached yet.
+    fn earlier_ahead(&self) -> (usize, u64) {
+        let from = self.current.as_ref().map_or(0, |c| c.index + 1);
+        let earlier = self.found.as_ref().map_or(&[][..], |f| &f.earlier[..]);
+        let ahead = earlier.iter().skip(from);
+        (ahead.clone().filter(|(_, whole)| *whole).count(), ahead.map(|(bytes, _)| bytes).sum())
     }
 }
 
@@ -142,6 +198,7 @@ pub fn next(mut s: State, event: Event) -> State {
             s.phase = Phase::Start;
             s.found = None;
             s.clear_run();
+            s.last_run = None;
             s.status = "Game found beside this tool. Scanning...".into();
         }
         Event::Folders { input, output } => {
@@ -153,20 +210,40 @@ pub fn next(mut s: State, event: Event) -> State {
             s.phase = Phase::Start;
             s.found = None;
             s.clear_run();
+            s.last_run = None;
             s.status = "Scanning...".into();
         }
-        Event::Scanned { found, free, needed, measured } => {
+        Event::Rescan => {
+            if s.phase == Phase::Converting {
+                return s;
+            }
+            // The last figures stay shown until the new ones come; no conversion meanwhile.
+            s.phase = Phase::Start;
+        }
+        Event::Scanned { found, free, needed, measured, blocked } => {
             if s.phase == Phase::Converting {
                 return s;
             }
             s.free = free;
             s.needed = needed;
             s.measured = measured;
-            s.status = match (found.files, found.skipped) {
-                (0, _) => "No files to convert in the input folder.".into(),
-                (_, 0) => "Ready.".into(),
-                (_, n) => format!("Ready. {n} files left out (not convertible)."),
+            // The scan holds earlier runs' work now; this run's read and written stay shown.
+            s.files_done = 0;
+            s.bytes_finished = 0;
+            s.current = None;
+            s.cancelling = false;
+            let left_out = match (found.skipped, &found.skipped_why) {
+                (0, _) => String::new(),
+                (n, Some(why)) => format!(" {n} files left out: {why}."),
+                (n, None) => format!(" {n} files left out."),
             };
+            s.status = match (&blocked, &s.last_run, found.files) {
+                (Some(why), _, _) => why.clone(),
+                (None, Some(run), _) => run.clone(),
+                (None, None, 0) => format!("No files to convert in the input folder.{left_out}"),
+                (None, None, _) => format!("Ready.{left_out}"),
+            };
+            s.blocked = blocked;
             s.found = Some(found);
             s.phase = if needed > free { Phase::ShortOfSpace } else { Phase::Scanned };
         }
@@ -193,12 +270,13 @@ pub fn next(mut s: State, event: Event) -> State {
         }
         Event::FileStarted { index, of, path, bytes } => {
             if s.phase == Phase::Converting {
-                s.current = Some(Current { index, of, path, bytes, done: 0, finished: false });
+                let earlier = s.found.as_ref().and_then(|f| f.earlier.get(index)).map_or(0, |e| e.0);
+                s.current = Some(Current { index, of, path, bytes, done: earlier.min(bytes), finished: false });
             }
         }
         Event::FileProgress(done) => {
             if let Some(c) = s.current.as_mut().filter(|c| !c.finished) {
-                c.done = done.min(c.bytes);
+                c.done = c.done.max(done.min(c.bytes));
             }
         }
         Event::FileDone { in_bytes, out_bytes } => {
@@ -229,17 +307,33 @@ pub fn next(mut s: State, event: Event) -> State {
             }
             s.needed = totals.out_bytes;
             s.measured = true;
-            s.status = format!("Done: {} files converted.", totals.files);
+            s.status = format!(
+                "Done: {} files converted; this run read {} and wrote {}.",
+                totals.files,
+                size(totals.in_bytes),
+                size(totals.out_bytes)
+            );
+            s.last_run = Some(s.status.clone());
         }
         Event::Failed(why) => {
             s.phase = Phase::Failed;
             s.cancelling = false;
-            s.status = format!("Conversion failed: {why}");
+            s.status = format!(
+                "Conversion failed: {why} (this run read {} and wrote {}; a new run continues from there)",
+                size(s.in_bytes),
+                size(s.out_bytes)
+            );
+            s.last_run = Some(s.status.clone());
         }
         Event::Cancelled => {
             s.phase = Phase::Cancelled;
             s.cancelling = false;
-            s.status = format!("Cancelled after {} files.", s.files_done);
+            s.status = format!(
+                "Cancelled: this run read {} and wrote {}. The next conversion continues where this one stopped.",
+                size(s.in_bytes),
+                size(s.out_bytes)
+            );
+            s.last_run = Some(s.status.clone());
         }
     }
     s
@@ -263,7 +357,7 @@ fn permille(done: u64, all: u64) -> u32 {
 pub fn overall_bar(s: &State) -> u32 {
     let total = s.found.as_ref().map_or(0, |f| f.total_bytes);
     let current = s.current.as_ref().filter(|c| !c.finished).map_or(0, |c| c.done);
-    permille(s.bytes_finished + current, total)
+    permille(s.bytes_finished + current + s.earlier_ahead().1, total)
 }
 
 /// The bar of the file being handled, 0 to `BAR`, by its bytes.
@@ -310,14 +404,16 @@ pub fn found_line(s: &State) -> String {
     }
 }
 
-/// `Converted: ...`, with the ratio of written to read.
+/// `Converted: ...` (files done by earlier runs included), with what this run read and
+/// wrote and their ratio.
 pub fn converted_line(s: &State) -> String {
     let all = s.found.as_ref().map_or(0, |f| f.files);
+    let done = (s.files_done + s.earlier_ahead().0).min(all);
     let mut line = format!(
         "Converted: {} of {} files, {} left; read {}, written {}",
-        s.files_done,
+        done,
         all,
-        all.saturating_sub(s.files_done),
+        all - done,
         size(s.in_bytes),
         size(s.out_bytes)
     );
@@ -370,8 +466,8 @@ mod tests {
         assert_eq!(s.phase, Phase::Start);
         assert!(s.detected);
         assert!(!button(&s).1, "no conversion before a scan");
-        let found = Found { files: 2, total_bytes: 3 * GIB, skipped: 0 };
-        next(s, Event::Scanned { found, free, needed, measured: false })
+        let found = Found { files: 2, total_bytes: 3 * GIB, earlier: vec![(0, false); 2], ..Found::default() };
+        next(s, Event::Scanned { found, free, needed, measured: false, blocked: None })
     }
 
     #[test]
@@ -453,6 +549,108 @@ mod tests {
         let s = next(scanned(100 * GIB, 3 * GIB), Event::Convert);
         let s = next(s, Event::Folders { input: "x".into(), output: "y".into() });
         assert_eq!(s.phase, Phase::Converting);
+    }
+
+    #[test]
+    fn a_folder_change_or_an_ended_run_rescans_and_keeps_the_outcome() {
+        // An ended run: Rescan holds the button until the new scan, whose figures replace
+        // the run's; the outcome stays on the status line.
+        let s = next(scanned(100 * GIB, 3 * GIB), Event::Convert);
+        let s = next(s, Event::FileStarted { index: 0, of: 2, path: "a.bin".into(), bytes: GIB });
+        let s = next(s, Event::FileDone { in_bytes: GIB, out_bytes: GIB / 2 });
+        let s = next(s, Event::Cancel);
+        let s = next(s, Event::Cancelled);
+        assert!(s.status.contains("continues where this one stopped"), "{}", s.status);
+        assert!(s.status.contains("wrote 512 MiB"), "{}", s.status);
+        let s = next(s, Event::Rescan);
+        assert_eq!((s.phase, button(&s).1, s.found.is_some()), (Phase::Start, false, true));
+        let found = Found { files: 2, total_bytes: 3 * GIB, earlier: vec![(GIB, true), (0, false)], ..Found::default() };
+        let s = next(s, Event::Scanned { found, free: 99 * GIB, needed: GIB, measured: true, blocked: None });
+        assert_eq!((s.phase, button(&s).1, s.free), (Phase::Scanned, true, 99 * GIB));
+        assert!(s.status.starts_with("Cancelled"), "{}", s.status);
+        assert!(converted_line(&s).starts_with("Converted: 1 of 2 files, 1 left; read 1.0 GiB"));
+        // A folder change forgets the outcome.
+        let s = next(s, Event::Folders { input: "x".into(), output: "y".into() });
+        assert_eq!((s.phase, s.last_run.clone()), (Phase::Start, None));
+        let found = Found { files: 1, total_bytes: GIB, earlier: vec![(0, false)], ..Found::default() };
+        let s = next(s, Event::Scanned { found, free: GIB, needed: 0, measured: false, blocked: None });
+        assert_eq!(s.status, "Ready.");
+    }
+
+    #[test]
+    fn a_missing_codec_disables_the_button_with_the_reason() {
+        let found = Found { files: 2, total_bytes: 3 * GIB, earlier: vec![(0, false); 2], ..Found::default() };
+        let why = "No GDeflate codec: dstorage.dll and dstoragecore.dll are looked for in X.".to_string();
+        let s = next(State::default(), Event::Folders { input: "x".into(), output: "y".into() });
+        let s = next(s, Event::Scanned { found, free: 100 * GIB, needed: GIB, measured: false, blocked: Some(why.clone()) });
+        assert_eq!(s.phase, Phase::Scanned);
+        assert_eq!(button(&s), ("Convert", false));
+        assert_eq!(s.status, why);
+        assert_eq!(next(s, Event::Convert).phase, Phase::Scanned);
+    }
+
+    #[test]
+    fn earlier_work_counts_as_done_in_the_count_and_the_bar() {
+        // Three 1 GiB files: the first done whole by an earlier run, the second half.
+        let found = Found {
+            files: 3,
+            total_bytes: 3 * GIB,
+            earlier: vec![(GIB, true), (GIB / 2, false), (0, false)],
+            ..Found::default()
+        };
+        let s = next(State::default(), Event::Folders { input: "x".into(), output: "y".into() });
+        let s = next(s, Event::Scanned { found, free: 100 * GIB, needed: GIB, measured: false, blocked: None });
+        assert_eq!(overall_bar(&s), 500);
+        assert!(converted_line(&s).starts_with("Converted: 1 of 3 files, 2 left"));
+        // The run visits the first file again (nothing left in it), then resumes the second.
+        let s = next(s, Event::Convert);
+        assert_eq!(overall_bar(&s), 500);
+        let s = next(s, Event::FileStarted { index: 0, of: 3, path: "a".into(), bytes: GIB });
+        assert_eq!((file_bar(&s), overall_bar(&s)), (BAR, 500));
+        let s = next(s, Event::FileDone { in_bytes: 0, out_bytes: 0 });
+        let s = next(s, Event::FileStarted { index: 1, of: 3, path: "b".into(), bytes: GIB });
+        assert_eq!((file_bar(&s), overall_bar(&s)), (500, 500));
+        assert!(converted_line(&s).starts_with("Converted: 1 of 3 files, 2 left"));
+        let s = next(s, Event::FileProgress(GIB / 4));
+        assert_eq!(file_bar(&s), 500, "progress never goes back");
+        let s = next(s, Event::FileProgress(GIB));
+        let s = next(s, Event::FileDone { in_bytes: GIB, out_bytes: GIB });
+        assert_eq!(overall_bar(&s), 666);
+        assert!(converted_line(&s).starts_with("Converted: 2 of 3 files, 1 left"));
+    }
+
+    #[test]
+    fn found_counts_files_left_out_and_their_commonest_reason() {
+        use crate::backend::FileItem;
+        let item = |name: &str, known: bool, ranges: usize, done_ranges: usize, done_bytes: u64| FileItem {
+            relative_path: name.into(),
+            archive_bytes: 1000,
+            ranges,
+            decoded_bytes: 4000,
+            done_ranges,
+            done_bytes,
+            known,
+            ..FileItem::default()
+        };
+        let scan = Scan {
+            files: vec![item("a", true, 4, 4, 4000), item("b", false, 0, 0, 0), item("c", true, 4, 1, 1000)],
+            total_bytes: 2000,
+            skipped: vec![
+                ("b".into(), "needs a request log or an entry table".into()),
+                ("d".into(), "its table: damaged".into()),
+                ("e".into(), "needs a request log or an entry table".into()),
+            ],
+            plan: None,
+        };
+        let found = Found::of(&scan);
+        assert_eq!((found.files, found.total_bytes, found.skipped), (2, 2000, 3));
+        assert_eq!(found.skipped_why.as_deref(), Some("needs a request log or an entry table"));
+        assert_eq!(found.earlier, [(1000, true), (250, false)]);
+        let s = next(State::default(), Event::Folders { input: "x".into(), output: "y".into() });
+        let s = next(s, Event::Scanned { found, free: 1 << 40, needed: 3000, measured: false, blocked: None });
+        assert_eq!(s.status, "Ready. 3 files left out: needs a request log or an entry table.");
+        assert_eq!(found_line(&s), "Files found: 2 (2.0 KiB), 3 left out");
+        assert!(button(&s).1, "the rest still converts");
     }
 
     #[test]

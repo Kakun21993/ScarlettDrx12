@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# The conversion itself (`repack.rs`).
+darner-repack.workspace = true
 # The window: plain Win32 controls, the common controls' progress bars, the
 # system's folder picker (`IFileOpenDialog`) and per-monitor DPI.
 windows = { workspace = true, features = [
@@ -23,6 +25,9 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

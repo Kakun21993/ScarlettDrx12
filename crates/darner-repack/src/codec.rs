@@ -25,14 +25,18 @@ unsafe extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
 }
 
-/// The folder of the DirectStorage runtime: `given`, else
+/// The folder the DirectStorage runtime is looked for in: `given`, else
 /// `DARNER_DSTORAGE_RUNTIME`, else this program's.
-pub(crate) fn runtime_dir(given: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn runtime_place(given: Option<&Path>) -> Option<PathBuf> {
     given
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("DARNER_DSTORAGE_RUNTIME").map(PathBuf::from))
         .or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_path_buf))
-        .filter(|dir| dir.join("dstorage.dll").is_file() && dir.join("dstoragecore.dll").is_file())
+}
+
+/// [`runtime_place`] when both of the runtime's libraries are in it.
+pub(crate) fn runtime_dir(given: Option<&Path>) -> Option<PathBuf> {
+    runtime_place(given).filter(|dir| dir.join("dstorage.dll").is_file() && dir.join("dstoragecore.dll").is_file())
 }
 
 /// An `IDStorageCompressionCodec` for GDeflate.

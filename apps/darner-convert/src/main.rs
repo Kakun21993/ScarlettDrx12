@@ -1,12 +1,16 @@
 //! darner-convert: a small window that converts the game's streaming data to GDeflate,
 //! for the card to decode (the second of Darner's two streaming modes; the first, decoding
-//! on the CPU, needs nothing converted).
+//! on the CPU, needs nothing converted). This tool is the only place a conversion happens:
+//! the game never converts while it runs.
 //!
 //! Started from inside the game's folder it finds the game there and writes beside it to
 //! `<game folder>-GDeflate`; otherwise the two folders are picked. The originals are only
 //! read. The window (`window.rs`) holds no conversion logic: it drives a `backend::Backend`
-//! and shows what `state::next` makes of the backend's reports.
+//! (`repack::Repack`, over `darner-repack`) and shows what `state::next` makes of the
+//! backend's reports.
 //!
+//! `--runtime <folder>` names the folder of the GDeflate codec (`dstorage.dll`,
+//! `dstoragecore.dll`; else `DARNER_DSTORAGE_RUNTIME`, else this program's folder).
 //! `--demo` runs the window against `backend::Fake` (nothing read or written) and starts
 //! a simulated conversion by itself; `--demo-short` gives the fake output volume too little
 //! room; `--exit-after-ms N` closes the window after N ms (cancelling a running
@@ -14,10 +18,13 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod backend;
+#[cfg(windows)]
+mod repack;
 mod state;
 #[cfg(windows)]
 mod window;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// What the command line asked for.
@@ -26,6 +33,7 @@ struct Options {
     demo: bool,
     demo_short: bool,
     exit_after_ms: Option<u32>,
+    runtime: Option<PathBuf>,
 }
 
 fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -42,7 +50,12 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
                 let n = args.next().ok_or("--exit-after-ms needs a number")?;
                 o.exit_after_ms = Some(n.parse().map_err(|_| format!("--exit-after-ms: not a number: {n}"))?);
             }
-            other => return Err(format!("unknown argument: {other}\nArguments: --demo, --demo-short, --exit-after-ms N")),
+            "--runtime" => o.runtime = Some(PathBuf::from(args.next().ok_or("--runtime needs a folder")?)),
+            other => {
+                return Err(format!(
+                    "unknown argument: {other}\nArguments: --runtime <folder>, --demo, --demo-short, --exit-after-ms N"
+                ));
+            }
         }
     }
     Ok(o)
@@ -57,13 +70,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // shortcut: the conversion library is wired here once it exists; until then only the
-    // stand-in can be run.
     let backend: std::sync::Arc<dyn backend::Backend> = if o.demo {
         std::sync::Arc::new(backend::Fake::demo(o.demo_short))
     } else {
-        window::error_box("The conversion library is not part of this build yet. Start with --demo to see the window.");
-        return ExitCode::FAILURE;
+        std::sync::Arc::new(repack::Repack { runtime: o.runtime })
     };
     match window::run(backend, window::Run { auto_start: o.demo, exit_after_ms: o.exit_after_ms }) {
         Ok(()) => ExitCode::SUCCESS,
@@ -93,9 +103,15 @@ mod tests {
     fn reads_demo_and_exit_after() {
         assert_eq!(
             args(&["--demo", "--exit-after-ms", "1500"]),
-            Ok(Options { demo: true, demo_short: false, exit_after_ms: Some(1500) })
+            Ok(Options { demo: true, demo_short: false, exit_after_ms: Some(1500), runtime: None })
         );
         assert!(args(&["--exit-after-ms"]).is_err());
         assert!(args(&["--frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn reads_the_runtime_folder() {
+        assert_eq!(args(&["--runtime", r"D:\Runtime"]).unwrap().runtime, Some(PathBuf::from(r"D:\Runtime")));
+        assert!(args(&["--runtime"]).is_err());
     }
 }

@@ -194,6 +194,8 @@ dependencies = [
 name = "darner-convert"
 version = "0.1.0"
 dependencies = [
+ "darner-repack",
+ "tempfile",
  "windows",
 ]
 

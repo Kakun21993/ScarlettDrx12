@@ -333,6 +333,13 @@ pub fn space(output: &Path) -> Result<u64> {
     Ok(free)
 }
 
+/// The folder the codec's runtime (`dstorage.dll`, `dstoragecore.dll`) is
+/// looked for in, as [`convert`] does with `given`, and whether both are
+/// there.
+pub fn runtime(given: Option<&Path>) -> (Option<PathBuf>, bool) {
+    (codec::runtime_place(given), codec::runtime_dir(given).is_some())
+}
+
 /// [`space`], refused with both figures when under `needed`.
 pub fn check_space(output: &Path, needed: u64) -> Result<u64> {
     let free = space(output)?;

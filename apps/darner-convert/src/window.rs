@@ -388,7 +388,7 @@ impl App {
         }
         let (generation, backend, poster) = (self.generation, self.backend.clone(), self.poster.clone());
         let spawned = std::thread::Builder::new().name("darner-convert-scan".into()).spawn(move || {
-            let scan = match backend.scan(&input) {
+            let scan = match backend.scan(&input, &output) {
                 Ok(scan) => scan,
                 Err(why) => return poster.send(generation, Event::ScanFailed(why), None),
             };
@@ -400,8 +400,9 @@ impl App {
                 }
             };
             let (needed, measured) = backend.needed(&scan);
-            let found = Found { files: scan.files.len(), total_bytes: scan.total_bytes, skipped: scan.skipped.len() };
-            poster.send(generation, Event::Scanned { found, free, needed, measured }, Some(Arc::new(scan)));
+            let blocked = backend.ready().err();
+            let event = Event::Scanned { found: Found::of(&scan), free, needed, measured, blocked };
+            poster.send(generation, event, Some(Arc::new(scan)));
         });
         if let Err(why) = spawned {
             self.apply(Event::ScanFailed(format!("no scan thread: {why}")));
@@ -467,6 +468,10 @@ impl App {
             if self.close_pending {
                 // SAFETY: our own window, on its own thread.
                 let _ = unsafe { DestroyWindow(self.hwnd) };
+            } else {
+                // What is done and what the output volume has left changed: scan again.
+                self.apply(Event::Rescan);
+                self.start_scan();
             }
         }
     }
