@@ -2330,8 +2330,7 @@ On 2026-11-26 this fork moved onto
 (`02fc18a`, GPL-3.0-or-later). On the same PC it ran the same rooms at close to
 twice the frame rate of what this fork had, at a higher resolution, so its
 tree is now this one's, with its history kept, and this fork's own additions
-are on top. What foxhound is and how it got there is in its own README, kept as
-[docs/README-nvidia.md](docs/README-nvidia.md); its measurements are in
+are on top. Its measurements are in
 [docs/findings.md](docs/findings.md).
 
 What foxhound brings:
@@ -2458,8 +2457,6 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 ## How it works, and the findings
 
-- [docs/README-nvidia.md](docs/README-nvidia.md): foxhound's own README
-  (set-up by hand, warming up, its switches).
 - [docs/troubleshooting.md](docs/troubleshooting.md): common errors and what
   to do about them.
 - [docs/architecture.md](docs/architecture.md): the layer's parts.

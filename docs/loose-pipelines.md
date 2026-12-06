@@ -21,7 +21,7 @@ Five pairs: registers (0x1c bytes), hash (0x14), GFX10 code, program metadata, t
 the registers again. They are the entries of an `FSPX` part, kinds 0, 1, 6 and 7
 (`darner_shader::native::fspx_program` documents them), so `create_loose_compute`
 puts them into one, in a container with one `ACCC` part, and the pipeline goes on
-as any other. **It is off by default** (`DARNER_LOOSE_COMPUTE=1` turns it on): the
+as any other. **It is off by default** (`DARNER_LOOSE_PIPELINES=1` turns it on): the
 title does not go without a pipeline when 0x218 answers `E_NOTIMPL`, it makes the same
 compute pipeline from a container through method 0x1f0, and those containers translate
 far better than these parts do. A play session with the fallback (`=0`): 765 compute
