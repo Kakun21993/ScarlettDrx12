@@ -264,7 +264,7 @@ if ($Gas) { & $py "$r\noclip.py" gas 0.6 6 }
 if ($CamMode) {
     # the character carrier: cam-hover.py holds him 90 m over the route's first point now, over the camera once cam-bench.py writes the path
     $k0 = @(@(Get-Content $testFiles[0] | Where-Object { $_ -match '^\s*\d' })[0] -split '\s+' | Where-Object { $_ })
-    ('{{"p0": [{0}, {1}, {2}], "p1": [{0}, {1}, {2}], "t0": 0, "dur": 0}}' -f $k0[1], $k0[2], $(if ($env:KIT_CHAR_Z) { [double]$env:KIT_CHAR_Z } else { 90.0 })) | Set-Content (Join-Path $r 'cam-target.json') -Encoding ascii
+    [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{{"p0": [{0}, {1}, {2}], "p1": [{0}, {1}, {2}], "t0": 0, "dur": 0}}', $k0[1], $k0[2], $(if ($env:KIT_CHAR_Z) { [double]$env:KIT_CHAR_Z } else { 90.0 })) | Set-Content (Join-Path $r 'cam-target.json') -Encoding ascii
     Remove-Item (Join-Path $r 'cam-hover.stop') -ErrorAction SilentlyContinue
     Start-Process -FilePath $py -ArgumentList "-u `"$r\cam-hover.py`"" -WorkingDirectory $r -RedirectStandardOutput "$r\cam-hover.log" -RedirectStandardError "$r\cam-hover.err" -WindowStyle Hidden
     "character carrier started (cam-hover.py, 90 m over $($k0[1]), $($k0[2]))"
