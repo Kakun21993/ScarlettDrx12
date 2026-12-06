@@ -228,6 +228,34 @@ Runs: `pmc-f8`, `pmc-r6`, `mv-ram-1440-nc`, the user's drive of 2026-12-06 eveni
 - **S5:** shader accesses to the game's memory that cross a 64 KiB page (a translator fix of about 100 lines: all shaders retranslate once).
 - **S6:** the one driver abort at load under `reserve` with 8 threads (`dumpwho.exe` reads the dump): watch for a repeat.
 
+### Fixes learned, with their state (so that none is forgotten)
+
+From our own measurements (ours), Gimzzy-Larp 2.0.0 (GZ) and DelusionFix 1.3.4 (DF). "Merged" means on `rebar`, local.
+
+| Fix | From | State | Track |
+|---|---|---|---|
+| The game's range allocator: `slot_ensure` under its own lock, the -1 link rejected (a freeze or a wild write between the game's workers) | DF, GZ | Merged, on by default | S |
+| Console instructions replaced before the game runs (`insertq`, `clzero` loops, the waits); places that still fault logged | ours | Merged; 16 places in the table; the route and a drive still to be flown for the rest | I |
+| A real wait for the game's `mwaitx` routine (`umwait`; this CPU has it) | ours | To do | I |
+| Our seqlock reader's spin bounded | DF (idea) | Merged | S |
+| Buffer and heap creation outside the piece allocator's locks; `take()` without the lock when idle | DF | Merged (slice 1); slice 2 to do: free runs by size class, the fast reject of dead objects, chunk pieces dropped outside the lock | S |
+| The driver's shader cache views handed back (about 2 GB) | GZ, DF | Merged, the default; acts only when RAM is short; `DARNER_KEEP_RAM_GB` set beside it by `play.rs` to be looked at | M |
+| An index of reads in flight by destination (the arena needs it; a queued read into a released block is unguarded) | GZ | To do | M |
+| Streamed data as an arena, texture pages given back once the card has them | Larp's base | Ported and off; the discard switch hangs at loading: to repair | M |
+| DirectStorage staging charged for file reads and intermediates, the game's 32 MiB limit | GZ | To do (first try the two existing settings) | M |
+| Thread counts from the performance cores inside the affinity mask (list, wide, landing, recording) | GZ (shape) | To do; also one A/B of `DARNER_WIDE_THREADS=4` | P |
+| Whole performance cores for the list threads | ours | Merged, off by default, measured | P |
+| Shader accesses to the game's memory that cross a 64 KiB page | GZ | To do (translator: all shaders retranslate once) | S |
+| The masked 32-bit GPU wait (our reader ignores the mask) | GZ | To do, after a look for "not met at a present" in logs | S |
+| The guard against an endless view-finish job; the audio lock leak without an output device | GZ | To do | S |
+| Every known pipeline made ahead of play (`darner preload <game> --all`) | GZ, DF (their default) | To run before the next drive; then decide the default | S |
+| Six one-time LUT shader hashes waited for like scene inputs | GZ | To do | S |
+| Buffer copies bracketed by buffer-scoped barriers instead of global ones | DF | Counter and a narrow form exist, off; with the card track | G |
+| A UAV fence only where a barrier is reached by a memory access | GZ | To do; with the card track | G |
+| Unchanged writes to the write-combined stride table skipped; null views not rewritten; the heap lookup remembered per list | GZ, DF | To do, each judged by instructions per draw | C |
+
+Read and not for us: the low-VRAM mode and sharing threshold (cards under 12 GB), the pipeline drop grace (unreachable on this game build), the audio buffer pools (the system heap only), the indirect split (we run those whole), the AMD-only shader levers, the descriptor-table copies freed after 16 resets (a structure we do not have), denormal flushing (the game sets flush-to-zero itself; `wt/denorm` kept unmerged).
+
 ### Order of work
 
 1. **List translation:** the census by page for C1 and then its design (the largest single lever); P2 (counts from the performance cores) and P3 (the whole placement policy) tuned on the route (P4).
