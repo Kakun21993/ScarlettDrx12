@@ -1452,6 +1452,10 @@ extern "system" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
+        let masked = crate::list::take_partial_masks();
+        if masked > 0 {
+            tracing::info!(masked, "32-bit waits for a memory value with a partial mask since the last line (the mask applies to the word read)");
+        }
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();

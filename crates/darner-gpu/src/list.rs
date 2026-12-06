@@ -3497,13 +3497,18 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
-/// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// the value at `address` compares as asked with `reference`. A 32-bit
+/// wait (`mask` given) masks the word read, not the reference: the title's
+/// call is (address, comparison, reference, mask, flags), and a wait with a
+/// partial mask compared all 32 bits before, so it stood until a present
+/// forced it. A 64-bit wait compares all its bits. Ported from CNF-Larp as
+/// carried by Gimzzy-Larp 2.0.0 (GPL-3.0-or-later).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
-    wide: bool,
+    mask: Option<u32>,
 }
 
 impl ValueWait {
@@ -3538,7 +3543,7 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
-        let bytes = if self.wide { 8 } else { 4 };
+        let bytes = self.bytes();
         if self.address == 0 {
             return true;
         }
@@ -3556,20 +3561,23 @@ impl ValueWait {
         self.holds_for(u64::from_le_bytes(raw))
     }
 
+    /// The bytes read: 4 for a 32-bit wait, 8 for a 64-bit one.
+    fn bytes(&self) -> usize {
+        if self.mask.is_some() { 4 } else { 8 }
+    }
+
     /// Where the value waited for is: address and bytes.
     #[cfg(windows)]
     pub(crate) fn place(&self) -> (usize, usize) {
-        (self.address as usize, if self.wide { 8 } else { 4 })
+        (self.address as usize, self.bytes())
     }
 
-    /// Whether the wait is met with `value` at its address (its low half
-    /// for a 32-bit wait).
+    /// Whether the wait is met with `value` at its address: for a 32-bit
+    /// wait its low half under the mask (mask 0 with a nonzero reference is
+    /// never met as equal), against the reference as given.
     pub(crate) fn holds_for(&self, value: u64) -> bool {
-        let (value, reference) = if self.wide {
-            (value, self.reference)
-        } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
-        };
+        let value = self.mask.map_or(value, |mask| u64::from(value as u32 & mask));
+        let reference = self.reference;
         match self.comparison {
             1 => false,
             2 => value < reference,
@@ -3627,20 +3635,32 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+/// 32-bit waits recorded with a mask other than all ones, since the last
+/// frame line ([`take_partial_masks`]).
+static PARTIAL_MASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 32-bit waits with a partial mask recorded since the last call.
+pub(crate) fn take_partial_masks() -> u64 {
+    PARTIAL_MASKS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
-        wide,
+        mask,
     };
+    if mask.is_some_and(|m| m != u32::MAX) {
+        PARTIAL_MASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
         tracing::info!(
             address = format_args!("{address:#x}"),
             comparison,
             reference,
-            wide,
+            ?mask,
             met = wait.met(),
             "a list waits for a memory value"
         );
@@ -3649,7 +3669,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x?} met {}",
                 wait.met()
             )
         });
@@ -3665,11 +3685,11 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u32, mask: u32, _flags: u32) {
+    wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
-extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64, _flags: u32) {
+    wait_for(this, address, comparison, reference, None);
 }
 
 /// One of the title's barrier groups, laid out as the PC's
@@ -5423,6 +5443,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+mod wait_tests;
 
 #[cfg(all(test, windows))]
 mod bar_scratch_tests {
