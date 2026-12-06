@@ -35,6 +35,18 @@
 //! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
 //! code written anew for Darner's loader), as carried in
 //! CuteBooty/victory-8gb; moved under `modules` for this tree.
+//!
+//! larp v1.1.0's `bink.rs` (roadmap F9a) is an older copy of this file, from
+//! before the pause, the frame copies, the `GetProcAddress` exports and the
+//! rule that only movies before the world are skipped, plus one addition:
+//! `LARP_SKIP_INTRO=1`, which skips the first movie only, and only when it is
+//! the intro (3840x2160, 450 frames). Not ported: larp needs it because its
+//! `LARP_SKIP_BINK=1` also skips mission movies, which this file's world rule
+//! never does. In starts that load a save, the intro is the only movie the
+//! title opens before the world (10 logs, 2026-12-06: the intro skipped 10
+//! times out of 10, the other 76 movies all in the world), so there
+//! `DARNER_SKIP_BINK=1` (the F1 menu's skip-intro setting) already skips just
+//! the intro. A looping menu background is not skipped by `1` either.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
