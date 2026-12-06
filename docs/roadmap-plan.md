@@ -131,6 +131,93 @@ Both projects key the game executable by the same BLAKE3 hash. `DARNER_HOOKS_CHE
        - `beside` stands aside.
      - Counted as "submissions that waited for one not landed" on the pool copies line. A run should show it near 0. If it isn't, take those fills on the card instead.
 
+## Roadmap (adjusted 2026-12-06, night)
+
+This section is the plan. The sections below it are kept as they were written.
+
+### Goal
+
+Unchanged: the lowest frame time, the card at its power limit, as little CPU overhead as possible, on machines from 2 cores to many. Two things were added by the user on this date: the streamed data that stays in PC memory is a priority, and the console's instruction set is to be handled properly instead of by faults.
+
+### Where a frame goes now (medians per frame)
+
+| | Standstill, 853x480 internal | Standstill, 6 reserved cores | Route, native 1440p | The user's drive, native 1440p |
+|---|---|---|---|---|
+| Frame | 19.4 ms | 20.6 ms | 27.7 ms | 30.6 ms |
+| Card, the game's lists | 16.2 ms | 15.9 ms | 24.9 ms | 27.6 ms |
+| Card with nothing of ours queued | 1.7 ms | 2.6 ms | 1.1 ms | 1.0 ms |
+| Submitting thread, in its submissions | 10.8 ms | 12.8 ms | 10.5 ms | 10.1 ms |
+| of it: the lists' steps (refreshes, copies, fills) | 2.6 | 2.8 | 2.5 | 3.2 |
+| of it: copies in the card's memory | 2.6 | 4.5 | 2.6 | 2.6 |
+| of it: planning the steps done on the card | 1.6 | 1.6 | 1.5 | 1.3 |
+| of it: waiting for the submission lock | 1.7 | 1.1 | 1.1 | 0.3 |
+| of it: asking the write watch | 0.6 | 0.6 | 0.6 | 0.6 |
+| of it: the heaps' records | 0.8 | 0.7 | 1.4 | 1.4 |
+| Sending thread | 2.7 ms | 2.8 ms | 3.1 ms | 3.1 ms |
+| List translation, summed over its threads | 121 ms | 95 ms | 139 ms | 151 ms |
+| Draws | 7,675 | 7,735 | 7,819 | 11,117 |
+| List translation per draw, on a processor | 14.7 us | 11.2 us | 16.4 us | 12.9 us |
+
+Runs: `pmc-f8`, `pmc-r6`, `mv-ram-1440-nc`, the user's drive of 2026-12-06 evening. The submitting thread was 18 ms a frame when this work began. At native 1440p the card sets the frame; the submitting thread is two fifths of it.
+
+### What the night's measurements changed
+
+- **The rising cost per draw is the machine, not the software.** Hardware counters per thread (`sampler/pmc-run.ps1`, `pmcrow.pl`): about 50,000 instructions per draw at 2 and at 8 list threads alike, 8.6 us a draw at 2 threads and 13.8 at 8, because the process asks for about 18 processors' worth of time on 8 performance cores: the list threads end up on efficiency cores a third of the time and share cores the rest.
+- **Every earlier A/B of per-draw cost was made at 8 freely placed threads, where identical runs differ by 1.5 us.** From now on: instructions and cycles per draw from `pmc-run`, at 2 threads or under `reserve`.
+- **57 % of a list thread's time is descriptor tables, about 40 % of it tables made anew each frame**, and only because NVIDIA caps a view heap at 1,000,000 while the game's per-frame tables sit in thirteen chunks past our copy of its heap.
+- **RAM in motion at the user's settings: working set 17-20 GB**, the PC out of memory. The largest piece is streamed data kept in PC memory (4.8-5.2 GB resident of a 6.2 GB section); then the game's view of streamed pages 1.9, the driver's shader cache file 2.0, our heap 2.0, the driver 1.4. About 10.7 GB of the commit is card memory shown to the process, not RAM.
+- **The console's instructions:** `insertq` faults on every execution (about 3,300 a second at standstill); `mwaitx` is replaced by `pause`, which turns the game's wait on a fence value into a `pause` + `Sleep(0)` loop (one game thread: 19 % of its time at standstill).
+- **The game's eight worker threads** wake about 6,000 times a second each for jobs of about 100 us, and are moved between cores at each wake (0.32-0.38 instructions per cycle, 92-105 ms of processor time a frame).
+- **Gimzzy-Larp 2.0.0 and DelusionFix 1.3.4 were read in full** (`gimzzy-2.0.0-ro`, `delusionfix-ro`): nothing in them lowers card time by default on NVIDIA or cuts instructions per draw by more than a percent; what they have that we lack is listed under the tracks below.
+
+### Track M: memory, the streamed data first
+
+- **M1, measured switches we already have** (route at 1440p with `DARNER_RAM_CENSUS=1`): `DARNER_RAM_TRIM=soft` working set 17.3 -> 13.2 GB, same frame median, tail to be repeated; `DARNER_TEX_DISCARD=1` (texture pages given back once the card holds them) is BROKEN on the current defaults: the run `mv-ram-disc` never left the loading screen (11 draws a frame for ten minutes) and its own counters show nothing given up (`no_hash` for nearly every texture): to be repaired, or replaced by M2 and M3; the driver-cache part of the trim to become the default (about 2 GB, clean file pages).
+- **M2, streamed data as an arena** (`DARNER_STREAM_ARENA=1`, Larp's design, ported, off): needs an index of reads in flight by destination first (Gimzzy's `dstorage/destinations.rs`, 112 lines): a queued read into a released block is unguarded today. Then measure it with M1's discard. This is where the 6.7 GB is.
+- **M3, streamed pages whose bytes live on the card given up for good** (the earlier D2): the touch audit found 64-66 % of streamed texture bytes never touched by the game's CPU.
+- **M4, staging:** DirectStorage staging charged for file reads and intermediates too, with the game's 32 MiB limit (try `DARNER_DSTORAGE_STAGING_MB=32`, `DARNER_DSTORAGE_BUFFER_BUDGET=64`, watch streaming speed).
+- **M5, name the 64 MiB write-combined regions** (10.7 GB of commit): which heaps or resources they belong to (`DARNER_MEM_OWNERS=1`), and whether Larp's write-combined heap committed as used applies.
+
+### Track I: the console's instruction set
+
+- **I1 (being built, `wt/insn`):** known places replaced before any thread of the game runs (`insertq` by SSE2 code, `clzero` loops by stores, `clwb` by no-ops, the waits as today), and every place that still faults logged once with its address and bytes.
+- **I2:** fly the route and a drive with I1, complete the table from the log.
+- **I3:** a real wait for the `mwaitx` routine: `umonitor`/`umwait` where the CPU has them (I1 logs whether it does), the original instructions on AMD hosts, `pause` elsewhere.
+- **I4:** confirm that routine is the game's fence wait (the fence value reads rise from 4 to 6,800 a frame when the card is the limit), and what its timeout is.
+
+### Track P: thread counts and placement by machine
+
+- **P1 (done, off by default):** `DARNER_PROCESS_CORES=reserve`: whole performance cores for the list threads. 8 free threads 13.8 us a draw, 6 on reserved cores 10.6, 4 on reserved cores 9.6; with 6 reserved the rest of the process is squeezed (submitting thread elapsed 8.7 -> 11.2 ms, 8 frames over 40 ms against 1).
+- **P2:** counts from the performance cores inside the affinity mask for list, wide, landing and recording threads (today: total processors; a 2P+8E laptop gets 6 list threads). Gimzzy's `cpus.rs` is the shape; the constants come from P1's runs.
+- **P3:** the whole policy on a hybrid machine: the submitting thread and the game's main and recording threads on performance cores, the list threads on whole performance cores, each of the game's workers on an efficiency core of its own (no moving), everything else free. Overrides for each.
+- **P4:** tune P1-P3 on the route (a scene the CPU limits): needs the bench exe at current `rebar`.
+- **P5 (larger, not designed):** the game's events and semaphores served by the layer with a short wait in user mode before the kernel wait, so that jobs 170 us apart do not each cost a sleep and a wake.
+
+### Track C: CPU per draw
+
+- **C1, a host heap that mirrors what the game uses** instead of its first 606,783 slots, so that the per-frame tables take the direct path. First a census by page of which slots bound tables and index picks touch (how sparse the thirteen frame chunks are, whether they are rings), then the design. Expected from the profile shares, not measured: a quarter to a third off the per-draw cost on NVIDIA.
+- **C2, lines several threads write:** even on whole cores the instructions per cycle fall with the thread count (1.21 at 2 threads, 0.98 at 6). `HostHeap::keep_ref`, `Mutex::lock` and reference counts are 1.8 of 8.6 us a draw. `DARNER_SLOT_REFS_ONCE` (removed; -2 % at 2 threads) to be judged again at 6 threads under `reserve` from a build with its removal reverted.
+- **C3, small:** unchanged writes to the write-combined stride table skipped, null views not rewritten, the heap lookup remembered per list (each judged by instructions per draw).
+
+### Track G: the card (paused by the user on 2026-12-06; two small items only)
+
+- **G1:** count the copy barriers (`DARNER_BARRIER_STATS=1`), then A/B `DARNER_NARROW_BARRIERS=place` and extend it to constants snapshots: today each buffer copy makes the card finish all earlier work. The only card-side lever found in either project read tonight.
+- **G2:** a UAV fence only where a barrier is reached by a memory access (about 60 lines in the translator).
+
+### Track S: stutter and stability
+
+- **Done:** the range-allocator fix (on by default); the bound on our seqlock reader's spin.
+- **S1:** `darner preload <game> --all` with the play's switches and cache before a drive, so that nothing compiles in play (today only pipelines already used are warmed once a used list exists).
+- **S2:** the streaming piece allocator's locks (DelusionFix, larp PR #615): buffer and 64 MiB heap creation happen under locks that every submission takes; a slow creation when RAM is short stalls the submitting thread. About 400 lines.
+- **S3:** the masked 32-bit GPU wait (our reader ignores the mask), after a look for "not met at a present" in logs.
+- **S4:** the guard against an endless view-finish job; the audio lock leak without an output device.
+- **S5:** shader accesses to the game's memory that cross a 64 KiB page (a translator fix of about 100 lines: all shaders retranslate once).
+- **S6:** the one driver abort at load under `reserve` with 8 threads (`dumpwho.exe` reads the dump): watch for a repeat.
+
+### Order of work
+
+M1 and I1 now; S1 before the next drive; then M2 (index, arena) beside I2-I3; P2 and P3 with P4; the census for C1, then its design; G1 when the card track is resumed; S2-S5 as agents are free. GDeflate decoding on the card stays behind these: the stage timers showed that neither decoding nor uploading is late on the route.
+
 ## Roadmap (adjusted 2026-12-06)
 
 This sets the order of work. The roadmap of 2026-12-05 further down is kept for what it says about the switches built from it.
