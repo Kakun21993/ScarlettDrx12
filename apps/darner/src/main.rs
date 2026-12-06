@@ -27,6 +27,8 @@ mod shader;
 mod stream_pager;
 #[cfg(windows)]
 mod subrender;
+#[cfg(windows)]
+mod subrender_up;
 mod translate;
 #[cfg(windows)]
 mod warm;

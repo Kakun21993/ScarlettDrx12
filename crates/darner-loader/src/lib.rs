@@ -60,6 +60,9 @@ pub mod ps5_rumble;
 mod relocate;
 #[cfg(windows)]
 mod replay;
+/// Upstream's port of the same (`DARNER_RECORD_THREADS`); ours is above.
+#[cfg(windows)]
+pub mod subthreads;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]

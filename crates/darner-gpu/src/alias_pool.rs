@@ -48,7 +48,14 @@ const PAGE: usize = 64 << 10;
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_ALIAS_ON_CARD").is_some_and(|v| v == "1");
+        let asked = std::env::var_os("DARNER_ALIAS_ON_CARD").is_some_and(|v| v == "1");
+        // Ours (`crate::poolheap`, `DARNER_POOL_OWNED`, on by default) owns
+        // the same pool: it wins.
+        if asked && crate::poolheap::on() {
+            tracing::warn!("DARNER_ALIAS_ON_CARD=1 ignored: DARNER_POOL_OWNED owns the alias pool (set DARNER_POOL_OWNED=0 for this one)");
+            return false;
+        }
+        let on = asked;
         if on {
             tracing::info!("DARNER_ALIAS_ON_CARD=1: the title's alias pool is mapped uncommitted (its targets live on the card only)");
         }
@@ -207,6 +214,8 @@ mod tests {
     #[test]
     fn pool_ranges_follow_the_titles_reservations() {
         // SAFETY: tests of this module only; the switch is read once.
+        // (`DARNER_POOL_OWNED`, ours, would win over it.)
+        unsafe { std::env::set_var("DARNER_POOL_OWNED", "0") };
         unsafe { std::env::set_var("DARNER_ALIAS_ON_CARD", "1") };
         assert!(on());
         let (k, f, p) = POOL;

@@ -7,6 +7,8 @@ pub mod hooks;
 pub mod prompts;
 pub mod sgd5;
 pub mod subrender;
+/// Upstream's table module for `DARNER_RECORD_THREADS` (ours: `subrender`).
+pub mod subrender_up;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]

@@ -551,7 +551,6 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
-    let asked_kind = kind;
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
@@ -618,6 +617,9 @@ pub extern "system" fn XMemVirtualAlloc(
         return base;
     }
     let asked_kind = kind;
+    // The write-combined heap only reserved, committed as the title
+    // allocates from it (`DARNER_WC_ON_DEMAND=1`, `crate::wcdemand`).
+    let on_demand = crate::wcdemand::on_demand(base.is_null(), kind, flags, asked);
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if on_demand {
         kind &= !MEM_COMMIT;
@@ -814,10 +816,19 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() {
         noncoherent_no_back(asked as u64, flags, at as usize, size);
     }
-    note_protection(asked, kind, flags, at as usize, size);
+    if on_demand && !at.is_null() {
+        crate::wcdemand::reserved(at as usize, size, protect, asked);
+    }
+    // (Noted as the commit the title asked for, as without on-demand.)
+    note_protection(asked, if on_demand { kind | MEM_COMMIT } else { kind }, flags, at as usize, size);
     // The title's alias pool, by its three arguments (`DARNER_POOL_OWNED`, `darner_gpu::poolheap`).
     if !at.is_null() && kind & MEM_RESERVE != 0 {
         darner_gpu::poolheap::reserved_by_title(at as usize, size, asked_kind, flags, asked, !base.is_null());
+    }
+    // The alias pool's reservation (`DARNER_ALIAS_ON_CARD`; nothing while
+    // `DARNER_POOL_OWNED` owns the pool).
+    if !at.is_null() && constrained {
+        darner_gpu::alias_pool::reserved(at as usize, size, asked_kind, flags, asked);
     }
     // The pool census (`DARNER_POOL_CENSUS`): a reservation is a pool; a
     // commit or a replaced placeholder is a part of one.

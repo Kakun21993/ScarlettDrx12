@@ -7080,6 +7080,8 @@ struct Handoff {
     /// The preludes left for the sender ([`prelude_send`]), with their places
     /// in `lists` (nothing there until then).
     preludes: Vec<(usize, PreludeJob)>,
+    /// Where it may run (`DARNER_COMPUTE_QUEUE=1`; `None` without).
+    compute: Option<compute_queue::Ask>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -12609,6 +12611,9 @@ impl Host {
             Vec::new()
         };
         submit_detail::list_phase(Phase::Hoist, hoist_started, hoist_refreshed, batch.detail_refresh_ns);
+        // Uploads hoisted into its first prelude keep a compute submission
+        // on the direct queue (`DARNER_COMPUTE_QUEUE`).
+        let hoisted_any = !hoisted.is_empty();
         for (run_idx, list) in runs.iter().enumerate() {
             let started = detail.then(Instant::now);
             let refreshed = batch.detail_refresh_ns;
@@ -12935,6 +12940,7 @@ impl Host {
                 fills,
                 twin_needed: crate::heap_twin::needed(runs),
                 preludes: late_preludes,
+                compute: compute_ask,
             };
             let sent = Sent {
                 number: this_submission,
@@ -20311,6 +20317,7 @@ impl Meter {
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
+        compute_queue::line(frames);
         crate::draw::table_line(frames);
         crate::table_staging::log(frames);
         crate::fence::wait_line(frames);

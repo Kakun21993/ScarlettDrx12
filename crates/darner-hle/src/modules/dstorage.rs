@@ -3123,7 +3123,13 @@ fn into_destination(
     // as it is.)
     let trim_texture = request.options & (ZLIB | BCPACK) != 0 && darner_gpu::stream_texture_trim::enabled();
     for _ in 0..3 {
-        let bytes = into_pages(&pages, offset, len, &mut fill, trim_texture)?;
+        let written = into_pages(&pages, offset, len, &mut fill, trim_texture);
+        // `DARNER_TEX_DISCARD`: the pages' bytes from here on are this
+        // request's, and it can be run again to make them.
+        if super::xmem::texgive::on() {
+            super::xmem::texgive::written(&pages, offset, len, written.is_ok().then(|| Replay::of(request)).flatten());
+        }
+        let bytes = written?;
         if let Some(stream) = audit {
             super::xmem::audit_streamed_pages(&pages, offset, bytes, stream);
         }

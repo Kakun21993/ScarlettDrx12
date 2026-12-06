@@ -862,6 +862,9 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         crate::subrender::install(hash.as_str(), image.base());
+        // Upstream's port (`DARNER_RECORD_THREADS`, off by default): nothing
+        // while ours above is asked for.
+        crate::subrender_up::recording_threads(hash.as_str(), image.base());
     }
     // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
     // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE

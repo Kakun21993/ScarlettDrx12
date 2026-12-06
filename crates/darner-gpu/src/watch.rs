@@ -5412,6 +5412,7 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
     if len == 0 {
         return;
     }
+    crate::texdiscard::written(at, len);
     crate::streamed::write_seen(crate::streamed::Site::Storage, at, len, false);
     crate::pagenotes::note(crate::pagenotes::Source::DirectStorage, at, len, true);
     if epochs_on() {
@@ -5567,6 +5568,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::texdiscard::written(at, len);
     crate::streamed::write_seen(crate::streamed::Site::Storage, at, len, false);
     crate::pagenotes::note(crate::pagenotes::Source::DirectStorage, at, len, true);
     if epochs_on() {
