@@ -23,7 +23,7 @@
 //!   the host runtime's and the card driver's threads. The process itself is
 //!   not bound. A new thread starts with its process's mask, so each is bound
 //!   by itself:
-//!   - the title's main thread just after it is made ([`bind_main`]);
+//!   - the title's main thread before any title code runs ([`title_thread`]);
 //!   - each thread a title image creates: its `CreateThread` is this module's,
 //!     which creates it suspended and binds it ([`CreateThread`]);
 //!   - our threads that run title code (the task queues' workers, delayed
@@ -295,15 +295,9 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Binds the calling thread, one of ours that runs title code, where the
-/// title's threads run (the module's text). Called first by such a thread.
-pub(crate) fn title_thread() {
+/// title's threads run (the module's text). Called before the thread runs title code.
+pub fn title_thread() {
     bind(current_thread(), Side::Title);
-}
-
-/// Binds the title's main thread (`spawn_main`'s), made just before.
-pub fn bind_main<T>(main: &std::thread::JoinHandle<T>) {
-    use std::os::windows::io::AsRawHandle;
-    bind(main.as_raw_handle(), Side::Title);
 }
 
 /// [`title_thread`] for one of our threads that does a frame's work
