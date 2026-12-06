@@ -385,6 +385,58 @@ fn records_between(stored: Option<(u64, u64, u64)>, now: (u64, u64, u64)) -> (Re
     (seen, fill)
 }
 
+/// Classes of the 65,536-slot chunks of the title's view heap ([`chunk_class`]):
+/// 0-4, 5, 6-8, 9 and above.
+const CHUNK_CLASSES: usize = 4;
+const CHUNK_CLASS_NAMES: [&str; CHUNK_CLASSES] = ["chunks 0-4", "chunk 5", "chunks 6-8", "chunks 9+"];
+
+/// The class of the chunk slot `index` of the title's view heap lies in.
+fn chunk_class(index: u32) -> usize {
+    match index >> 16 {
+        0..=4 => 0,
+        5 => 1,
+        6..=8 => 2,
+        _ => 3,
+    }
+}
+
+#[cfg(test)]
+mod chunk_class_tests {
+    use super::chunk_class;
+
+    #[test]
+    fn slots_fall_in_their_chunk_class() {
+        let chunk = |c: u32| c << 16;
+        assert_eq!(chunk_class(0), 0);
+        assert_eq!(chunk_class(chunk(5) - 1), 0);
+        assert_eq!(chunk_class(chunk(5)), 1);
+        assert_eq!(chunk_class(chunk(6) - 1), 1);
+        assert_eq!(chunk_class(chunk(6)), 2);
+        assert_eq!(chunk_class(chunk(9) - 1), 2);
+        assert_eq!(chunk_class(chunk(9)), 3);
+        assert_eq!(chunk_class(u32::MAX), 3);
+    }
+}
+
+/// Outcomes of an entry mirrored at its place ([`State::table_entry`]): the record
+/// unchanged with the quick answer, unchanged otherwise, made, nothing to make, and the
+/// same entry known in the list already (`DARNER_TABLE_SAME`).
+const ENTRY_QUICK: usize = 0;
+const ENTRY_UNCHANGED: usize = 1;
+const ENTRY_MADE: usize = 2;
+const ENTRY_NONE: usize = 3;
+const ENTRY_SAME: usize = 4;
+const ENTRY_OUTCOMES: usize = 5;
+
+/// `DARNER_REF_STATS`: entries mirrored at their place by [`chunk_class`] times outcome.
+static ENTRY_CHUNKS: [AtomicU64; CHUNK_CLASSES * ENTRY_OUTCOMES] =
+    [const { AtomicU64::new(0) }; CHUNK_CLASSES * ENTRY_OUTCOMES];
+
+/// `DARNER_REF_STATS`: tables of their own made anew ([`TABLES`] 5 to 8) by the
+/// [`chunk_class`] of the title's slot their table begins at, times: tables, their
+/// entries, entries from the list's views, entries made otherwise.
+static MADE_CHUNKS: [AtomicU64; CHUNK_CLASSES * 4] = [const { AtomicU64::new(0) }; CHUNK_CLASSES * 4];
+
 /// Table groups by the 65,536-slot chunk of the title's view heap their table
 /// begins in (the last: that chunk and above).
 static REF_CHUNKS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
@@ -478,6 +530,29 @@ fn ref_line(frames: f64) {
         .map(|a| format!("{:.0}", a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)))
         .collect();
     tracing::info!("table groups per frame by 64K-slot chunk of the title's view heap: {}", c.join(" "));
+    let per = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
+    let o: Vec<f64> = ENTRY_CHUNKS.iter().map(per).collect();
+    let m: Vec<f64> = MADE_CHUNKS.iter().map(per).collect();
+    let by_class = |row: &dyn Fn(usize) -> String| {
+        CHUNK_CLASS_NAMES.iter().enumerate().map(|(k, name)| format!("{name}: {}", row(k))).collect::<Vec<_>>().join("; ")
+    };
+    tracing::info!(
+        "table entries mirrored at their place per frame by chunk of the title's view heap (DARNER_REF_STATS): {}",
+        by_class(&|k| {
+            let o = &o[k * ENTRY_OUTCOMES..(k + 1) * ENTRY_OUTCOMES];
+            format!(
+                "{:.0} unchanged (quick), {:.0} unchanged (locked), {:.0} made, {:.0} none, {:.0} known in the list",
+                o[ENTRY_QUICK], o[ENTRY_UNCHANGED], o[ENTRY_MADE], o[ENTRY_NONE], o[ENTRY_SAME]
+            )
+        })
+    );
+    tracing::info!(
+        "tables of their own made per frame by chunk of the title's view heap (DARNER_REF_STATS): {}",
+        by_class(&|k| {
+            let m = &m[k * 4..k * 4 + 4];
+            format!("{:.0} tables, {:.0} entries, {:.0} from the list's views, {:.0} made", m[0], m[1], m[2], m[3])
+        })
+    );
     let w: Vec<String> = crate::descriptor::WRITE_CHUNKS
         .iter()
         .map(|a| format!("{:.0}", a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)))
@@ -7633,6 +7708,14 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TableEntries, 1);
+        // `DARNER_REF_STATS`: the entry's chunk class, and whether the quick
+        // answer holds before it is mirrored ([`ENTRY_CHUNKS`]).
+        let counted = ref_stats().then(|| (chunk_class(index) * ENTRY_OUTCOMES, host.quick_holds(index, handle)));
+        let outcome = |at: usize| {
+            if let Some((class, _)) = counted {
+                crate::tally::add(&ENTRY_CHUNKS[class + at], 1);
+            }
+        };
         // The same entry brought up to date in this list for the same
         // reader, with nothing changed in the list since: done already.
         let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav).then(|| {
@@ -7649,6 +7732,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
+                outcome(ENTRY_SAME);
                 return;
             }
         }
@@ -7676,10 +7760,19 @@ impl State {
                         view = again;
                         already_tabled = tabled;
                     }
-                    None => return,
+                    None => {
+                        outcome(ENTRY_NONE);
+                        return;
+                    }
                 }
                 crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
             }
+            // (`mirror_inner` says it was tabled exactly when it made the slot.)
+            outcome(match counted {
+                _ if already_tabled => ENTRY_MADE,
+                Some((_, true)) => ENTRY_QUICK,
+                _ => ENTRY_UNCHANGED,
+            });
             // Read through slot `index` of the title's heap: with the
             // sampled marks on, a slot no shader sampled lately is no read
             // (`crate::alias_rt::Via::Idle`).
@@ -7702,8 +7795,11 @@ impl State {
                     cache.insert(epoch, key, depth);
                 });
             }
-        } else if key.is_some() {
-            TESTED_DEPTH.set(depth_before);
+        } else {
+            outcome(ENTRY_NONE);
+            if key.is_some() {
+                TESTED_DEPTH.set(depth_before);
+            }
         }
     }
 
@@ -8276,6 +8372,12 @@ impl State {
             crate::tally::add(&TABLES[5], 1);
             crate::tally::add(&TABLES[6], u64::from(n));
             crate::tally::add(&TABLES[9], u64::from(n > 64));
+            // `DARNER_REF_STATS`: the same by the chunk class the table begins in.
+            let made_chunk = if ref_stats() { heap.index(table).map(|first| chunk_class(first) * 4) } else { None };
+            if let Some(class) = made_chunk {
+                crate::tally::add(&MADE_CHUNKS[class], 1);
+                crate::tally::add(&MADE_CHUNKS[class + 1], u64::from(n));
+            }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             // A constant view's bytes are this list's (copied at its
             // submission), so a table holding one is not shared.
@@ -8350,6 +8452,9 @@ impl State {
                     })
                 {
                     crate::tally::add(&TABLES[7], 1);
+                    if let Some(class) = made_chunk {
+                        crate::tally::add(&MADE_CHUNKS[class + 2], 1);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::ListedHits, 1);
                     let kind = used
@@ -8407,6 +8512,9 @@ impl State {
                     continue;
                 }
                 crate::tally::add(&TABLES[8], 1);
+                if let Some(class) = made_chunk {
+                    crate::tally::add(&MADE_CHUNKS[class + 3], 1);
+                }
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;

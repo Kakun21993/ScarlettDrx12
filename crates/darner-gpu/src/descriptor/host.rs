@@ -7629,6 +7629,17 @@ impl HostHeap {
         self.made.get(index).unwrap_or(0) == 0 && !self.addressed.contains(index)
     }
 
+    /// For counts (`DARNER_REF_STATS`): whether [`HostHeap::mirror_inner`]'s quick
+    /// answer holds now for slot `index` and its record at `handle`.
+    pub(crate) fn quick_holds(&self, index: u32, handle: u64) -> bool {
+        quick_mirror()
+            && super::record_at(handle).is_some_and(|[_, i, generation]| {
+                self.quick.get(index as usize).is_some_and(|k| {
+                    k.load(Ordering::Acquire) == (u64::from(generation) << 32 | u64::from(i))
+                })
+            })
+    }
+
     /// Slot `index` is made from record `key` and stays so (0: not). Under
     /// the lock of `made`.
     fn quick_is(&self, index: u32, key: u64) {
