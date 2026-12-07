@@ -434,6 +434,8 @@ extern "system" fn vertex_filled<const N: usize>(owner: u64, b: u64, c: u64, d: 
         // `streamed::filled`).
         if pieces() && memory != 0 {
             darner_hle::pieces::filled(crate::pieces::in_window_a(memory), len);
+            // (And the stream windows' chunks there, `DARNER_STREAM_WINDOWS=1`.)
+            darner_hle::streamwin::filled(crate::pieces::in_window_a(memory), len);
         }
     }
     result

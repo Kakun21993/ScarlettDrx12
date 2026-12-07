@@ -8704,6 +8704,15 @@ impl Shadow {
         shadow
     }
 
+    /// A copy of a stream window (`crate::streamwin`, `DARNER_STREAM_WINDOWS=1`): `len` bytes of
+    /// window buffer `buffer` from `offset`, answering title addresses from `start`; the card's
+    /// own, never refreshed, as a buffer of pieces is.
+    fn stream_window_copy(buffer: ID3D12Resource, start: u64, offset: u64, len: u64) -> Shadow {
+        let mut shadow = Shadow::piece_copy(buffer, start, len);
+        shadow.gpu += offset;
+        shadow
+    }
+
     /// Whether the card owns the copy ([`Shadow::owned_copy`], [`Shadow::piece_copy`]).
     pub(crate) fn owned(&self) -> bool {
         self.owned
@@ -13063,6 +13072,27 @@ fn piece_copy_at(address: u64) -> Option<Arc<Shadow>> {
     found
 }
 
+/// The copies of the stream windows (`crate::streamwin`, `DARNER_STREAM_WINDOWS=1`), by
+/// [`crate::streamwin::answer`]'s key, each made at its first answer and kept (the window buffers
+/// live as long as the process).
+static STREAM_WINDOW_COPIES: std::sync::OnceLock<Box<[std::sync::OnceLock<Arc<Shadow>>]>> = std::sync::OnceLock::new();
+
+/// The copy of the stream window holding `[address, address + len)`, where the bytes lie wholly
+/// inside one chunk whose first fill was sent ahead of every list that can read it; none
+/// elsewhere (and always with the switch not `1`): such an address is answered as before. Never
+/// the address of a piece.
+fn stream_window_copy_at(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let key = crate::streamwin::answer(address, len)?;
+    let copies =
+        STREAM_WINDOW_COPIES.get_or_init(|| (0..crate::streamwin::copies()).map(|_| std::sync::OnceLock::new()).collect());
+    let slot = copies.get(key)?;
+    if let Some(copy) = slot.get() {
+        return Some(copy.clone());
+    }
+    let (buffer, start, offset, bytes) = crate::streamwin::copy_of(key)?;
+    Some(slot.get_or_init(|| Arc::new(Shadow::stream_window_copy(buffer, start, offset, bytes))).clone())
+}
+
 /// The copy of the buffer of pieces holding `address` as [`piece_copy_at`]
 /// finds it, uncounted: its first address and the card address of that
 /// byte (`crate::table_buffers::rows`' self-check).
@@ -13311,6 +13341,11 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     if crate::pieces::holds(address, len) {
         crate::streamwin::piece_answer();
         return BufferHit::Found(piece_copy_at(address));
+    }
+    // Inside a stream window's answering chunk (`DARNER_STREAM_WINDOWS=1`): the window buffer
+    // there, as a piece's buffer answers a piece's address.
+    if let Some(copy) = stream_window_copy_at(address, len) {
+        return BufferHit::Found(Some(copy));
     }
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {

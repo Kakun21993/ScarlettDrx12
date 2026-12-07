@@ -1081,6 +1081,18 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         }
         return None;
     }
+    // Read from the stream window over it (`DARNER_STREAM_WINDOWS=1`): no
+    // piece; a piece the object had is not its any more.
+    if crate::streamwin::binds(system, len) {
+        if may_have_piece(object)
+            && let Some(s) = state().as_mut()
+            && let Some(old) = s.by_object.get(&object).copied()
+        {
+            s.release(old);
+            add(REMADE, 1);
+        }
+        return None;
+    }
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
@@ -1360,6 +1372,19 @@ pub(crate) fn piece_span(address: u64) -> Option<(u64, u64)> {
     }
     let g = state();
     g.as_ref()?.at(address).map(|(&a, p)| (a, p.len))
+}
+
+/// Live pieces, their bytes, and the bytes of the buffers of their own
+/// (`crate::streamwin`'s line).
+pub(crate) fn memory() -> (u64, u64, u64) {
+    let g = state();
+    g.as_ref().map_or((0, 0, 0), |s| {
+        (
+            s.pieces.len() as u64,
+            s.pieces.values().map(|p| p.len).sum(),
+            s.buffers.values().filter(|b| b.free.is_none()).map(|b| b.size).sum(),
+        )
+    })
 }
 
 /// The first address of the range of pieces' addresses, once it is open.
