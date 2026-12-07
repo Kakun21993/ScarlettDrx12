@@ -204,6 +204,10 @@ pub(crate) struct Shadow {
     owned: bool,
     /// A buffer of pieces (`crate::pieces`, [`Shadow::piece_copy`]); owned as well.
     piece: bool,
+    /// The frames the title had presented, plus one, when a refresh last took bytes from title
+    /// memory into the copy ([`Shadow::copy_stale_if`]; 0: never). Read by
+    /// `crate::table_buffers`' census only ([`title_buffer_seen`]).
+    took: AtomicU64,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -8654,6 +8658,7 @@ impl Shadow {
             },
             owned: false,
             piece: false,
+            took: AtomicU64::new(0),
         }
     }
 
@@ -10604,6 +10609,9 @@ impl Shadow {
         self.note_ranged(from, to, now);
         if memo_kept != 0 {
             MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
+        }
+        if bytes != 0 {
+            self.took.store(crate::queue::presented() + 1, Ordering::Relaxed);
         }
         bytes
     }
@@ -12690,6 +12698,72 @@ pub(crate) fn in_title_buffer(address: u64, len: u64) -> bool {
         return false;
     };
     buffers_read().find(address, end).is_some()
+}
+
+/// Where the card reads the bytes of a title buffer object's view
+/// ([`title_buffer_seen`]; `crate::table_buffers`' census).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum ObjectSide {
+    /// Placed in a pool of card memory the CPU maps (`crate::rebar_pool`): the title's bytes, no copy.
+    Pool = 0,
+    /// A copy of ours with a side in the card's memory, refreshed from title memory.
+    CardCopy = 1,
+    /// A copy of ours read over the bus: a side in the PC's memory (one side, or a second one
+    /// there, or one held page by page by `crate::pagebuf`), refreshed from title memory.
+    PcCopy = 2,
+    /// The card's own copy in the title's alias pool (`crate::poolheap`): never refreshed.
+    AliasPool = 3,
+    /// Title memory in place (`crate::inplace`): let go when the title maps other pages there.
+    InPlace = 4,
+    /// Placed in the graphics heap's twin (`crate::heap_twin`), refreshed whole by it.
+    Twin = 5,
+    /// One buffer in card memory the CPU maps (`DARNER_WC_BAR`).
+    Mapped = 6,
+    /// No copy made yet.
+    NotMade = 7,
+}
+pub(crate) const OBJECT_SIDES: usize = 8;
+
+/// A title buffer object's view as [`title_buffer_seen`] finds it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObjectSeen {
+    pub(crate) side: ObjectSide,
+    /// The object (its start and resource, mixed): the same object anywhere is the same key.
+    pub(crate) key: u64,
+    /// The view's bytes lie wholly in one card-visible resource at an offset fixed for the
+    /// object's life (the copy is never let go or moved while the object lives).
+    pub(crate) fixed: bool,
+    /// Of a copy refreshed from title memory: whether a refresh took bytes into it this frame
+    /// or the one before (else unchanged).
+    pub(crate) refreshed: bool,
+}
+
+/// The title buffer object holding `[address, address + len)`, as [`lookup_buffer`] finds it,
+/// and where the card reads its bytes; nothing made or remembered (`crate::table_buffers`'s
+/// census).
+pub(crate) fn title_buffer_seen(address: u64, len: u64) -> Option<ObjectSeen> {
+    let end = address.checked_add(len.max(1))?;
+    let state = buffers_read();
+    let key = state.find(address, end)?;
+    let mixed = key.0 ^ (key.1 as u64).rotate_left(29);
+    let Some(shadow) = state.map.get(&key).and_then(|e| e.shadow.as_ref()) else {
+        return Some(ObjectSeen { side: ObjectSide::NotMade, key: mixed, fixed: false, refreshed: false });
+    };
+    let took = shadow.took.load(Ordering::Relaxed);
+    let refreshed = took != 0 && took + 1 >= crate::queue::presented();
+    let (side, fixed) = match (shadow.backing(), &shadow.card) {
+        (Some(crate::inplace::PlacementBacking::RebarPool), _) => (ObjectSide::Pool, true),
+        (Some(crate::inplace::PlacementBacking::HeapTwin), _) => (ObjectSide::Twin, true),
+        (Some(crate::inplace::PlacementBacking::TitleMemory), _) => (ObjectSide::InPlace, false),
+        _ if shadow.owned => (ObjectSide::AliasPool, true),
+        _ if shadow.mapped => (ObjectSide::Mapped, true),
+        // (A side held page by page has tiles that come and go.)
+        (None, Some(card)) if !card.system => (ObjectSide::CardCopy, true),
+        (None, Some(card)) => (ObjectSide::PcCopy, card.paged.is_none()),
+        (None, None) => (ObjectSide::PcCopy, true),
+    };
+    let refreshed = refreshed && matches!(side, ObjectSide::CardCopy | ObjectSide::PcCopy);
+    Some(ObjectSeen { side, key: mixed, fixed, refreshed })
 }
 
 /// A title buffer exists at `start` (`len` bytes).

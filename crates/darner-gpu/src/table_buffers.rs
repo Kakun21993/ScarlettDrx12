@@ -24,6 +24,20 @@
 //! transient pool are told by the pool's globals, which `apps/darner` gives
 //! with this switch too; without them the split says so.
 //!
+//! A title buffer object's views are split by where the card reads their
+//! bytes (`crate::shadow::title_buffer_seen`, nothing made): placed in a
+//! ReBAR pool (`crate::rebar_pool`, no copy), a copy of ours with a side in
+//! the card's memory or one read over the bus (both refreshed from title
+//! memory: whether a refresh took bytes this frame or the one before, else
+//! unchanged), the card's own copy in the alias pool, title memory in place,
+//! the graphics heap's twin, a buffer the CPU maps on the card, no copy made
+//! yet; per class the entries, the distinct objects, and the entries whose
+//! bytes lie in one card-visible resource at an offset fixed for the
+//! object's life. Tables made only of buffer views that could be DIRECT are
+//! counted under three rules: pieces only (the rows of today), pieces and
+//! views wholly in a ReBAR pool by address (`DARNER_TABLE_BUFFERS=rows`
+//! makes those DIRECT too), and also copies of ours at a fixed place.
+//!
 //! Not told on the CPU side: whether a shader reads an entry at a constant
 //! index or a per-lane one.
 
@@ -34,6 +48,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::descriptor::View;
+use crate::shadow::{OBJECT_SIDES, ObjectSide};
 
 pub(crate) mod rows;
 
@@ -104,6 +119,18 @@ pub(crate) fn stride_bucket(stride: u32) -> usize {
     }
 }
 
+/// Whether a buffer shader view could be DIRECT under the three rules:
+/// raw or structured on a piece (the rows' first rule); or wholly in a ReBAR
+/// pool by address (`rebar`; the rows' rule with pools); or on a title
+/// buffer object whose bytes lie at a fixed place for its life (`fixed`).
+pub(crate) fn direct_rules(form: Form, backing: Backing, rebar: bool, fixed: bool) -> (bool, bool, bool) {
+    let untyped = matches!(form, Form::Raw | Form::Structured(_));
+    let narrow = untyped && backing == Backing::Piece;
+    let wide = narrow || untyped && rebar;
+    let widest = wide || untyped && backing == Backing::Object && fixed;
+    (narrow, wide, widest)
+}
+
 /// Buffer views of one class (shader or unordered), by what they are.
 #[derive(Default, Clone, Copy)]
 struct Split {
@@ -115,10 +142,32 @@ struct Split {
     forms: [u64; 4],
     strides: [u64; 6],
     in_pool: u64,
+    /// Title buffer object views by where the card reads them
+    /// ([`ObjectSide`]), and those of them at a fixed place for the object's
+    /// life; of the copies refreshed from title memory, those a refresh took
+    /// bytes into this frame or the one before, and the rest.
+    objects: [u64; OBJECT_SIDES],
+    objects_fixed: [u64; OBJECT_SIDES],
+    refreshed: u64,
+    unchanged: u64,
+    /// Views wholly in a live ReBAR pool by address, and the loose windows
+    /// among them.
+    rebar: u64,
+    rebar_loose: u64,
 }
 
 impl Split {
     fn add(&mut self, o: &Split) {
+        for (a, b) in self.objects.iter_mut().zip(o.objects) {
+            *a += b;
+        }
+        for (a, b) in self.objects_fixed.iter_mut().zip(o.objects_fixed) {
+            *a += b;
+        }
+        self.refreshed += o.refreshed;
+        self.unchanged += o.unchanged;
+        self.rebar += o.rebar;
+        self.rebar_loose += o.rebar_loose;
         self.entries += o.entries;
         for (a, b) in self.records.iter_mut().zip(o.records) {
             *a += b;
@@ -138,13 +187,15 @@ impl Split {
 
 /// One buffer view noted for the merge: its record's payload (the same
 /// record anywhere is the same view), the piece address it reads (0: none),
-/// its typed format (`u32::MAX`: not typed), and whether it is unordered.
+/// its typed format (`u32::MAX`: not typed), whether it is unordered, and
+/// the title buffer object it reads with its class.
 #[derive(Clone, Copy)]
 struct Note {
     key: u64,
     piece: u64,
     format: u32,
     unordered: bool,
+    object: Option<(u64, ObjectSide)>,
 }
 
 thread_local! {
@@ -160,8 +211,12 @@ pub(crate) struct Table {
     /// Texture views, texture unordered views, constant buffers, ray-tracing
     /// structures, nulls.
     others: [u64; 5],
-    /// Buffer shader views not raw or structured on a piece.
+    /// Buffer shader views not raw or structured on a piece; not so on a
+    /// piece or wholly in a ReBAR pool (the wider rule); not so on a piece,
+    /// in a pool, or on a title buffer object at a fixed place (the widest).
     not_piece_untyped: u64,
+    not_wide: u64,
+    not_widest: u64,
 }
 
 const O_TEXTURE: usize = 0;
@@ -173,7 +228,15 @@ const O_NULL: usize = 4;
 impl Table {
     pub(crate) fn new(in_pool: bool) -> Table {
         NOTES.with_borrow_mut(Vec::clear);
-        Table { in_pool, srv: Split::default(), uav: Split::default(), others: [0; 5], not_piece_untyped: 0 }
+        Table {
+            in_pool,
+            srv: Split::default(),
+            uav: Split::default(),
+            others: [0; 5],
+            not_piece_untyped: 0,
+            not_wide: 0,
+            not_widest: 0,
+        }
     }
 
     /// One entry: its record words (none: no view's) and the view they name.
@@ -243,7 +306,25 @@ impl Table {
             None => Backing::None,
         };
         let form = words.map_or(Form::Whole, |w| form(&w, unordered));
+        let object = match (backing, range) {
+            (Backing::Object, Some((at, len))) => crate::shadow::title_buffer_seen(at, len),
+            _ => None,
+        };
+        let rebar = matches!((backing, range), (Backing::Object | Backing::Loose, Some((at, len))) if crate::rebar_pool::contains(at, len));
         let split = if unordered { &mut self.uav } else { &mut self.srv };
+        if let Some(o) = object {
+            split.objects[o.side as usize] += 1;
+            split.objects_fixed[o.side as usize] += u64::from(o.fixed);
+            if matches!(o.side, ObjectSide::CardCopy | ObjectSide::PcCopy) {
+                if o.refreshed {
+                    split.refreshed += 1;
+                } else {
+                    split.unchanged += 1;
+                }
+            }
+        }
+        split.rebar += u64::from(rebar);
+        split.rebar_loose += u64::from(rebar && backing == Backing::Loose);
         split.entries += 1;
         split.records[match record_kind {
             Some(RECORD_ENTRY) => 0,
@@ -271,15 +352,19 @@ impl Table {
                 u32::MAX
             }
         };
-        if !unordered && !(backing == Backing::Piece && matches!(form, Form::Raw | Form::Structured(_))) {
-            self.not_piece_untyped += 1;
+        if !unordered {
+            let (narrow, wide, widest) = direct_rules(form, backing, rebar, object.is_some_and(|o| o.fixed));
+            self.not_piece_untyped += u64::from(!narrow);
+            self.not_wide += u64::from(!wide);
+            self.not_widest += u64::from(!widest);
         }
         let key = record.map_or(0, |r| u64::from(r[2]) << 32 | u64::from(r[1]));
         let piece = match (backing, range) {
             (Backing::Piece, Some((at, _))) => at,
             _ => 0,
         };
-        NOTES.with_borrow_mut(|n| n.push(Note { key, piece, format, unordered }));
+        let object = object.map(|o| (o.key, o.side));
+        NOTES.with_borrow_mut(|n| n.push(Note { key, piece, format, unordered, object }));
     }
 
     /// The table is classified: its counts go to the frame's.
@@ -304,7 +389,11 @@ const T_ONLY_PIECE: usize = 3;
 const T_TEXTURE: usize = 4;
 const T_UAV: usize = 5;
 const T_CONSTANT: usize = 6;
-const T_COLUMNS: usize = 7;
+/// Only buffer shader views (and nulls), all DIRECT-capable under the wider
+/// and the widest rule ([`direct_rules`]).
+const T_ONLY_WIDE: usize = 7;
+const T_ONLY_WIDEST: usize = 8;
+const T_COLUMNS: usize = 9;
 
 struct Census {
     /// The frame gathered (`u64::MAX`: none yet) and its distinct tables,
@@ -313,6 +402,8 @@ struct Census {
     tables: HashSet<(u64, u64)>,
     views: HashSet<u64>,
     pieces: HashSet<u64>,
+    /// The frame's distinct title buffer objects of buffer shader views, with their class.
+    objects: HashSet<(u64, ObjectSide)>,
     /// Sums over the period's frames.
     frames: u64,
     binds: u64,
@@ -324,6 +415,7 @@ struct Census {
     uav_formats: [u64; FORMATS],
     distinct_views: u64,
     distinct_pieces: u64,
+    distinct_objects: [u64; OBJECT_SIDES],
     /// Piece addresses with no live piece (not in the distinct pieces).
     pieces_gone: u64,
     since: Option<Instant>,
@@ -335,6 +427,7 @@ static CENSUS: LazyLock<Mutex<Census>> = LazyLock::new(|| {
         tables: HashSet::with_capacity(1 << 14),
         views: HashSet::with_capacity(1 << 15),
         pieces: HashSet::with_capacity(1 << 13),
+        objects: HashSet::with_capacity(1 << 13),
         frames: 0,
         binds: 0,
         t: [0; T_COLUMNS],
@@ -345,6 +438,7 @@ static CENSUS: LazyLock<Mutex<Census>> = LazyLock::new(|| {
         uav_formats: [0; FORMATS],
         distinct_views: 0,
         distinct_pieces: 0,
+        distinct_objects: [0; OBJECT_SIDES],
         pieces_gone: 0,
         since: None,
     })
@@ -382,6 +476,8 @@ impl Census {
             && t.others[O_TEXTURE] + t.others[O_TEXTURE_UAV] + t.others[O_CONSTANT] + t.others[O_STRUCTURE] == 0;
         self.t[T_ONLY_SRV] += u64::from(only_srv);
         self.t[T_ONLY_PIECE] += u64::from(only_srv && t.not_piece_untyped == 0);
+        self.t[T_ONLY_WIDE] += u64::from(only_srv && t.not_wide == 0);
+        self.t[T_ONLY_WIDEST] += u64::from(only_srv && t.not_widest == 0);
         self.t[T_TEXTURE] += u64::from(t.others[O_TEXTURE] > 0);
         self.t[T_UAV] += u64::from(t.uav.entries + t.others[O_TEXTURE_UAV] > 0);
         self.t[T_CONSTANT] += u64::from(t.others[O_CONSTANT] > 0);
@@ -394,6 +490,11 @@ impl Census {
             if n.format != u32::MAX {
                 let formats = if n.unordered { &mut self.uav_formats } else { &mut self.srv_formats };
                 formats[(n.format as usize).min(FORMATS - 1)] += 1;
+            }
+            if !n.unordered
+                && let Some(object) = n.object
+            {
+                self.objects.insert(object);
             }
             if n.unordered || n.key == 0 || !self.views.insert(n.key) || n.piece == 0 {
                 continue;
@@ -413,10 +514,14 @@ impl Census {
         self.binds += BINDS.swap(0, Relaxed);
         self.distinct_views += self.views.len() as u64;
         self.distinct_pieces += self.pieces.len() as u64;
+        for &(_, side) in &self.objects {
+            self.distinct_objects[side as usize] += 1;
+        }
         // (Cleared, not dropped: their room stays for the next frame.)
         self.tables.clear();
         self.views.clear();
         self.pieces.clear();
+        self.objects.clear();
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
         if now.duration_since(since) >= LINE_EVERY {
@@ -457,6 +562,27 @@ impl Census {
                 per(s.entries - s.in_pool),
             )
         };
+        // Title buffer object views by class: entries, distinct objects (shader views only), at a
+        // fixed place.
+        let objects = |s: &Split, distinct: Option<&[u64; OBJECT_SIDES]>| {
+            let parts: Vec<String> = OBJECT_SIDE_NAMES
+                .iter()
+                .enumerate()
+                .map(|(k, name)| {
+                    let distinct = distinct.map_or_else(|| "-".to_owned(), |d| per(d[k]));
+                    format!("{name} {} (objects {distinct}, fixed {})", per(s.objects[k]), per(s.objects_fixed[k]))
+                })
+                .collect();
+            format!(
+                "title buffer objects by where the card reads them: {}; copies refreshed this frame or the one before {}, \
+                 unchanged {}; wholly in a ReBAR pool by address {} (loose windows {})",
+                parts.join(", "),
+                per(s.refreshed),
+                per(s.unchanged),
+                per(s.rebar),
+                per(s.rebar_loose),
+            )
+        };
         let pool = if crate::transient_census::pool_range().is_some() {
             per(self.t[T_POOL])
         } else {
@@ -465,34 +591,40 @@ impl Census {
         tracing::info!(
             "table buffers census (DARNER_TABLE_BUFFERS=census): {} frames, per frame (mean): table binds {}, tables {} \
              (in the transient pool {pool}): only buffer views and nulls {}, only piece raw or structured buffer views \
-             {}, with a texture {}, with an unordered view {}, with a constant buffer {}; buffer views {}; distinct \
-             buffer views {}, distinct pieces {} (piece addresses with no live piece {}); unordered buffer views {}; \
-             other entries: texture views {}, texture unordered views {}, constant buffers {}, ray-tracing structures \
-             {}, null {}",
+             {}, only raw or structured on pieces or in a ReBAR pool {}, only raw or structured on pieces, in a pool or \
+             on objects at a fixed place {}, with a texture {}, with an unordered view {}, with a constant buffer {}; \
+             buffer views {}; {}; distinct buffer views {}, distinct pieces {} (piece addresses with no live piece {}); \
+             unordered buffer views {}; {}; other entries: texture views {}, texture unordered views {}, constant \
+             buffers {}, ray-tracing structures {}, null {}",
             self.frames,
             per(self.binds),
             per(self.t[T_DISTINCT]),
             per(self.t[T_ONLY_SRV]),
             per(self.t[T_ONLY_PIECE]),
+            per(self.t[T_ONLY_WIDE]),
+            per(self.t[T_ONLY_WIDEST]),
             per(self.t[T_TEXTURE]),
             per(self.t[T_UAV]),
             per(self.t[T_CONSTANT]),
             split(&self.srv, &self.srv_formats),
+            objects(&self.srv, Some(&self.distinct_objects)),
             per(self.distinct_views),
             per(self.distinct_pieces),
             per(self.pieces_gone),
             split(&self.uav, &self.uav_formats),
+            objects(&self.uav, None),
             per(self.others[O_TEXTURE]),
             per(self.others[O_TEXTURE_UAV]),
             per(self.others[O_CONSTANT]),
             per(self.others[O_STRUCTURE]),
             per(self.others[O_NULL]),
         );
-        let (tag, tables, views, pieces, since) = (
+        let (tag, tables, views, pieces, objects, since) = (
             self.tag,
             std::mem::take(&mut self.tables),
             std::mem::take(&mut self.views),
             std::mem::take(&mut self.pieces),
+            std::mem::take(&mut self.objects),
             self.since,
         );
         *self = Census {
@@ -500,6 +632,7 @@ impl Census {
             tables,
             views,
             pieces,
+            objects,
             frames: 0,
             binds: 0,
             t: [0; T_COLUMNS],
@@ -510,11 +643,24 @@ impl Census {
             uav_formats: [0; FORMATS],
             distinct_views: 0,
             distinct_pieces: 0,
+            distinct_objects: [0; OBJECT_SIDES],
             pieces_gone: 0,
             since,
         };
     }
 }
+
+/// The names of [`ObjectSide`]'s classes, in order.
+const OBJECT_SIDE_NAMES: [&str; OBJECT_SIDES] = [
+    "ReBAR pool in place",
+    "card copy",
+    "copy read over the bus",
+    "alias pool",
+    "title memory in place",
+    "heap twin",
+    "mapped on the card",
+    "no copy yet",
+];
 
 /// A format's DXGI name, for the common buffer formats.
 fn format_name(format: usize) -> Option<&'static str> {
@@ -571,7 +717,22 @@ fn top_formats(formats: &[u64; FORMATS], most: usize, frames: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FORMATS, Form, form, stride_bucket, top_formats};
+    use super::{Backing, FORMATS, Form, direct_rules, form, stride_bucket, top_formats};
+
+    #[test]
+    fn direct_rules_widen_from_pieces_to_pools_to_fixed_objects() {
+        let raw = Form::Raw;
+        assert_eq!(direct_rules(raw, Backing::Piece, false, false), (true, true, true));
+        assert_eq!(direct_rules(Form::Structured(16), Backing::Object, true, true), (false, true, true));
+        // A loose window in a pool is DIRECT under the wider rule; one outside never.
+        assert_eq!(direct_rules(raw, Backing::Loose, true, false), (false, true, true));
+        assert_eq!(direct_rules(raw, Backing::Loose, false, true), (false, false, false));
+        assert_eq!(direct_rules(raw, Backing::Object, false, true), (false, false, true));
+        assert_eq!(direct_rules(raw, Backing::Object, false, false), (false, false, false));
+        // Typed or whole: never.
+        assert_eq!(direct_rules(Form::Typed(42), Backing::Piece, true, true), (false, false, false));
+        assert_eq!(direct_rules(Form::Whole, Backing::Object, true, true), (false, false, false));
+    }
 
     #[test]
     fn forms_strides_and_formats_read_as_meant() {
