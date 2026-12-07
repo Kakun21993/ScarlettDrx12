@@ -602,6 +602,11 @@ pub(crate) struct HostHeap {
     /// lock: taken under a slot's lock where it is written, and by the pass
     /// with no other lock held.
     standing: Mutex<Standing>,
+    /// `DARNER_FLIP_REQUEUE=1`: title slots whose flip was dropped, handed
+    /// back to the texture pass by the next [`HostHeap::texture_slots_remapped`]
+    /// ([`FlipRequeue`]). A leaf lock: taken alone or under the queue's
+    /// (never under a slot's), nothing taken under it.
+    flip_requeue: Mutex<FlipRequeue>,
     /// Last remap processed by this heap. The lock also serializes its passes.
     remap_cursor: Mutex<u64>,
     /// Hardware ray tracing (`DARNER_HW_RT=1`): the title's slots holding a
@@ -1079,6 +1084,89 @@ pub(crate) fn flip_now() {
 /// Since the start: slots made from their new view after its upload had run,
 /// and those the title had written again by then.
 pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a title slot whose flip was dropped is handed back to the texture
+/// pass ([`HostHeap::texture_slots_flip`], [`FlipRequeue`];
+/// `DARNER_FLIP_REQUEUE=1`, off). Without it the slot shows its stand-in
+/// until a draw's table read or a later title write makes it.
+pub(crate) fn flip_requeue_on() -> bool {
+    crate::asked_for!("DARNER_FLIP_REQUEUE")
+}
+
+/// How many times a slot is handed back without being made before it is
+/// left alone ([`flip_requeue_decision`]).
+const FLIP_REQUEUE_TRIES: u8 = 8;
+
+/// In the last 5 seconds (`DARNER_FLIP_REQUEUE=1`): flips dropped as the
+/// record changed or nothing was shown, as the memory was gone, as `make`
+/// failed; slots handed back to the pass; slots left alone after
+/// [`FLIP_REQUEUE_TRIES`]; slots not handed back (no texture view any more,
+/// already queued or made, or memory gone: left to the stream note).
+pub(crate) static FLIP_REQUEUED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Why a flip was dropped ([`HostHeap::texture_slots_flip`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlipDropped {
+    /// The record changed, or the slot shows nothing.
+    Changed = 0,
+    /// The texture's memory was gone at flip time.
+    Gone = 1,
+    /// `make` failed.
+    Unmade = 2,
+}
+
+/// What becomes of a slot whose flip was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Requeue {
+    /// Made due again for the pass.
+    Yes,
+    /// Nothing to do, or left to another path.
+    No,
+    /// Handed back [`FLIP_REQUEUE_TRIES`] times already: left alone.
+    LeftAlone,
+}
+
+/// Whether a slot whose flip was dropped for `reason` is handed back to the
+/// pass: `texture`, its record now is a texture view; `settled`, the queue
+/// holds it already (its own write) or it is made from that record; `tries`,
+/// how often it was handed back for that record without being made. A slot
+/// whose memory went is left to the stream note, which makes it due when the
+/// memory is mapped again ([`HostHeap::texture_slots_remapped`]).
+fn flip_requeue_decision(reason: FlipDropped, texture: bool, settled: bool, tries: u8) -> Requeue {
+    if reason == FlipDropped::Gone || !texture || settled {
+        Requeue::No
+    } else if tries >= FLIP_REQUEUE_TRIES {
+        Requeue::LeftAlone
+    } else {
+        Requeue::Yes
+    }
+}
+
+/// `DARNER_FLIP_REQUEUE=1`: a heap's dropped flips waiting to be handed back
+/// (slot, record handle, why), and how often each slot was handed back for
+/// a record (by slot: record key, tries) since it was last made.
+#[derive(Default)]
+struct FlipRequeue {
+    dropped: Vec<(u32, u64, FlipDropped)>,
+    tries: std::collections::HashMap<u32, (u64, u8)>,
+}
+
+/// The `DARNER_FLIP_REQUEUE` line of the texture queue's 5 s log, its
+/// counters taken; `None` with the switch off.
+pub(crate) fn flip_requeue_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !flip_requeue_on() {
+        return None;
+    }
+    let [changed, gone, unmade, requeued, left, not] = FLIP_REQUEUED.each_ref().map(|n| n.swap(0, Relaxed));
+    Some(format!(
+        "slots whose flip was dropped, in the last 5 seconds (DARNER_FLIP_REQUEUE=1): {} dropped ({changed} as the record \
+         changed or nothing was shown, {gone} as the memory was gone, {unmade} as the view could not be made); {requeued} \
+         handed back to the texture pass, {left} left alone after {FLIP_REQUEUE_TRIES} tries, {not} not handed back (no \
+         texture view, already queued or made, or memory gone)",
+        changed + gone + unmade
+    ))
+}
 
 /// The key of the record at `handle`, a view's descriptor slot; 0: none.
 fn record_key(handle: u64) -> u64 {
@@ -4093,6 +4181,7 @@ impl HostHeap {
             },
             spanned: Slots::new((count + extra) as usize),
             standing: Mutex::default(),
+            flip_requeue: Mutex::default(),
             remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).cursor()),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
@@ -4566,7 +4655,11 @@ impl HostHeap {
     /// rescans its placed slots once. Returns how many slots it made due.
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         self.texture_slots_page_written(frame);
-        self.refresh_remapped(&REMAPPED, frame)
+        let due = self.refresh_remapped(&REMAPPED, frame);
+        if flip_requeue_on() && !self.sampler {
+            return due + self.flip_requeue_due(frame);
+        }
+        due
     }
 
     fn refresh_remapped(&self, history: &Mutex<RemapQueue>, frame: u64) -> usize {
@@ -5629,6 +5722,11 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        // `DARNER_FLIP_REQUEUE=1`: the flips dropped and the slots made, for
+        // [`FlipRequeue`] once the slots' locks are let go.
+        let requeue = flip_requeue_on() && !self.sampler;
+        let mut dropped: Vec<(u32, u64, FlipDropped)> = Vec::new();
+        let mut made: Vec<u32> = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -5648,6 +5746,9 @@ impl HostHeap {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 crate::stagetimes::standwait::flip_missed(f.heap, f.index, f.key);
+                if requeue {
+                    dropped.push((f.index, f.handle, FlipDropped::Changed));
+                }
                 continue;
             };
             // Its memory went meanwhile: the texture pass finds that.
@@ -5659,14 +5760,23 @@ impl HostHeap {
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
                     crate::stagetimes::standwait::flip_missed(f.heap, f.index, f.key);
+                    if requeue {
+                        dropped.push((f.index, f.handle, FlipDropped::Gone));
+                    }
                     continue;
                 }
             }
             let kept = make(&view, self.at(f.index));
             if kept.is_none() {
                 crate::stagetimes::standwait::flip_missed(f.heap, f.index, f.key);
+                if requeue {
+                    dropped.push((f.index, f.handle, FlipDropped::Unmade));
+                }
             }
             if let Some(kept) = kept {
+                if requeue {
+                    made.push(f.index);
+                }
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
@@ -5711,7 +5821,74 @@ impl HostHeap {
             }
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
+        if !dropped.is_empty() || !made.is_empty() {
+            for &(_, _, reason) in &dropped {
+                FLIP_REQUEUED[reason as usize].fetch_add(1, Relaxed);
+            }
+            let mut requeue = self.flip_requeue.lock().unwrap_or_else(|e| e.into_inner());
+            if !requeue.tries.is_empty() {
+                for index in made {
+                    requeue.tries.remove(&index);
+                }
+            }
+            requeue.dropped.extend(dropped);
+        }
         flipped + late_flipped
+    }
+
+    /// `DARNER_FLIP_REQUEUE=1`: the slots whose flip was dropped since the
+    /// last pass are due at `frame` ([`TextureQueue::changed`]), as
+    /// [`flip_requeue_decision`] says. Under the locks of
+    /// [`HostHeap::refresh_remapped`] in its order (its cursor's excepted:
+    /// called after it), the heap's [`FlipRequeue`] last.
+    fn flip_requeue_due(&self, frame: u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dropped = std::mem::take(&mut self.flip_requeue.lock().unwrap_or_else(|e| e.into_inner()).dropped);
+        if dropped.is_empty() {
+            return 0;
+        }
+        // What each record is now, read without a lock (the title may write
+        // it again at any time; that write is queued by itself).
+        let now: Vec<(u32, u64, FlipDropped, u64, bool)> = dropped
+            .into_iter()
+            .filter(|&(index, ..)| index < self.count)
+            .map(|(index, handle, reason)| {
+                let key = record_key(handle);
+                let texture = key != 0 && view_at(key as u32, (key >> 32) as u32).is_some_and(|v| is_texture_view(&v));
+                (index, handle, reason, key, texture)
+            })
+            .collect();
+        let gone = self.gone_slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.queue(super::queue_site::MADE_DUE);
+        let mut requeue = self.flip_requeue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handed = 0;
+        for (index, _, reason, key, texture) in now {
+            // (A slot given up as streamed out comes back with its memory.)
+            let settled = textures.entry(index).is_some() || self.made.get(index) == Some(key) || gone.contains(&index);
+            let tries = match requeue.tries.get(&index) {
+                Some(&(was, tries)) if was == key => tries,
+                _ => 0,
+            };
+            match flip_requeue_decision(reason, texture, settled, tries) {
+                Requeue::Yes => {
+                    textures.changed(index, frame, frame);
+                    requeue.tries.insert(index, (key, tries + 1));
+                    handed += 1;
+                    FLIP_REQUEUED[3].fetch_add(1, Relaxed);
+                }
+                Requeue::LeftAlone => {
+                    // Counted once: the first time it is refused.
+                    if tries == FLIP_REQUEUE_TRIES {
+                        requeue.tries.insert(index, (key, tries + 1));
+                        FLIP_REQUEUED[4].fetch_add(1, Relaxed);
+                    }
+                }
+                Requeue::No => {
+                    FLIP_REQUEUED[5].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        handed
     }
 
     /// For `crate::resource::slot_evict` (`DARNER_SLOT_EVICT=1`; memory
@@ -11996,6 +12173,18 @@ void main() {
         assert!(small.record(50, 60, 2));
         assert_eq!(small.snapshot(0), None);
         assert_eq!(small.ranges.len(), 2);
+    }
+
+    #[test]
+    fn flip_requeue_decision_by_reason_record_and_tries() {
+        use super::{FLIP_REQUEUE_TRIES, FlipDropped, Requeue, flip_requeue_decision as decide};
+        assert_eq!(decide(FlipDropped::Unmade, true, false, 0), Requeue::Yes);
+        assert_eq!(decide(FlipDropped::Changed, true, false, FLIP_REQUEUE_TRIES - 1), Requeue::Yes);
+        // Memory gone: left to the stream note; no texture view; queued or made.
+        assert_eq!(decide(FlipDropped::Gone, true, false, 0), Requeue::No);
+        assert_eq!(decide(FlipDropped::Changed, false, false, 0), Requeue::No);
+        assert_eq!(decide(FlipDropped::Changed, true, true, 0), Requeue::No);
+        assert_eq!(decide(FlipDropped::Unmade, true, false, FLIP_REQUEUE_TRIES), Requeue::LeftAlone);
     }
 
     #[test]

@@ -20978,6 +20978,9 @@ impl Meter {
                         crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
                     );
                 }
+                if let Some(line) = crate::descriptor::host::flip_requeue_line() {
+                    tracing::info!("{line}");
+                }
                 // The queue's lock by place (`crate::descriptor::queue_site`).
                 let lock = crate::descriptor::QUEUE_LOCK.each_ref().map(|row| row.each_ref().map(|n| n.swap(0, Ordering::Relaxed)));
                 let [taken, waited, held, skipped] = lock;
