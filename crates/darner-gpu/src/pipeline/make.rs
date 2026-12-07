@@ -104,6 +104,8 @@ pub(crate) struct Pending {
     /// by a worker from [`Queue::siblings`].
     sibling: AtomicBool,
     was_sibling: AtomicBool,
+    /// Made ahead and let go before a draw asked for it ([`release_ahead`]).
+    was_released: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -405,6 +407,7 @@ impl Pending {
             family,
             sibling: AtomicBool::new(false),
             was_sibling: AtomicBool::new(false),
+            was_released: AtomicBool::new(false),
         }
     }
 
@@ -437,9 +440,10 @@ impl Pending {
             } else if self.made.get().is_none() {
                 let mut driver_oom = false;
                 crate::memguard::take_deferred();
+                let began = Instant::now();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
+                let (mut built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
                     Ok(pipeline) => {
                         let guarded = crate::memguard::take_deferred();
                         if driver_oom && pipeline.is_none() {
@@ -453,15 +457,23 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if built.is_some() && self.releases_unasked() {
+                if let Some(made) = built.take_if(|_| self.releases_unasked()) {
                     // Made ahead and no draw asked for it: it is in the pipeline library
                     // now, and the first draw that asks makes it again from there
                     // ([`release_ahead`]). The queue lets it be asked for again.
-                    drop(built);
+                    // Whether the object is freed is counted (`super::held`).
+                    let HostPipeline { pso, .. } = made;
+                    super::held::let_go(pso);
                     RELEASED.fetch_add(1, Ordering::Relaxed);
+                    self.was_released.store(true, Ordering::Relaxed);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-                } else if !settle(&self.made, built, deferred) && self.made.get().is_none() {
-                    self.defer(driver_oom);
+                } else {
+                    let kept = built.is_some();
+                    if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                        self.defer(driver_oom);
+                    } else if kept && self.was_released.swap(false, Ordering::Relaxed) {
+                        super::held::made_again(began.elapsed().as_millis() as u64);
+                    }
                 }
             }
         }
@@ -512,6 +524,10 @@ fn release_ahead_from(v: Option<&str>) -> bool {
 
 /// Graphics pipelines made ahead and let go ([`release_ahead`]) since the start.
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn released() -> u64 {
+    RELEASED.load(Ordering::Relaxed)
+}
 
 fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
     if deferred && built.is_none() {

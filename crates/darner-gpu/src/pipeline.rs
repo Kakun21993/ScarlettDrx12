@@ -1272,6 +1272,8 @@ static FUNCTIONS: Table<24> = {
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
 
 #[cfg(windows)]
+pub(crate) mod held;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
@@ -1336,6 +1338,7 @@ pub(crate) fn cache_root() -> Option<std::path::PathBuf> {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     refused::summary(true);
+    held::at_exit();
     library::finish();
 }
 

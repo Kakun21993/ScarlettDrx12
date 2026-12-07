@@ -966,6 +966,8 @@ fn sweep() {
     crate::streamed::tick();
     // Write-once stream windows, counted (`DARNER_STREAM_WINDOWS=count`).
     crate::streamwin::tick();
+    // The host pipelines held and let go (always).
+    crate::pipeline::held::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("DARNER_SWEEP").is_none_or(|v| v != "0")) {
         return;

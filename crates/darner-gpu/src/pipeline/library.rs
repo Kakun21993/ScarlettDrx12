@@ -833,6 +833,7 @@ fn library() -> Option<&'static Library> {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
             OPENED.store(if library.as_ref().is_some_and(|l| l.warm) { 2 } else { 1 }, Ordering::Relaxed);
+            note_size(BLOB.load(Ordering::Relaxed), "load");
             library
         })
         .as_ref()
@@ -1551,6 +1552,7 @@ fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
     };
     library.added.store(0, Ordering::Relaxed);
     SAVED.store(size as u64, Ordering::Relaxed);
+    note_size(size as u64, "save");
     if in_place && library.mapped_scoped {
         REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
         REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -1608,15 +1610,80 @@ impl<T> LivePipelines<T> {
     }
 }
 
+impl<T> LivePipelines<Option<T>> {
+    /// Gives `name`'s entry the object `make()` if it has none yet: true if
+    /// it did.
+    fn fill(&mut self, name: &HSTRING, make: impl FnOnce() -> T) -> bool {
+        match self.by_name.get_mut(name) {
+            Some(slot) if slot.is_none() => {
+                *slot = Some(make());
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The pipelines this run loaded from the library or stored in it, by
-/// name ([`compact`] keeps those).
-static LIVE: Mutex<LivePipelines<Later>> = Mutex::new(LivePipelines::new());
+/// name ([`compact`] keeps those), with the pipeline object only while a
+/// rebuild at exit is possible ([`keeps_objects_now`]): an object kept here
+/// keeps the driver's code for it in the PC's memory for the whole run, a
+/// pipeline the makers let go ([`super::make`]'s `release_ahead`) as well.
+static LIVE: Mutex<LivePipelines<Option<Later>>> = Mutex::new(LivePipelines::new());
 /// The library was rebuilt at the end of the run ([`compact`]).
 static COMPACTED: AtomicBool = AtomicBool::new(false);
+/// Pipeline objects held in [`LIVE`] for a rebuild.
+static KEPT: AtomicU64 = AtomicU64::new(0);
+/// The library was larger than [`keep_bytes`] at load or at a save: a
+/// rebuild at exit is possible, [`LIVE`] keeps objects from then on.
+static OBJECTS: AtomicBool = AtomicBool::new(false);
+
+/// Whether pipeline objects are kept for a rebuild of a library of `bytes`
+/// with the limit `keep`: the size rule [`compacts`] applies at exit.
+fn keeps_objects(bytes: u64, keep: u64) -> bool {
+    keep != 0 && bytes > keep
+}
+
+/// `DARNER_PIPELINE_LIVE_KEEP=1`: every pipeline object is kept for a
+/// rebuild whatever the library's size, as before (the library is some
+/// 380 MB against a keep of 3 GB, so a rebuild never came, and every
+/// pipeline lived to the end of the run: the makers' release freed nothing).
+fn live_keep_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PIPELINE_LIVE_KEEP").is_some_and(|v| v == "1"))
+}
+
+fn keeps_objects_now() -> bool {
+    live_keep_all() || OBJECTS.load(Ordering::Relaxed)
+}
+
+/// The library is `bytes` large (at load, at each save): past the keep
+/// limit, objects are kept in [`LIVE`] from now on. One grown past it
+/// during the run has names without objects from before; [`compact`] then
+/// leaves the file whole.
+fn note_size(bytes: u64, at: &'static str) {
+    if keeps_objects(bytes, keep_bytes()) && !OBJECTS.swap(true, Ordering::Relaxed) {
+        tracing::info!(bytes, at, "host pipeline library past DARNER_LIBRARY_KEEP_MB: pipeline objects kept for a rebuild at exit");
+    }
+}
+
+/// Pipeline objects held for a rebuild at exit now.
+pub(super) fn kept_objects() -> u64 {
+    KEPT.load(Ordering::Relaxed)
+}
 
 fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
-    if keep_bytes() != 0 {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).record(name, || Later(pso.clone()));
+    if keep_bytes() == 0 {
+        return;
+    }
+    let objects = keeps_objects_now();
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if live.record(name, || objects.then(|| Later(pso.clone()))) {
+        if objects {
+            KEPT.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if objects && live.fill(name, || Later(pso.clone())) {
+        KEPT.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1657,7 +1724,7 @@ fn keep_least_ms() -> u64 {
 /// Whether a library of `bytes`, at the end of a run of `ran_ms` that used
 /// `used` pipelines, is rebuilt from those alone.
 fn compacts(bytes: u64, used: usize, keep: u64, ran_ms: u64, least_ms: u64) -> bool {
-    keep != 0 && bytes > keep && used >= COMPACT_LEAST && ran_ms >= least_ms
+    keeps_objects(bytes, keep) && used >= COMPACT_LEAST && ran_ms >= least_ms
 }
 
 /// What [`rebuild`] put in the new library: pipelines kept, names that
@@ -1748,6 +1815,7 @@ fn compact() {
     let Some(dir) = library.cache.as_deref() else { return };
     let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
     let (live, skipped_again) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    KEPT.store(0, Ordering::Relaxed);
     let _all = one_call();
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
@@ -1765,6 +1833,20 @@ fn compact() {
         }
         return;
     }
+    // Names noted before the library passed the limit during the run have
+    // no object ([`note_size`]): rebuilt without them, the new library would
+    // lose pipelines this run used. The file stays whole.
+    let without = live.iter().filter(|(_, pso)| pso.is_none()).count();
+    if without > 0 {
+        tracing::info!(
+            bytes = before,
+            used = live.len(),
+            without,
+            "host pipeline library not rebuilt: it passed DARNER_LIBRARY_KEEP_MB during the run, and pipelines used before have no object kept"
+        );
+        return;
+    }
+    let live: Vec<(HSTRING, Later)> = live.into_iter().filter_map(|(name, pso)| Some((name, pso?))).collect();
     let wait = std::time::Duration::from_secs(30);
     let written = compact_to_dir(dir, wait, &COMPACTED, |tmp| {
         let _call = call("rebuild", "the whole library");
@@ -2606,6 +2688,20 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn pipeline_objects_are_kept_only_when_a_rebuild_can_come() {
+        const MB: u64 = 1 << 20;
+        assert!(!keeps_objects(380 * MB, 3072 * MB), "a library under the limit is never rebuilt");
+        assert!(!keeps_objects(3072 * MB, 3072 * MB), "at the limit is not past it");
+        assert!(keeps_objects(3073 * MB, 3072 * MB));
+        assert!(!keeps_objects(5000 * MB, 0), "a keep of 0 never rebuilds");
+        let mut live: LivePipelines<Option<u32>> = LivePipelines::new();
+        let name = HSTRING::from("pipeline-a");
+        assert!(live.record(&name, || None));
+        assert!(live.fill(&name, || 7), "a name noted before the limit gets its object later");
+        assert!(!live.fill(&name, || 8));
     }
 
     #[test]

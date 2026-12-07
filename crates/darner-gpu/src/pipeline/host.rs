@@ -521,6 +521,8 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Counted alive while it lives (`super::held`).
+    pub(crate) _held: super::held::Held,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -825,6 +827,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                _held: super::held::Held::new(true, false),
             });
         }
         let Some(g) = g else {
@@ -923,6 +926,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                _held: super::held::Held::new(false, true),
             });
         }
 
@@ -1077,6 +1081,7 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            _held: super::held::Held::new(false, false),
         })
     }
 }
