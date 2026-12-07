@@ -87,11 +87,14 @@ fn stamp() {
         Some(d) => d.rsplitn(3, '-').nth(1).map(str::to_owned),
         None => git(&["rev-list", "--count", "HEAD"], &[]),
     };
+    // A hand-made release (HEAD exactly on a release tag) keeps the tag's name in the title.
+    let tag = git(&["describe", "--tags", "--match", "v20*", "--exact-match", "HEAD"], &[]);
     // A build named by hand (`DARNER_BUILD_NAME`) keeps that name in the title.
     let named = std::env::var("DARNER_BUILD_NAME").is_ok_and(|v| !v.trim().is_empty());
     println!("cargo:rustc-env=DARNER_STAMP_DATE={date}");
     println!("cargo:rustc-env=DARNER_STAMP_TODAY={}", today.unwrap_or_default());
     println!("cargo:rustc-env=DARNER_STAMP_SINCE={}", since.unwrap_or_default());
+    println!("cargo:rustc-env=DARNER_STAMP_TAG={}", tag.unwrap_or_default());
     println!("cargo:rustc-env=DARNER_STAMP_NAMED={}", if named { "1" } else { "" });
 }
 
