@@ -1142,6 +1142,9 @@ mod host {
                 continue;
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
+            // The haptics player looks for the controller's endpoint at once
+            // (ported from larp (larpcity), commit c2549c2).
+            super::super::haptics::on_playstation_connected();
             let raw = handle as usize;
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
