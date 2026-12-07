@@ -6270,10 +6270,9 @@ pub(crate) fn late_free_present() -> bool {
 /// (a list in the air keeps what it names until it is settled and reset)
 /// and drops it by [`retire`], which waits for the submissions running.
 /// With `DARNER_UPCOPY_CHECK=1` the settle stays: its look needs the card
-/// at rest.
+/// at rest. `DARNER_AB` can flip it: each submission decides for itself.
 fn sweep_ahead() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_SWEEP_AHEAD").is_some_and(|v| v == "1"))
+    crate::asked_for!("DARNER_SWEEP_AHEAD")
 }
 
 /// Whether a submission that finds nothing in the air sweeps whether the
@@ -8186,10 +8185,10 @@ pub(crate) fn settle_now(why: usize) {
 /// meanwhile. Under the lock it waited for the line to empty, and for the
 /// submissions of other threads that held the lock first; the title cannot
 /// count on those being done anyway, as nothing orders them before the
-/// present or fence wait that settles.
+/// present or fence wait that settles. `DARNER_AB` can flip it: each settle
+/// decides for itself (the line counts what landed either way).
 fn settle_unlocked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_SETTLE_UNLOCKED").is_some_and(|v| v == "1"))
+    crate::asked_for!("DARNER_SETTLE_UNLOCKED")
 }
 
 /// Whether flights that may write pages land before the pages are remapped
