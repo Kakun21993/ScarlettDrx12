@@ -63,6 +63,10 @@ use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
 
+// Twin walks of folded wave64 programs.
+#[path = "rayquery_twin.rs"]
+mod twin;
+
 // Listed-site ray queries (ported from the port source; reached only through `emit::sites`).
 use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
 use super::{Attr, Cast};
@@ -328,6 +332,8 @@ pub(super) struct Query {
     /// is materialized from the `RayQuery`, plus its optional pre-loop initial
     /// value (`header_phi`) preserved for inactive lanes when `active_mask` is set.
     pub live_outs: Vec<(Value, LiveOutKind, Option<Value>)>,
+    /// A half of a twin walk of a folded wave64 program (`twin`).
+    pub twin: Option<twin::TwinQuery>,
 }
 
 /// Complete lifting plan computed before `Lower::new` / `Lower::run`.
@@ -337,6 +343,8 @@ pub(super) struct Plan {
     pub query_list: Vec<Query>,
     /// Lookup by loop header block `H` -> index into `query_list`.
     pub by_header: HashMap<usize, usize>,
+    /// A twin walk's first query -> its second, traced right after it (`twin`).
+    pub twin_next: HashMap<usize, usize>,
     /// All blocks in `L \ {H}` for every lifted query (skipped by `Lower::run`
     /// and excluded from wave64/LDS analysis; callback blocks are lowered
     /// explicitly inside `emit_ray_query`).
@@ -757,6 +765,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
 
     let ir = IrIndex::build(parts.p);
     let why = why_enabled();
+    LIVE_MEETS.set(crate::structure::Meets::exact());
 
     // Collect all `image_bvh64_intersect_ray` and `image_bvh_intersect_ray` sites.
     let mut bvh64_sites: Vec<Site> = Vec::new();
@@ -773,6 +782,33 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
 
     plan.found[0] = u16::try_from(bvh64_sites.len()).unwrap_or(u16::MAX);
 
+    // The twin walks of a folded wave64 program: each half's walk is matched in a view of
+    // the program without the other half (`twin`).
+    let twins = twin::pairs(parts.p, &bvh64_sites, |a, b| {
+        ir.innermost_loop_containing(a.0).map(|l| l.0) == ir.innermost_loop_containing(b.0).map(|l| l.0)
+    });
+    let views: Vec<twin::View> =
+        twins.iter().flat_map(|t| [twin::view(parts.p, t, twin::Half::A), twin::view(parts.p, t, twin::Half::B)]).collect();
+    let view_irs: Vec<IrIndex<'_>> = views.iter().map(|v| IrIndex::build(&v.prog)).collect();
+    let view_parts: Vec<Parts<'_>> = views.iter().map(|v| twin::parts_with(parts, &v.prog)).collect();
+    // (the site of each half's node test -> its view)
+    let site_view: HashMap<Site, usize> =
+        twins.iter().enumerate().flat_map(|(k, t)| [(t.a, 2 * k), (t.b, 2 * k + 1)]).collect();
+    let in_view = |view: Option<usize>| match view {
+        Some(k) => (&view_parts[k], &view_irs[k]),
+        None => (parts, &ir),
+    };
+    if why {
+        for (t, k) in twins.iter().zip(0..) {
+            eprintln!("HWRT-TWIN {:?} + {:?} (N {}, E s{}) views {} {}", t.a, t.b, t.n, t.e, 2 * k, 2 * k + 1);
+            if std::env::var_os("DARNER_HW_RT_TWIN_DUMP").is_some()
+                && let Some((h, body)) = ir.innermost_loop_containing(t.a.0)
+            {
+                twin::dump(parts.p, t, &body, h);
+            }
+        }
+    }
+
     // Phase 1: Run structural analysis (Steps 1..7) on every `bvh64` site AND
     // every outer `bvh32` loop pair to collect all non-overlapping candidate loops!
     let mut candidates: Vec<LoopCandidate> = Vec::new();
@@ -784,10 +820,28 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     };
     const HEAP_REFUSED: &str = "DARNER_PORTED_SHADERS: a structure from a heap view, which the host does not bind as one";
     for bvh_site in bvh64_sites {
-        match analyze_bvh64_structure(parts, &ir, bvh_site, &claimed_blocks)
+        let view = site_view.get(&bvh_site).copied();
+        let (vparts, vir) = in_view(view);
+        let _in_view = twin::enter(view.map(|k| &twins[k / 2]));
+        // (the second half of a twin shares the first's loop)
+        let partner_blocks = twin::partner_blocks(view, &candidates, |c| (c.view, &c.loop_blocks));
+        let claimed: std::borrow::Cow<'_, HashSet<usize>> = match &partner_blocks {
+            Some(pb) => std::borrow::Cow::Owned(claimed_blocks.difference(pb).copied().collect()),
+            None => std::borrow::Cow::Borrowed(&claimed_blocks),
+        };
+        match analyze_bvh64_structure(vparts, vir, bvh_site, &claimed)
             .and_then(|c| if heap_refused(&c) { Err(HEAP_REFUSED.to_owned()) } else { Ok(c) })
+            .and_then(|mut c| {
+                // (a half walks in the lanes its EXEC dword holds where the loop is entered)
+                if let Some(k) = view {
+                    let half = views[k].half;
+                    c.active_mask = Some(twin::entry_mask(vparts, vir, &twins[k / 2], half, c.header, &c.loop_blocks)?);
+                }
+                Ok(c)
+            })
         {
-            Ok(cand) => {
+            Ok(mut cand) => {
+                cand.view = view;
                 claimed_blocks.extend(cand.loop_blocks.iter().copied());
                 candidates.push(cand);
             }
@@ -1004,9 +1058,11 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             }
             let _ = &all_active_blocks;
 
+            let (vparts, vir) = in_view(candidates[idx].view);
+            let _in_view = twin::enter(candidates[idx].view.map(|k| &twins[k / 2]));
             match finalize_candidate(
-                parts,
-                &ir,
+                vparts,
+                vir,
                 &candidates[idx],
                 &other_skipped,
                 &other_dead_sites,
@@ -1022,6 +1078,13 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                     dropped_any = true;
                 }
             }
+        }
+        // A twin walk is lifted whole or not at all, its halves' live-outs each bound once.
+        let cand_views: Vec<Option<usize>> = candidates.iter().map(|c| c.view).collect();
+        let callbacks: Vec<Option<CallbackKind>> =
+            candidates.iter().map(|c| c.tri_info.callback.as_ref().map(|cb| cb.kind.clone())).collect();
+        if twin::settle(parts.p, &twins, &cand_views, &callbacks, &mut active, &mut final_results, &mut skip_reasons) {
+            dropped_any = true;
         }
         if !dropped_any {
             break;
@@ -1105,6 +1168,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             callback: cand.tri_info.callback,
             accumulators: fin.accumulators,
             live_outs: fin.live_outs,
+            twin: cand.view.map(|k| twin::query(&views[k], &twins[k / 2])),
         };
 
         if why {
@@ -1124,7 +1188,15 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             );
         }
 
-        plan.by_header.insert(query.header, qidx);
+        // (a twin's second half: traced after the first, at the same header)
+        match plan.by_header.get(&query.header) {
+            Some(&first) if query.twin.is_some() => {
+                plan.twin_next.insert(first, qidx);
+            }
+            _ => {
+                plan.by_header.insert(query.header, qidx);
+            }
+        }
         for &b in &query.loop_blocks {
             if b != query.header {
                 plan.skipped_blocks.insert(b);
@@ -1220,6 +1292,8 @@ struct LoopCandidate {
     tlas_root_load: Option<Site>,
     bvh32_preloop_regs: Vec<Value>,
     bvh32_preloop_dead: Vec<Site>,
+    /// The twin view it was matched in (`twin`), if a half of a twin walk.
+    view: Option<usize>,
 }
 
 struct FinalizedCandidate {
@@ -1411,6 +1485,7 @@ fn analyze_bvh64_structure(
         tlas_root_load: None,
         bvh32_preloop_regs: Vec::new(),
         bvh32_preloop_dead: Vec::new(),
+        view: None,
     })
 }
 
@@ -1712,6 +1787,7 @@ fn analyze_bvh32_structure(
         tlas_root_load,
         bvh32_preloop_regs,
         bvh32_preloop_dead,
+        view: None,
     })
 }
 
@@ -3939,7 +4015,9 @@ fn extract_callback_region(
 ) -> Result<(CallbackKind, usize, Vec<Site>), String> {
     let blk = &p.blocks[search_blk];
     // Case 1: Branched callback (`ni + 1` is the block's `s_cbranch_execz` terminator).
-    if ni + 2 == blk.insts.len() && blk.insts[ni + 1].name() == "s_cbranch_execz" {
+    // (in a twin half's view: past the fold's EXEC bookkeeping, `twin::skip_neutral`)
+    let nx = twin::skip_neutral(&blk.insts, ni + 1);
+    if nx + 1 == blk.insts.len() && blk.insts[nx].name() == "s_cbranch_execz" {
         let LaneExit::Branch { taken, not_taken, .. } = st.exits[search_blk] else {
             return Err("non-opaque branch exit is not LaneExit::Branch".to_owned());
         };
@@ -4361,7 +4439,8 @@ fn compute_live_outside(
 ) -> HashSet<Value> {
     let mut obs: HashMap<Value, ObsState> = HashMap::new();
     let mut work: Vec<Value> = Vec::new();
-    let mut meets = crate::structure::Meets::default();
+    // (what earlier walks of this program found out: the same lane conditions come up for each)
+    let mut meets = LIVE_MEETS.replace(crate::structure::Meets::default());
 
     let mark = |obs: &mut HashMap<Value, ObsState>, work: &mut Vec<Value>, val: Value, cs: ClauseSet| {
         match obs.get_mut(&val) {
@@ -4512,7 +4591,14 @@ fn compute_live_outside(
         }
     }
 
+    LIVE_MEETS.set(meets);
     obs.into_keys().collect()
+}
+
+thread_local! {
+    /// [`compute_live_outside`]'s searches for lanes, kept from one walk of the program being
+    /// analysed to the next ([`analyze`] starts each program with none).
+    static LIVE_MEETS: std::cell::Cell<crate::structure::Meets> = std::cell::Cell::new(crate::structure::Meets::exact());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5188,7 +5274,7 @@ fn find_attr_loads(
     let site_blocks: HashSet<usize> = sites.iter().map(|&(b, _)| b).collect();
     let inst_ptrs = expand_ptr_vals(ir, inst_ptr_roots, &site_blocks);
     let tri_ptrs = expand_ptr_vals(ir, tri_ptr_roots, &site_blocks);
-    let mut meets = crate::structure::Meets::default();
+    let mut meets = crate::structure::Meets::exact();
 
     // Pass 1: Find all instance-node loads (`tlas_base + ((inst_ptr >> 3) << 6) + offset`).
     //         Track `[instance + 60]` results as `blas_base_vals`!
@@ -6952,6 +7038,18 @@ impl<'a> Lower<'a> {
     /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`.
     pub(super) fn emit_ray_query(&mut self, header_block: usize) -> Result<(), Stop> {
         let qidx = self.rq.by_header[&header_block];
+        // (a twin walk with candidate callbacks: one loop for both queries, `twin`)
+        if let Some(&next) = self.rq.twin_next.get(&qidx)
+            && self.rq.query_list[qidx].callback.is_some()
+        {
+            return self.emit_twin_ray_queries(header_block, qidx, next);
+        }
+        self.emit_ray_query_at(header_block, qidx, true)
+    }
+
+    /// [`Self::emit_ray_query`] of query `qidx`; `first`: the first at its header (not the
+    /// second half of a twin walk, traced after the first, `twin`).
+    fn emit_ray_query_at(&mut self, header_block: usize, qidx: usize, first: bool) -> Result<(), Stop> {
         let q = self.rq.query_list[qidx].clone();
         let offset = self.x.p.blocks[header_block].offset;
         let fail = |w: Why| Stop::Fail(crate::ShaderError::Unsupported { offset, what: w });
@@ -6960,7 +7058,9 @@ impl<'a> Lower<'a> {
         //    When there is only 1 entry pred, resolve directly from `self.vals` (no single-pred PHI);
         //    when there are >= 2 entry preds, create a DXIL PHI whose back-edge is skipped in `fill_phis`.
         let p = self.x.p;
-        if q.entry_preds.len() == 1 {
+        if !first {
+            // (bound by the first)
+        } else if q.entry_preds.len() == 1 {
             let ep = q.entry_preds[0];
             let ep_idx = p.blocks[header_block]
                 .preds
@@ -7554,6 +7654,12 @@ impl<'a> Lower<'a> {
             }
             done_blk
         };
+
+        // (a twin walk: the second half's query next, from here)
+        if let Some(&next) = self.rq.twin_next.get(&qidx) {
+            self.cur = final_blk;
+            return self.emit_ray_query_at(header_block, next, false);
+        }
 
         // 7. Connect `final_blk` directly to `q.exit`, masquerading as `q.latch` for `q.exit`'s PHIs!
         self.tail[q.latch] = Some(final_blk);

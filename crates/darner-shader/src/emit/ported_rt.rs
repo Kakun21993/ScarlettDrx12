@@ -149,13 +149,19 @@ thread_local! {
     static HERE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Restores what held before [`enter`] when dropped.
-pub(super) struct Entered(bool);
+/// Restores what held before [`enter`] when dropped (here, and in the structure's EXEC
+/// joins, [`crate::structure::set_exec_edge_joins`]).
+pub(super) struct Entered(bool, bool);
 
 impl Drop for Entered {
     fn drop(&mut self) {
         HERE.set(self.0);
+        crate::structure::set_exec_edge_joins(self.1);
     }
+}
+
+fn entered(here: bool) -> Entered {
+    Entered(HERE.replace(here), crate::structure::set_exec_edge_joins(here))
 }
 /// Why the rule does not lift a listed program on this host, if it does not.
 fn refused() -> Option<&'static str> {
@@ -185,14 +191,14 @@ pub(super) fn enter(c: &Container) -> Entered {
             }
         }
     }
-    Entered(HERE.replace(here))
+    entered(here)
 }
 
 /// For a test: the program being lowered on this thread lifted by this rule (as [`enter`]
 /// marks a listed one), until the result is dropped.
 #[cfg(test)]
 pub(crate) fn test_here(on: bool) -> Entered {
-    Entered(HERE.replace(on))
+    entered(on)
 }
 
 /// Whether the program being translated on this thread has its walks lifted by this rule

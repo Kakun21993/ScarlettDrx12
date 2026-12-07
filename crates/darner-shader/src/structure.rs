@@ -149,6 +149,21 @@ fn ported_meet_free() -> bool {
 #[derive(Debug, Default)]
 pub struct Meets {
     none: Map<Box<[u32]>, usize>,
+    /// The answer of each search asked for before, by its conditions as a set (an answer
+    /// does not depend on what `none` held when it was found: [`Bools::meet_in`]).
+    answers: Map<Box<[u32]>, bool>,
+    /// ([`Meets::exact`]) A copy of the table the searches are on, where a search that
+    /// gives up is decided by building the conjunction of its conditions instead (with the
+    /// number of nodes the table had when copied).
+    exact: Option<Option<(usize, Box<Bools>)>>,
+}
+
+impl Meets {
+    /// Searches that decide, where the case splits give up, by building the conjunction of
+    /// their conditions in a copy of the table (for a table that no longer changes).
+    pub(crate) fn exact() -> Self {
+        Meets { exact: Some(None), ..Meets::default() }
+    }
 }
 
 impl Bools {
@@ -372,11 +387,43 @@ impl Bools {
 
     /// [`Self::meet_seen`] with `budget` case splits.
     fn meet_within(&self, all: &[(Bool, bool)], mut budget: usize, seen: &mut Meets) -> bool {
-        let mut work = all
+        let mut work: Vec<u32> = all
             .iter()
             .map(|&(b, holds)| b.0 << 1 | u32::from(holds))
             .collect();
-        self.meet_in(0, &mut work, &mut budget, seen)
+        // (the ported free meets can answer differently as `none` grows: asked anew each time)
+        if ported_meet_free() || budget != MAX_MEET {
+            return self.meet_in(0, &mut work, &mut budget, seen);
+        }
+        let mut key = work.clone();
+        key.sort_unstable();
+        key.dedup();
+        if let Some(&answer) = seen.answers.get(key.as_slice()) {
+            return answer;
+        }
+        let mut answer = self.meet_in(0, &mut work, &mut budget, seen);
+        // (the search gave up: no lane may still be the answer)
+        if answer && budget == 0 && let Some(copy) = &mut seen.exact {
+            if copy.as_ref().is_none_or(|(n, c)| *n != self.nodes.len() || c.overflow) {
+                *copy = Some((self.nodes.len(), Box::new(self.same_nodes())));
+            }
+            let (_, c) = copy.as_mut().expect("copied");
+            let mut all_of = Bool::TRUE;
+            for &(b, holds) in all {
+                let b = if holds { b } else { c.not(b) };
+                all_of = c.and(all_of, b);
+                if all_of == Bool::FALSE || c.overflow {
+                    break;
+                }
+            }
+            if all_of == Bool::FALSE && !c.overflow {
+                answer = false;
+            }
+        }
+        if seen.answers.len() < MAX_MEETS {
+            seen.answers.insert(key.into(), answer);
+        }
+        answer
     }
 
     /// The search of [`Self::meet`] for the conditions `work[at..]` (a node
@@ -739,6 +786,28 @@ pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
+thread_local! {
+    /// [`set_exec_edge_joins`]: the program being translated on this thread has its ray
+    /// walks lifted by `ported_rt`.
+    static EXEC_EDGE_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets whether the program being translated on this thread has its ray walks lifted by the
+/// `ported_rt` rule (as `DARNER_HW_RT=1` lifts every one); returns what held before. Only then
+/// does an EXEC join that is neither all lanes nor none become the formula of its edges
+/// ([`Lanes::edge_formula`]): every other program keeps its structure.
+pub(crate) fn set_exec_edge_joins(on: bool) -> bool {
+    EXEC_EDGE_JOINS.replace(on)
+}
+
+/// Whether `program`'s EXEC joins may be the formulas of their edges: a program lifted by
+/// `ported_rt`, or one with a ray walk under `DARNER_HW_RT=1`.
+fn exec_edge_joins(program: &Program) -> bool {
+    EXEC_EDGE_JOINS.get()
+        || (crate::emit::hw_rt()
+            && program.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))))
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
@@ -795,6 +864,10 @@ struct Lanes<'a> {
     order: Vec<usize>,
     /// Reverse-postorder index per block.
     index: Vec<usize>,
+    /// Immediate dominator per block ([`crate::ir::idoms`]).
+    idom: Vec<usize>,
+    /// [`exec_edge_joins`] for the program.
+    edge_joins: bool,
     /// Per block, in predecessor order: (block, over its taken edge).
     incoming: Vec<Vec<(usize, bool)>>,
     /// Block and instruction index writing each value.
@@ -855,6 +928,10 @@ struct Join {
     value: bool,
     derived: bool,
     args: Vec<Key>,
+    /// Taken as this function of the lane's path instead of `value`
+    /// ([`Lanes::edge_formula`]): it equals the incoming mask in every lane that comes in
+    /// over each edge.
+    formula: Option<Bool>,
 }
 
 /// A mask join represented as [`Atom::Phi`], whose incoming edge masks are
@@ -886,6 +963,7 @@ impl<'a> Lanes<'a> {
             index[b] = i;
         }
         check_reducible(p, &order, &index)?;
+        let idom = crate::ir::idoms(blocks, &order, &index);
         let mut incoming = vec![Vec::new(); blocks.len()];
         let (mut defs, mut phis) = (Map::default(), Map::default());
         for (b, block) in blocks.iter().enumerate() {
@@ -905,6 +983,8 @@ impl<'a> Lanes<'a> {
             p,
             order,
             index,
+            idom,
+            edge_joins: exec_edge_joins(p),
             incoming,
             defs,
             phis,
@@ -1040,11 +1120,12 @@ impl<'a> Lanes<'a> {
         // Checking an argument can resolve another join; it is checked too.
         while j < self.joins.len() || p < self.phi_joins.len() {
             while j < self.joins.len() {
-                let (block, id, value, was_derived) = (
+                let (block, id, value, was_derived, formula) = (
                     self.joins[j].block,
                     self.joins[j].id,
                     self.joins[j].value,
                     self.joins[j].derived,
+                    self.joins[j].formula,
                 );
                 let mut failed = false;
                 for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
@@ -1058,7 +1139,11 @@ impl<'a> Lanes<'a> {
                     {
                         new_derived.push(id);
                     }
-                    if !value {
+                    if let Some(f) = formula {
+                        // the join is the edge's mask in every lane that comes in over it
+                        let differ = self.b.xor(f, m);
+                        m = self.b.not(differ);
+                    } else if !value {
                         m = self.b.not(m);
                     }
                     if !failed && !self.b.implies(e, m) {
@@ -1413,6 +1498,8 @@ impl<'a> Lanes<'a> {
         let mut derived = self.derived_phis.contains(&id);
         // (edge condition, mask) per forward edge; back edges come later.
         let mut forward = Vec::new();
+        // (the branch's own condition for the edge, mask) per forward edge
+        let mut local = Vec::new();
         for (n, &a) in args.iter().enumerate() {
             let (q, taken) = self.incoming[block][n];
             if self.index[q] < self.index[block] {
@@ -1420,6 +1507,8 @@ impl<'a> Lanes<'a> {
                 derived |= d;
                 let e = self.edge(self.first[q], q, taken);
                 forward.push((e, m));
+                let w = self.edge(Bool::TRUE, q, taken);
+                local.push((w, m));
             } else {
                 self.seen.push(a);
             }
@@ -1444,10 +1533,35 @@ impl<'a> Lanes<'a> {
                         value,
                         derived,
                         args,
+                        formula: None,
                     });
                     let m = if value { Bool::TRUE } else { Bool::FALSE };
                     return Some((m, derived));
                 }
+            }
+            // EXEC joined from edges that each bring a known mask (the lanes of an `if` that
+            // went round its `then` part, and those that ran it and had EXEC restored): the
+            // mask of the edge each lane came in over.
+            let exec_phi = |phi: Option<(usize, usize)>, code: u8| {
+                phi.is_some_and(|(_, i)| target.phis[i].reg == Reg::S(code))
+            };
+            if forward.len() == args.len()
+                && exec_phi(lo, EXEC)
+                && (!p.wave64 || exec_phi(hi, EXEC + 1))
+                && self.edge_joins
+                && let Some(m) = self
+                    .edge_formula(block, &local)
+                    .or_else(|| self.edge_formula(block, &forward))
+            {
+                self.joins.push(Join {
+                    block,
+                    id,
+                    value: true,
+                    derived,
+                    args,
+                    formula: Some(m),
+                });
+                return Some((m, derived));
             }
         }
         if self.phi_join_ids.insert(id) {
@@ -1460,6 +1574,48 @@ impl<'a> Lanes<'a> {
         }
         let born = self.index[block];
         Some((self.b.atom(Atom::Phi(id), born), derived))
+    }
+
+    /// A join of EXEC as the mask each lane brought over the edge it came in by: for edges
+    /// `(e, m)` (what holds in a lane coming in over the edge: the branch's own condition
+    /// for it, or that and what the lane knew before; the mask it brings), the
+    /// lanes that are in `m` or did not come in over that edge, for every edge. A lane
+    /// comes in over one edge only, so this is the `m` of its own edge wherever the edges'
+    /// conditions exclude each other ([`Self::check_joins`] checks it with every lane's
+    /// path). None where that is all lanes or none (already a constant join), or where it
+    /// reads a value from a block that does not dominate `block`.
+    fn edge_formula(&mut self, block: usize, forward: &[(Bool, Bool)]) -> Option<Bool> {
+        let mut f = Bool::TRUE;
+        for &(e, m) in forward {
+            let ne = self.b.not(e);
+            let c = self.b.or(ne, m);
+            f = self.b.and(f, c);
+        }
+        if f == Bool::TRUE || f == Bool::FALSE || self.b.overflow {
+            return None;
+        }
+        let dominates = |d: usize| {
+            let mut b = block;
+            loop {
+                if b == d {
+                    return true;
+                }
+                let up = self.idom[b];
+                if up == usize::MAX || up == b {
+                    return false;
+                }
+                b = up;
+            }
+        };
+        for atom in self.b.support(f) {
+            for v in atom.values() {
+                let at = self.defs.get(&v).or(self.phis.get(&v)).map(|&(b, _)| b);
+                if at.is_some_and(|b| !dominates(b)) {
+                    return None;
+                }
+            }
+        }
+        Some(f)
     }
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Option<(Bool, bool)> {
