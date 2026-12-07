@@ -48,15 +48,16 @@
 //! [`POSITIONS`]), into 16-bit indices and R32G32B32_FLOAT positions, the
 //! formats the prebuild is told.
 //!
-//! With `DARNER_HW_RT_POSITIONS_MB` (ours: unset, none), each host bottom
+//! With `DARNER_HW_RT_POSITIONS_MB` or `DARNER_HW_RT_POSITIONS=1` (ours:
+//! both unset, none; [`pool_bytes`]), each host bottom
 //! level also has a copy of its triangles' positions in one pool buffer
 //! ([`Range`]), written by a pass of ours ([`TRIANGLES`]) from the inputs its
 //! build reads, and each host top level an array of one dword an instance:
 //! the pool offset of the copy of the bottom level the instance names, or
 //! [`NONE`] ([`INSTANCES`]). A translated program that reads the hit
-//! triangle is to be given the pool ([`pool`]) and the array of the top level
-//! it traces ([`bind_with_array`]) as root views; the translator's half is
-//! not there yet.
+//! triangle (`DARNER_HW_RT_POSITIONS=1`, `darner_shader::emit::SLOT_HIT_POOL`)
+//! is given the pool ([`pool`]) and the array of the top level it traces
+//! ([`bind_with_array`]) as root views, and the pool's size ([`pool_size`]).
 //!
 //! Kept from ours, which Larp has not (`super`'s module comment, #3706): a
 //! triangle naming a vertex at or past `VertexCount` becomes `0,0,0` (the
@@ -712,9 +713,10 @@ pub(crate) fn view(title: u64) -> Option<(u64, ID3D12Resource)> {
 
 /// The pool's size, `DARNER_HW_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool
 /// offset is a dword; Larp's `LARP_RT_POSITIONS_MB`, default 512 there).
-/// Unset: no pool, no copies and no instance arrays (ours: no translated
-/// program reads them yet, and the pool here is a whole buffer, not Larp's
-/// reserved one).
+/// Unset: [`POOL_MB`] with `DARNER_HW_RT_POSITIONS=1` (the translated
+/// programs read the pool, `darner_shader::emit::hw_rt_positions`), else no
+/// pool, no copies and no instance arrays (the pool here is a whole buffer,
+/// not Larp's reserved one).
 fn pool_bytes() -> Option<u64> {
     static MB: OnceLock<Option<u64>> = OnceLock::new();
     *MB.get_or_init(|| {
@@ -722,9 +724,15 @@ fn pool_bytes() -> Option<u64> {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&mb| (1..4096).contains(&mb))
+            .or_else(|| darner_shader::emit::hw_rt_positions().then_some(POOL_MB))
             .map(|mb| mb << 20)
     })
 }
+
+/// [`pool_bytes`] with `DARNER_HW_RT_POSITIONS=1` and no size given: Larp's
+/// default. Not measured here (a copy is 36 bytes a triangle: 512 MiB hold
+/// 14.9 million); the pool is card memory for the process's life.
+const POOL_MB: u64 = 512;
 
 /// An instance array's dword for an instance whose bottom level has no copy.
 const NONE: u32 = u32::MAX;
@@ -940,19 +948,25 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 }
 
 /// The pool's card address, for a translated program that reads the
-/// positions (root UAV `u<SLOT_POOL> space1` in Larp); `None` without a pool.
-/// (For the translator's half, not there yet.)
-#[allow(dead_code)]
+/// positions (root UAV `u<SLOT_HIT_POOL> space1`,
+/// `darner_shader::emit::SLOT_HIT_POOL`); `None` without a pool.
 pub(crate) fn pool() -> Option<u64> {
     passes().and_then(|p| p.copies.as_ref()).map(|c| c.gpu)
+}
+
+/// The pool's bytes where there is one, else 0: the user-data dword
+/// `darner_shader::emit::USER_HIT_POSITIONS` (0: the program reads neither
+/// the pool nor the arrays, which are then not bound).
+pub(crate) fn pool_size() -> u32 {
+    // (At most 4095 MiB: `pool_bytes`.)
+    pool().and(pool_bytes()).map_or(0, |b| b as u32)
 }
 
 /// The top level bound for a translated program at `title` ([`bind`]) and
 /// the card address of its instance array: for the empty top level, or one
 /// with no instances, the pool's start (a top level with no instances has no
-/// hit, so it is not read). `None` without a pool. (For the translator's
-/// half, not there yet: Larp's `structure` gives both from one look-up.)
-#[allow(dead_code)]
+/// hit, so it is not read). `None` without a pool. (Larp's `structure` gives
+/// both from one look-up.)
 pub(crate) fn bind_with_array(list: &HostList, title: u64) -> Option<(u64, u64)> {
     let pool = pool()?;
     let gpu = bind(list, title);

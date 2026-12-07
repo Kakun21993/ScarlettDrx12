@@ -19,7 +19,7 @@
 use super::bitcode::{Attr, Bin, Cast, Term, pred};
 use super::lower::rayquery;
 use super::intersect_tests::{WHOLE, native, program};
-use super::shader::{SLOT_TLAS_BASE, Shader, rq_op};
+use super::shader::{SLOT_HIT_ARRAYS, SLOT_HIT_POOL, SLOT_TLAS_BASE, Shader, rq_op};
 use super::{HostShader, TEST_HW_RT, lower, validator};
 use crate::native::HwStage;
 use crate::{io, ir, resource, structure};
@@ -381,6 +381,9 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     let mut codes: std::collections::BTreeMap<&str, u32> = Default::default();
     let mut caps: std::collections::BTreeMap<Option<u32>, u32> = Default::default();
     let mut pass_outs = [0usize; 3];
+    // (Hit-triangle vertex loads, those on root structures, and programs that
+    // read the pool with `DARNER_HW_RT_POSITIONS=1`.)
+    let (mut vertex_programs, mut vertex_loads, mut rooted_loads, mut pool_programs) = (0, 0, 0, 0);
     let mut pos = 0;
     while pos + 37 <= bytes.len() {
         let hash = &bytes[pos + 1..pos + 9];
@@ -403,8 +406,17 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
         }
         programs += 1;
         let short: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        rayquery::TEST_TRI_VERTICES.set((0, 0));
         match super::translate(container) {
             Ok(mut hs) => {
+                let (loads, rooted) = rayquery::TEST_TRI_VERTICES.get();
+                if loads > 0 {
+                    vertex_programs += 1;
+                    vertex_loads += loads;
+                    rooted_loads += rooted;
+                    eprintln!("{short} hit-triangle vertex loads {loads}, on root structures {rooted}");
+                }
+                pool_programs += usize::from(hs.root_uavs.contains(&SLOT_HIT_POOL));
                 let rq = &hs.ray_queries;
                 for k in 0..2 {
                     found[k] += u32::from(rq.found[k]);
@@ -463,6 +475,9 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
             pass_outs[0], pass_outs[1], pass_outs[2]
         );
     }
+    eprintln!(
+        "hit-triangle vertices: programs {vertex_programs}, loads {vertex_loads}, on root structures {rooted_loads}; programs reading the pool (DARNER_HW_RT_POSITIONS=1) {pool_programs}"
+    );
     assert_eq!(invalid, 0, "every lifted program validates");
 }
 
@@ -513,4 +528,126 @@ fn ray_queries_skip_procedural_primitives_only_on_a_triangles_only_host() {
     assert_eq!(rayquery::query_flags(0x100), 0x100, "not beside RAY_FLAG_SKIP_TRIANGLES");
     assert_eq!(super::host_settings()[5], 1);
     super::TEST_TRIANGLES_ONLY.set(was);
+}
+
+/// A program that reads vertex `role` of a hit triangle from the pool
+/// ([`rayquery::pool_vertex`], `DARNER_HW_RT_POSITIONS=1`) as a lifted query
+/// does, with the hit's indices and the pool's size taken from dwords 0-3 of
+/// the root UAV `u0` (size, instance, geometry, primitive) instead of a query
+/// and the user data, and the made-up vertex `MADE`; it stores the three
+/// words at dword 4 of `u0`.
+fn pool_vertex_program(role: u8) -> HostShader {
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let entry = s.entry;
+    let io = s.root_uav_handle(0);
+    let (i32t, res, void) = (s.t.i32, s.t.res_ret, s.t.void);
+    let (undef, mask4, align, at0) = (s.m.undef(i32t), s.m.i8(15), s.m.i32(4), s.m.i32(0));
+    let r = s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[io, at0, undef, mask4, align]);
+    let [size, instance, geometry, primitive] = std::array::from_fn(|k| {
+        let f = s.m.extract(entry, r, k as u32);
+        s.m.cast(entry, Cast::Bitcast, f, i32t)
+    });
+    let made = MADE.map(|w| s.m.i32(w));
+    let (end, words) =
+        rayquery::pool_vertex(&mut s, entry, size, SLOT_HIT_ARRAYS, [instance, geometry, primitive], role, made);
+    let (mask3, at16) = (s.m.i8(7), s.m.i32(16));
+    s.op(end, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[io, at16, undef, words[0], words[1], words[2], undef, mask3, align]);
+    s.m.terminate(end, Term::Ret);
+    HostShader {
+        stage: HwStage::Cs,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: vec![0, SLOT_HIT_ARRAYS, SLOT_HIT_POOL],
+        root_indexed_views: Vec::new(),
+        ray_queries: super::RayQueries::default(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
+    }
+}
+
+/// [`pool_vertex_program`]'s made-up vertex.
+const MADE: [u32; 3] = [0x7777_0001, 0x7777_0002, 0x7777_0003];
+
+/// The pool of [`a_hit_vertex_is_read_from_the_pool_where_there_is_a_copy`]:
+/// a copy at byte 16 of two geometries, the first of 2 triangles, the second
+/// of 1; component `c` of vertex `v` of triangle `n` is `n * 100 + v * 10 +
+/// c`. Past it, a header whose triangles would end outside the pool.
+fn pool_of_positions() -> Vec<u32> {
+    let mut pool = vec![0u32; 48];
+    pool[4..8].copy_from_slice(&[2, 0, 2, 3]);
+    for n in 0..3 {
+        for v in 0..3 {
+            for c in 0..3 {
+                pool[8 + 9 * n + 3 * v + c] = (n * 100 + v * 10 + c) as u32;
+            }
+        }
+    }
+    // At byte 160: one geometry whose first triangle is far past the pool.
+    pool[40..43].copy_from_slice(&[1, 1000, 1001]);
+    pool
+}
+
+/// `DARNER_HW_RT_POSITIONS=1`: the hit triangle's vertex is read from the
+/// pool where the instance array names a copy and the hit's geometry and
+/// triangle are inside it; else (no copy, an offset or triangle outside the
+/// pool, a geometry or triangle past the copy's counts, no pool at all) the
+/// made-up vertex stays. Validated by `dxil.dll` and run on WARP.
+#[test]
+fn a_hit_vertex_is_read_from_the_pool_where_there_is_a_copy() {
+    use super::host::{Dispatch, Host, Root};
+    let mut programs = [pool_vertex_program(0), pool_vertex_program(1), pool_vertex_program(2)];
+    let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) else {
+        eprintln!("no dxil.dll: not validated, not run");
+        return;
+    };
+    for cs in &mut programs {
+        v.validate(&mut cs.dxil).expect("dxil.dll accepts the pool read");
+    }
+    if super::host::on_wine() {
+        eprintln!("skipping: Wine has no WARP adapter");
+        return;
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).expect("WARP");
+    let pool = pool_of_positions();
+    let size = (pool.len() * 4) as u32;
+    // Instance 0: no copy; 1: the copy at 16; 2: an offset past the pool; 3:
+    // the copy at 160.
+    let array = vec![u32::MAX, 16, 0xFFFF_0000, 160];
+    let vertex = |n: u32, v: u32| [0, 1, 2].map(|c| n * 100 + v * 10 + c);
+    // (role, size, instance, geometry, primitive, bound) -> expected
+    let cases: &[((u8, u32, u32, u32, u32, bool), [u32; 3])] = &[
+        ((1, size, 1, 0, 1, true), vertex(1, 1)),
+        ((2, size, 1, 1, 0, true), vertex(2, 2)),
+        ((0, size, 1, 0, 0, true), vertex(0, 0)),
+        ((1, size, 0, 0, 0, true), MADE),
+        ((1, size, 2, 0, 0, true), MADE),
+        ((1, size, 1, 2, 0, true), MADE),
+        ((1, size, 1, 1, 1, true), MADE),
+        ((1, size, 3, 0, 0, true), MADE),
+        // No pool: nothing bound, nothing read.
+        ((1, 0, 1, 0, 1, false), MADE),
+    ];
+    for &((role, size, instance, geometry, primitive, bound), want) in cases {
+        let cs = &programs[usize::from(role)];
+        let (root, pso) = host.compute_pipeline(cs).expect("a compute pipeline");
+        let mut roots = vec![(0, Root::Constants(vec![0])), (1, Root::Uav(vec![size, instance, geometry, primitive, 0, 0, 0, 0]))];
+        if bound {
+            roots.push((2, Root::Uav(array.clone())));
+            roots.push((3, Root::Uav(pool.clone())));
+        }
+        let out = host
+            .dispatch(&root, &pso, &Dispatch { roots, views: &[], samplers: &[], groups: [1, 1, 1] })
+            .expect("dispatched");
+        assert_eq!(
+            out[0][4..7],
+            want,
+            "role {role}, size {size}, instance {instance}, geometry {geometry}, primitive {primitive}"
+        );
+    }
 }

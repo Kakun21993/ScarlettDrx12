@@ -18,6 +18,11 @@
 //! and every post-loop BVH memory load accounted for) is left untouched so it
 //! safely falls back to the software `intersect.rs` lowering.
 //!
+//! A program that reads the hit triangle's three vertices from the structure
+//! gets a made-up triangle facing the ray (`AttrKind::SynthTriVertex`); with
+//! `DARNER_HW_RT_POSITIONS=1` it reads them from the host's pool of
+//! hit-triangle positions where there is a copy ([`pool_vertex`]).
+//!
 //! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c (hwrt branch 7fdb87fa);
 //! original by dakisback2/VIctory-Nvidia-Linux 85b0b11b (GPL-3.0). Adapted to
 //! this tree's lowering; their tests (which read the title's shader cache) are
@@ -26,11 +31,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::shader::{
-    SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRUCTURE, rq_op,
-    view_start_remainder,
+    SLOT_HIT_ARRAYS, SLOT_HIT_POOL, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, USER_HIT_POSITIONS,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRUCTURE, rq_op, view_start_remainder,
 };
 use super::super::{WalkLoop, WalkRefusal};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -1270,7 +1275,28 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             })
             .collect();
     });
+    #[cfg(test)]
+    {
+        let rooted = |q: usize| matches!(plan.query_list[q].tlas, TlasSource::RootTable { .. });
+        let vertices = plan.attr_loads.values().filter(|a| matches!(a.kind, AttrKind::SynthTriVertex(_)));
+        TEST_TRI_VERTICES.set(vertices.fold((0, 0), |(n, r), a| {
+            let all = match a.source {
+                AttrSource::Single(q) => rooted(q),
+                AttrSource::Merged(i) => plan.merged_queries[i].queries.iter().all(|&q| rooted(q)),
+            };
+            (n + 1, r + usize::from(all))
+        }));
+    }
     plan
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's last [`analyze`]: the hit-triangle vertex loads, and of
+    /// those the ones every query of which traces a structure bound as a
+    /// root view (`DARNER_HW_RT_POSITIONS=1` reads those from the pool).
+    pub(in crate::emit) static TEST_TRI_VERTICES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]
@@ -7899,9 +7925,35 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` in `self.cur`,
-    /// returning the 1, 3, or 4 `i32` words to store into `dst..dst+N`.
-    fn emit_rq_attr_words(&mut self, rq: V, candidate: bool, kind: AttrKind) -> Vec<V> {
+    /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` (of lifted
+    /// query `qidx`) in `self.cur`, returning the 1, 3, or 4 `i32` words to
+    /// store into `dst..dst+N`. (A hit vertex read from the pool,
+    /// [`pool_vertex`], leaves `self.cur` at the block after the read.)
+    fn emit_rq_attr_words(&mut self, rq: V, qidx: usize, candidate: bool, kind: AttrKind) -> Vec<V> {
+        if let AttrKind::SynthTriVertex(role) = kind {
+            let made = self.synth_tri_vertex(rq, candidate, role);
+            // `DARNER_HW_RT_POSITIONS=1`: the hit triangle's own vertex where
+            // the host has a copy of it, for a structure bound as a root view
+            // (one picked from the heap has no instance array beside it).
+            let TlasSource::RootTable { tlas_slot } = self.rq.query_list[qidx].tlas else {
+                return made.to_vec();
+            };
+            if !super::super::hw_rt_positions() {
+                return made.to_vec();
+            }
+            let ops = if candidate {
+                [rq_op::CANDIDATE_INSTANCE_INDEX, rq_op::CANDIDATE_GEOMETRY_INDEX, rq_op::CANDIDATE_PRIMITIVE_INDEX]
+            } else {
+                [rq_op::COMMITTED_INSTANCE_INDEX, rq_op::COMMITTED_GEOMETRY_INDEX, rq_op::COMMITTED_PRIMITIVE_INDEX]
+            };
+            let c = self.cur;
+            let ids = ops.map(|op| self.s.ray_query_state_i32(c, rq, op));
+            let size = self.host_word(RootType::Other(USER_HIT_POSITIONS), 0, 0);
+            let array = SLOT_HIT_ARRAYS + (tlas_slot - SLOT_TLAS_BASE);
+            let (end, words) = pool_vertex(&mut self.s, c, size, array, ids, role, made);
+            self.cur = end;
+            return words.to_vec();
+        }
         let c = self.cur;
         match kind {
             AttrKind::InstanceId => {
@@ -7960,11 +8012,20 @@ impl<'a> Lower<'a> {
                     .collect()
             }
             AttrKind::ConstU32(k) => vec![self.s.m.i32(k)],
-            AttrKind::SynthTriVertex(0) => {
+            AttrKind::SynthTriVertex(_) => unreachable!("made above"),
+        }
+    }
+
+    /// The made-up hit triangle's vertex `idx` (as `i32` words) in `self.cur`:
+    /// the origin, or one of two vectors whose cross product faces the ray.
+    fn synth_tri_vertex(&mut self, rq: V, candidate: bool, idx: u8) -> [V; 3] {
+        let c = self.cur;
+        match idx {
+            0 => {
                 let z = self.s.m.i32(0);
-                vec![z, z, z]
+                [z, z, z]
             }
-            AttrKind::SynthTriVertex(idx) => {
+            _ => {
                 // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
                 // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
                 // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
@@ -8019,7 +8080,7 @@ impl<'a> Lower<'a> {
                     let z = self.s.m.bin(c, Bin::Sub, k_zero, ny);
                     (b, y, z)
                 };
-                vec![self.as_int(vx), self.as_int(vy), self.as_int(vz)]
+                [self.as_int(vx), self.as_int(vy), self.as_int(vz)]
             }
         }
     }
@@ -8041,7 +8102,8 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), v, guard);
                 return Ok(());
             }
-            AttrKind::SynthTriVertex(0) => {
+            // (Read from the query with `DARNER_HW_RT_POSITIONS=1`.)
+            AttrKind::SynthTriVertex(0) if !super::super::hw_rt_positions() => {
                 let z = self.s.m.i32(0);
                 for comp in 0..3u8 {
                     self.write(inst, Reg::V(reg + u16::from(comp)), z, guard);
@@ -8057,7 +8119,7 @@ impl<'a> Lower<'a> {
                     .rq_handles
                     .get(&qidx)
                     .ok_or("RayQuery handle not yet allocated for attribute load")?;
-                let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
+                let words = self.emit_rq_attr_words(rq, qidx, al.candidate, al.kind);
                 for (comp, w) in words.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + comp as u16), w, guard);
                 }
@@ -8102,7 +8164,7 @@ impl<'a> Lower<'a> {
                         .ok_or("RayQuery handle not yet allocated for merged attribute load")?;
                     let is_last = pos + 1 == queries.len() && !has_none;
                     if is_last {
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(rq, qidx, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -8118,7 +8180,7 @@ impl<'a> Lower<'a> {
                             .m
                             .terminate(cur_blk, Term::CondBr(eq, hit_blk, next_blk));
                         self.cur = hit_blk;
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(rq, qidx, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -8213,4 +8275,107 @@ pub(in crate::emit) fn pass_flag(s: &mut Shader, block: usize, count: V, test: P
     let holds = s.m.cmp(block, if test.less { pred::IULT } else { pred::IUGT }, a, b);
     let (all, none) = (s.m.i32(u32::MAX), s.m.i32(0));
     s.m.select(block, holds, all, none)
+}
+
+/// `DARNER_HW_RT_POSITIONS=1`: vertex `role` (0 to 2) of a hit triangle as
+/// the host's pool of positions holds it ([`SLOT_HIT_POOL`]), as `i32` words,
+/// from `block` on. `ids` are the hit's instance, geometry and primitive
+/// indices, `size` the pool's bytes ([`USER_HIT_POSITIONS`]), `array` the root
+/// UAV of the instance array of the structure traced. Where there is no copy
+/// (no pool bound, an instance's dword of `u32::MAX`, a copy's header or
+/// triangle not inside the pool, a geometry or triangle past the copy's
+/// counts) the words are `made` (the made-up vertex, as without the switch).
+/// Nothing is read where `size` is 0; every pool read is clamped into the
+/// pool, so a wrong offset gives a wrong vertex, never a read past it. Returns
+/// the block after the read and the words.
+///
+/// The pool's layout and the way to a triangle are CNF-Larp's (`larp-gpu`'s
+/// `rt`, GPL-3.0, which its replacement programs read); written for this tree.
+pub(in crate::emit) fn pool_vertex(
+    s: &mut Shader,
+    block: usize,
+    size: V,
+    array: u8,
+    ids: [V; 3],
+    role: u8,
+    made: [V; 3],
+) -> (usize, [V; 3]) {
+    /// `n` dwords at byte `at` of `h` (raw), as `i32`; with `size`, an `at`
+    /// past `size - 4n` reads at 0.
+    fn load(s: &mut Shader, c: usize, h: V, at: V, n: u8, size: Option<V>) -> [V; 3] {
+        let at = match size {
+            Some(size) => {
+                let room = s.m.i32(4 * u32::from(n));
+                let last = s.m.bin(c, Bin::Sub, size, room);
+                let inside = s.m.cmp(c, pred::IULE, at, last);
+                let zero = s.m.i32(0);
+                s.m.select(c, inside, at, zero)
+            }
+            None => at,
+        };
+        let (res, i32t) = (s.t.res_ret, s.t.i32);
+        let (iu, mask, align) = (s.m.undef(i32t), s.m.i8((1 << n) - 1), s.m.i32(4));
+        let r = s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align]);
+        let mut w = [iu; 3];
+        for (k, w) in w.iter_mut().enumerate().take(usize::from(n)) {
+            let f = s.m.extract(c, r, k as u32);
+            *w = s.m.cast(c, Cast::Bitcast, f, i32t);
+        }
+        w
+    }
+    let zero = s.m.i32(0);
+    let bound = s.m.cmp(block, pred::NE, size, zero);
+    let (c, join) = (s.m.new_block(), s.m.new_block());
+    s.m.terminate(block, Term::CondBr(bound, c, join));
+    let pool = s.root_uav_handle(SLOT_HIT_POOL);
+    let array = s.root_uav_handle(array);
+    let [instance, geometry, primitive] = ids;
+    let (k2, k4, k8, k36) = (s.m.i32(2), s.m.i32(4), s.m.i32(8), s.m.i32(36));
+    // The copy of the instance's bottom level (an index DXR keeps inside the
+    // array): its header inside the pool (`u32::MAX` is not, the pool being
+    // under 4 GiB).
+    let at = s.m.bin(c, Bin::Shl, instance, k2);
+    let [offset, ..] = load(s, c, array, at, 1, None);
+    let last = s.m.bin(c, Bin::Sub, size, k8);
+    let copy = s.m.cmp(c, pred::IULE, offset, last);
+    let base = s.m.select(c, copy, offset, zero);
+    // dword 0: G, the geometries; dword 1 + g: geometry g's first triangle;
+    // dword G + 1: the triangles.
+    let [geometries, ..] = load(s, c, pool, base, 1, Some(size));
+    let has_geometry = s.m.cmp(c, pred::IULT, geometry, geometries);
+    let g = s.m.select(c, has_geometry, geometry, zero);
+    let g4 = s.m.bin(c, Bin::Shl, g, k2);
+    let at = s.m.bin(c, Bin::Add, base, k4);
+    let at = s.m.bin(c, Bin::Add, at, g4);
+    let [first, ..] = load(s, c, pool, at, 1, Some(size));
+    let header = s.m.bin(c, Bin::Shl, geometries, k2);
+    let header = s.m.bin(c, Bin::Add, base, header);
+    let at = s.m.bin(c, Bin::Add, header, k4);
+    let [triangles, ..] = load(s, c, pool, at, 1, Some(size));
+    let n = s.m.bin(c, Bin::Add, first, primitive);
+    let in_copy = s.m.cmp(c, pred::IULT, n, triangles);
+    let no_wrap = s.m.cmp(c, pred::IUGE, n, first);
+    // Triangle n at 4 * (G + 2) + 36 * n of the copy: three float3.
+    let tri = s.m.bin(c, Bin::Mul, n, k36);
+    let at = s.m.bin(c, Bin::Add, header, k8);
+    let at = s.m.bin(c, Bin::Add, at, tri);
+    let vertex = s.m.i32(12 * u32::from(role));
+    let at = s.m.bin(c, Bin::Add, at, vertex);
+    let k12 = s.m.i32(12);
+    let last = s.m.bin(c, Bin::Sub, size, k12);
+    let in_pool = s.m.cmp(c, pred::IULE, at, last);
+    let ok = s.m.bin(c, Bin::And, copy, has_geometry);
+    let ok = s.m.bin(c, Bin::And, ok, in_copy);
+    let ok = s.m.bin(c, Bin::And, ok, no_wrap);
+    let ok = s.m.bin(c, Bin::And, ok, in_pool);
+    let read = load(s, c, pool, at, 3, Some(size));
+    let words: [V; 3] = std::array::from_fn(|k| s.m.select(c, ok, read[k], made[k]));
+    s.m.terminate(c, Term::Br(join));
+    let i32t = s.t.i32;
+    let out = std::array::from_fn(|k| {
+        let phi = s.m.phi(join, i32t);
+        s.m.set_phi(phi, vec![(words[k], c), (made[k], block)]);
+        phi
+    });
+    (join, out)
 }

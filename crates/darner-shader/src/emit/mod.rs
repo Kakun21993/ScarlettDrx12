@@ -158,7 +158,7 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    USER_TABLE_INDEX, TABLE_BUFFER_SLOTS, set_table_buffers, table_buffers,
+    USER_TABLE_INDEX, TABLE_BUFFER_SLOTS, SLOT_HIT_ARRAYS, SLOT_HIT_POOL, USER_HIT_POSITIONS, set_table_buffers, table_buffers,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     SLOT_TABLE_CBV_BASE, SLOT_TABLE_CBV_MAX, TABLE_CBV_STAGE_MAX, table_cbv_root,
 };
@@ -420,6 +420,31 @@ pub fn hw_rt_cap() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_CAP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_positions`], for its thread only.
+    pub(crate) static TEST_HW_RT_POSITIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_HW_RT_POSITIONS=1` (off unless 1): with [`hw_rt`], a lifted query
+/// whose program reads the hit triangle's vertices from the structure (to
+/// make its normal) reads them from the host's pool of hit-triangle
+/// positions ([`SLOT_HIT_POOL`]), where the host has a copy of that
+/// triangle; elsewhere, and without the pool, it keeps the made-up triangle
+/// it got before (one facing the ray). Only for queries of a structure bound
+/// as a root view (`lower/rayquery.rs`, `pool_vertex`). The host makes the
+/// pool when it is on (`darner-gpu`'s `hwrt::larp`, with
+/// `DARNER_HW_RT_HOST=larp`). Part of the translation: the shader cache keys
+/// on it.
+pub fn hw_rt_positions() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_POSITIONS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_POSITIONS").is_some_and(|v| v == "1"))
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].

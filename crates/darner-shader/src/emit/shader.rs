@@ -171,6 +171,20 @@ pub const SLOT_PAIR_MISSES: u8 = 250;
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
+/// With `DARNER_HW_RT_POSITIONS=1` (`rayquery.rs`): the root UAV
+/// `u<SLOT_HIT_POOL>` in [`ROOT_CBV_SPACE`], read only, is the host's pool of
+/// hit-triangle positions (`darner-gpu`'s `hwrt::larp`), and the root UAV
+/// `u<SLOT_HIT_ARRAYS + k>` the instance array of the top level bound at
+/// `t<SLOT_TLAS_BASE + k>`: one dword an instance, the pool offset of the
+/// copy of the bottom level it names (`u32::MAX`: none). At such an offset:
+/// dword 0 the geometry count G, dwords 1..=G each geometry's first triangle,
+/// dword G + 1 the triangles in all; triangle `n` at byte `4 * (G + 2) + 36 *
+/// n`, three float3 positions, the geometry's transform applied. The user-data
+/// dword [`USER_HIT_POSITIONS`] gives the pool's size. (The layout is
+/// CNF-Larp's, `larp-gpu`'s `rt`, GPL-3.0.)
+pub const SLOT_HIT_POOL: u8 = 254;
+/// See [`SLOT_HIT_POOL`]: the first of twelve root UAVs, beside the structures'.
+pub const SLOT_HIT_ARRAYS: u8 = SLOT_TLAS_BASE;
 
 /// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
 pub const PAIR_MISS_ENTRIES: u32 = 256;
@@ -235,6 +249,11 @@ pub const USER_PIXEL_MASK: u32 = 0x108;
 /// not known. Unknown, the program reads every view of the table through the host's slots,
 /// as without the setting.
 pub const USER_TABLE_INDEX: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host computes: the bytes
+/// of the pool of hit-triangle positions bound at [`SLOT_HIT_POOL`] and the
+/// instance arrays beside it, 0 when they are not bound (no pool): the
+/// program then reads neither and keeps its made-up triangle.
+pub const USER_HIT_POSITIONS: u32 = 0x10A;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

@@ -6334,6 +6334,31 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     mgr.empty_tlas.gpu_va
 }
 
+/// [`tlas_gpu_va`], and the card address of that top level's instance array
+/// in the pool of hit-triangle positions, for a program that reads them
+/// (`DARNER_HW_RT_POSITIONS=1`, `darner_shader::emit::SLOT_HIT_ARRAYS`):
+/// `None` without the pool ([`larp::bind_with_array`]).
+pub(crate) fn tlas_with_array(list: &HostList, console_tlas_va: u64) -> (u64, Option<u64>) {
+    if larp::on()
+        && let Some((gpu, array)) = larp::bind_with_array(list, console_tlas_va)
+    {
+        return (gpu, Some(array));
+    }
+    (tlas_gpu_va(list, console_tlas_va), None)
+}
+
+/// The bytes of the pool of hit-triangle positions [`tlas_with_array`] gives
+/// arrays in (`darner_shader::emit::USER_HIT_POSITIONS`), 0 without it.
+pub(crate) fn hit_positions_bytes() -> u32 {
+    if larp::on() { larp::pool_size() } else { 0 }
+}
+
+/// The pool of hit-triangle positions' card address
+/// (`darner_shader::emit::SLOT_HIT_POOL`), `None` without it.
+pub(crate) fn hit_positions_pool() -> Option<u64> {
+    larp::on().then(larp::pool).flatten()
+}
+
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     if larp::on() {
