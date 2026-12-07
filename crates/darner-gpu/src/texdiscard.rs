@@ -46,7 +46,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 pub fn texture_discard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_TEX_DISCARD").is_some_and(|v| v == "1");
+        let on = std::env::var_os("DARNER_TEX_DISCARD").is_some_and(|v| v == "1") || crate::ported_mips::ported_card_only_mips_on();
         if on {
             tracing::info!(
                 "title memory of final streamed textures is given back to Windows once their host copy holds it (DARNER_TEX_DISCARD=1)"
@@ -244,6 +244,23 @@ pub(crate) fn take_pending(resource: usize, serial: u64) -> bool {
         keeping.remove(resource);
     }
     stands
+}
+
+/// `DARNER_PORTED_CARD_ONLY_MIPS`: whether `resource`'s host copy `serial`
+/// is kept now (its memory given up, nothing since says it changed, the
+/// guards see no write of the title's since the last check); read only.
+pub(crate) fn kept_now(resource: usize, serial: u64) -> bool {
+    if KEPT_N.load(Relaxed) == 0 {
+        return false;
+    }
+    let (start, end, asked) = {
+        let keeping = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
+        match keeping.as_ref().and_then(|k| k.by_resource.get(&resource)) {
+            Some(k) if !k.pending && k.serial == serial => (k.start, k.end, k.asked),
+            _ => return false,
+        }
+    };
+    !matches!(crate::watch::writes_since(start, end, true, asked), Some((_, true)))
 }
 
 /// The title released `resource`.
