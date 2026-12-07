@@ -682,9 +682,9 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_AMBIENT_AIR", label: "menu.setting.fog_cap", values: &[("0.5", "0.5"), ("0.6", "0.6"), ("0.75", "0.75"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "menu.value.none")], live: false },
     // Off by default; HARDWARE is being measured (crate::hwrt).
     Item { var: RT, label: "menu.setting.ray_tracing", values: &[("off", "menu.value.off"), ("software", "menu.option.ray_tracing.software"), ("hardware", "menu.option.ray_tracing.hardware")], live: false },
-    // Left out by default on 32-lane hosts to avoid dark blocks underwater (#739);
-    // "1" (ON) runs them for testing.
-    Item { var: "DARNER_WATER_LIGHT", label: "menu.setting.water_light", values: UNSET_ON, live: false },
+    // Run by default (folded on 32-lane hosts, no dark blocks: pipeline::make); "0" (OFF)
+    // leaves them out, as before (#739).
+    Item { var: "DARNER_WATER_LIGHT", label: "menu.setting.water_light", values: &[("", "menu.value.on"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_LEAVE_OUT", label: "menu.setting.face_relocation_heat_haze", values: &[("02384a60fda6f2d0,731a39171b568298", "menu.option.face_relocation_heat_haze.02384a60fda6f2d0_731a39171b568298"), ("", "menu.option.face_relocation_heat_haze.default")], live: false },
     Item { var: "DARNER_EARLY_DEPTH", label: "menu.setting.early_depth_test", values: ON_UNSET, live: false },
     Item { var: "DARNER_WC_NO_BACK", label: "menu.setting.skip_big_copy_backs", values: ON_UNSET, live: false },

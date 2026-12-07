@@ -157,9 +157,9 @@ Darner that is `G/shader_cache.rs:503-516`. Each row below says only what is mis
   - `PS_VoxelizeVisiblity` (`405bfb31f54125ae`, rows `code.rs:286-541`); Darner likely refuses
     it with "an opaque lane mask" (`D/emit/lower.rs:4925`, :4936). Not run.
   - `TV_Tiled_LocalLights`, second row (`0x3030..0x3044`, `code.rs:600-630`, not on every
-    host): Darner leaves `5dc3b25986622949` and `6f225b641c5b0708` out by default on 32-lane
-    hosts (`G/pipeline/make.rs:258-282`, `DARNER_WATER_LIGHT=1` runs them, dark blocks), and
-    this row may be part of the fix for those blocks. Not run.
+    host): Darner folds `5dc3b25986622949` and `6f225b641c5b0708` on 32-lane hosts (one host
+    wave a console wave, so the first-lane read at 0x3040 is the console's) and runs them by
+    default (`DARNER_WATER_LIGHT=0` leaves them out); this row is for the unfolded form only.
   - `VS_WaterResolveTiled_Variant` (`24abbd85477b8da6`, length 704, `code.rs:709-754`);
     whether Darner's VCC rebuild gets the same driver result needs a capture.
 - **B2. Unread edges for three programs (`TABLE`, `by_hash/rules.rs`, 11 rows):**

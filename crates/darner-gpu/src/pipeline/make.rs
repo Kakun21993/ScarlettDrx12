@@ -264,13 +264,19 @@ fn leave_out() -> &'static [String] {
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
 /// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
 /// fxceless/victory-fork's README of 2026-11-27 names the same two programs and form). Left
-/// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739);
-/// `DARNER_WATER_LIGHT=1` (or WATER LIGHT in the F1 menu) runs them again.
+/// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739).
+///
+/// That form is no longer theirs: both are folded first (`darner_shader::emit`'s
+/// `FOLDED_FIRST_BY_DEFAULT`), two console lanes to a host lane, one host wave to a console
+/// wave, which the CPU model finds word for word the console's (`oracle64`'s
+/// `left_out_programs_fold_exactly`). So they run by default now; `DARNER_WATER_LIGHT=0`
+/// (OFF in the F1 menu, and ULTRA PERFORMANCE) leaves them out as
+/// before. Their card time folded was not measured yet.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    !*ASKED.get_or_init(|| std::env::var_os("DARNER_WATER_LIGHT").is_some_and(|v| v == "1"))
+    *ASKED.get_or_init(|| std::env::var_os("DARNER_WATER_LIGHT").is_some_and(|v| v == "0"))
         && darner_shader::emit::host_settings()[0] == 32
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
@@ -301,7 +307,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (DARNER_AMD_GLASS_PREPASS=1 keeps it), left out");
     }
     if water_light_left_out(shaders) {
-        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; DARNER_WATER_LIGHT=1 runs it), left out");
+        return Some("the water's tiled light on a host of 32-lane waves, left out (DARNER_WATER_LIGHT=0)");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {

@@ -1109,12 +1109,11 @@ const PRESETS: [&str; 7] = ["custom", "ultra", "low", "medium", "high", "veryhig
 /// (`DARNER_HW_RT=1`; the two never run together, crate `darner-gpu`, hwrt.rs). Not saved,
 /// those two lines of an older file stand.
 const RT: &str = "DARNER_MENU_RT";
-/// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the water light, the light,
-/// reflection and fog estimates, repainted textures, the gray shadow lift.
+/// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the light, reflection and fog
+/// estimates, repainted textures, the gray shadow lift ([`ULTRA_SET`]: the water light too).
 const ULTRA_OFF: &[&str] = &[
     "DARNER_BVH_BUILDER",
     "DARNER_HW_RT",
-    "DARNER_WATER_LIGHT",
     "DARNER_AMBIENT",
     "DARNER_AMBIENT_SPECULAR",
     "DARNER_AMBIENT_AIR",
@@ -1123,6 +1122,9 @@ const ULTRA_OFF: &[&str] = &[
 ];
 /// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
 /// memory arenas, which go to the PC's memory past that) ...
+/// ... the switches it turns off that run when unset: the water light (crate `darner-gpu`,
+/// pipeline/make.rs) ...
+const ULTRA_SET: &[(&str, &str)] = &[("DARNER_WATER_LIGHT", "0")];
 const ULTRA_MEMORY: &[(&str, &str)] = &[("DARNER_VRAM_BUDGET_MB", "6144"), ("DARNER_MEMORY_CARD_MB", "1536")];
 /// ... and the passes it leaves out: face relocation and heat haze (as the default does).
 const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
@@ -1563,6 +1565,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         // Over the rows and `--set`: every pass that costs and can go, goes.
         for k in ULTRA_OFF {
             s.remove(*k);
+        }
+        for (k, v) in ULTRA_SET {
+            s.insert((*k).to_owned(), (*v).to_owned());
         }
         s.insert("DARNER_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
         // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
@@ -3761,6 +3766,7 @@ DARNER_MENU_ULTRA=1
             assert!(!s.contains_key(*k), "{k} still set");
         }
         assert_eq!(get("DARNER_LEAVE_OUT"), Some(ULTRA_LEAVE_OUT));
+        assert_eq!(get("DARNER_WATER_LIGHT"), Some("0"));
         assert_eq!((get("DARNER_VRAM_BUDGET_MB"), get("DARNER_MEMORY_CARD_MB")), (Some("6144"), Some("1536")));
         assert_eq!(get("DARNER_MENU_ULTRA"), Some("1"));
         // Off, the rows count again.
