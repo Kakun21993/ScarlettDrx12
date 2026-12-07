@@ -25,6 +25,8 @@ mod preload_scope;
 #[cfg(windows)]
 mod preload_ui;
 #[cfg(windows)]
+mod rain_range;
+#[cfg(windows)]
 mod range_allocator;
 #[cfg(windows)]
 mod record_guard;

@@ -923,6 +923,10 @@ pub fn run(
         // kept from passing their 16-bit capacity, which writes below their
         // buffer (`record_guard`, from Gimzzy-Larp 3.0.0).
         crate::record_guard::install(hash.as_str(), image.base());
+        // `DARNER_RAIN_RANGE=0` (on by default): the height map's build reads
+        // the rain collision range copied with its view at the phase's
+        // prepare (`rain_range`, from CNF-Larp / larp).
+        crate::rain_range::install(hash.as_str(), image.base());
         // `DARNER_HW_RT=1` with `DARNER_HW_RT_HOST=inplace` (off unless set): the
         // title's ray-tracing structure memory is host buffers, the
         // structures built in it (`bvh_memory`, from CNF-Larp).

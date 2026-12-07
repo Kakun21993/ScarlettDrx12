@@ -632,6 +632,10 @@ mod tests {
             changed.extend(hooked.iter().map(|f| ("stream pager hook".to_owned(), f.rva, f.entry.len())));
         }
         changed.extend(record_guard_places(hooks));
+        if let Some(r) = hooks.rain_height_range {
+            changed.push(("rain height range's prepare hook".to_owned(), r.prepare.rva, r.prepare.entry.len()));
+            changed.extend(r.reads.iter().map(|c| ("rain height range's build call".to_owned(), c.rva, c.bytes.len())));
+        }
         changed.push(("key prompts' hook".to_owned(), build.key_prompts.string_assign.0 as usize, ENTRY));
         changed.extend(darner_loader::frame_rate::SITES.iter().map(|x| ("frame rate site".to_owned(), x.at, x.len)));
         changed.extend(darner_loader::heap_sites::sites().iter().map(|x| (format!("heap hook site {}", x.name), x.window, x.len as usize)));
@@ -703,6 +707,49 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no build has the record guard");
+    }
+
+    /// The rain height range (`apps/darner` `rain_range.rs`, on by default):
+    /// its detoured prepare and the build's two calls, apart from every other
+    /// change to title code the tables know (`subrender`'s, the range
+    /// allocator's, the audio lock's and the console instructions' too), and
+    /// from one another.
+    #[cfg(windows)]
+    #[test]
+    fn rain_range_touches_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let Some(r) = hooks.rain_height_range else { continue };
+            let mut ours = vec![("prepare hook".to_owned(), r.prepare.rva, r.prepare.entry.len())];
+            ours.extend(r.reads.iter().map(|c| (format!("build call {:#x}", c.rva), c.rva, c.bytes.len())));
+            let mut changed: Vec<(String, usize, usize)> =
+                other_code_changes(build, hooks).into_iter().filter(|(name, _, _)| !name.starts_with("rain height range's")).collect();
+            if let Some(s) = hooks.subrender {
+                changed.extend(subrender_sites(s));
+            }
+            if let Some(a) = hooks.range_allocator {
+                changed.push(("range allocator's slot ensure".to_owned(), a.slot_ensure.rva, a.slot_ensure.entry.len()));
+                changed.push(("range allocator's free-node check".to_owned(), a.is_free_node_head.rva, a.is_free_node_head.old.len()));
+            }
+            if let Some(a) = hooks.audio_mix_unlock {
+                changed.push(("audio mix's return".to_owned(), a.rva, a.bytes.len()));
+                changed.push(("audio mix's no-output hook".to_owned(), a.no_output.rva, a.no_output.entry.len()));
+            }
+            changed.extend(hooks.console_places.iter().map(|p| ("console instruction".to_owned(), p.rva, p.bytes.len())));
+            for (i, (name, rva, len)) in ours.iter().enumerate() {
+                for (other, o_rva, o_len) in &changed {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: rain height range's {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+                for (other, o_rva, o_len) in &ours[i + 1..] {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: rain height range's {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has the rain height range");
     }
 
     /// More recording threads (`DARNER_RECORDING_THREADS`, apps/darner
