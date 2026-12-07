@@ -199,7 +199,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // glass's depth and motion written behind characters without the early depth test
     // (DARNER_EARLY_DEPTH, on above since 2026-11-27); its own code needs no wave of 64 (three
     // first-lane reads of values the same in every lane, no LDS).
-    ("DARNER_LEAVE_OUT", ""),
+    // 2026-12-07: the heat-haze pass is left out again by default: route passes with it running
+    // showed flickering shadows here and there (the user; with it left out, and with all three
+    // restored passes left out, none; with only the defragmentation left out, still there).
+    ("DARNER_LEAVE_OUT", "731a39171b568298"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
