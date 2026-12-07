@@ -3091,7 +3091,7 @@ impl Menu {
                     let value = &self.values[row];
                     let pick = self.preset_pick.as_ref().filter(|_| item.var == PRESET);
                     let (label, _) = setting_value(item, value);
-                    let (mut shown, detail) = match pick {
+                    let (mut shown, mut detail) = match pick {
                         Some(pick) => (darner_core::i18n::format("menu.preset.press_enter", &[&shown_value(item, pick)]), None),
                         None if item.var == S_RES => large_series_s_resolution(
                             value, self.value(S_OUT), self.value(DLSS),
@@ -3104,8 +3104,11 @@ impl Menu {
                         // Keep the editable choice for the next start. The launcher can
                         // promote SOFTWARE to DXR, and a pending edit can differ as well.
                         let running = ray_mode().label();
-                        if shown != running {
+                        if !value.eq_ignore_ascii_case(running) {
                             shown = format!("{shown} (NOW: {running})");
+                        }
+                        if value == "hardware" && crate::hwrt::card_supported() == Some(false) {
+                            detail = Some(tr("menu.option.ray_tracing.no_dxr").to_owned());
                         }
                     }
                     let mark = if item.var == PAGE {
@@ -3304,6 +3307,10 @@ impl Menu {
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
         if item.var == DLSS && listed.get(next as usize).is_some_and(|(v, _)| *v == "dlaa") && self.value(CONSOLE) == "series-s" {
+            next = (next + step.signum()).rem_euclid(n);
+        }
+        // No HARDWARE ray tracing on a card without DXR 1.1: the line goes past it.
+        if item.var == RT && listed.get(next as usize).is_some_and(|(v, _)| *v == "hardware") && crate::hwrt::card_supported() == Some(false) {
             next = (next + step.signum()).rem_euclid(n);
         }
         // Past the list: `own`, the only value there.
@@ -5984,8 +5991,8 @@ mod tests {
         "software".clone_into(&mut menu.launched[row]);
         let mut measure = Measure::new();
         for (choice, running, expected, mark) in [
-            ("software", Mode::Hardware, "SOFTWARE (NOW: HARDWARE)", ""),
-            ("software", Mode::Software, "SOFTWARE", ""),
+            ("software", Mode::Hardware, "SOFTWARE (SLOW) (NOW: HARDWARE)", ""),
+            ("software", Mode::Software, "SOFTWARE (SLOW)", ""),
             ("off", Mode::Hardware, "OFF (NOW: HARDWARE)", "*"),
             ("hardware", Mode::Off, "HARDWARE (NOW: OFF)", "*"),
             ("hardware", Mode::Software, "HARDWARE (NOW: SOFTWARE)", "*"),

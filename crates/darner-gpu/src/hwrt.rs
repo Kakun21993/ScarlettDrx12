@@ -115,6 +115,17 @@ pub(crate) fn supported(device: &ID3D12Device) -> bool {
         && device.cast::<ID3D12Device5>().is_ok()
 }
 
+/// [`supported`] on the host card, for the F1 menu's HARDWARE choice; asked once. `None`
+/// before the host device exists: the choice stays offered.
+pub(crate) fn card_supported() -> Option<bool> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return Some(on);
+    }
+    let host = crate::host::host_made()?;
+    Some(*ON.get_or_init(|| supported(&host.device)))
+}
+
 /// Whether hardware RT is both requested and active on the host GPU.
 pub(crate) fn active() -> bool {
     requested() && manager().is_some()
