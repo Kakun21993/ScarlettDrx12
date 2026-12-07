@@ -69,7 +69,7 @@ pub(in crate::emit) fn query_flags(flags: u32) -> u32 {
 }
 
 /// Whether diagnostic lifting logs are enabled (`DARNER_HW_RT_WHY=1`).
-fn why_enabled() -> bool {
+pub(crate) fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_WHY").is_some_and(|v| v != "0"))
 }

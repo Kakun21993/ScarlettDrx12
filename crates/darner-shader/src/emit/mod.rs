@@ -435,6 +435,20 @@ pub fn hw_rt_cap() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_CAP").is_some_and(|v| v == "1"))
 }
 
+/// `DARNER_HW_RT_FORM` (`auto`, the default; `folded`: as before): with
+/// [`hw_rt`], a console wave64 compute program that the ladder folds for a
+/// 32-lane host ([`crate::fold`]) and one of whose structure walks the
+/// recogniser then refuses (the folded loop carries the rays of console lanes
+/// t and t+32 at once) is given the wave-wide branches instead ([`widen`]:
+/// each console wave two host waves of one group, meeting at group barriers)
+/// where that form translates for 32-lane waves and lifts every walk. Any
+/// other program keeps the form it had. Part of the translation: the shader
+/// cache keys on it.
+pub fn hw_rt_form_auto() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_HW_RT_FORM").ok().is_none_or(|v| !v.trim().eq_ignore_ascii_case("folded")))
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`hw_rt_positions`], for its thread only.
@@ -1465,6 +1479,54 @@ fn emit_strict(
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
         let wide_option = std::env::var_os("DARNER_WAVE_WIDE");
+        // A folded program with a structure walk the recogniser refused (two console lanes to a
+        // host lane: the loop carries two rays, `TraceShadowRays_Fullres` and
+        // `CS_TraceShadowRays_Full` of the title, 1.0.2.1) in the wave-wide branches instead, if
+        // that form lifts every walk ([`hw_rt_form_auto`]); else as it was. Not for the programs
+        // kept from the wave-wide forms (`skipped`, `DARNER_WAVE_WIDE=0`).
+        let walks_form = |shader: HostShader| -> HostShader {
+            let rq = &shader.ray_queries;
+            if !hw_rt() || !hw_rt_form_auto() || rq.lifted() == rq.found() || skipped || wide_option.as_ref().is_some_and(|v| v == "0") {
+                return shader;
+            }
+            let deep_on = std::env::var_os("DARNER_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            let Some(base) = bases.into_iter().flatten().next() else { return shader };
+            let again = widen(c, native, base, why, WidenMode::All, true);
+            report("wave-wide branches, for the walks (DARNER_HW_RT_FORM)", &again);
+            let digest: String = c.digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            let rt_why = lower::rayquery::why_enabled();
+            let before = format!("folded lifts {} of {} walks", rq.lifted(), rq.found());
+            match again {
+                Ok((two, wave)) if wave != Some(64) && two.ray_queries.found() > 0 && two.ray_queries.lifted() == two.ray_queries.found() => {
+                    if rt_why {
+                        eprintln!(
+                            "HWRT-FORM {digest}: wave-wide branches taken ({before}; wave-wide lifts {} of {}, group barriers)",
+                            two.ray_queries.lifted(),
+                            two.ray_queries.found()
+                        );
+                    }
+                    two
+                }
+                other => {
+                    if rt_why {
+                        let what = match &other {
+                            Ok((_, Some(64))) => "needs 64-lane waves".to_owned(),
+                            Ok((two, _)) => format!("lifts {} of {} walks", two.ray_queries.lifted(), two.ray_queries.found()),
+                            Err(e) => format!("does not translate: {e}"),
+                        };
+                        eprintln!("HWRT-FORM {digest}: folded kept ({before}; wave-wide {what})");
+                    }
+                    shader
+                }
+            }
+        };
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
         // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
@@ -1581,7 +1643,7 @@ fn emit_strict(
                         }
                     }
                     if let Ok(shader) = r {
-                        return Ok(shader);
+                        return Ok(walks_form(shader));
                     }
                 }
                 // Before anything approximate, the exact forms that cost group barriers.
@@ -1607,7 +1669,7 @@ fn emit_strict(
                     && (crate::fold::fits_host_regs(native.vgprs) || fold_first(c))
                     && let Ok(shader) = try_fold()
                 {
-                    return Ok(shader);
+                    return Ok(walks_form(shader));
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
@@ -1713,7 +1775,7 @@ fn emit_strict(
         if crate::fold::enabled() && !skipped && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
             && let Ok(shader) = try_fold()
         {
-            return Ok(shader);
+            return Ok(walks_form(shader));
         }
         // Folding is off by default for what it costs in card time, but a program no
         // other form takes was left untranslated and its dispatches dropped (three
@@ -1729,7 +1791,7 @@ fn emit_strict(
                 }
             }
             if let Ok(shader) = r {
-                return Ok(shader);
+                return Ok(walks_form(shader));
             }
         }
     }

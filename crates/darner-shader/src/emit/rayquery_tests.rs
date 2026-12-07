@@ -440,7 +440,8 @@ fn a_register_taken_over_for_another_value_is_no_copy_of_the_hit() {
 }
 
 /// `cargo test -p darner-shader --features host rayquery_tests -- --ignored --nocapture`
-/// with `DARNER_KNOWN_SHADERS` the path of a local `known-shaders.bin`.
+/// with `DARNER_KNOWN_SHADERS` the path of a local `known-shaders.bin`
+/// (`DARNER_KNOWN_SHADERS_ONLY=<hash>,...`: only the programs of those hashes).
 #[test]
 #[ignore = "reads a local shader cache of the title (DARNER_KNOWN_SHADERS)"]
 fn the_local_shader_cache_lifts_its_ray_queries() {
@@ -480,8 +481,14 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
         if !walks {
             continue;
         }
-        programs += 1;
         let short: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        // (`DARNER_KNOWN_SHADERS_ONLY=<hash>,...`: only those programs)
+        if let Ok(only) = std::env::var("DARNER_KNOWN_SHADERS_ONLY")
+            && !only.split(',').any(|h| !h.trim().is_empty() && short.starts_with(h.trim()))
+        {
+            continue;
+        }
+        programs += 1;
         rayquery::TEST_TRI_VERTICES.set((0, 0));
         match super::translate(container) {
             Ok(mut hs) => {
@@ -535,7 +542,8 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
         }
     }
     eprintln!(
-        "ray-tracing programs {programs}: all lifted {whole}, partly {partly}, none {none}, not translated {failed}, lifted not validating {invalid}; loops bvh64 {}/{}, bvh32 {}/{}",
+        "ray-tracing programs {programs}: all lifted {whole}, partly {partly}, none {none}, not translated {failed}, lifted not validating {invalid}{}; loops bvh64 {}/{}, bvh32 {}/{}",
+        if v.is_some() { "" } else { " (no validator: dxil.dll not found)" },
         lifted[0], found[0], lifted[1], found[1]
     );
     for (why, n) in &reasons {
