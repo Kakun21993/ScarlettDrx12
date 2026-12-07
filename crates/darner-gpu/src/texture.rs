@@ -109,6 +109,12 @@ pub(crate) struct Staging {
     /// then never read again (the texture is kept, or made anew).
     detiled_at: std::sync::atomic::AtomicU64,
     given: std::sync::atomic::AtomicBool,
+    /// The first title level from which every level's bytes were there at
+    /// the read the staging buffer holds ([`NEVER_READ`], [`NONE_THERE`];
+    /// `DARNER_FILLED_LEVELS`, [`filled_on`]), and the host copy's note of
+    /// the level its views start at (`crate::resource::HostTexture::filled_from`).
+    present: std::sync::atomic::AtomicU32,
+    filled_from: Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// A texture's detiling on the card ([`Staging::gpu`]).
@@ -221,6 +227,9 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// The frame its memory was last looked at for levels come since
+    /// (`DARNER_FILLED_LEVELS`, [`WATCH_FRAMES`]).
+    watched: u64,
     /// Until this frame a guarded texture is hashed at every check, after
     /// the hash found a change the guard had not seen ([`hot_textures`]).
     hot_until: u64,
@@ -314,6 +323,114 @@ fn partial_due(at: Option<u64>, frame: u64, written: bool) -> bool {
 fn partial_written() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_PARTIAL_WRITTEN").is_some_and(|v| v == "1"))
+}
+
+/// `DARNER_FILLED_LEVELS` (on; `=0` as before): a partly mapped texture
+/// whose read found pages of its finer levels not there (read as zeros:
+/// black, or flicker as they come and go) is shown from the first level
+/// from which every level's bytes were there ([`complete_from`]): the host
+/// copy notes that level when an upload of that read is submitted
+/// ([`Staging::note_held`]), its views start there
+/// (`crate::descriptor::host`, `make`), and its slots are made again once
+/// that upload has run when the level changes. A texture that lacks levels
+/// is looked at every [`WATCH_FRAMES`] frames between its reads
+/// ([`partial_due`]) and read again as soon as one more level is there.
+///
+/// Ported from CNF-Larp's `LARP_FILLED_LEVELS` (`larp-gpu` `texevents.rs`:
+/// `filled_on`, `complete_from`, `runs`, `shown_from_levels`,
+/// `filled_read`, `filled_watch`, `find`), itself ported there from
+/// DropItLikeItsHot (commit 827990626, `DILIH_FILLED_LEVELS` and
+/// `DILIH_FILLED_WATCH`, `dilih-gpu` `filled.rs`); fitted to this tree's
+/// staging buffers and host copies. On by default, as there.
+pub(crate) fn filled_on() -> bool {
+    let on = crate::toggled!("DARNER_FILLED_LEVELS");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(on, "textures: views start at the first level whose bytes are there (DARNER_FILLED_LEVELS)");
+    });
+    on
+}
+
+/// A staging buffer's first level with all bytes there ([`Staging::present`]):
+/// not read since it was made, or read in a way that did not ask (as before:
+/// the views are not clamped).
+const NEVER_READ: u32 = u32::MAX;
+/// Its last read found not even the smallest level's bytes all there.
+const NONE_THERE: u32 = u32::MAX - 1;
+
+/// Frames between looks at the memory of a texture that lacks levels
+/// ([`filled_on`]).
+const WATCH_FRAMES: u64 = 8;
+
+/// Since the start ([`filled_on`]): uploads submitted of reads that lacked
+/// levels, textures whose views were made again for a change of the first
+/// level with bytes, reads made early for levels come since.
+pub(crate) static FILLED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The first title level a view of a texture read from level `held` on
+/// shows, its last read having found every level's bytes there from
+/// `present` on: `held`, or `present` where that is a later level below
+/// `end` (the host copy's last level + 1, in title levels).
+fn shown_from_levels(held: u32, present: u32, end: u32) -> u32 {
+    if present > held && present < end { present } else { held }
+}
+
+/// The pieces of a texture's memory laid out as `layout` that hold its
+/// levels from `first` on, (offset, length), smallest level first in each
+/// slice: one run from 0 for one slice ([`Layout::bytes_from`]), one run per
+/// slice for several (slice s at s times the slice's size, its levels from
+/// `first` a prefix of it). `None` where the layout's slices are not the
+/// title's (3D, thick blocks, several samples) and `first` is not 0.
+/// (CNF-Larp `texevents.rs` `runs`.)
+///
+/// [`Layout::bytes_from`]: darner_formats::texture::Layout::bytes_from
+fn level_runs(layout: &darner_formats::texture::Layout, first: u32) -> Option<Vec<(u64, u64)>> {
+    let d = &layout.desc;
+    if first == 0 || first >= d.mips {
+        return Some(vec![(0, layout.size)]);
+    }
+    if layout.slices == 1 {
+        return Some(vec![(0, layout.bytes_from(first))]);
+    }
+    if layout.thick || d.dimension == darner_formats::texture::Dimension::Tex3d || d.samples != 1 {
+        return None;
+    }
+    let end = layout.mips[first as usize..]
+        .iter()
+        .map(|m| match m.tail {
+            Some(_) => layout.alignment,
+            None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(d.element_bytes),
+        })
+        .max()
+        .unwrap_or(layout.slice_size)
+        .min(layout.slice_size);
+    Some((0..u64::from(layout.slices)).map(|s| (s * layout.slice_size, end)).collect())
+}
+
+/// Whether every byte of `layout`'s levels from `level` on is there at
+/// `memory` now (by 64 KiB block, [`mapped_bytes`]); `read`: the bytes the
+/// staging buffer reads, all or nothing where the slices are not the
+/// title's ([`level_runs`]), for `level == held` only.
+fn level_there(memory: *const u8, layout: &darner_formats::texture::Layout, level: u32, held: u32, read: usize) -> bool {
+    let there = |pieces: &[(u64, u64)]| {
+        pieces.iter().all(|&(at, len)| {
+            // SAFETY: an address inside the texture's memory; nothing is read.
+            mapped_bytes(unsafe { memory.add(at as usize) }, len as usize) >= len
+        })
+    };
+    match level_runs(layout, level) {
+        Some(pieces) => there(&pieces),
+        None => level == held && there(&[(0, read as u64)]),
+    }
+}
+
+/// The first title level from `held` on from which every level's bytes at
+/// `memory` are there now ([`level_there`]). [`NONE_THERE`]: not even the
+/// smallest level. (CNF-Larp `texevents.rs` `complete_from`.)
+fn complete_from(memory: *const u8, layout: &darner_formats::texture::Layout, held: u32, read: usize) -> u32 {
+    (held..layout.desc.mips.max(held + 1))
+        .find(|&level| level_there(memory, layout, level, held, read))
+        .unwrap_or(NONE_THERE)
 }
 
 /// Whether a guarded texture whose memory the hash found changed although
@@ -2988,6 +3105,72 @@ impl Staging {
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        if filled_on() {
+            self.note_filled();
+        }
+    }
+
+    /// `DARNER_FILLED_LEVELS` ([`filled_on`]): the host copy notes the
+    /// level the upload submitted now lets its views start at (0: the
+    /// view's own), and if that changed, the texture's slots are made again
+    /// once the upload has run (CNF-Larp `filled_read`; a finer level is
+    /// shown only once its bytes are in the host copy).
+    fn note_filled(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let present = self.present.load(Relaxed);
+        let shown = shown_from_levels(self.first, present, self.mips);
+        let from = if shown > self.first { shown } else { 0 };
+        if present != NEVER_READ && present != self.first {
+            let n = FILLED[0].fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    uploads = n,
+                    remade = FILLED[1].load(Relaxed),
+                    read_early = FILLED[2].load(Relaxed),
+                    memory = ?self.memory,
+                    held = self.first,
+                    first_with_bytes = present,
+                    "textures: a read found levels without bytes; its views start at the first level with bytes \
+                     (DARNER_FILLED_LEVELS; said at powers of two)"
+                );
+            }
+        }
+        if self.filled_from.swap(from, Relaxed) != from {
+            FILLED[1].fetch_add(1, Relaxed);
+            crate::descriptor::host::levels_changed_after(self.memory as u64);
+        }
+    }
+
+    /// What the staging buffer holds from now on was read with every
+    /// level's bytes there from title level `present` on ([`filled_on`]).
+    fn read_levels(&self, present: u32) {
+        self.present.store(present, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The first level from which every level's bytes are there now, for a
+    /// read of memory not all mapped ([`complete_from`]; [`NEVER_READ`]
+    /// with `DARNER_FILLED_LEVELS=0`).
+    fn levels_there(&self) -> u32 {
+        if filled_on() { complete_from(self.memory, &self.layout, self.first, self.read) } else { NEVER_READ }
+    }
+
+    /// Whether a partly mapped texture that lacks levels at its last read
+    /// is read before [`partial_due`] says: looked at every
+    /// [`WATCH_FRAMES`] frames, read once the next finer level is there
+    /// (CNF-Larp `filled_watch`, by the texture's use here, not a pass).
+    fn levels_come(&self, last: &mut Last, frame: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let present = self.present.load(Relaxed);
+        if !filled_on() || present == NEVER_READ || present <= self.first || frame < last.watched + WATCH_FRAMES {
+            return false;
+        }
+        last.watched = frame;
+        let next = if present == NONE_THERE { self.layout.desc.mips.max(1) - 1 } else { present - 1 };
+        let come = next >= self.first && level_there(self.memory, &self.layout, next, self.first, self.read);
+        if come {
+            FILLED[2].fetch_add(1, Relaxed);
+        }
+        come
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -3117,6 +3300,8 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                // (Not asked which levels are there: shown as before.)
+                self.read_levels(NEVER_READ);
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -3189,6 +3374,7 @@ impl Staging {
                     }
                     last.hash = Some(hash);
                     found_blind(last);
+                    self.read_levels(self.first);
                     self.detile(bytes);
                 }
                 true
@@ -3229,7 +3415,7 @@ impl Staging {
             // see no write ([`partial_due`]): a change they miss shows up
             // to 30 frames late.
             let frame = crate::frame::current();
-            if !exact && !partial_due(last.partial, frame, seen) {
+            if !exact && !partial_due(last.partial, frame, seen) && !self.levels_come(last, frame) {
                 if seen {
                     // Read in the next frame: the write is not forgotten.
                     last.asked = 0;
@@ -3249,6 +3435,7 @@ impl Staging {
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
+                self.read_levels(self.levels_there());
                 self.detile(read);
                 true
             });
@@ -3275,6 +3462,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
+                self.read_levels(self.first);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -3293,6 +3481,7 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
+        self.read_levels(self.first);
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -3315,6 +3504,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                self.read_levels(self.first);
                 self.detile(read);
             }
             true
@@ -3348,6 +3538,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
+                self.read_levels(self.first);
                 self.detile(read);
                 changed = true;
             }
@@ -3381,6 +3572,7 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest(read));
+                self.read_levels(if got >= size as u64 { self.first } else { self.levels_there() });
                 self.detile(read);
             }
             got
@@ -4156,6 +4348,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         gpu,
         detiled_at: std::sync::atomic::AtomicU64::new(0),
         given: std::sync::atomic::AtomicBool::new(false),
+        present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+        filled_from: copy.filled_from.clone(),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -4809,6 +5003,89 @@ mod partial_tests {
         assert!(!partial_due(Some(100), 101, false));
         assert!(!partial_due(Some(100), 129, false));
         assert!(partial_due(Some(100), 130, false));
+    }
+}
+
+#[cfg(test)]
+mod filled_tests {
+    use super::{NEVER_READ, NONE_THERE, complete_from, level_runs, shown_from_levels};
+    use darner_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    /// (CNF-Larp `texevents.rs` `filled_tests`.)
+    #[test]
+    fn views_start_at_the_first_level_with_bytes() {
+        // All there, or not read yet: the levels the view holds.
+        assert_eq!(shown_from_levels(0, 0, 12), 0);
+        assert_eq!(shown_from_levels(2, NEVER_READ, 12), 2);
+        // Not even the smallest level: as before (nothing coarser to show).
+        assert_eq!(shown_from_levels(2, NONE_THERE, 12), 2);
+        // Finer levels lacking: from the first one with bytes.
+        assert_eq!(shown_from_levels(0, 3, 12), 3);
+        assert_eq!(shown_from_levels(2, 11, 12), 11);
+        // Past the host texture's levels: as before.
+        assert_eq!(shown_from_levels(2, 12, 12), 2);
+    }
+
+    fn layout(depth: u32) -> Layout {
+        Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 2048,
+            height: 2048,
+            depth,
+            mips: 12,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_levels_from_one_on_are_a_prefix_of_each_slice() {
+        let one = layout(1);
+        assert_eq!(level_runs(&one, 0), Some(vec![(0, one.size)]));
+        assert_eq!(level_runs(&one, 3), Some(vec![(0, one.bytes_from(3))]));
+        let two = layout(2);
+        let runs = level_runs(&two, 3).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].0, two.slice_size);
+        assert!(runs[0].1 < two.slice_size && runs[0].1 == runs[1].1);
+    }
+
+    /// A texture whose smaller levels have arrived and whose larger ones
+    /// have not, or only the largest: shown from the first level from which
+    /// all are there.
+    #[test]
+    fn the_first_complete_level_is_found_by_mapped_blocks() {
+        use crate::memcalls::sys::*;
+        const BLOCK: u64 = 64 << 10;
+        let l = layout(1);
+        let up = |n: u64| n.div_ceil(BLOCK) * BLOCK;
+        let three = up(l.bytes_from(3));
+        assert!(three < l.bytes_from(2));
+        // SAFETY: our own reservation, freed below.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), l.size as usize, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let commit = |at: u64, len: u64| {
+                let ptr = base.add(at as usize);
+                assert_eq!(VirtualAlloc(ptr.cast(), len as usize, MEM_COMMIT, PAGE_READWRITE), ptr.cast());
+            };
+            let read = l.size as usize;
+            assert_eq!(complete_from(base, &l, 0, read), NONE_THERE);
+            commit(0, three);
+            assert_eq!(complete_from(base, &l, 0, read), 3);
+            // The largest level too, the two between still away.
+            let one = up(l.bytes_from(1));
+            commit(one, l.size - one);
+            assert_eq!(complete_from(base, &l, 0, read), 3);
+            // Read from level 5 on: all of those are there.
+            assert_eq!(complete_from(base, &l, 5, l.bytes_from(5) as usize), 5);
+            commit(three, one - three);
+            assert_eq!(complete_from(base, &l, 0, read), 0);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
     }
 }
 

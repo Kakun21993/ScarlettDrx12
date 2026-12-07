@@ -9429,6 +9429,37 @@ fn make_twinned(
                     };
                     crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
                 }
+                // `DARNER_FILLED_LEVELS` (`crate::texture::filled_on`): a
+                // texture whose last upload lacked the bytes of its finer
+                // levels (zeros: black) is shown from the first level from
+                // which all were there, in title levels, before the view is
+                // moved to the host copy's own (ported from CNF-Larp's
+                // `LARP_FILLED_LEVELS`, `texevents.rs` `find`). Of 2D views
+                // and 2D array views, as `from_base`.
+                let filled = copy.filled_from.load(std::sync::atomic::Ordering::Relaxed);
+                if filled > 0 && copy.tiled.is_none() && crate::texture::filled_on() {
+                    // SAFETY: a live resource.
+                    let own = unsafe { texture.GetDesc() };
+                    let one_2d = own.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && own.DepthOrArraySize == 1;
+                    if desc.is_none() && one_2d {
+                        desc = Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: own.Format,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                            Shader4ComponentMapping: 5768,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_SRV {
+                                    MostDetailedMip: copy.base,
+                                    MipLevels: u32::MAX,
+                                    PlaneSlice: 0,
+                                    ResourceMinLODClamp: 0.0,
+                                },
+                            },
+                        });
+                    }
+                    if let Some(desc) = &mut desc {
+                        crate::tiles::show_from(desc, filled, copy.base + u32::from(own.MipLevels));
+                    }
+                }
                 if copy.base > 0
                     && let Some(desc) = &mut desc
                 {
