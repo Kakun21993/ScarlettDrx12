@@ -6,8 +6,23 @@ use std::ffi::OsStr;
 ///
 /// A switch used to be on whenever its variable existed, so `DARNER_D3D12_WARP=0` (typed to switch it off, or left
 /// over from comparing two runs) still selected the software adapter. Any other value keeps the old meaning.
+/// The value is trimmed first ([`is_zero`]).
 fn value_is_on(value: Option<&OsStr>) -> bool {
-    value.is_some_and(|v| v != "0")
+    value.is_some_and(|v| !is_zero(v))
+}
+
+/// The value without the white space around it: `set DARNER_X=0 && darner ...` in a `.cmd` keeps the space
+/// before `&&`, and `0 ` left the switch on. A value that is not Unicode is taken as it is. Ported from larp
+/// (larpcity), commit 5e78821.
+fn trimmed(value: &OsStr) -> &OsStr {
+    value.to_str().map_or(value, |v| OsStr::new(v.trim()))
+}
+
+/// Whether a switch's value is `0`, the spaces around it left out (switched off). [`toggled!`] reads it so
+/// too; [`asked_for!`] takes `1` with spaces around it (larp (larpcity), commit 39f2d1a: `DARNER_HDR=1 `
+/// kept HDR off).
+fn is_zero(value: &OsStr) -> bool {
+    trimmed(value) == "0"
 }
 
 /// Whether the environment variable `name` switches something on.
@@ -28,7 +43,8 @@ macro_rules! toggled {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
             match BIT.get_or_init(|| match $crate::ab::bit($name) {
                 Some(bit) => Err(bit),
-                None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
+                // (Trimmed as `is_zero` does: other crates expand this too.)
+                None => Ok(std::env::var_os($name).is_none_or(|v| v.to_str().map_or(v != "0", |t| t.trim() != "0"))),
             }) {
                 Ok(on) => *on,
                 Err(bit) => $crate::ab::on(*bit),
@@ -37,7 +53,7 @@ macro_rules! toggled {
         #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var_os($name).is_none_or(|v| v != "0"))
+            *ON.get_or_init(|| std::env::var_os($name).is_none_or(|v| v.to_str().map_or(v != "0", |t| t.trim() != "0")))
         }
     }};
 }
@@ -56,7 +72,8 @@ macro_rules! asked_for {
             if let Some(bit) = $crate::ab::bit($name) {
                 return Err(bit);
             }
-            Ok(std::env::var_os($name).is_some_and(|v| v == "1"))
+            // (Trimmed as `is_one` does: other crates expand this too.)
+            Ok(std::env::var_os($name).is_some_and(|v| v.to_str().map_or(v == "1", |t| t.trim() == "1")))
         });
         match *asked {
             Ok(on) => on,
@@ -154,8 +171,31 @@ mod tests {
     #[test]
     fn other_values_keep_their_old_meaning() {
         // Documented as `=1`; anything else that was on before stays on: only `0` is new.
-        for value in ["", "true", "yes", "2", "00", " 0", "0 "] {
+        for value in ["", "true", "yes", "2", "00"] {
             assert!(value_is_on(Some(OsStr::new(value))), "{value:?}");
         }
+    }
+
+    /// Ported from larp (larpcity), commit 5e78821.
+    #[test]
+    fn zero_turns_it_off_even_with_spaces() {
+        for value in ["0", "0 ", " 0", "\t0\r\n"] {
+            assert!(!value_is_on(Some(OsStr::new(value))), "{value:?} should turn the switch off");
+        }
+    }
+
+    /// The macros read the values trimmed. Ported from larp (larpcity), commits 5e78821 and 39f2d1a.
+    #[cfg(windows)]
+    #[test]
+    fn the_macros_read_values_trimmed() {
+        // SAFETY: names no other code reads, set before they are read once.
+        unsafe {
+            std::env::set_var("DARNER_SWITCH_TEST_ASKED", "1 ");
+            std::env::set_var("DARNER_SWITCH_TEST_TOGGLED", " 0\r\n");
+            std::env::set_var("DARNER_SWITCH_TEST_SET", "0 ");
+        }
+        assert!(crate::asked_for!("DARNER_SWITCH_TEST_ASKED"), "`1 ` asks for it");
+        assert!(!crate::toggled!("DARNER_SWITCH_TEST_TOGGLED"), "` 0` turns it off");
+        assert!(!crate::on_if_set!("DARNER_SWITCH_TEST_SET"), "`0 ` leaves it off");
     }
 }
