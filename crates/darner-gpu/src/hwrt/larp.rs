@@ -80,6 +80,14 @@
 //! its recording); and a refusal at a call ends the record there in the
 //! list's order ([`forget`]). The flashing lights, water tiles and far clouds
 //! seen with this side and not `super`'s (2026-12-07) were the suspect.
+//!
+//! The lights still flicker with the checks (2026-12-07), so this side's
+//! remaining differences from `super`'s can each be taken away by a switch
+//! (all off by default, [`over`], [`compacting`], [`updates_off`],
+//! [`tlas_rebuild`], [`decode_cpu`], [`full_barriers`]), and
+//! `DARNER_HW_RT_INPLACE_STALE=1` counts traces of a top level after a
+//! bottom level it names was written again in place ([`stale`]); the
+//! report's "bisect" line counts them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -129,6 +137,270 @@ fn checks() -> bool {
     })
 }
 
+// ---- the differences from `super`'s side, one switch each ----
+//
+// Lights (road lights, a car's number-plate light) flicker when the camera
+// moves with this side and not with `super`'s (2026-12-07; hit-triangle
+// positions and update parity ruled out by runs). The switches below take
+// this side's remaining differences away one by one, so a drive with each
+// tells which one it is. Each is read once (not through `DARNER_AB`: a call
+// and its recording must take the same side); unset is the behaviour before
+// them, and they are counted in the "bisect" line of the report.
+
+/// The value of the environment variable `name`, trimmed; `None` unset or
+/// empty.
+fn setting(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// What a rehydrate does where a structure of its level stands at its
+/// destination (`DARNER_HW_RT_INPLACE_REHYDRATE_OVER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    /// `keep` (unset): built into the standing structure's range when that
+    /// is large enough, so top levels built before it trace bytes rewritten
+    /// under them.
+    Keep,
+    /// `beside`: built into a new range; the standing structure's range goes
+    /// when its last holder lets it go (the top levels built while it stood,
+    /// the lists that built or bound them), so those top levels trace it
+    /// unchanged and those built after name the new one.
+    Beside,
+    /// `skip`: nothing recorded; the standing structure stays.
+    Skip,
+}
+
+/// [`Over`] of a setting's value; `None` for a value it does not know.
+fn over_of(v: Option<&str>) -> Option<Over> {
+    match v {
+        None | Some("keep") => Some(Over::Keep),
+        Some("beside") => Some(Over::Beside),
+        Some("skip") => Some(Over::Skip),
+        Some(_) => None,
+    }
+}
+
+fn over() -> Over {
+    static V: OnceLock<Over> = OnceLock::new();
+    *V.get_or_init(|| {
+        let v = setting("DARNER_HW_RT_INPLACE_REHYDRATE_OVER");
+        over_of(v.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(value = v.as_deref().unwrap_or_default(), "DARNER_HW_RT_INPLACE_REHYDRATE_OVER: not keep, beside or skip; keep is used");
+            Over::Keep
+        })
+    })
+}
+
+/// What a compaction copy does (`DARNER_HW_RT_INPLACE_COMPACT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compaction {
+    /// Unset (or `1`): compacts to the size the card wrote ([`copied`]).
+    On,
+    /// `0`: a clone, of the source's whole size; refused as larger where the
+    /// title gave a range of the compacted size it was told (most are).
+    Clone,
+    /// `full`: a clone, and the title is told every structure's whole size
+    /// as its compacted size (the card writes none), so the range it gives
+    /// the copy holds the clone. `super`'s side keeps whole structures too.
+    Full,
+}
+
+/// [`Compaction`] of a setting's value; `None` for a value it does not know.
+fn compaction_of(v: Option<&str>) -> Option<Compaction> {
+    match v {
+        None | Some("1") => Some(Compaction::On),
+        Some("0") => Some(Compaction::Clone),
+        Some("full") => Some(Compaction::Full),
+        Some(_) => None,
+    }
+}
+
+fn compacting() -> Compaction {
+    static V: OnceLock<Compaction> = OnceLock::new();
+    *V.get_or_init(|| {
+        let v = setting("DARNER_HW_RT_INPLACE_COMPACT");
+        compaction_of(v.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(value = v.as_deref().unwrap_or_default(), "DARNER_HW_RT_INPLACE_COMPACT: not 1, 0 or full; 1 is used");
+            Compaction::On
+        })
+    })
+}
+
+/// `name` set to exactly `0` (trimmed).
+fn zero(name: &str) -> bool {
+    setting(name).is_some_and(|v| v == "0")
+}
+
+/// `name` set to exactly `1` (trimmed).
+fn one(name: &str) -> bool {
+    setting(name).is_some_and(|v| v == "1")
+}
+
+/// `DARNER_HW_RT_INPLACE_UPDATES=0`: no update (`PERFORM_UPDATE`) of either
+/// level; each is recorded as a full build in place where that fits the range
+/// the title gave, else refused (counted). Tests refits as the cause.
+fn updates_off() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| zero("DARNER_HW_RT_INPLACE_UPDATES"))
+}
+
+/// `DARNER_HW_RT_INPLACE_TLAS_REBUILD=1`: top levels are always built in
+/// full, never updated ([`updates_off`] for top levels alone).
+fn tlas_rebuild() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| one("DARNER_HW_RT_INPLACE_TLAS_REBUILD"))
+}
+
+/// Whether an update of level `top` is made a full build by the switches
+/// (`updates`: [`updates_off`], `tops`: [`tlas_rebuild`]). Pure, for testing.
+fn no_refit(top: bool, updates: bool, tops: bool) -> bool {
+    updates || (top && tops)
+}
+
+/// `DARNER_HW_RT_INPLACE_DECODE=cpu`: the console's packed indices (format
+/// 53) and quantised positions (format 16) decoded on the CPU when the list
+/// is recorded, by `super`'s decoders, into the list's upload memory, in
+/// place of our card passes ([`DECODE`], [`POSITIONS`]); a geometry the CPU
+/// cannot decode keeps the card pass (counted).
+fn decode_cpu() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        let v = setting("DARNER_HW_RT_INPLACE_DECODE");
+        if v.as_deref().is_some_and(|v| v != "cpu" && v != "card") {
+            tracing::warn!(value = v.as_deref().unwrap_or_default(), "DARNER_HW_RT_INPLACE_DECODE: not cpu or card; card is used");
+        }
+        v.as_deref() == Some("cpu")
+    })
+}
+
+/// `DARNER_HW_RT_INPLACE_BARRIERS=full`: a global UAV barrier and a global
+/// aliasing barrier before and after every structure build, update,
+/// rehydrate and copy (and the instance pass), and before every trace bound
+/// to a host top level ([`bind`]), in place of the barriers that name the
+/// structures (larpcity 5b29228, ported in part).
+fn full_barriers() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        let v = setting("DARNER_HW_RT_INPLACE_BARRIERS");
+        if v.as_deref().is_some_and(|v| v != "full" && v != "targeted") {
+            tracing::warn!(value = v.as_deref().unwrap_or_default(), "DARNER_HW_RT_INPLACE_BARRIERS: not full or targeted; targeted is used");
+        }
+        v.as_deref() == Some("full")
+    })
+}
+
+/// A global UAV barrier and a global aliasing barrier ([`full_barriers`]).
+fn full() -> [D3D12_RESOURCE_BARRIER; 2] {
+    let aliasing = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    [uav_barrier(), aliasing]
+}
+
+/// `DARNER_HW_RT_INPLACE_STALE=1`: counts the traces of a top level after a
+/// bottom level it names was written again in place (an update, or a build
+/// or rehydrate at the same card address) with no build or update of the top
+/// level since, which DXR does not allow ([`stale`]). Costs a read of a top
+/// level's instances at each of its builds and a look-up a named bottom level
+/// at each trace bound.
+fn stale_counted() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| one("DARNER_HW_RT_INPLACE_STALE"))
+}
+
+/// The switches above that are not at their defaults, for the log; empty
+/// when none is.
+fn bisect_set() -> Vec<String> {
+    let mut set = Vec::new();
+    if over() != Over::Keep {
+        set.push(format!("REHYDRATE_OVER={}", if over() == Over::Beside { "beside" } else { "skip" }));
+    }
+    match compacting() {
+        Compaction::On => {}
+        Compaction::Clone => set.push("COMPACT=0".to_owned()),
+        Compaction::Full => set.push("COMPACT=full".to_owned()),
+    }
+    if updates_off() {
+        set.push("UPDATES=0".to_owned());
+    }
+    if tlas_rebuild() {
+        set.push("TLAS_REBUILD=1".to_owned());
+    }
+    if decode_cpu() {
+        set.push("DECODE=cpu".to_owned());
+    }
+    if full_barriers() {
+        set.push("BARRIERS=full".to_owned());
+    }
+    if stale_counted() {
+        set.push("STALE=1".to_owned());
+    }
+    set
+}
+
+/// Write generations: each structure mapped takes the next ([`Structure::generation`]).
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn generation() -> u64 {
+    GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The bottom levels a top level's instances name, from their 64-byte
+/// descriptions (`bytes`, the bottom level's address at +56): each once, in
+/// address order, none for 0. Pure, for testing.
+fn instance_names(bytes: &[u8]) -> Vec<u64> {
+    let mut names: Vec<u64> = bytes
+        .chunks_exact(64)
+        .map(|d| u64::from_le_bytes([d[56], d[57], d[58], d[59], d[60], d[61], d[62], d[63]]))
+        .filter(|&a| a != 0)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Of the bottom levels a top level named when it was built (`names`: the
+/// name each is mapped at, its card address and its generation then), those
+/// written again in place since (`now`: what is mapped at a name now, its
+/// card address and generation; the same address with another generation),
+/// and those no longer mapped. One mapped at another address (a rehydrate
+/// beside it) is not written under the top level. Pure, for testing.
+fn stale(names: &[(u64, u64, u64)], now: impl Fn(u64) -> Option<(u64, u64)>) -> (u64, u64) {
+    names.iter().fold((0, 0), |(changed, ended), &(name, gpu, generation)| match now(name) {
+        Some((g, n)) if g == gpu && n != generation => (changed + 1, ended),
+        Some(_) => (changed, ended),
+        None => (changed, ended + 1),
+    })
+}
+
+/// Where a rehydrate's structure goes ([`Over`]): into the standing
+/// structure's range, into a new range, or nowhere (skipped). `standing`:
+/// the structure mapped at the destination, if any (its level, its size,
+/// whether it lies in a range of ours); `top` and `need`: the rehydrate's
+/// level and bytes. Pure, for testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Standing,
+    New,
+    Skip,
+}
+
+fn rehydrate_place(over: Over, standing: Option<(bool, u64, bool)>, top: bool, need: u64) -> Place {
+    let over_one = standing.filter(|s| s.0 == top);
+    match (over, over_one) {
+        (Over::Skip, Some(_)) => Place::Skip,
+        (Over::Keep, Some((_, size, true))) if size >= need => Place::Standing,
+        _ => Place::New,
+    }
+}
+
 /// Set once both memory detours are in place ([`memory_hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -140,6 +412,10 @@ pub fn memory_hooked() {
         "hardware ray tracing, in place (DARNER_HW_RT_HOST=inplace): the title's structure memory (a block, a free) is the layer's; \
          prebuild, build, rehydrate and copy are answered with host structures built in it"
     );
+    let set = bisect_set();
+    if !set.is_empty() {
+        tracing::info!(set = set.join(" "), "hardware ray tracing, in place: switches DARNER_HW_RT_INPLACE_* that differ from the default");
+    }
 }
 
 /// Whether the builder's calls are answered here: asked, the detours placed,
@@ -454,7 +730,34 @@ const C_POST_COPIED: usize = 60;
 const C_MISMATCH_FULL: usize = 61;
 const C_MISMATCH_REFUSED: usize = 62;
 const C_SOURCE_ELSEWHERE: usize = 63;
-const C_REFUSED: usize = 64;
+/// The bisect switches' counts: rehydrates over a structure built beside it,
+/// skipped; compaction copies made clones by the switch, of them refused as
+/// larger; compacted sizes the title was told as the whole size; updates made
+/// full builds by the switches, refused so, of the full builds those given
+/// our scratch where the title's was short; packed index and quantised
+/// position buffers decoded on the CPU, geometries the CPU could not decode
+/// (the card pass then); global barriers before traces; traces of a top level
+/// after a bottom level it names was written again in place, the bottom
+/// levels so seen, named ones no longer mapped.
+const C_OVER_BESIDE: usize = 64;
+const C_OVER_SKIPPED: usize = 65;
+const C_CLONED: usize = 66;
+const C_CLONED_LARGER: usize = 67;
+const C_SIZES_WHOLE: usize = 68;
+const C_REFIT_FULL: usize = 69;
+const C_REFIT_REFUSED: usize = 70;
+const C_REFIT_OWN_SCRATCH: usize = 71;
+const C_CPU_INDICES: usize = 72;
+const C_CPU_POSITIONS: usize = 73;
+const C_CPU_FAILED: usize = 74;
+const C_TRACE_BARRIERS: usize = 75;
+const C_STALE_TRACES: usize = 76;
+const C_STALE_NAMES: usize = 77;
+const C_STALE_ENDED: usize = 78;
+/// Build calls recorded with a top level after a bottom level, built with no
+/// barrier between them (but with `DARNER_HW_RT_INPLACE_BARRIERS=full`).
+const C_MIXED: usize = 79;
+const C_REFUSED: usize = 80;
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 const C_COUNT: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
 static C: [AtomicU64; C_COUNT] = [const { AtomicU64::new(0) }; C_COUNT];
@@ -572,6 +875,13 @@ struct Structure {
     /// What an update of it must match: its full build's (kept through its
     /// updates; a copy's is its source's).
     shape: Arc<Shape>,
+    /// Its write's [`generation`]: a new one at every build, update,
+    /// rehydrate or copy mapped ([`stale`]).
+    generation: u64,
+    /// A top level, with `DARNER_HW_RT_INPLACE_STALE=1`: the bottom levels
+    /// its instances named at its newest build or update (the name each is
+    /// mapped at, its card address, its generation).
+    names: Option<Arc<Vec<(u64, u64, u64)>>>,
 }
 
 /// What DXR asks an update (`PERFORM_UPDATE`) to share with the build it
@@ -963,12 +1273,27 @@ pub(crate) fn bind(list: &HostList, title: u64) -> u64 {
     let w = windows();
     let top = (title != 0)
         .then(|| {
-            map_read().as_ref().and_then(|m| named(m, title, w, |s| s.top)).map(|(_, s, moved)| {
+            let m = map_read();
+            let m = m.as_ref()?;
+            named(m, title, w, |s| s.top).map(|(_, s, moved)| {
+                if let Some(names) = s.names.as_ref().filter(|_| stale_counted()) {
+                    let (changed, ended) = stale(names, |name| m.get(&name).map(|b| (b.gpu, b.generation)));
+                    if changed > 0 {
+                        add(C_STALE_TRACES, 1);
+                        add(C_STALE_NAMES, changed);
+                    }
+                    add(C_STALE_ENDED, ended);
+                }
                 (s.gpu, s.resource.clone(), s.holds.clone(), s.ranges.clone(), moved)
             })
         })
         .flatten();
     if let Some((gpu, resource, holds, ranges, moved)) = top {
+        if full_barriers() {
+            // SAFETY: an open list.
+            unsafe { crate::barstat::rb(&list.list, &full()) };
+            add(C_TRACE_BARRIERS, 1);
+        }
         list.keep(&resource);
         if let Some(holds) = holds {
             list.hold(Box::new(holds));
@@ -1790,11 +2115,12 @@ struct Job {
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source,
-    /// triangles, corner swap, vertices).
-    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
+    /// triangles, corner swap, vertices, the title's address of the buffer).
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32, u64)>,
     /// Bottom level: quantised positions (vertex format 16) to decode
-    /// (geometry, source of the header and vertices, vertices, stride).
-    positions: Vec<(usize, (u64, u64), u32, u32)>,
+    /// (geometry, source of the header and vertices, vertices, stride, the
+    /// title's address of the vertices).
+    positions: Vec<(usize, (u64, u64), u32, u32, u64)>,
     /// Bottom level, ours: the title's 16- or 32-bit indices to clamp
     /// (geometry, host address, triangles, vertices, 4-byte indices).
     clamps: Vec<(usize, u64, u32, u32, bool)>,
@@ -1830,6 +2156,12 @@ struct Job {
     /// A build's: the bytes of the range the title gave `dest` at the call
     /// ([`placed`]); `None` for a rehydrate's.
     range: Option<u64>,
+    /// Asked as an update, made a full build by `DARNER_HW_RT_INPLACE_UPDATES=0`
+    /// or `DARNER_HW_RT_INPLACE_TLAS_REBUILD=1` ([`no_refit`]).
+    refit: bool,
+    /// Top level: the title's address of its instance descriptions (read
+    /// for [`Structure::names`]).
+    instances_at: u64,
 }
 
 impl Job {
@@ -1866,6 +2198,10 @@ pub(crate) fn built(list: crate::object::This, count: u32, descs: *const u8) {
         if let Some(mut job) = job(list, dest, d + 8, &mut copies) {
             job.posts = posts;
             job.source = read::<u64>(d + 0x20).unwrap_or(0);
+            if job.flags & 0x20 != 0 && no_refit(job.top, updates_off(), tlas_rebuild()) {
+                job.flags &= !0x20;
+                job.refit = true;
+            }
             size_job(mgr, &mut job);
             // An update writes where its source stands and needs the
             // source's bytes, not a full build's. An update with no
@@ -2062,11 +2398,15 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
                 None => compaction(from, mode == COMPACT),
             };
             if checked && size > given {
+                if mode == COMPACT && compacting() != Compaction::On {
+                    add(C_CLONED_LARGER, 1);
+                }
                 larger(dest, size, given, if compact.is_some() { "a compaction copy" } else { "a copy" });
                 gone(m, dest);
                 return false;
             }
             let (from_gpu, top, holds, shape) = (from.gpu, from.top, from.holds.clone(), from.shape.clone());
+            let names = from.names.clone();
             // A compacted structure takes updates as its source did (the title
             // updates it in place, in the range of the compacted size) and is
             // not compacted again; a clone keeps the source's flags and
@@ -2108,7 +2448,11 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             // than all of the list's writes (ported from larp (larpcity),
             // commit 5b29228).
             unsafe {
-                crate::barstat::rb(&l4,&[crate::host::uav_barrier(&from_resource)]);
+                if full_barriers() {
+                    crate::barstat::rb(&l4, &full());
+                } else {
+                    crate::barstat::rb(&l4,&[crate::host::uav_barrier(&from_resource)]);
+                }
                 l4.CopyRaytracingAccelerationStructure(dest, from_gpu, how);
             }
             let mut pass = false;
@@ -2133,6 +2477,7 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             // its positions were copied) live while the list holds them.
             unsafe {
                 match pool.filter(|_| pass) {
+                    _ if full_barriers() => crate::barstat::rb(&l4, &full()),
                     Some(copies) => crate::barstat::rb(&l4,&[
                         crate::host::uav_barrier(block),
                         crate::host::uav_barrier(&copies._pool),
@@ -2159,6 +2504,8 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
                     compacted,
                     updated,
                     shape,
+                    generation: generation(),
+                    names,
                 },
             );
             add(C_COPIES, 1);
@@ -2177,6 +2524,11 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
 /// compacts it to, where it does (else a clone, counted by why), and the
 /// bytes the copy writes.
 fn compaction(from: &Structure, compact: bool) -> (Option<u64>, u64) {
+    if compact && compacting() != Compaction::On {
+        // (`DARNER_HW_RT_INPLACE_COMPACT=0|full`: a clone of the whole size)
+        add(C_CLONED, 1);
+        return (None, from.size);
+    }
     let n = compact
         .then(|| {
             if !from.compactable {
@@ -2226,6 +2578,8 @@ fn job(list: crate::object::This, dest: u64, inputs: u64, copies: &mut Copies) -
         shape: Shape::of(flags, Vec::new(), if top { count } else { 0 }),
         source: 0,
         range: None,
+        refit: false,
+        instances_at: if top { at } else { 0 },
     };
     if count == 0 {
         return Some(job);
@@ -2249,15 +2603,15 @@ fn job(list: crate::object::This, dest: u64, inputs: u64, copies: &mut Copies) -
         match geometry(at + i * 56, &mut found) {
             Ok(g) => {
                 let k = job.geometries.len();
-                if let Some((source, triangles, swap)) = g.decode {
+                if let Some((source, triangles, swap, ib)) = g.decode {
                     // SAFETY: triangle descriptions (`geometry` makes only those).
                     let vertices = unsafe { g.desc.Anonymous.Triangles.VertexCount };
-                    job.decodes.push((k, source, triangles, swap, vertices));
+                    job.decodes.push((k, source, triangles, swap, vertices, ib));
                 }
-                if let Some((source, stride)) = g.positions {
+                if let Some((source, stride, vb)) = g.positions {
                     // SAFETY: as above.
                     let vertices = unsafe { g.desc.Anonymous.Triangles.VertexCount };
-                    job.positions.push((k, source, vertices, stride));
+                    job.positions.push((k, source, vertices, stride, vb));
                 }
                 if let Some((source, triangles, vertices, wide)) = g.clamp {
                     job.clamps.push((k, source, triangles, vertices, wide));
@@ -2513,11 +2867,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 struct Made {
     desc: D3D12_RAYTRACING_GEOMETRY_DESC,
     /// The packed index buffer to decode: (host address and bias,
-    /// triangles, corner swap).
-    decode: Option<((u64, u64), u32, bool)>,
+    /// triangles, corner swap, the title's address).
+    decode: Option<((u64, u64), u32, bool, u64)>,
     /// The quantised positions to decode: (host address and bias of the
-    /// header, stride).
-    positions: Option<((u64, u64), u32)>,
+    /// header, stride, the title's address of the vertices).
+    positions: Option<((u64, u64), u32, u64)>,
     /// Ours: the title's indices to clamp (host address, triangles,
     /// vertices, 4-byte indices).
     clamp: Option<(u64, u32, u32, bool)>,
@@ -2575,7 +2929,7 @@ fn geometry(g: u64, copies: &mut Copies) -> Result<Made, Refusal> {
         if quantised {
             let header = gpu - HEADER;
             // (the decoded buffer's address is set when it is made)
-            positions = Some(((header & !15, header & 15), stride as u32));
+            positions = Some(((header & !15, header & 15), stride as u32, vb));
             0
         } else if vertex_format == 6 {
             // (the sanitised buffer's address is set when it is made)
@@ -2609,7 +2963,7 @@ fn geometry(g: u64, copies: &mut Copies) -> Result<Made, Refusal> {
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (None, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
+            (None, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -2698,6 +3052,106 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
     add(C_TRANSFORMS, n as u64);
 }
 
+/// `DARNER_HW_RT_INPLACE_DECODE=cpu` ([`decode_cpu`]): the jobs' packed
+/// index buffers and quantised positions decoded on the CPU by `super`'s
+/// decoders into `l`'s upload memory, their geometries pointed there and
+/// their card passes taken out. A geometry the CPU cannot decode keeps its
+/// card pass (counted), as do all of them when there is no upload memory.
+fn cpu_decode(l: &HostList, jobs: &mut [Job]) {
+    let mut stage: Vec<u8> = Vec::new();
+    // (job, geometry, offset in the stage, indices (else positions))
+    let mut done: Vec<(usize, usize, u64, bool)> = Vec::new();
+    for (k, job) in jobs.iter().enumerate() {
+        for &(g, _, triangles, swap, vertices, ib) in &job.decodes {
+            match cpu_indices(ib, triangles, vertices, swap, &mut stage) {
+                Some(at) => done.push((k, g, at, true)),
+                None => add(C_CPU_FAILED, 1),
+            }
+        }
+        for &(g, _, vertices, stride, vb) in &job.positions {
+            match cpu_positions(vb, vertices, stride, &mut stage) {
+                Some(at) => done.push((k, g, at, false)),
+                None => add(C_CPU_FAILED, 1),
+            }
+        }
+    }
+    if done.is_empty() {
+        return;
+    }
+    let Some((gpu, data)) = l.scratch(stage.len() as u64) else {
+        add(C_CPU_FAILED, done.len() as u64);
+        return;
+    };
+    // SAFETY: `data` maps `stage.len()` bytes of upload memory the list holds
+    // until it is reset.
+    unsafe { std::ptr::copy_nonoverlapping(stage.as_ptr(), data, stage.len()) };
+    for (k, g, at, indices) in done {
+        let job = &mut jobs[k];
+        if indices {
+            job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu + at;
+            job.decodes.retain(|d| d.0 != g);
+            add(C_CPU_INDICES, 1);
+        } else {
+            job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = gpu + at;
+            job.positions.retain(|p| p.0 != g);
+            add(C_CPU_POSITIONS, 1);
+        }
+    }
+}
+
+/// The packed index buffer at the title's `ib` decoded on the CPU into
+/// `stage` (`super::decode_title_meshlet_ib`: 16-bit indices, a triangle
+/// naming a vertex at or past `vertices` 0 0 0, corners 0 and 2 swapped with
+/// `swap`), `triangles` whole triangles (those past the buffer's 0 0 0, as
+/// [`DECODE`] writes them, so the count the prebuild was told stands): the
+/// offset in `stage`; `None` where it cannot be read.
+fn cpu_indices(ib: u64, triangles: u32, vertices: u32, swap: bool, stage: &mut Vec<u8>) -> Option<u64> {
+    let len = packed_indices(ib);
+    if len == 0 || triangles == 0 {
+        return None;
+    }
+    // (a piece's address is not memory: its system copy is read, as
+    // [`packed_indices`] reads the header)
+    let at = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
+    if !at.is_multiple_of(4) {
+        return None;
+    }
+    let (off, _) = super::decode_title_meshlet_ib(at, triangles * 3, vertices, swap, stage)?;
+    let end = (off + u64::from(triangles) * 6) as usize;
+    if stage.len() < end {
+        stage.resize(end, 0);
+    }
+    Some(off)
+}
+
+/// The quantised positions (vertex format 16) at the title's `vb` decoded on
+/// the CPU into `stage` (`super::decode_title_quant24_vb`: R32G32B32_FLOAT,
+/// a position not finite or farther than 1e10 NaN): the offset in `stage`;
+/// `None` where they cannot be read.
+fn cpu_positions(vb: u64, vertices: u32, stride: u32, stage: &mut Vec<u8>) -> Option<u64> {
+    let header = vb.checked_sub(HEADER)?;
+    if vertices == 0 {
+        return None;
+    }
+    // (a piece's address is not memory: its system copy is read, as
+    // [`geometry`] reads the header)
+    let at = crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header) + HEADER;
+    super::decode_title_quant24_vb(at, vertices, u64::from(stride), stage).map(|d| d.0)
+}
+
+/// The bottom levels named by the `count` instance descriptions at the
+/// title's `at` ([`instance_names`]); none where they cannot be read.
+fn instances_named(at: u64, count: u32) -> Vec<u64> {
+    if at == 0 || count == 0 {
+        return Vec::new();
+    }
+    let mut bytes = vec![0u8; count as usize * 64];
+    if !crate::host::read_into(at as *const u8, &mut bytes) {
+        return Vec::new();
+    }
+    instance_names(&bytes)
+}
+
 /// Records `jobs` into the title's list `list`: the copies they read brought
 /// up to date, then [`record_jobs`].
 fn record(list: crate::object::This, jobs: Vec<Job>, copies: Copies, rehydrate: bool) {
@@ -2772,9 +3226,23 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     let _span = crate::timeline::span("hwrt larp: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     let Some(ready) = passes() else { return false };
+    if rehydrate && over() == Over::Skip {
+        // (`DARNER_HW_RT_INPLACE_REHYDRATE_OVER=skip`: the structure standing
+        // there stays, and nothing is recorded for it)
+        let m = map_read();
+        let before = jobs.len();
+        jobs.retain(|j| {
+            let standing = m.as_ref().and_then(|m| m.get(&j.dest)).map(|s| (s.top, s.size, s.lease.is_some()));
+            rehydrate_place(Over::Skip, standing, j.top, j.info.ResultDataMaxSizeInBytes) != Place::Skip
+        });
+        add(C_OVER_SKIPPED, (before - jobs.len()) as u64);
+    }
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
+    }
+    if decode_cpu() {
+        cpu_decode(l, &mut jobs);
     }
     let mut passes = false;
     // The buffers our passes wrote: made readable by the builds before them,
@@ -2801,7 +3269,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap, vertices) in &job.decodes {
+            for &(g, (source, bias), triangles, swap, vertices, _) in &job.decodes {
                 let at = carve.take(decoded_indices(triangles));
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
@@ -2819,7 +3287,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             ready.positions.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), vertices, stride) in &job.positions {
+            for &(g, (source, bias), vertices, stride, _) in &job.positions {
                 let at = carve.take(u64::from(vertices) * 12);
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
@@ -2921,6 +3389,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             // on the counts buffer its view is without one; ported from larp
             // (larpcity), commit 5b29228).
             match copies {
+                _ if full_barriers() => crate::barstat::rb(&l.list, &full()),
                 Some(c) => crate::barstat::rb(&l.list,&[crate::host::uav_barrier(&c._pool)]),
                 None => crate::barstat::rb(&l.list,&[crate::host::uav_barrier(&ready.counts)]),
             }
@@ -2991,8 +3460,14 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
                     Some(Full::Mismatch) => add(C_MISMATCH_FULL, 1),
                     None => {}
                 }
+                if job.refit {
+                    add(C_REFIT_FULL, 1);
+                }
             }
             Plan::Refused(why, writes) => {
+                if job.refit {
+                    add(C_REFIT_REFUSED, 1);
+                }
                 let what = match why {
                     Refused::SourceElsewhere => {
                         add(C_SOURCE_ELSEWHERE, 1);
@@ -3021,15 +3496,30 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         // One the title allocated: at its destination, in its block. A
         // rehydrate's: into the mapped one's range where that is one and large
         // enough, else into a new range.
+        // (`DARNER_HW_RT_INPLACE_STALE=1`: what a top level's instances name,
+        // read with no lock of this module held)
+        let named_raw = if job.top && stale_counted() { instances_named(job.instances_at, job.count) } else { Vec::new() };
+        let w = if job.top && stale_counted() { windows() } else { None };
+        // (`DARNER_HW_RT_INPLACE_REHYDRATE_OVER=beside`: never into the
+        // mapped one's range: [`rehydrate_place`])
         let at_place = match &job.block {
             Some(block) => Some((block.clone(), job.dest, None)),
-            None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
-                Some(s) => {
-                    add(C_IN_PLACE, 1);
-                    Some((s.3, s.4, s.5))
+            None => {
+                let standing = mapped.as_ref().map(|s| (s.0, s.2, s.5.is_some()));
+                let need = info.ResultDataMaxSizeInBytes;
+                match (rehydrate_place(over(), standing, job.top, need), mapped) {
+                    (Place::Standing, Some(s)) => {
+                        add(C_IN_PLACE, 1);
+                        Some((s.3, s.4, s.5))
+                    }
+                    _ => {
+                        if over() == Over::Beside && standing.is_some_and(|s| s.0 == job.top) {
+                            add(C_OVER_BESIDE, 1);
+                        }
+                        Lease::take(need).map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l))))
+                    }
                 }
-                None => Lease::take(info.ResultDataMaxSizeInBytes).map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
-            },
+            }
         };
         let mut m = map();
         let m = m.get_or_insert_with(BTreeMap::new);
@@ -3052,6 +3542,13 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         }
         let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
         match job.scratch {
+            // (an update made a full build by the switches: ours where the
+            // title gave it an update's scratch)
+            Some((_, range)) if need > range && job.refit => {
+                add(C_REFIT_OWN_SCRATCH, 1);
+                scratch_at.push(Err(scratch_len));
+                scratch_len += need.max(1).next_multiple_of(256);
+            }
             // (an update made a full build needs the full build's scratch,
             // more than the title gave it)
             Some((_, range)) if need > range => {
@@ -3119,6 +3616,16 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             (p.clone(), slots - 1)
         });
         let at = slot.as_ref().map(|s| s.1);
+        if compacting() == Compaction::Full
+            && let Some((p, s)) = &slot
+        {
+            // (`DARNER_HW_RT_INPLACE_COMPACT=full`: the whole size is the
+            // compacted size the title is told; the card writes none)
+            // SAFETY: the mapping of a buffer of at least `s + 1` qwords,
+            // alive while `p` is; the card does not write it on this path.
+            unsafe { std::ptr::write_volatile(p.data.cast::<u64>().add(*s as usize), size) };
+            add(C_SIZES_WHOLE, 1);
+        }
         // (an update keeps the full build's qword of the structure it updates,
         // and its own is its newest update's, [`Structure::compacted_size`])
         if updating && m.get(&job.dest).is_some_and(Structure::resized) {
@@ -3131,6 +3638,15 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             Some(s) => s.shape.clone(),
             None => Arc::new(std::mem::take(&mut job.shape)),
         };
+        // (the bottom levels named, as they stand now in the list's order)
+        let names = (job.top && stale_counted()).then(|| {
+            Arc::new(
+                named_raw
+                    .iter()
+                    .filter_map(|&n| named(m, n, w, |s| !s.top).map(|(key, s, _)| (key, s.gpu, s.generation)))
+                    .collect::<Vec<_>>(),
+            )
+        });
         put(
             m,
             job.dest,
@@ -3148,6 +3664,8 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
                 compacted,
                 updated,
                 shape,
+                generation: generation(),
+                names,
             },
         );
         descs.push((
@@ -3199,7 +3717,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     };
     // One barrier for the builds: they read what shaders wrote earlier on
     // this list (skinned vertices, our passes).
-    let mut before = vec![uav_barrier()];
+    let mut before = if full_barriers() { Vec::from(full()) } else { vec![uav_barrier()] };
     before.extend(readable(true));
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -3207,6 +3725,11 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     // SAFETY: an open list; our leases are in unordered access, the
     // post-build buffer is new, in the common state.
     unsafe { crate::barstat::rb(&l4,&before) };
+    // (a top level built after a bottom level of the same call, with no
+    // barrier between them but with `DARNER_HW_RT_INPLACE_BARRIERS=full`)
+    if descs.iter().skip_while(|d| jobs[d.2].top).any(|d| jobs[d.2].top) {
+        add(C_MIXED, 1);
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if let Some(c) = copies
@@ -3220,18 +3743,24 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
+        for (i, ((desc, _, _, slot), at)) in descs.iter_mut().zip(&scratch_at).enumerate() {
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            // (`DARNER_HW_RT_INPLACE_COMPACT=full`: the size was written by the CPU)
+            let info = slot.filter(|_| compacting() != Compaction::Full).map(|s| {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: post_gpu + 8 * u64::from(s),
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                }
             });
+            if i > 0 && full_barriers() {
+                crate::barstat::rb(&l4, &full());
+            }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        let mut after = vec![uav_barrier()];
+        let mut after = if full_barriers() { Vec::from(full()) } else { vec![uav_barrier()] };
         after.extend(readable(false));
         crate::barstat::rb(&l4,&after);
     }
@@ -4002,6 +4531,32 @@ pub(crate) fn report_line() {
         got(C_POST_UNFLAGGED),
         got(C_POST_NO_BUFFER),
     );
+    let set = bisect_set();
+    tracing::info!(
+        "hardware ray tracing, in place,bisect ({}): rehydrates over a structure built beside it {}, skipped {}; compaction \
+         copies made clones {} (refused larger {}), compacted sizes told whole {}; updates made full builds {} (refused {}, \
+         our scratch {}); decoded on the CPU: packed index buffers {}, quantised position buffers {}, failed (card then) \
+         {}; global barriers before traces {}; build calls with a top level after a bottom level {}; top levels traced \
+         after a bottom level they name changed {} (bottom levels so {}, named ones ended {}{})",
+        if set.is_empty() { "defaults".to_owned() } else { set.join(" ") },
+        got(C_OVER_BESIDE),
+        got(C_OVER_SKIPPED),
+        got(C_CLONED),
+        got(C_CLONED_LARGER),
+        got(C_SIZES_WHOLE),
+        got(C_REFIT_FULL),
+        got(C_REFIT_REFUSED),
+        got(C_REFIT_OWN_SCRATCH),
+        got(C_CPU_INDICES),
+        got(C_CPU_POSITIONS),
+        got(C_CPU_FAILED),
+        got(C_TRACE_BARRIERS),
+        got(C_MIXED),
+        got(C_STALE_TRACES),
+        got(C_STALE_NAMES),
+        got(C_STALE_ENDED),
+        if stale_counted() { "" } else { "; not counted: DARNER_HW_RT_INPLACE_STALE=1" },
+    );
     let refused: Vec<String> = Refusal::ALL
         .iter()
         .filter_map(|r| {
@@ -4017,8 +4572,8 @@ pub(crate) fn report_line() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALLOW_COMPACTION, Full, GeomKey, Plan, Refused, Shape, Standing, TRIANGLES, a_to_b, b_to_a, live_parts, moved,
-        named, plan,
+        ALLOW_COMPACTION, Compaction, Full, GeomKey, Over, Place, Plan, Refused, Shape, Standing, TRIANGLES, a_to_b, b_to_a,
+        compaction_of, instance_names, live_parts, moved, named, no_refit, over_of, plan, rehydrate_place, stale,
     };
     use std::collections::BTreeMap;
 
@@ -4214,5 +4769,85 @@ mod tests {
         assert_eq!(buffers, [2, 3, 4]);
         assert_eq!(leases, [10]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    /// The bisect switches' values: unset is today's behaviour, the named
+    /// values theirs, anything else unknown (the caller warns and keeps
+    /// today's).
+    #[test]
+    fn bisect_values_read_as_documented() {
+        assert_eq!(over_of(None), Some(Over::Keep));
+        assert_eq!(over_of(Some("keep")), Some(Over::Keep));
+        assert_eq!(over_of(Some("beside")), Some(Over::Beside));
+        assert_eq!(over_of(Some("skip")), Some(Over::Skip));
+        assert_eq!(over_of(Some("1")), None);
+        assert_eq!(compaction_of(None), Some(Compaction::On));
+        assert_eq!(compaction_of(Some("1")), Some(Compaction::On));
+        assert_eq!(compaction_of(Some("0")), Some(Compaction::Clone));
+        assert_eq!(compaction_of(Some("full")), Some(Compaction::Full));
+        assert_eq!(compaction_of(Some("off")), None);
+    }
+
+    /// `UPDATES=0` makes updates of both levels full builds, `TLAS_REBUILD=1`
+    /// only top levels'.
+    #[test]
+    fn refits_are_taken_away_by_level() {
+        for top in [false, true] {
+            assert!(!no_refit(top, false, false));
+            assert!(no_refit(top, true, false));
+            assert!(no_refit(top, true, true));
+        }
+        assert!(!no_refit(false, false, true));
+        assert!(no_refit(true, false, true));
+    }
+
+    /// A rehydrate goes into the standing structure's range only with
+    /// `keep`, over one of its level, in a range of ours large enough; with
+    /// `beside` always into a new range; with `skip` nowhere where one of
+    /// its level stands, else into a new range.
+    #[test]
+    fn a_rehydrate_over_a_structure_goes_where_the_switch_says() {
+        let bottom = Some((false, 4096, true));
+        assert_eq!(rehydrate_place(Over::Keep, bottom, false, 4096), Place::Standing);
+        assert_eq!(rehydrate_place(Over::Keep, bottom, false, 4097), Place::New);
+        assert_eq!(rehydrate_place(Over::Keep, Some((false, 4096, false)), false, 1024), Place::New);
+        assert_eq!(rehydrate_place(Over::Keep, Some((true, 4096, true)), false, 1024), Place::New);
+        assert_eq!(rehydrate_place(Over::Keep, None, false, 1024), Place::New);
+        assert_eq!(rehydrate_place(Over::Beside, bottom, false, 1024), Place::New);
+        assert_eq!(rehydrate_place(Over::Beside, None, false, 1024), Place::New);
+        assert_eq!(rehydrate_place(Over::Skip, bottom, false, 1024), Place::Skip);
+        assert_eq!(rehydrate_place(Over::Skip, bottom, false, 1 << 20), Place::Skip);
+        assert_eq!(rehydrate_place(Over::Skip, Some((true, 4096, true)), false, 1024), Place::New);
+        assert_eq!(rehydrate_place(Over::Skip, None, false, 1024), Place::New);
+    }
+
+    /// The bottom levels a top level's instances name: the qword at +56 of
+    /// each 64-byte description, each once, in order, none for 0; a short
+    /// tail is not a description.
+    #[test]
+    fn instance_names_are_read_from_plus_56() {
+        let mut bytes = vec![0u8; 4 * 64 + 10];
+        for (i, name) in [0x30u64, 0, 0x10, 0x30].iter().enumerate() {
+            bytes[i * 64 + 56..i * 64 + 64].copy_from_slice(&name.to_le_bytes());
+            bytes[i * 64] = 0xAB;
+        }
+        assert_eq!(instance_names(&bytes), [0x10, 0x30]);
+        assert!(instance_names(&[]).is_empty());
+    }
+
+    /// A named bottom level is stale where the same card address holds
+    /// another generation (written in place since), not where its name now
+    /// maps to another address (built beside it) or the same write; one no
+    /// longer mapped is counted apart.
+    #[test]
+    fn a_top_level_is_stale_only_where_a_bottom_level_was_written_under_it() {
+        let names = [(0x100, 0xA000, 5), (0x200, 0xB000, 6), (0x300, 0xC000, 7), (0x400, 0xD000, 8)];
+        let now = BTreeMap::from([
+            (0x100u64, (0xA000u64, 5u64)),
+            (0x200, (0xB000, 9)),
+            (0x300, (0xE000, 10)),
+        ]);
+        assert_eq!(stale(&names, |n| now.get(&n).copied()), (1, 1));
+        assert_eq!(stale(&[], |_| None), (0, 0));
     }
 }
