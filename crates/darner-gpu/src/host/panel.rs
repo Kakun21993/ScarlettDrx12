@@ -755,7 +755,10 @@ fn below(n: &Numbers, parts: Parts) -> Vec<StatRow> {
 /// The numbers now. `c`: [`Counters`] per frame, `output` the picture's size.
 #[allow(clippy::too_many_arguments)]
 fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host, parts: Parts) -> Numbers {
-    let (_, private) = process_memory();
+    // The RAM row: the private memory in the PC's physical memory, the
+    // number Task Manager shows (as the port source's panel does), not the
+    // committed bytes.
+    let private = super::private_resident();
     let ([budget, used, _, shared], windows_budget) = host.video_memory_with_windows_budget().unwrap_or_default();
     let console = match crate::console::current() {
         crate::console::Console::SeriesS => "panel.console.series_s",
@@ -1317,7 +1320,7 @@ impl Panel {
             None => (0.0, 0.0),
         };
         let (free, total, commit_left) = pc_memory();
-        let (_, private) = process_memory();
+        let private = super::private_resident();
         let [budget, used, ..] = host.video_memory().unwrap_or_default();
         let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f32 / b as f32 };
         let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(private, total), ratio(used, budget)];
