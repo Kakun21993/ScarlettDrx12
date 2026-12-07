@@ -297,6 +297,15 @@ fn page_of(var: &str) -> &'static str {
         "DARNER_CONTROLS" | "DARNER_MOUSE_CAPTURE" | "DARNER_MNK" | BINDS | "DARNER_VEHICLE_AUTO_CENTER"
         | "DARNER_IME_ENGLISH" | "DARNER_KEY_STICK_MENU" => "controls",
         HOME_ROW | CACHE_ROW | PRELOAD_JOBS => "tools",
+        // The rows of switches that had none (their block in `ITEMS`).
+        "DARNER_HW_RT_HOST" | "DARNER_HW_RT_POSITIONS" | "DARNER_HW_RT_COMPACT" => "picture",
+        "DARNER_TEARING" | "DARNER_PACE" | "DARNER_KEEP_AWAKE" | "DARNER_PAUSE_IDLE_SECS" | "DARNER_DARK_TITLE"
+        | "DARNER_SKIP_START" | "DARNER_DSP_GAIN" => "display",
+        "DARNER_MOUSE_INVERT_Y" | "DARNER_WHEEL_SCROLL_INVERT" | "DARNER_MAP_DRAG_INVERT" | "DARNER_NATIVE_MOUSE"
+        | "DARNER_PROMPTS" | "DARNER_DUALSENSE" | "DARNER_DS_TRIGGERS" | "DARNER_DS_HAPTICS" | "DARNER_GENERIC_PADS"
+        | "DARNER_HID_PADS" => "controls",
+        "DARNER_AMBIENT_CHROMA_SCRUB" | "DARNER_MIRROR_AMBIENT" => "lighting",
+        "DARNER_RAM_TRIM" | "DARNER_PIPELINE_RELEASE" | "DARNER_TEXSPK_PASS_MS" | "DARNER_AUDIO_HEAP_LOCK" => "memory",
         _ => "advanced",
     }
 }
@@ -540,6 +549,12 @@ const SHOWN_HIDDEN: &[(&str, &str)] = &[("", "menu.value.shown"), ("0", "menu.va
 /// The values of a setting drawn as a switch ([`Row::Setting`]'s `toggle`).
 const ON_OFF: [&str; 4] = ["menu.value.on", "menu.value.off", "menu.value.shown", "menu.value.hidden"];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "menu.value.stage_off")];
+/// A switch on unless `0`.
+const ON_UNLESS_0: &[(&str, &str)] = &[("", "menu.value.on"), ("0", "menu.value.off")];
+/// A switch that follows the PC (the controller connected) unless `0`.
+const AUTO_UNLESS_0: &[(&str, &str)] = &[("", "menu.value.auto"), ("0", "menu.value.off")];
+/// The rows of hardware ray tracing's own switches: shown only with RAY TRACING HARDWARE.
+const HW_RT_ROWS: [&str; 3] = ["DARNER_HW_RT_HOST", "DARNER_HW_RT_POSITIONS", "DARNER_HW_RT_COMPACT"];
 const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "menu.help.shadow_lift.1",
     "menu.help.shadow_lift.2",
@@ -696,6 +711,40 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_THIN", label: "menu.setting.thin_lists", values: ON_UNSET, live: false },
     Item { var: "DARNER_JOIN_PARTS", label: "menu.setting.join_parts", values: &[("8", "8"), ("", "menu.option.join_parts.default")], live: false },
     Item { var: "DARNER_ASYNC_SUBMIT", label: "menu.setting.async_submit", values: UNSET_ON, live: false },
+    // Switches that had no row: each read at the start, its default first (`page_of` puts them
+    // on their pages; the three of hardware ray tracing show only with it, `Menu::hidden`).
+    Item { var: "DARNER_HW_RT_HOST", label: "menu.setting.hw_rt_host", values: &[("", "menu.option.hw_rt_host.legacy"), ("inplace", "menu.option.hw_rt_host.inplace")], live: false },
+    Item { var: "DARNER_HW_RT_POSITIONS", label: "menu.setting.hw_rt_positions", values: &[("", "menu.option.hw_rt_positions.auto"), ("1", "menu.value.on"), ("0", "menu.value.off")], live: false },
+    Item { var: "DARNER_HW_RT_COMPACT", label: "menu.setting.hw_rt_compact", values: UNSET_ON, live: false },
+    Item { var: "DARNER_TEARING", label: "menu.setting.tearing", values: ON_UNLESS_0, live: false },
+    Item { var: "DARNER_PACE", label: "menu.setting.pace", values: &[("", "menu.value.off"), ("auto", "menu.value.auto"), ("1", "menu.option.pace.1"), ("2", "menu.option.pace.2"), ("4", "menu.option.pace.4")], live: false },
+    Item { var: "DARNER_KEEP_AWAKE", label: "menu.setting.keep_awake", values: ON_UNLESS_0, live: false },
+    Item { var: "DARNER_PAUSE_IDLE_SECS", label: "menu.setting.pause_idle", values: &[("", "menu.value.off"), ("60", "menu.option.pause_idle.60"), ("300", "menu.option.pause_idle.300")], live: false },
+    Item { var: "DARNER_DARK_TITLE", label: "menu.setting.dark_title", values: &[("", "menu.value.auto"), ("1", "menu.value.on"), ("0", "menu.value.off")], live: false },
+    Item { var: "DARNER_SKIP_START", label: "menu.setting.skip_start", values: UNSET_ON, live: false },
+    Item { var: "DARNER_DSP_GAIN", label: "menu.setting.dsp_gain", values: &[("", "menu.option.dsp_gain.default"), ("1", "1"), ("1.5", "1.5"), ("3", "3"), ("4", "4")], live: false },
+    Item { var: "DARNER_MOUSE_INVERT_Y", label: "menu.setting.mouse_invert_y", values: UNSET_ON, live: false },
+    Item { var: "DARNER_WHEEL_SCROLL_INVERT", label: "menu.setting.wheel_invert", values: UNSET_ON, live: false },
+    Item { var: "DARNER_MAP_DRAG_INVERT", label: "menu.setting.map_drag_invert", values: UNSET_ON, live: false },
+    Item { var: "DARNER_NATIVE_MOUSE", label: "menu.setting.native_mouse", values: ON_UNLESS_0, live: false },
+    Item { var: "DARNER_PROMPTS", label: "menu.setting.prompts", values: &[("", "menu.value.auto"), ("playstation", "menu.option.prompts.playstation"), ("xbox", "menu.option.prompts.xbox")], live: false },
+    Item { var: "DARNER_DUALSENSE", label: "menu.setting.dualsense", values: &[("", "menu.value.auto"), ("1", "menu.option.dualsense.1"), ("0", "menu.value.off")], live: false },
+    Item { var: "DARNER_DS_TRIGGERS", label: "menu.setting.ds_triggers", values: AUTO_UNLESS_0, live: false },
+    Item { var: "DARNER_DS_HAPTICS", label: "menu.setting.ds_haptics", values: AUTO_UNLESS_0, live: false },
+    Item { var: "DARNER_GENERIC_PADS", label: "menu.setting.generic_pads", values: ON_UNLESS_0, live: false },
+    Item { var: "DARNER_HID_PADS", label: "menu.setting.hid_pads", values: ON_UNLESS_0, live: false },
+    Item { var: "DARNER_AMBIENT_CHROMA_SCRUB", label: "menu.setting.chroma_scrub", values: UNSET_ON, live: false },
+    Item { var: "DARNER_MIRROR_AMBIENT", label: "menu.setting.mirror_light", values: &[("", "menu.option.mirror_light.default"), ("0", "menu.value.off"), ("2", "2"), ("4", "4")], live: false },
+    Item { var: "DARNER_RAM_TRIM", label: "menu.setting.ram_trim", values: &[("", "menu.option.ram_trim.driver_cache"), ("soft", "menu.option.ram_trim.soft"), ("whole", "menu.option.ram_trim.whole"), ("off", "menu.value.off")], live: false },
+    Item { var: "DARNER_PIPELINE_RELEASE", label: "menu.setting.pipeline_release", values: ON_UNLESS_0, live: false },
+    // The launcher sets `auto` (apps\darner\src\play.rs, `SETTINGS`): no empty value here.
+    Item { var: "DARNER_TEXSPK_PASS_MS", label: "menu.setting.texture_pass_budget", values: &[("auto", "menu.value.auto"), ("8", "8 MS"), ("16", "16 MS")], live: false },
+    Item { var: "DARNER_AUDIO_HEAP_LOCK", label: "menu.setting.audio_heap_lock", values: UNSET_ON, live: false },
+    Item { var: "DARNER_RECORDING_THREADS", label: "menu.setting.recording_threads", values: &[("", "menu.option.recording_threads.machine"), ("title", "menu.option.recording_threads.title"), ("6", "6"), ("7", "7"), ("8", "8")], live: false },
+    Item { var: "DARNER_BAKE_FLUSH_NARROW", label: "menu.setting.bake_flush_narrow", values: ON_UNLESS_0, live: false },
+    Item { var: "DARNER_RAIN_RANGE", label: "menu.setting.rain_range", values: ON_UNLESS_0, live: false },
+    Item { var: "DARNER_RECORD_GUARD", label: "menu.setting.record_guard", values: ON_UNLESS_0, live: false },
+    Item { var: "DARNER_SKIP_TITLE_ASSERTS", label: "menu.setting.skip_title_asserts", values: UNSET_ON, live: false },
     // SCREEN EFFECTS: read at the start (`shader_cache`, `darner_loader::vi_patch`).
     Item { var: "DARNER_NO_VIGNETTE", label: "menu.setting.vignette", values: EFFECT, live: false },
     Item { var: "DARNER_NO_AIM_VIGNETTE", label: "menu.setting.aim_vignette", values: EFFECT, live: false },
@@ -1139,6 +1188,38 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.sharpener.help.2",
             "menu.setting.sharpener.help.3",
         ],
+        // The rows of switches that had none.
+        "DARNER_HW_RT_HOST" => ["menu.setting.hw_rt_host.help.1", "menu.setting.hw_rt_host.help.2", "menu.setting.hw_rt_host.help.3"],
+        "DARNER_HW_RT_POSITIONS" => ["menu.setting.hw_rt_positions.help.1", "menu.setting.hw_rt_positions.help.2", "menu.setting.hw_rt_positions.help.3"],
+        "DARNER_HW_RT_COMPACT" => ["menu.setting.hw_rt_compact.help.1", "menu.setting.hw_rt_compact.help.2", "menu.setting.hw_rt_compact.help.3"],
+        "DARNER_TEARING" => ["menu.setting.tearing.help.1", "menu.setting.tearing.help.2", "menu.setting.tearing.help.3"],
+        "DARNER_PACE" => ["menu.setting.pace.help.1", "menu.setting.pace.help.2", "menu.setting.pace.help.3"],
+        "DARNER_KEEP_AWAKE" => ["menu.setting.keep_awake.help.1", "menu.setting.keep_awake.help.2", "menu.setting.keep_awake.help.3"],
+        "DARNER_PAUSE_IDLE_SECS" => ["menu.setting.pause_idle.help.1", "menu.setting.pause_idle.help.2", "menu.setting.pause_idle.help.3"],
+        "DARNER_DARK_TITLE" => ["menu.setting.dark_title.help.1", "menu.setting.dark_title.help.2", ""],
+        "DARNER_SKIP_START" => ["menu.setting.skip_start.help.1", "menu.setting.skip_start.help.2", ""],
+        "DARNER_DSP_GAIN" => ["menu.setting.dsp_gain.help.1", "menu.setting.dsp_gain.help.2", ""],
+        "DARNER_MOUSE_INVERT_Y" => ["menu.setting.mouse_invert_y.help.1", "menu.setting.mouse_invert_y.help.2", ""],
+        "DARNER_WHEEL_SCROLL_INVERT" => ["menu.setting.wheel_invert.help.1", "menu.setting.wheel_invert.help.2", ""],
+        "DARNER_MAP_DRAG_INVERT" => ["menu.setting.map_drag_invert.help.1", "menu.setting.map_drag_invert.help.2", ""],
+        "DARNER_NATIVE_MOUSE" => ["menu.setting.native_mouse.help.1", "menu.setting.native_mouse.help.2", ""],
+        "DARNER_PROMPTS" => ["menu.setting.prompts.help.1", "menu.setting.prompts.help.2", ""],
+        "DARNER_DUALSENSE" => ["menu.setting.dualsense.help.1", "menu.setting.dualsense.help.2", ""],
+        "DARNER_DS_TRIGGERS" => ["menu.setting.ds_triggers.help.1", "menu.setting.ds_triggers.help.2", ""],
+        "DARNER_DS_HAPTICS" => ["menu.setting.ds_haptics.help.1", "menu.setting.ds_haptics.help.2", ""],
+        "DARNER_GENERIC_PADS" => ["menu.setting.generic_pads.help.1", "menu.setting.generic_pads.help.2", ""],
+        "DARNER_HID_PADS" => ["menu.setting.hid_pads.help.1", "menu.setting.hid_pads.help.2", ""],
+        "DARNER_AMBIENT_CHROMA_SCRUB" => ["menu.setting.chroma_scrub.help.1", "menu.setting.chroma_scrub.help.2", ""],
+        "DARNER_MIRROR_AMBIENT" => ["menu.setting.mirror_light.help.1", "menu.setting.mirror_light.help.2", ""],
+        "DARNER_RAM_TRIM" => ["menu.setting.ram_trim.help.1", "menu.setting.ram_trim.help.2", "menu.setting.ram_trim.help.3"],
+        "DARNER_PIPELINE_RELEASE" => ["menu.setting.pipeline_release.help.1", "menu.setting.pipeline_release.help.2", "menu.setting.pipeline_release.help.3"],
+        "DARNER_TEXSPK_PASS_MS" => ["menu.setting.texture_pass_budget.help.1", "menu.setting.texture_pass_budget.help.2", "menu.setting.texture_pass_budget.help.3"],
+        "DARNER_AUDIO_HEAP_LOCK" => ["menu.setting.audio_heap_lock.help.1", "menu.setting.audio_heap_lock.help.2", ""],
+        "DARNER_RECORDING_THREADS" => ["menu.setting.recording_threads.help.1", "menu.setting.recording_threads.help.2", ""],
+        "DARNER_BAKE_FLUSH_NARROW" => ["menu.setting.bake_flush_narrow.help.1", "menu.setting.bake_flush_narrow.help.2", ""],
+        "DARNER_RAIN_RANGE" => ["menu.setting.rain_range.help.1", "menu.setting.rain_range.help.2", ""],
+        "DARNER_RECORD_GUARD" => ["menu.setting.record_guard.help.1", "menu.setting.record_guard.help.2", "menu.setting.record_guard.help.3"],
+        "DARNER_SKIP_TITLE_ASSERTS" => ["menu.setting.skip_title_asserts.help.1", "menu.setting.skip_title_asserts.help.2", "menu.setting.skip_title_asserts.help.3"],
         _ => [""; 3],
     }
 }
@@ -2871,7 +2952,9 @@ impl Menu {
             return action < CLOSE && page != "tools";
         }
         ITEMS.get(row).is_some_and(|i| {
-            (if series_s { i.var == X_RES || i.var == ASPECT } else { i.var == S_RES || i.var == S_OUT }) || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
+            (if series_s { i.var == X_RES || i.var == ASPECT } else { i.var == S_RES || i.var == S_OUT })
+                || (HW_RT_ROWS.contains(&i.var) && self.value(RT) != "hardware")
+                || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
         })
     }
 

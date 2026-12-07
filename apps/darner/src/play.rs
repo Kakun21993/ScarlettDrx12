@@ -1232,6 +1232,17 @@ fn players_own(key: &str) -> bool {
         "DARNER_NO_LENS_FLARE",
         "DARNER_NO_DOF",
         "DARNER_WEATHER",
+        // (The player's rows of F1 for switches that had none: display, sound, controls, light.)
+        "DARNER_PACE",
+        "DARNER_KEEP_AWAKE",
+        "DARNER_PAUSE_IDLE_SECS",
+        "DARNER_DARK_TITLE",
+        "DARNER_DSP_GAIN",
+        "DARNER_DS_TRIGGERS",
+        "DARNER_DS_HAPTICS",
+        "DARNER_HID_PADS",
+        "DARNER_AMBIENT_CHROMA_SCRUB",
+        "DARNER_MIRROR_AMBIENT",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
 }

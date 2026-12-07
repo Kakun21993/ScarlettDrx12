@@ -548,6 +548,9 @@ passes (see LIGHTING) stay at their defaults in every preset.
 | **DLSS/FSR4** | QUALITY, BALANCED, PERFORMANCE, ULTRA PERFORMANCE, DLAA (NATIVE), OFF | **QUALITY** | NVIDIA upscaling, or with FRAME GEN TYPE FSR 4 the scale of AMD's FSR 4 upscaler (then OFF is QUALITY). The game draws a smaller picture and DLSS (or FSR 4) rebuilds it at full size. DLAA draws at full size and only smooths edges. DLSS needs an RTX card. OFF shows the picture exactly as the game draws it. | Quality > Balanced > Performance > Ultra Performance, from best looking to fastest. DLAA is the slowest DLSS mode (native resolution) and the sharpest. OFF costs nothing extra but has no upscaling. |
 | **DLSS MODEL** | DEFAULT, AUTO (BY MODE), K, J, M, L | **DEFAULT** | Which DLSS model does the upscaling. DEFAULT is the one the game ships with. AUTO uses NVIDIA's recommendation for the mode: M for Performance, L for Ultra Performance, K otherwise. | Small differences in sharpness and ghosting. The newer models (K, M, L) cost a little more GPU time. |
 | **RAY TRACING** | OFF, SOFTWARE, HARDWARE | **OFF** | The game's ray-traced light, shadows and reflections. SOFTWARE runs them in shaders. HARDWARE runs them on the card's RT cores and is still a trial. With OFF, the LIGHT ESTIMATE stands in for them. | **Big GPU cost** either way. HARDWARE also uses a lot more VRAM (above 10 GB at Max). OFF is by far the fastest. |
+| **RT BUILD (HARDWARE)** | LEGACY (DEFAULT), IN PLACE (TRIAL) | **LEGACY** | Shown only with RAY TRACING on HARDWARE (`DARNER_HW_RT_HOST`). How the ray-tracing structures are built: LEGACY is the tried way; IN PLACE builds them in the game's own structure memory, a trial (in one drive every ray missed). Shaders are translated again once. Needs a restart. | IN PLACE: about 1 ms less CPU per frame at 1440p. |
+| **RT HIT TRIANGLES (HW)** | AUTO (DEFAULT), ON, OFF | **AUTO** | Shown only with HARDWARE (`DARNER_HW_RT_POSITIONS`). ON: a ray's hit reads its true triangle for the surface normal instead of a made-up one facing the ray. AUTO is ON with IN PLACE, OFF with LEGACY. Shaders are translated again once. Needs a restart. | Not measured. |
+| **RT COMPACTION (HW)** | OFF, ON | **OFF** | Shown only with HARDWARE (`DARNER_HW_RT_COMPACT`). ON: ray-tracing structures are compacted after their build. A trial. Needs a restart. | Less **VRAM**; not measured. |
 | **GPU** | AUTO, then each graphics card in the PC | **AUTO** | Which card runs the game on a PC with more than one. AUTO uses the card the monitor is plugged into, otherwise the one with the most memory. | Pick your fastest card if AUTO picks wrong. |
 | **FRAME RATE CAP** | NONE, 120, 60, 30 (THE GAME) | **NONE** | The most frames per second shown. 30 is what the console runs at. | A cap that your PC can always reach keeps frame pacing even, the card cooler and quieter. It never raises fps. |
 
@@ -581,6 +584,8 @@ some places unlit. They make up for what ray tracing would have provided.
 | **WATER LIGHT** | OFF, ON | **OFF** | ON lights the water by its depth. OFF makes the water darker and bluer. It is off by default because ON showed dark blocks underwater on some cards. | OFF is a little faster. |
 | **FACE RELOCATION AND HEAT HAZE** | LEFT OUT, RUN (SLOWER, SMEARS) | **LEFT OUT** | Two passes of the game: one adjusts faces, the other draws heat shimmer. They are skipped by default because they broke the picture (smears) on some cards. | LEFT OUT is faster. |
 | **REPAINTED TEXTURES** | OFF, EVERY FRAME, EVERY 4 FRAMES | **OFF** | How often to look for textures the game redraws without saying so (screens, dynamic signs). More often shows changes sooner. | **Costs CPU time**: EVERY FRAME is the most expensive. OFF uses the normal checks. |
+| **FOLIAGE SPECK FIX** | OFF, ON | **OFF** | Removes acid-green and cyan specks that stale light probes leave on leaf edges (`DARNER_AMBIENT_CHROMA_SCRUB`). Needs a restart. | Not measured. |
+| **MIRROR LIGHT** | 1 (DEFAULT), OFF, 2, 4 | **1** | Without ray tracing, stand-in light for rooms seen in mirrors, which would otherwise be black (`DARNER_MIRROR_AMBIENT`). Higher is brighter. Needs a restart. | One extra pass while a mirror is on screen. |
 
 ### MEMORY
 
@@ -590,6 +595,10 @@ some places unlit. They make up for what ray tracing would have provided.
 | **SOFT VIEWS (NO CUT FREEZES)** | ON, OFF | **ON** | Memory that the game maps at two addresses is kept as copies rather than as Windows views, which froze the game at cutscene cuts. | ON avoids freezes. It uses a little more RAM. |
 | **TEXTURE NO WAIT** | ON, OFF | **ON** | A texture that is still loading is shown with whatever has arrived instead of the game waiting for all of it. | ON gives **fewer stalls**. A texture may look blurry for a moment. |
 | **SKIP BIG COPY-BACKS** | ON, OFF | **ON** | What shaders write into big buffers stays on the card instead of being copied back to the PC every frame. | ON is **faster**. Turn it OFF only to test whether part of the picture is missing. |
+| **RAM TRIM** | DRIVER CACHE, SOFT, WHOLE, OFF | **DRIVER CACHE** | Memory the game does not touch is handed back to Windows (`DARNER_RAM_TRIM`): DRIVER CACHE only the display driver's shader cache files, SOFT more of it, WHOLE the whole working set when RAM runs short. Needs a restart. | Less **RAM** in use; a page touched again comes back from memory or disk. |
+| **FREE IDLE PIPELINES** | ON, OFF | **ON** | Pipelines made ahead of time are let go until a draw asks for them, and made again from the library then (`DARNER_PIPELINE_RELEASE`). Try OFF if the game hitches. Needs a restart. | Less **RAM**. |
+| **TEXTURE PASS BUDGET** | AUTO, 8 MS, 16 MS | **AUTO** | The most time a frame spends on texture uploads (`DARNER_TEXSPK_PASS_MS`). AUTO follows the frame's slack between 8 and 16 ms. Lower keeps frames smoother; textures appear later. Needs a restart. | AUTO is the measured default. |
+| **KEEP AUDIO IN RAM** | OFF, ON | **OFF** | The game's audio heap (up to 1 GB) stays in RAM, against crackle in long sessions (`DARNER_AUDIO_HEAP_LOCK`). Needs a restart. | Up to 1 GB of **RAM** held. |
 
 ### FRAME GENERATION
 
@@ -613,6 +622,13 @@ input gets slightly more delay.
 | **FPS AT THE TOP** *(live)* | ON, OFF | **ON** | The line at the top of the screen with the frame rate and how long each frame takes. | Negligible. |
 | **FULLSCREEN (NO BORDER)** | OFF, ON | **OFF** | ON fills the screen with a borderless window. OFF is a normal window you can move and resize. | No real difference. |
 | **SKIP INTRO VIDEOS** | OFF, ON | **OFF** | ON skips the logos and intro videos at the start (`DARNER_SKIP_BINK=1`). Videos during play still play. Applies at the next start. | Shorter start. |
+| **TEARING (NO VSYNC)** | ON, OFF | **ON** | Frames are shown as soon as they are ready (`DARNER_TEARING`). Nothing tears on a G-SYNC or FreeSync screen. OFF waits for the refresh. Needs a restart. | ON is faster; OFF rounds frame times up to whole refreshes. |
+| **FRAME PACING** | OFF, AUTO, 1, 2, 4 REFRESHES | **OFF** | Shows every frame for exactly that many refreshes, for even pacing without G-SYNC or FreeSync (`DARNER_PACE`). AUTO starts near 30 fps and adjusts. Needs a restart. | Caps the frame rate. |
+| **KEEP SCREEN ON** | ON, OFF | **ON** | Keeps the screen on while the game runs; controller input does not count as activity for Windows (`DARNER_KEEP_AWAKE`). Needs a restart. | None. |
+| **IDLE POWER SAVER** | OFF, AFTER 1 MIN, AFTER 5 MIN | **OFF** | After that long in the pause menu, the map or F1 with no input, the game runs at 5 fps until any input (`DARNER_PAUSE_IDLE_SECS`). Needs a restart. | Less power and heat while away. |
+| **DARK TITLE BAR** | AUTO, ON, OFF | **AUTO** | The window's title bar: AUTO follows the Windows app theme, ON is always dark, OFF as Windows draws it (`DARNER_DARK_TITLE`). Needs a restart. | None. |
+| **SKIP START SCREEN** | OFF, ON | **OFF** | The start screen that waits for A (Enter) is answered for you (`DARNER_SKIP_START`). Needs a restart. | None. |
+| **WORLD SPEAKER VOLUME** | 2 (DEFAULT), 1, 1.5, 3, 4 | **2** | Loudness of reverb and of speakers in the world (TVs, phone calls) next to the rest (`DARNER_DSP_GAIN`). Needs a restart. | None. |
 
 ### STATS PANEL
 
@@ -644,8 +660,18 @@ input gets slightly more delay.
 | **KEY BINDINGS** | ENTER OPENS | **(no setting: a button)** | Opens the list of actions and their keys. Pick one, press Enter, then press the new key or mouse button. Needs MOUSE AND KEYBOARD on (and a restart after turning it on). |
 | **VEHICLE AUTO-CENTER** *(live)* | OFF, ON | **OFF** | ON swings the camera back behind a vehicle you drive. OFF leaves the camera where you turned it. |
 | **ENGLISH KEYBOARD** | OFF, ON | **OFF** | ON uses an English keyboard layout in the game window, so another language's input method does not take the keys. |
+| **INVERT MOUSE Y** | OFF, ON | **OFF** | Up and down swapped for mouse look (`DARNER_MOUSE_INVERT_Y`). |
+| **INVERT MOUSE WHEEL** | OFF, ON | **OFF** | The wheel reversed in the game's menus, the map's zoom and the selection wheels (`DARNER_WHEEL_SCROLL_INVERT`). |
+| **INVERT MAP DRAG** | OFF, ON | **OFF** | The map dragged with the mouse moves the other way (`DARNER_MAP_DRAG_INVERT`). |
+| **DIRECT MOUSE AIM** | ON, OFF | **ON** | With MOUSE AND KEYBOARD: the mouse turns the camera 1:1; OFF goes through a stand-in stick (`DARNER_NATIVE_MOUSE`). |
+| **BUTTON PROMPTS** | AUTO, PLAYSTATION, XBOX | **AUTO** | AUTO shows PlayStation buttons when such a pad is connected at the start, Xbox otherwise; or always one kind (`DARNER_PROMPTS`). |
+| **PLAYSTATION PADS** | AUTO, ALWAYS, OFF | **AUTO** | PlayStation pads read directly: AUTO while no Xbox-style pad is connected, ALWAYS alongside one (`DARNER_DUALSENSE`). |
+| **ADAPTIVE TRIGGERS** | AUTO, OFF | **AUTO** | A DualSense read directly gets the game's trigger effects; AUTO is on with a PlayStation pad (`DARNER_DS_TRIGGERS`). |
+| **DUALSENSE HAPTICS** | AUTO, OFF | **AUTO** | The game's haptics on a DualSense over USB; AUTO is on with a PlayStation pad (`DARNER_DS_HAPTICS`). |
+| **OTHER CONTROLLERS** | ON, OFF | **ON** | Generic USB and Bluetooth pads that are neither Xbox nor PlayStation are read (`DARNER_GENERIC_PADS`). |
+| **STADIA CONTROLLER** | ON, OFF | **ON** | A Stadia controller is looked for and read (`DARNER_HID_PADS`). |
 
-None of these change performance.
+None of these change performance. Each row added below ENGLISH KEYBOARD applies at the next start.
 
 ### TOOLS (SHADERS, SAVES, RESET)
 
@@ -687,6 +713,11 @@ only to test a problem, and change it back if nothing improves.
 | **THIN LISTS** | ON, OFF | **ON** | The game's drawing calls are recorded on this program's own threads. Frame generation needs this or ASYNC SUBMIT. | Usually **faster**. |
 | **JOIN PARTS** | 8, 1 (OFF) | **8** | How many parts of the game's work are sent to the card as one. 8 sends fewer, bigger pieces. | 8 uses **less CPU**. |
 | **ASYNC SUBMIT (FRAME GEN WITHOUT THIN)** | OFF, ON | **OFF** | Work for the card is sent from a separate thread, in order. Lets frame generation run with THIN LISTS off. | Only needed with THIN LISTS off. |
+| **RECORDING THREADS** | BY CPU (DEFAULT), THE GAME (5), 6, 7, 8 | **BY CPU** | The threads the game records its drawing on (`DARNER_RECORDING_THREADS`). BY CPU gives 8 or 6 from the CPU's cores, else the game's own 5. Needs a restart. | More threads spread the game's CPU work. |
+| **NARROW BAKE WAITS** | ON, OFF | **ON** | A texture bake waits only for the card work it needs (`DARNER_BAKE_FLUSH_NARROW`). Try OFF if the picture breaks. Needs a restart. | ON is less **CPU** waiting. |
+| **RAIN FOG FIX** | ON, OFF | **ON** | A fix of the game's code: in rain the ground fog no longer jumps for a frame (`DARNER_RAIN_RANGE`). Needs a restart. | None. |
+| **RECORD SET GUARD** | ON, OFF | **ON** | A fix of the game's code: its record sets are kept from overflowing, which corrupts memory and crashes later (`DARNER_RECORD_GUARD`). Needs a restart. | None. |
+| **STEP OVER GAME CHECKS** | OFF, ON | **OFF** | A trial: when the game stops on one of its own checks where it could go on, the check is stepped over and logged (`DARNER_SKIP_TITLE_ASSERTS`). A failed check may still end the game later. Needs a restart. | None. |
 
 ### Quick advice
 
