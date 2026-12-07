@@ -101,6 +101,12 @@ impl Host {
         // SAFETY: an open list of ours, recorded with live objects held until it has run.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
+                // Named in device-removed data's breadcrumbs when they are kept
+                // (`DARNER_D3D12_DRED`).
+                if super::dred_kept().1 {
+                    let text: Vec<u16> = format!("darner mips: {what}").encode_utf16().chain([0]).collect();
+                    own.list.SetMarker(0, Some(text.as_ptr().cast()), 2 * text.len() as u32);
+                }
                 own.list.Close()?;
                 // The layer's own work on the direct queue: a compute
                 // submission on the second queue waits for it
@@ -248,18 +254,23 @@ impl Host {
             /// title's lists left it in (Darner's lists move that object's
             /// copy by the title's barriers, from the state they recorded).
             end: D3D12_RESOURCE_STATES,
+            /// Whether an object's host copy tracks its state.
+            object: bool,
         }
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+        // Where the card has each texture: held from the first look to the
+        // textures' `drained`, so an object made meanwhile starts where this
+        // list leaves the card (`crate::resource::HandleStates`).
+        let mut states = crate::resource::handle_states();
+        let find = |seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>| -> Option<usize> {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let object = crate::resource::handle_object_state(&texture).map(|s| D3D12_RESOURCE_STATES(s as i32));
-            let end = object.unwrap_or_else(|| hosted.rest());
-            let state = if hosted.ready() { end } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            seen.push(Seen { hosted: hosted.clone(), texture, state, end });
+            let (now, end, object) = states.drain_states(&texture, hosted.ready(), hosted.rest().0 as u32);
+            let (state, end) = (D3D12_RESOURCE_STATES(now as i32), D3D12_RESOURCE_STATES(end as i32));
+            seen.push(Seen { hosted: hosted.clone(), texture, state, end, object });
             Some(seen.len() - 1)
-        }
+        };
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
@@ -339,8 +350,13 @@ impl Host {
         }
         self.mips_send_list(own, "the mip handles' copies");
         for s in &seen {
+            if !s.object {
+                states.drained_to_rest(&s.texture);
+            }
             s.hosted.drained();
         }
+        drop(states);
+        crate::resource::handle_states_release();
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
             crate::texevents::handle_sent(*handle, hosted);
