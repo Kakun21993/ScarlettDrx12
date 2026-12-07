@@ -10290,13 +10290,9 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_buffer_desc(view)
     } else {
-        null_uav_desc(dimension)
+        null_uav_desc(dimension, unordered_format(view))
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -10309,13 +10305,116 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+// The nulls of the right kind below (raw where the view is, float channels
+// where the view's are) are ported from larp (larpcity), commits eab4d21,
+// df1c3be and dfd23d1; the slot's null kind of the source has no
+// counterpart here (null views are made at every making).
+
+/// How a shader takes the channels of a view's format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channels {
+    /// Float and normalized formats (`FLOAT`, `UNORM`, `SNORM`, sRGB).
+    Float,
+    /// `UINT`.
+    Unsigned,
+    /// `SINT`.
+    Signed,
+}
+
+/// The channel class of a view in the title's `format`. Depth formats are
+/// read as their colour formats and a typeless format as floats (as
+/// `twin_uav` shows them); a stencil plane is unsigned. `None` for no
+/// format, and for block-compressed, video and other formats no unordered
+/// or buffer view has.
+fn channels(format: u32) -> Option<Channels> {
+    Some(match crate::resource::pc_format(format) {
+        // UINT, then SINT (as `view_stride_and_kind`), with the stencil planes.
+        3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62 => Channels::Unsigned,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => Channels::Signed,
+        // The rest of R32G32B32A32 to A8, R9G9B9E5, B5G6R5 to B8G8R8X8,
+        // B4G4R4A4 and the console's 10-bit float colours.
+        1..=65 | 67 | 85..=93 | 115..=117 => Channels::Float,
+        _ => return None,
+    })
+}
+
+/// The format the title names for unordered view `view`: its description's,
+/// or the resource description's for a placed view that names none. `None`
+/// where it names none.
+fn unordered_format(view: &View) -> Option<u32> {
+    let format = match view {
+        View::Unordered(_, _, Some(desc)) => desc[0],
+        View::Placed(true, resource, desc) if desc[0] == 0 => resource[8],
+        View::Placed(true, _, desc) => desc[0],
+        _ => 0,
+    };
+    (format != 0).then_some(format)
+}
+
+/// The format of the null typed unordered view (of a buffer or a texture)
+/// standing for a view in the title's `format`: of float channels where
+/// that format's are float or normalized, R32_UINT for every other and for
+/// none. A shader's handle names its channels' class and the view under it
+/// must be of that class, a null one too: GPU-based validation reports an
+/// R32_UINT null under a float handle ("UAV resource format channel class
+/// differs ... Component Type Expected: FLOAT/UNORM/SNORM, Component Type
+/// In Descriptor: UINT"). Translated shaders read and write float and
+/// normalized views through float handles; their integer handles (atomics,
+/// halves) are unsigned, so a signed view's null stays unsigned. Never the
+/// title's own format: the host refuses a null view in most of them
+/// (typeless, depth, sRGB, formats it cannot store) and removes the device.
+fn null_uav_format(format: Option<u32>) -> DXGI_FORMAT {
+    match format.and_then(channels) {
+        Some(Channels::Float) => DXGI_FORMAT_R32_FLOAT,
+        _ => DXGI_FORMAT_R32_UINT,
+    }
+}
+
+/// Whether the null unordered buffer view standing for `view` is raw: it is
+/// unless `view` is typed (a format, no stride, not raw). Raw and
+/// structured views are made raw on the host (`buffer_uav`) and translated
+/// shaders read untyped buffers through raw handles. A view with no
+/// description is taken as raw, as most buffer reads are.
+fn null_uav_buffer_raw(view: &View) -> bool {
+    !matches!(view_elements(view), Some((0, false, format)) if format != 0)
+}
+
+/// The null unordered buffer view standing for `view`, of the kind its own
+/// view would be ([`null_uav_buffer_raw`]): GPU-based validation reports a
+/// typed null under a raw handle ("UAV Dimension Expected: RawBuffer,
+/// UAV Dimension In Descriptor: TypedBuffer"). A typed one has the channel
+/// class of the view's format ([`null_uav_format`]).
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: null_uav_format(unordered_format(view)),
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    }
+}
+
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24).
-pub(super) fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24). Its channels
+/// are of the class of the title's view `format` ([`null_uav_format`]),
+/// unsigned if it names none.
+pub(super) fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: null_uav_format(format),
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };
@@ -10715,15 +10814,15 @@ mod tests {
     /// wind field), and is 2D when the title names none.
     #[test]
     fn null_uavs_keep_the_titles_dimension() {
-        let d = null_uav_desc(Some(8));
+        let d = null_uav_desc(Some(8), None);
         assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
         // SAFETY: the member the dimension names.
         assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, u32::MAX);
-        let d = null_uav_desc(Some(5));
+        let d = null_uav_desc(Some(5), None);
         assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
         // SAFETY: the member the dimension names.
         assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 1);
-        let dimension = |d| null_uav_desc(d).ViewDimension;
+        let dimension = |d| null_uav_desc(d, None).ViewDimension;
         assert_eq!(dimension(Some(2)), D3D12_UAV_DIMENSION_TEXTURE1D);
         assert_eq!(dimension(Some(4)), D3D12_UAV_DIMENSION_TEXTURE2D);
         assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
@@ -10867,6 +10966,226 @@ mod tests {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+    }
+
+    // The null view tests below are ported from larp (larpcity), commits
+    // eab4d21, df1c3be and dfd23d1, without their asserts on the slot's null
+    // kind (none here).
+
+    /// A null unordered buffer view is of the kind the view it stands for
+    /// would have been made: raw for a raw or structured view (made raw on
+    /// the host, and read through raw handles), typed for a typed one. A
+    /// typed null under a raw handle is what GPU-based validation reports
+    /// as "UAV Dimension Expected: RawBuffer, In Descriptor: TypedBuffer".
+    #[test]
+    fn a_null_unordered_buffer_view_is_raw_where_its_view_is() {
+        // Format, dimension (buffer), first element, count, stride, counter, flags.
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let placed = |format, stride, flags| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[format, 1, 0, 0, 64, stride, 0, 0, flags, 0]);
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            View::Placed(true, resource, d)
+        };
+        let is_raw = |d: D3D12_UNORDERED_ACCESS_VIEW_DESC| {
+            assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { d.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+            if raw {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS, "a raw view is R32_TYPELESS");
+                assert!(b.NumElements > 0);
+            } else {
+                assert_ne!(d.Format, DXGI_FORMAT_UNKNOWN, "a typed view has a format");
+            }
+            raw
+        };
+        assert!(is_raw(null_uav_buffer_desc(&uav(39, 0, 1))), "raw (R32_TYPELESS, RAW)");
+        assert!(is_raw(null_uav_buffer_desc(&uav(0, 16, 0))), "structured");
+        assert!(is_raw(null_uav_buffer_desc(&placed(39, 0, 1))), "placed raw");
+        assert!(is_raw(null_uav_buffer_desc(&placed(0, 8, 0))), "placed structured");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(42, 0, 0))), "typed R32_UINT");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
+        // A view with no description (`View::Unordered(.., None)` over a
+        // buffer) is taken as raw.
+        assert!(is_raw(null_uav_buffer_desc(&View::Unordered(0, 0, None))), "no description");
+    }
+
+    /// An unordered view of the title's: format, dimension, then zeros (a
+    /// typed buffer view, or a texture view of mip 0).
+    fn unordered(format: u32, dimension: u32) -> View {
+        View::Unordered(0, 0, Some([format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]))
+    }
+
+    /// The null unordered view standing for `view`, as `null_for` makes it.
+    fn null_unordered(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        let (buffer, dimension) = match view {
+            View::Unordered(_, _, desc) => (desc.is_some_and(|d| d[1] == 1), desc.map(|d| d[1])),
+            View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
+            _ => panic!("not an unordered view"),
+        };
+        if buffer { null_uav_buffer_desc(view) } else { null_uav_desc(dimension, unordered_format(view)) }
+    }
+
+    /// An unordered view's description as dwords, without the last, which
+    /// no member of its union reaches.
+    fn words(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> [u32; 9] {
+        let mut words = [0u32; 9];
+        let n = std::mem::size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().min(36);
+        // SAFETY: plain data, at most 36 bytes of it copied into nine dwords.
+        unsafe { std::ptr::copy_nonoverlapping(std::ptr::from_ref(desc).cast::<u8>(), words.as_mut_ptr().cast::<u8>(), n) };
+        words
+    }
+
+    /// The raw null unordered buffer view: R32_TYPELESS, a buffer, one
+    /// element, raw.
+    const RAW_NULL: [u32; 9] = [39, 1, 0, 0, 1, 0, 0, 0, 1];
+
+    /// The channel class of each view format: float for the float,
+    /// normalized, depth and typeless ones, unsigned and signed for the
+    /// integer ones, none for no format and for the formats no unordered
+    /// view has (block-compressed, video, numbers that are no format).
+    #[test]
+    fn a_view_format_has_the_channel_class_shaders_take_it_in() {
+        use Channels::{Float, Signed, Unsigned};
+        use darner_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        let all = |formats: &[u32], class| {
+            for &f in formats {
+                assert_eq!(channels(f), class, "format {f}");
+            }
+        };
+        all(&[2, 6, 10, 16, 26, 34, 41, 54, 67, 116, 117], Some(Float));
+        all(&[11, 24, 28, 35, 49, 56, 61, 65, 85, 86, 87, 88, 115], Some(Float));
+        all(&[13, 31, 37, 51, 58, 63], Some(Float));
+        all(&[29, 91, 93], Some(Float));
+        all(&[3, 7, 12, 17, 25, 30, 36, 42, 50, 57, 62], Some(Unsigned));
+        all(&[4, 8, 14, 18, 32, 38, 43, 52, 59, 64], Some(Signed));
+        all(&[20, 21, 40, 45, 46, 55, 118, 119], Some(Float));
+        all(&[22, 47, 120], Some(Unsigned));
+        all(&[1, 5, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 90, 92], Some(Float));
+        all(&[0, 66, 68, 69], None);
+        all(&(70..=84).chain(94..=114).chain(121..=300).collect::<Vec<_>>(), None);
+        // The integer formats are those the table of strides marks, but for
+        // the stencil planes, which no buffer view has.
+        for f in (0..=255).filter(|f| ![22, 47, 120].contains(f)) {
+            let marks = match channels(f) {
+                Some(Unsigned) => VIEW_INTEGER,
+                Some(Signed) => VIEW_INTEGER | VIEW_SIGNED,
+                _ => 0,
+            };
+            assert_eq!(view_kind(&unordered(f, 1)), marks, "format {f}");
+        }
+    }
+
+    /// The null standing for an unordered view has the dimension of the
+    /// view and channels of its format's class, for a typed buffer view and
+    /// for a texture view of every dimension: float where the view's are
+    /// float or normalized, unsigned where they are integers.
+    #[test]
+    fn a_null_unordered_view_has_the_dimension_and_channel_class_of_its_view() {
+        let rest = |dimension: u32| -> [u32; 8] {
+            match dimension {
+                3 | 5 => [dimension, 0, 0, 1, 0, 0, 0, 0],
+                8 => [dimension, 0, 0, u32::MAX, 0, 0, 0, 0],
+                _ => [dimension, 0, 0, 0, 0, 0, 0, 0],
+            }
+        };
+        for dimension in [1, 2, 3, 4, 5, 8] {
+            let float = [10, 26, 28, 29, 58, 86, 40, 39, 27].map(|f| (f, DXGI_FORMAT_R32_FLOAT));
+            let unsigned = [42, 12, 62, 47, 43, 14].map(|f| (f, DXGI_FORMAT_R32_UINT));
+            for (format, null) in float.into_iter().chain(unsigned) {
+                let desc = null_unordered(&unordered(format, dimension));
+                assert_eq!(desc.Format, null, "format {format}, dimension {dimension}");
+                assert_eq!(words(&desc)[1..], rest(dimension), "format {format}, dimension {dimension}");
+            }
+        }
+        let placed = |resource_dimension: u32, resource_format: u32, format: u32, dimension: u32| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[8]) = (resource_dimension, resource_format);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1]) = (format, dimension);
+            View::Placed(true, resource, desc)
+        };
+        let (float, unsigned) = (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT);
+        assert_eq!(null_unordered(&placed(3, 10, 0, 4)).Format, float, "the resource's R16G16B16A16_FLOAT");
+        assert_eq!(null_unordered(&placed(3, 10, 42, 4)).Format, unsigned, "the view's R32_UINT");
+        assert_eq!(null_unordered(&placed(4, 42, 10, 8)).Format, float, "the view's R16G16B16A16_FLOAT");
+        assert_eq!(null_unordered(&placed(4, 42, 10, 8)).ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        assert_eq!(null_unordered(&placed(1, 0, 2, 1)).Format, float, "a typed buffer view, R32G32B32A32_FLOAT");
+        assert_eq!(null_unordered(&placed(1, 0, 2, 1)).ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+    }
+
+    /// Where the title's view names no format, or one of no known class,
+    /// the null is the one made before the class was looked at: R32_UINT in
+    /// the view's dimension, 2D if it names none, and a raw buffer view for
+    /// a buffer view with no description.
+    #[test]
+    fn a_null_unordered_view_of_no_known_channel_class_is_unsigned_as_before() {
+        const R32_UINT: u32 = 42;
+        assert_eq!(unordered_format(&View::Unordered(0, 0, None)), None);
+        assert_eq!(words(&null_uav_desc(None, None)), [R32_UINT, 4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(words(&null_uav_buffer_desc(&View::Unordered(0, 0, None))), RAW_NULL);
+        assert_eq!(words(&null_unordered(&unordered(0, 2))), [R32_UINT, 2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(words(&null_unordered(&unordered(0, 3))), [R32_UINT, 3, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(words(&null_unordered(&unordered(0, 4))), [R32_UINT, 4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(words(&null_unordered(&unordered(0, 5))), [R32_UINT, 5, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(words(&null_unordered(&unordered(0, 8))), [R32_UINT, 8, 0, 0, u32::MAX, 0, 0, 0, 0]);
+        assert_eq!(words(&null_unordered(&unordered(0, 0))), [R32_UINT, 4, 0, 0, 0, 0, 0, 0, 0]);
+        for format in [71, 77, 95, 98, 103, 200, u32::MAX] {
+            for dimension in [1, 2, 3, 4, 5, 8] {
+                let desc = null_unordered(&unordered(format, dimension));
+                assert_eq!(desc.Format, DXGI_FORMAT_R32_UINT, "format {format}, dimension {dimension}");
+            }
+        }
+        let raw = View::Unordered(0, 0, Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]));
+        let structured = View::Unordered(0, 0, Some([0, 1, 0, 0, 64, 16, 0, 0, 0, 0]));
+        assert_eq!(words(&null_unordered(&raw)), RAW_NULL);
+        assert_eq!(words(&null_unordered(&structured)), RAW_NULL);
+    }
+
+    /// No null description is in the title's own format: whatever number
+    /// the title's description holds, in whatever dimension, the null is in
+    /// R32_FLOAT or R32_UINT, or raw in R32_TYPELESS.
+    #[test]
+    fn a_null_unordered_view_is_in_no_format_the_host_refuses() {
+        for format in (0..=300).chain([u32::MAX]) {
+            for dimension in 0..=12 {
+                let desc = null_unordered(&unordered(format, dimension));
+                let raw = dimension == 1 && words(&desc) == RAW_NULL;
+                assert!(
+                    raw || matches!(desc.Format, DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_UINT),
+                    "format {format}, dimension {dimension}: {:?}",
+                    desc.Format
+                );
+            }
+            for (stride, flags) in [(0, 1), (16, 0), (16, 1)] {
+                let view = View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+                assert_eq!(words(&null_unordered(&view)), RAW_NULL, "format {format}");
+            }
+        }
+    }
+
+    /// GPU-based validation: a float handle meets a float null (typed
+    /// buffers, 2D targets and arrays, a 3D one, a depth texture's twin),
+    /// and an integer handle, signed view or not, an unsigned null.
+    #[test]
+    fn gbv_uav_channel_class_of_the_null_is_the_handles() {
+        let class = |view: &View| channels(null_unordered(view).Format.0 as u32);
+        for format in [2, 10, 41] {
+            assert_eq!(class(&unordered(format, 1)), Some(Channels::Float), "format {format}");
+        }
+        for format in [10, 26, 28, 86] {
+            for dimension in [4, 5, 8] {
+                assert_eq!(class(&unordered(format, dimension)), Some(Channels::Float), "format {format}");
+            }
+        }
+        assert_eq!(class(&unordered(40, 4)), Some(Channels::Float));
+        for format in [42, 17, 12, 57, 43, 14] {
+            for dimension in [1, 2, 3, 4, 5, 8] {
+                assert_eq!(class(&unordered(format, dimension)), Some(Channels::Unsigned), "format {format}");
+            }
+        }
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in

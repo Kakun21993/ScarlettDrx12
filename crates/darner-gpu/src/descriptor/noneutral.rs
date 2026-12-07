@@ -1908,7 +1908,7 @@ mod tests {
         }
         for dimension in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(8), Some(9)] {
             check(format!("null unordered view dimension {dimension:?}"), &mut dev, &|d, at| {
-                let desc = super::super::host::null_uav_desc(dimension);
+                let desc = super::super::host::null_uav_desc(dimension, None);
                 // SAFETY: a slot of a live heap; a null resource with a desc.
                 unsafe { d.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at) };
             });
