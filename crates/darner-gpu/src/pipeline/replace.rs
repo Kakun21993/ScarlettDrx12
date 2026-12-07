@@ -142,6 +142,8 @@ fn read(dir: &Path) -> Result<Files, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("the folder cannot be read: {e}"))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    // The names as this pass saw them, for the warning below (no second listing).
+    let names = file_names(&paths);
     let mut files = Files::new();
     let (mut found, mut skipped, mut refused) = (0u32, 0u32, 0u32);
     for path in &paths {
@@ -180,7 +182,41 @@ fn read(dir: &Path) -> Result<Files, String> {
         refused,
         "shader replacements: folder read"
     );
+    if let Some(why) = nothing_usable(files.len(), &names) {
+        tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+    }
     Ok(files)
+}
+
+/// The file names of `paths` (those that are not valid Unicode left out).
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
+}
+
+/// Whether `name` is an HLSL source, by its extension in any case.
+fn is_hlsl(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
+}
+
+/// Why a folder that gave no usable replacement deserves a warning (larpcity
+/// 2a2078f): the switch was set for something and every program runs as
+/// translated. The usual cause is a folder of HLSL sources in place of the
+/// compiled `.dxil` files. `None` when something is usable.
+fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
+    if usable > 0 {
+        return None;
+    }
+    let sources = names.iter().filter(|n| is_hlsl(n)).count();
+    Some(if sources > 0 {
+        format!(
+            "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
+             name a folder of compiled <hash>.<stage>.dxil files. Every program runs as translated"
+        )
+    } else {
+        "no usable replacement in the folder: every program runs as translated (DARNER_SHADER_REPLACE=0 is the \
+         way to run without replacements on purpose)"
+            .to_owned()
+    })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -608,6 +644,33 @@ mod tests {
         let keys: Vec<_> = files.keys().cloned().collect();
         assert_eq!(keys, [(HASH.to_owned(), "compute")]);
         assert!(read(&dir.path().join("missing")).is_err());
+    }
+
+    /// From larpcity 2a2078f.
+    #[test]
+    fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
+        assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains(".dxil")));
+        assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
+        assert_eq!(nothing_usable(85, &sources), None);
+        // Any case of the extension.
+        assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+    }
+
+    /// From larpcity 2a2078f.
+    #[test]
+    fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
+            std::fs::write(dir.path().join(name), b"// source, not a container").unwrap();
+        }
+        let files = read(dir.path()).expect("a readable folder");
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.path()).collect();
+        paths.sort();
+        let warning = nothing_usable(files.len(), &file_names(&paths));
+        assert!(files.is_empty());
+        assert!(warning.is_some_and(|w| w.contains("2 HLSL sources")));
     }
 
     #[test]
