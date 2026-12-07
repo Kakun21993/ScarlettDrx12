@@ -125,8 +125,10 @@ fn operand_has_reg(op: Operand, r: Reg) -> bool {
     }
 }
 
-/// Whether `u` copies, selects, or applies type-neutral bitwise ops to `regs`
-/// without implying either float or integer interpretation on its own.
+/// Whether `u` copies, selects, or applies type-neutral bitwise/lane-shuffle
+/// ops to `regs` without implying either float or integer interpretation on its
+/// own. (Permlanes, the scalar bitwise ops, `v_xor3_b32`, `v_and_or_b32`,
+/// `v_bfi_b32` and the LDS swizzles: larp (larpcity), commit 8f45a5c.)
 fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
     let name = u.name();
     match &u.fields {
@@ -134,9 +136,9 @@ fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
             if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
                 return false;
             }
-            if name == "v_readlane_b32" {
+            if matches!(name, "v_readlane_b32" | "v_permlane16_b32" | "v_permlanex16_b32") {
                 return v.src.first().is_some_and(|&s0| regs.iter().all(|&r| operand_has_reg(s0, r)))
-                    && !v.src.get(1).is_some_and(|&s1| regs.iter().any(|&r| operand_has_reg(s1, r)));
+                    && !v.src.iter().skip(1).any(|&s| regs.iter().any(|&r| operand_has_reg(s, r)));
             }
             matches!(
                 name,
@@ -148,12 +150,32 @@ fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
                     | "v_xor_b32"
                     | "v_not_b32"
                     | "v_or3_b32"
+                    | "v_xor3_b32"
+                    | "v_and_or_b32"
+                    | "v_bfi_b32"
             )
         }
         Fields::Sop { .. } => matches!(
             name,
-            "s_mov_b32" | "s_cmov_b32" | "s_cselect_b32" | "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_not_b32"
+            "s_mov_b32"
+                | "s_cmov_b32"
+                | "s_cselect_b32"
+                | "s_and_b32"
+                | "s_andn2_b32"
+                | "s_or_b32"
+                | "s_orn2_b32"
+                | "s_xor_b32"
+                | "s_xnor_b32"
+                | "s_nand_b32"
+                | "s_nor_b32"
+                | "s_not_b32"
         ),
+        Fields::Ds { addr, data, .. } => {
+            matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32")
+                && regs.iter().all(|&r| {
+                    data.iter().any(|&d| operand_has_reg(d, r)) && !addr.is_some_and(|a| operand_has_reg(a, r))
+                })
+        }
         _ => false,
     }
 }
@@ -167,8 +189,8 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
             if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
                 return false;
             }
-            if name == "v_readlane_b32" {
-                return v.src.get(1).is_some_and(|&s1| regs.iter().all(|&r| operand_has_reg(s1, r)))
+            if matches!(name, "v_readlane_b32" | "v_permlane16_b32" | "v_permlanex16_b32") {
+                return v.src.iter().skip(1).any(|&s| regs.iter().all(|&r| operand_has_reg(s, r)))
                     && !v.src.first().is_some_and(|&s0| regs.iter().any(|&r| operand_has_reg(s0, r)));
             }
             const INT_SUFFIXES: &[&str] = &[
@@ -187,8 +209,6 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
                     | "v_lshrrev_b16"
                     | "v_lshrrev_b64"
                     | "v_lshl_or_b32"
-                    | "v_and_or_b32"
-                    | "v_bfi_b32"
                     | "v_bfm_b32"
                     | "v_bfrev_b32"
                     | "v_ffbl_b32"

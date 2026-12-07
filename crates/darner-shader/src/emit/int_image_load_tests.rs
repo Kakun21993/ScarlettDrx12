@@ -27,9 +27,31 @@ const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
     (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
 }
 
+const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+    [
+        0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+        (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+    ]
+}
+
+const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
+    0xBF00_0000 | 0x06 << 16 | (src1 as u32) << 8 | src0 as u32
+}
+
+const fn s_cbranch_scc0(rel_dwords: i16) -> u32 {
+    0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
+}
+
 const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
     [
         0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+        ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+const fn image_load_mip_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+    [
+        0x3C << 26 | 1 << 18 | (dmask as u32 & 0xF) << 8 | 1 << 3,
         ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
     ]
 }
@@ -42,7 +64,11 @@ const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
 }
 
 fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
-    // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = aux)
+    emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+}
+
+fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+    // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
     // s4: UAV output table -> s[8:11]
     // s6: SRV image table  -> s[16:23]
     let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
@@ -51,7 +77,7 @@ fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
     for i in 0..4u8 {
         words.push(vop1(0x001, i + 1, i as u16));
     }
-    words.extend_from_slice(&image_load_2d(5, 1, 16, 1));
+    words.extend_from_slice(&load);
     words.extend_from_slice(body);
     words.extend_from_slice(&buffer_store_dword(0, 8, 0));
     words.push(S_ENDPGM);
@@ -236,6 +262,84 @@ fn float_abs_bit_hack_stays_texture_load_f32() {
 fn mixed_shift_and_float_stays_texture_load_f32() {
     // v_lshrrev_b32 v6, 16, v5; v_add_f32 v0, v5, v6
     let names = dxil_names(&emit_image_load_cs(&[vop2(0x16, 6, 5, 128 + 16), vop2(0x03, 0, 6, 256 + 5)]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+}
+
+// The tests below: larp (larpcity), commit 8f45a5c.
+
+#[test]
+fn int_image_load_signed_cvt_emits_texture_load_i32() {
+    // v_cvt_f32_i32 v0, v5
+    let names = dxil_names(&emit_image_load_cs(&[vop1(0x005, 0, 256 + 5)]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+}
+
+#[test]
+fn int_image_load_mip_emits_texture_load_i32() {
+    // image_load_mip v5, v[1:3], s[16:23] dmask:0x1; v_cvt_f32_u32 v0, v5
+    let names = dxil_names(&emit_image_load_cs_with(image_load_mip_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+}
+
+#[test]
+fn int_image_load_sparse_dmask_emits_texture_load_i32() {
+    // image_load v[5:6], v[1:2], s[16:23] dmask:0xA (G, A); v_add_nc_u32 v0, v5, v6
+    let names = dxil_names(&emit_image_load_cs_with(image_load_2d(5, 1, 16, 0xA), &[vop2(0x25, 0, 6, 256 + 5)]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+}
+
+#[test]
+fn int_image_load_through_permlanex16_wave_or_emits_texture_load_i32() {
+    // Matches deferred PBR 3D light-grid bitmask reduction:
+    // v_or_b32 v6, v5, v3; v_permlanex16_b32 v7, v6, 0, 0;
+    // v_or_b32 v6, v7, v6; v_readlane_b32 s2, v6, 0;
+    // s_cmp_eq_u32 s2, 0; v_cvt_f32_u32 v0, s2
+    let mut body = vec![vop2(0x1c, 6, 3, 256 + 5)];
+    body.extend_from_slice(&vop3(0x378, 7, 256 + 6, 128, 128));
+    body.push(vop2(0x1c, 6, 6, 256 + 7));
+    body.extend_from_slice(&vop3(0x360, 2, 256 + 6, 128, 0));
+    body.push(s_cmp_eq_u32(2, 128));
+    body.push(vop1(0x006, 0, 2));
+    let names = dxil_names(&emit_image_load_cs(&body));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+}
+
+#[test]
+fn int_image_load_through_branch_phi_emits_texture_load_i32() {
+    // s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +1; v_mov_b32 v5, v3;
+    // (phi on v5) -> v_cvt_f32_u32 v0, v5
+    let names = dxil_names(&emit_image_load_cs(&[
+        s_cmp_eq_u32(0, 128),
+        s_cbranch_scc0(1),
+        vop1(0x001, 5, 256 + 3),
+        vop1(0x006, 0, 256 + 5),
+    ]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+}
+
+#[test]
+fn float_bfi_and_or_sign_ops_stay_texture_load_f32() {
+    // copysign idiom: v_bfi_b32 v6, 0x7fffffff, v5, v3; v_add_f32 v0, v6, v4
+    let mut bfi_body = Vec::new();
+    bfi_body.extend_from_slice(&vop3(0x14a, 6, 255, 256 + 5, 256 + 3));
+    bfi_body.push(0x7fff_ffff);
+    bfi_body.push(vop2(0x03, 0, 4, 256 + 6));
+    let names = dxil_names(&emit_image_load_cs(&bfi_body));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+
+    // sign-bit injection: v_and_or_b32 v6, v5, 0x7fffffff, v3; v_add_f32 v0, v6, v4
+    let mut and_or_body = Vec::new();
+    and_or_body.extend_from_slice(&vop3(0x371, 6, 256 + 5, 255, 256 + 3));
+    and_or_body.push(0x7fff_ffff);
+    and_or_body.push(vop2(0x03, 0, 4, 256 + 6));
+    let names = dxil_names(&emit_image_load_cs(&and_or_body));
     assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
     assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
 }
