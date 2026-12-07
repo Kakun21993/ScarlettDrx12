@@ -2998,7 +2998,7 @@ mod tests {
     fn refused_programs_fold_with_ordered_lds() {
         let dir = std::env::var_os("DARNER_EXACT64_SHADERS")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Darner\target\bench\shaders"));
+            .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/bench/shaders")));
         for hash in ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a789a5"] {
             let Ok(bytes) = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))) else {
                 eprintln!("no {hash}; skipped");

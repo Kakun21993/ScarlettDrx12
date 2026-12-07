@@ -1864,7 +1864,7 @@ const REFUSED: [&str; 3] = ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a
 fn console(hash: &str) -> Option<crate::native::NativeProgram> {
     let dir = std::env::var_os("DARNER_EXACT64_SHADERS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Darner\target\bench\shaders"));
+        .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/bench/shaders")));
     let bytes = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))).ok()?;
     let c = crate::dxbc::Container::parse(&bytes).ok()?;
     let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC))?;
