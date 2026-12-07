@@ -13,6 +13,24 @@
 //! afterwards; default 4096; `0`: none, every buffer is made when it is asked for, as before).
 //! A buffer taken from here is what [`crate::host::Host::shared_buffer`] or
 //! [`crate::host::Host::uav_buffer`] would have made then: new, zeroed, its memory there.
+//!
+//! Size classes (`DARNER_AHEAD_CLASSES=1`; off by default). Only a card copy of exactly 64 KiB
+//! got a buffer from the store: every larger one was a committed buffer made on the asking
+//! thread, with the copy table's write lock held (`crate::shadow` `card_room_for`; how often and
+//! how long: `DARNER_MAKE_STALLS=report`). With the switch the card's store has five classes,
+//! 64, 128, 256, 512 and 960 KiB ([`CLASSES`]: so many at first, a quarter of that kept), and a
+//! card copy of up to 960 KiB takes a buffer of the first class it fits in ([`card_class`]): the
+//! buffer can be larger than the copy (192 KiB in a buffer of 256), as one of `uav_buffer_now`
+//! would be new, zeroed, in the common state, with its memory there. The refill keeps its
+//! thread, with other rules: under seven tenths of the card's budget each class is filled to
+//! what it keeps; above that, up to the card's whole budget, only what was taken from it since
+//! (the store does not grow there, it only gives back what the frame took); under the PC's
+//! memory pressure too (these buffers lie in the card's memory), but never with the system's
+//! commit critical (`crate::residency::critical_commit`); and all classes together hold at
+//! most `DARNER_AHEAD_MB` (256 by default). Once the first lot is made (or the cap is reached)
+//! the classes above 64 KiB are trimmed to what they keep. The idea of standing card buffers by
+//! size is Gimzzy-Larp 3.0.0's (`copyslab.rs`, `heaps.rs`, GPL-3.0-or-later); written anew here
+//! on our store.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -123,6 +141,7 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
     CARD_WANTED.store(true, Ordering::Relaxed);
     let made = CARD.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
     TAKEN[1].fetch_add(1, Ordering::Relaxed);
+    CLASS_TAKEN[0].fetch_add(1, Ordering::Relaxed);
     Some(made.0)
 }
 
@@ -205,7 +224,165 @@ pub(crate) fn card_if_ready() -> Option<ID3D12Resource> {
     }
     let made = CARD.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
     TAKEN[1].fetch_add(1, Ordering::Relaxed);
+    CLASS_TAKEN[0].fetch_add(1, Ordering::Relaxed);
     Some(made.0)
+}
+
+/// Whether the card's store has size classes (`DARNER_AHEAD_CLASSES=1`; off by default).
+pub(crate) fn classes_on() -> bool {
+    crate::asked_for!("DARNER_AHEAD_CLASSES")
+}
+
+/// The card store's classes: KiB, and how many are made at first (a quarter of that kept).
+/// The first is [`CARD`], which keeps its own counts ([`first`], [`kept`]).
+const CLASSES: [(u64, usize); 5] = [(64, 4096), (128, 512), (256, 256), (512, 128), (960, 64)];
+
+/// The stores of the classes past the first.
+static CLASS_CARD: [Mutex<Vec<Card>>; 4] = [const { Mutex::new(Vec::new()) }; 4];
+/// Taken from each class's store, and asked of it when it was empty, since the start.
+static CLASS_TAKEN: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+static CLASS_MISSED: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+/// The same, as last said ([`classes_said`]).
+static CLASS_SAID: Mutex<[[usize; 2]; 5]> = Mutex::new([[0; 2]; 5]);
+
+fn class_store(class: usize) -> &'static Mutex<Vec<Card>> {
+    if class == 0 { &CARD } else { &CLASS_CARD[class - 1] }
+}
+
+fn class_bytes(class: usize) -> u64 {
+    CLASSES[class].0 << 10
+}
+
+/// The class a card copy of `size` bytes takes its buffer from: the first it fits in; `None`
+/// past the last.
+fn class_of(size: u64) -> Option<usize> {
+    (0..CLASSES.len()).find(|&c| size <= class_bytes(c))
+}
+
+/// The most bytes the classes hold together (`DARNER_AHEAD_MB`; 256 by default).
+fn cap_bytes() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DARNER_AHEAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256) << 20)
+}
+
+fn held_bytes() -> u64 {
+    (0..CLASSES.len()).map(|c| class_store(c).lock().unwrap_or_else(|e| e.into_inner()).len() as u64 * class_bytes(c)).sum()
+}
+
+/// A buffer in the card's memory for a card copy of `size` bytes, from the first class it fits
+/// in, if one is in store (`DARNER_AHEAD_CLASSES`): of the class's size, which can be more than
+/// `size`. Asking says that the title's buffers get such a side, as [`card`] does.
+pub(crate) fn card_class(size: u64) -> Option<ID3D12Resource> {
+    if first() == 0 {
+        return None;
+    }
+    CARD_WANTED.store(true, Ordering::Relaxed);
+    let class = class_of(size)?;
+    let Some(made) = class_store(class).lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+        CLASS_MISSED[class].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if class == 0 {
+        TAKEN[1].fetch_add(1, Ordering::Relaxed);
+    }
+    CLASS_TAKEN[class].fetch_add(1, Ordering::Relaxed);
+    Some(made.0)
+}
+
+/// Where the card's use stands for a buffer of a class: under the store's line
+/// ([`card_pct`]), over it but within the budget, or past the budget.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Room {
+    Under,
+    Over,
+    Full,
+}
+
+/// How many buffers of `size` bytes a class with `have` that keeps `want` is to get: all it
+/// lacks under the line, no more than the `owed` taken since its last refill over it, none past
+/// the budget, and never past the `left` bytes of the cap.
+fn refill_amount(have: usize, want: usize, room: Room, owed: usize, left: u64, size: u64) -> usize {
+    let short = want.saturating_sub(have);
+    let short = match room {
+        Room::Under => short,
+        Room::Over => short.min(owed),
+        Room::Full => 0,
+    };
+    short.min(usize::try_from(left / size.max(1)).unwrap_or(usize::MAX))
+}
+
+/// The classes' figures for the `DARNER_MAKE_STALLS` summary: in store, taken and missed since
+/// the last summary, by class; and the bytes held. Empty with the switch off.
+pub(crate) fn classes_said() -> String {
+    if !classes_on() {
+        return String::new();
+    }
+    let mut said = CLASS_SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text = String::from("; ready-made card buffers (DARNER_AHEAD_CLASSES) by KiB, in store/taken/missed:");
+    for (c, &(kib, _)) in CLASSES.iter().enumerate() {
+        let now = [CLASS_TAKEN[c].load(Ordering::Relaxed), CLASS_MISSED[c].load(Ordering::Relaxed)];
+        let have = class_store(c).lock().unwrap_or_else(|e| e.into_inner()).len();
+        text.push_str(&format!(
+            " {kib} {have}/{}/{}",
+            now[0].saturating_sub(said[c][0]),
+            now[1].saturating_sub(said[c][1])
+        ));
+        said[c] = now;
+    }
+    text.push_str(&format!(", {} MB held of at most {} MB", held_bytes() >> 20, cap_bytes() >> 20));
+    text
+}
+
+/// One round of the classes' refill: at most one buffer for each class that is to get some
+/// ([`refill_amount`]). `firsts`: the first lot is not made yet; `card_want`: what the first
+/// class keeps; `owed_base`: each class's takes counted at its last refill. Whether anything was
+/// made, and whether the cap held something back.
+fn class_round(host: &crate::host::Host, firsts: bool, card_want: usize, owed_base: &mut [usize; 5]) -> (bool, bool) {
+    if crate::residency::critical_commit() {
+        return (false, false);
+    }
+    let memory = host.video_memory();
+    let cap = cap_bytes();
+    let mut held = held_bytes();
+    let (mut made, mut capped) = (false, false);
+    for (c, &(_, firsts_of)) in CLASSES.iter().enumerate() {
+        let size = class_bytes(c);
+        let want = if c == 0 {
+            card_want
+        } else if firsts {
+            firsts_of
+        } else {
+            firsts_of / 4
+        };
+        let have = class_store(c).lock().unwrap_or_else(|e| e.into_inner()).len();
+        let room = match memory {
+            None => Room::Under,
+            Some([budget, used, ..]) if used + size <= budget / 100 * card_pct() => Room::Under,
+            Some([budget, used, ..]) if used + size <= budget => Room::Over,
+            Some(_) => Room::Full,
+        };
+        let taken = CLASS_TAKEN[c].load(Ordering::Relaxed);
+        if room == Room::Under {
+            owed_base[c] = taken;
+        }
+        let owed = taken.saturating_sub(owed_base[c]);
+        let left = cap.saturating_sub(held);
+        if refill_amount(have, want, room, owed, left, size) == 0 {
+            capped |= have < want && left < size;
+            continue;
+        }
+        let Some(buffer) = host.uav_buffer_now(size) else {
+            continue;
+        };
+        crate::cardledger::retag(&buffer, crate::cardledger::Kind::AheadStore);
+        class_store(c).lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+        held += size;
+        if room != Room::Under {
+            owed_base[c] += 1;
+        }
+        made = true;
+    }
+    (made, capped)
 }
 
 // A failing speculative allocation must not turn the refill worker into a
@@ -267,6 +444,8 @@ fn fill() {
     let mut taken_ring = std::collections::VecDeque::<usize>::with_capacity(RATE_SECONDS);
     let mut taken_before = 0usize;
     let mut looked = Instant::now();
+    // (`DARNER_AHEAD_CLASSES`: each class's takes counted at its last refill)
+    let mut class_owed = [0usize; CLASSES.len()];
     loop {
         if said
             && let Some(floor) = card_keep_floor()
@@ -319,8 +498,27 @@ fn fill() {
             shared < want && !ram_high,
             card < card_want && card_room && !ram_high && !card_high,
         );
+        // `DARNER_AHEAD_CLASSES`: the card's store, the first class too, is filled by its own
+        // rules ([`class_round`]), and the 64 KiB lane on the card above makes none.
+        let classes = classes_on() && card_wanted;
+        let more_card = more_card && !classes;
+        let (class_made, class_capped) = if !classes {
+            (false, false)
+        } else if adaptive && (ram_high || card_high) {
+            for store in &CLASS_CARD {
+                trim_idle(store, 0);
+            }
+            (false, false)
+        } else {
+            if said {
+                for (store, &(_, firsts_of)) in CLASS_CARD.iter().zip(&CLASSES[1..]) {
+                    trim_idle(store, firsts_of / 4);
+                }
+            }
+            class_round(host, !said, card_want, &mut class_owed)
+        };
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && shared >= want && (card >= want || !card_room || class_capped) && card_wanted {
                 said = true;
                 tracing::info!(
                     "buffers of 64 KiB made ahead (DARNER_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
@@ -336,7 +534,9 @@ fn fill() {
                 want = first().min(kept());
                 card_want = want;
             }
-            std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+            if !class_made {
+                std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+            }
             continue;
         }
         // Under host memory pressure the store fills no further: what is made
@@ -413,6 +613,34 @@ mod tests {
         assert_eq!(card_keep(64, &[900], 1024), 1024);
         assert_eq!(card_keep(2048, &[900], 1024), 2048);
         assert_eq!(card_keep(0, &[usize::MAX], 1024), 1024);
+    }
+
+    #[test]
+    fn a_copy_takes_the_first_class_it_fits_in() {
+        assert_eq!(class_of(1), Some(0));
+        assert_eq!(class_of(64 << 10), Some(0));
+        assert_eq!(class_of((64 << 10) + 1), Some(1));
+        assert_eq!(class_of(192 << 10), Some(2));
+        assert_eq!(class_of(512 << 10), Some(3));
+        assert_eq!(class_of(960 << 10), Some(4));
+        assert_eq!(class_of(1 << 20), None);
+    }
+
+    #[test]
+    fn the_refill_gives_back_only_what_was_taken_over_the_line() {
+        const K: u64 = 1 << 10;
+        // Under the line: all that is lacking.
+        assert_eq!(refill_amount(10, 128, Room::Under, 0, u64::MAX, 128 * K), 118);
+        assert_eq!(refill_amount(200, 128, Room::Under, 0, u64::MAX, 128 * K), 0);
+        // Over it: what was taken since the last refill, no more than is lacking.
+        assert_eq!(refill_amount(10, 128, Room::Over, 5, u64::MAX, 128 * K), 5);
+        assert_eq!(refill_amount(10, 128, Room::Over, 0, u64::MAX, 128 * K), 0);
+        assert_eq!(refill_amount(120, 128, Room::Over, 50, u64::MAX, 128 * K), 8);
+        // Past the budget: none.
+        assert_eq!(refill_amount(0, 128, Room::Full, 50, u64::MAX, 128 * K), 0);
+        // Never past the cap.
+        assert_eq!(refill_amount(0, 128, Room::Under, 0, 1024 * K, 256 * K), 4);
+        assert_eq!(refill_amount(0, 128, Room::Under, 0, 100 * K, 256 * K), 0);
     }
 
     #[test]

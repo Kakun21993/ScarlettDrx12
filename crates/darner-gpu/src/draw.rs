@@ -5015,7 +5015,7 @@ impl State {
         let mut settled = false;
         let mut flipped = 0usize;
         let mut passes = 0;
-        // `DARNER_BAKE_FLUSH_NARROW=1`: no settle for flips in lists not yet
+        // `DARNER_BAKE_FLUSH_NARROW` (on; `=0` off): no settle for flips in lists not yet
         // submitted (promoted below), and for flips in flight only until
         // their highest submission has run (`BakeNeed::wait`).
         use crate::host::settlers::BakeWait;
@@ -11563,7 +11563,7 @@ mod pass_auto_tests {
         assert_eq!(PassMs::Fixed(12).ms(), 12);
     }
 
-    /// `DARNER_TEXSPK_AUTO_FLAT=1`: the auto budget is the cap, on any card
+    /// `DARNER_TEXSPK_AUTO_FLAT` (on; `=0` off): the auto budget is the cap, on any card
     /// and in a catch-up; without it the doubling and tripling as before.
     #[test]
     fn the_flat_auto_cap_is_the_budget() {
@@ -11627,10 +11627,10 @@ fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std:
 }
 
 /// The frame's cap of the pass ([`texspk_cap_ms`] on the setting's
-/// baseline); with `DARNER_TEXSPK_AUTO_FLAT=1` (off) under `auto` the auto
+/// baseline); with `DARNER_TEXSPK_AUTO_FLAT` (on; `=0` off) under `auto` the auto
 /// budget itself ([`pass_cap_ms`]).
 fn texspk_frame_cap_ms(setting: PassMs, vram_budget: Option<u64>, room: bool, pressured: bool, catchup_active: bool) -> u64 {
-    let flat = setting == PassMs::Auto && crate::asked_for!("DARNER_TEXSPK_AUTO_FLAT");
+    let flat = setting == PassMs::Auto && crate::toggled!("DARNER_TEXSPK_AUTO_FLAT");
     pass_cap_ms(setting.ms(), flat, vram_budget, room, pressured, catchup_active)
 }
 

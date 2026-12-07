@@ -168,6 +168,15 @@
 //! | Column | Unit | Meaning | Source |
 //! |---|---|---|---|
 //! | ab_phase | count | the `DARNER_AB` phase the row's title Present was in, numbered from 0 as its log lines number them (switch n is on where the number has bit n); empty without `DARNER_AB` or in a build without it (the `ab` feature, diagnostics) | `crate::ab::phase_of` |
+//!
+//! The `make_*` columns and `copytable_lock_wait_ms` are empty without `DARNER_MAKE_STALLS=report`
+//! (`crate::makestall`).
+//!
+//! | Column | Unit | Meaning | Source |
+//! |---|---|---|---|
+//! | make_frame_n, make_frame_ms | count, ms, Δ | card and PC resources made or let go of on the title's, list and submitting threads (one inside another counted once), and their time | `makestall::FRAME` |
+//! | make_long_ms | ms | the longest of them since the previous row | `makestall::LONG_US` |
+//! | copytable_lock_wait_ms | ms, Δ | time those threads waited for the write lock of the table of title buffers' copies | `makestall::LOCK_WAIT_US` |
 
 // The row is built by the host's frame meter, which other platforms lack.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -366,6 +375,10 @@ columns! {
     StageUploadMaxMs "stage_upload_max_ms" Us G,
     StageBacklogMaxMb "stage_backlog_max_mb" Mb G,
     AbPhase "ab_phase" Int G,
+    MakeFrameN "make_frame_n" Int D,
+    MakeFrameMs "make_frame_ms" Us D,
+    MakeLongMs "make_long_ms" Us G,
+    CopytableLockWaitMs "copytable_lock_wait_ms" Us D,
 }
 
 /// The columns of `crate::stagetimes`' line, in its order.
@@ -886,7 +899,8 @@ mod tests {
              stage_queue_wait_max_ms,\
              stage_served,stage_served_p50_ms,stage_served_p90_ms,stage_served_max_ms,stage_served_unmarked,\
              stage_uploads,stage_upload_p50_ms,stage_upload_p90_ms,stage_upload_max_ms,stage_backlog_max_mb,\
-             ab_phase"
+             ab_phase,\
+             make_frame_n,make_frame_ms,make_long_ms,copytable_lock_wait_ms"
         );
         // Every column is in the module's table, by name.
         let docs = include_str!("bench.rs");
@@ -902,7 +916,8 @@ mod tests {
         assert_eq!(COLUMNS[C::ListCpuMs as usize].0, "list_cpu_ms");
         assert_eq!(COLUMNS[C::StageBacklogMaxMb as usize].0, "stage_backlog_max_mb");
         assert_eq!(COLUMNS[C::AbPhase as usize].0, "ab_phase");
-        assert_eq!(COLUMNS.len(), C::AbPhase as usize + 1);
+        assert_eq!(COLUMNS[C::CopytableLockWaitMs as usize].0, "copytable_lock_wait_ms");
+        assert_eq!(COLUMNS.len(), C::CopytableLockWaitMs as usize + 1);
         // The line's figures land in their columns, past the old last one.
         assert!(STAGE_COLUMNS.iter().all(|&c| c as usize > C::ListCpuMs as usize));
         assert!(STAGE_COLUMNS.windows(2).all(|w| w[0] as usize + 1 == w[1] as usize));

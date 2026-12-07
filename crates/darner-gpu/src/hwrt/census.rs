@@ -48,14 +48,23 @@ struct Program {
 /// What the hardware path counted since the start (`super::STATS`,
 /// `BUDGET`, `LRU`): bottom levels built, refitted; top levels built;
 /// builds deferred behind the per-frame budget; bottom levels evicted,
-/// built again after eviction; top-level lookups that missed. Then the
-/// builds waiting now and the bytes of host structures alive.
+/// built again after eviction; top-level lookups that missed; bottom levels
+/// compacted, their bytes before and after, compactions deferred behind
+/// their per-frame budget (`super::COMPACT`). Then the builds waiting now,
+/// the bytes of host structures alive, whether compaction is on
+/// (`DARNER_HW_RT_COMPACT`) and the bytes of structures replaced by their
+/// compacted copy and not freed yet.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Totals {
-    pub(crate) counts: [u64; 7],
+    pub(crate) counts: [u64; COUNTS],
     pub(crate) waiting: usize,
     pub(crate) bytes: u64,
+    pub(crate) compacting: bool,
+    pub(crate) awaiting: u64,
 }
+
+/// The length of [`Totals::counts`].
+const COUNTS: usize = 11;
 
 struct Census {
     programs: HashMap<String, Program>,
@@ -64,7 +73,7 @@ struct Census {
     last_frames: f64,
     since: Instant,
     /// [`Totals::counts`] at the last block; `None` before the first period.
-    base: Option<[u64; 7]>,
+    base: Option<[u64; COUNTS]>,
 }
 
 static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
@@ -262,8 +271,9 @@ fn block(c: &Census, t: &Totals, timed: bool) -> Vec<String> {
         ));
     }
     let base = c.base.unwrap_or_default();
-    let d = |i: usize| t.counts[i].saturating_sub(base[i]) as f64 / c.frames.max(1.0);
-    lines.push(format!(
+    let delta = |i: usize| t.counts[i].saturating_sub(base[i]);
+    let d = |i: usize| delta(i) as f64 / c.frames.max(1.0);
+    let mut totals = format!(
         "hardware ray tracing census totals, a frame: bottom levels built {:.2}, refitted {:.2}; top levels built {:.2} \
          (never refitted); builds deferred behind the per-frame budget {:.2}, {} waiting now; bottom levels evicted {:.2}, \
          rebuilt after eviction {:.2}; card memory in structures {} MB; top-level lookups that missed {:.2}",
@@ -276,7 +286,21 @@ fn block(c: &Census, t: &Totals, timed: bool) -> Vec<String> {
         d(5),
         t.bytes >> 20,
         d(6),
-    ));
+    );
+    if t.compacting {
+        let (before, after) = (delta(8), delta(9));
+        let kept = if before > 0 { format!("{:.0}%", after as f64 * 100.0 / before as f64) } else { "-".to_owned() };
+        totals.push_str(&format!(
+            "; bottom levels compacted {:.2} ({} MB to {} MB, {kept} kept), compactions deferred {:.2}, {} MB awaiting \
+             release",
+            d(7),
+            before >> 20,
+            after >> 20,
+            d(10),
+            t.awaiting >> 20,
+        ));
+    }
+    lines.push(totals);
     lines
 }
 
@@ -309,10 +333,11 @@ mod tests {
         };
         c.programs.insert("00000000000000aa".to_owned(), quiet);
         c.programs.insert("00000000000000bb".to_owned(), busy);
-        let t = Totals {
-            counts: [100, 50, 200, 0, 0, 0, 10],
+        let mut t = Totals {
+            counts: [100, 50, 200, 0, 0, 0, 10, 0, 0, 0, 0],
             waiting: 3,
             bytes: 64 << 20,
+            ..Default::default()
         };
         let lines = block(&c, &t, false);
         assert_eq!(lines.len(), 4);
@@ -340,6 +365,19 @@ mod tests {
             lines[3].contains("3 waiting now")
                 && lines[3].contains("64 MB")
                 && lines[3].contains("missed 0.10")
+        );
+        assert!(!lines[3].contains("compacted"), "{}", lines[3]);
+        // With DARNER_HW_RT_COMPACT: 50 compacted, 400 MB to 100 MB.
+        t.compacting = true;
+        t.counts[7..].copy_from_slice(&[50, 400 << 20, 100 << 20, 20]);
+        t.awaiting = 30 << 20;
+        let lines = block(&c, &t, false);
+        assert!(
+            lines[3].ends_with(
+                "; bottom levels compacted 0.50 (400 MB to 100 MB, 25% kept), compactions deferred 0.20, 30 MB awaiting release"
+            ),
+            "{}",
+            lines[3]
         );
     }
 }

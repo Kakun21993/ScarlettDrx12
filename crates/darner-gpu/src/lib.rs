@@ -29,6 +29,8 @@ mod ambient;
 mod bench;
 pub use bench::flush_frame_csv_on_exit;
 #[cfg(windows)]
+mod makestall;
+#[cfg(windows)]
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;

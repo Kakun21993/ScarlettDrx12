@@ -22767,6 +22767,7 @@ impl Host {
 
     /// [`Host::shared_buffer`], made now.
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _timed = crate::makestall::begin(crate::makestall::Kind::PcBuffer, size);
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Shared, size) {
             return Some(cut);
@@ -22776,6 +22777,7 @@ impl Host {
 
     /// [`Host::shared_buffer_now`] as an allocation of its own.
     pub(crate) fn shared_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _timed = crate::makestall::begin(crate::makestall::Kind::PcBufferOwn, size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -22978,6 +22980,7 @@ impl Host {
 
     /// [`Host::uav_buffer`], made now.
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        let _timed = crate::makestall::begin(crate::makestall::Kind::CardBuffer, size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

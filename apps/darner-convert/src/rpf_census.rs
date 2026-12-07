@@ -5,11 +5,15 @@
 //! inflated start carries, where it carries one): count, stored and
 //! inflated bytes, a resource's system and graphics parts; the entries whose
 //! bytes are payload-encrypted (not read) apart. Then one line per archive
-//! (the groups by size and content mix), and a summary of the texture
-//! dictionaries found among the resources (`rpf::textures`): texture count,
-//! bytes, bytes by format and by top-mip size, their share of all resource
-//! bytes. `--nested` opens the archives nested in the given ones (any depth)
-//! and counts their entries in.
+//! (the groups by size and content mix). Then where the graphics bytes go
+//! (`rpf::graphics`): per resource kind byte, the graphics bytes classed as
+//! acceleration structures, vertex data, a mesh's second buffer, typed
+//! buffers, textures, `0DRP` data, and unexplained (with the bytes of
+//! system parts too large to read apart), and the share explained; the
+//! records by version and word; and a summary of the textures (shape not
+//! 0): count, bytes, bytes by format and by top-mip size, their share of all
+//! resource bytes. `--nested` opens the archives nested in the given ones
+//! (any depth) and counts their entries in.
 //!
 //! Only entries' starts are read: a resource's system part when it has a
 //! graphics part (a texture dictionary's descriptors are there), else its
@@ -23,6 +27,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use darner_repack::rpf::graphics::{self, Class, Part};
 use darner_repack::rpf::{self, Archive, Compression, Entry, Kind, textures};
 
 /// Nested archives are opened this deep at most.
@@ -150,7 +155,10 @@ fn kind(e: &Entry) -> &'static str {
 /// What one entry gave.
 struct Seen {
     key: Key,
-    textures: Vec<textures::Texture>,
+    /// What its graphics part holds, as its system part says.
+    parts: Vec<Part>,
+    /// Its system part was read whole (a resource with a graphics part).
+    system_read: bool,
     /// A chunk ends where its system part ends (resources with both parts).
     split_on_chunk: Option<bool>,
 }
@@ -164,7 +172,7 @@ fn look(archive: &Archive, e: &Entry) -> Seen {
             Some(end) == e.system
         })
     });
-    let seen = |tag: String| Seen { key: (kind(e), e.kind_byte, tag), textures: Vec::new(), split_on_chunk };
+    let seen = |tag: String| Seen { key: (kind(e), e.kind_byte, tag), parts: Vec::new(), system_read: false, split_on_chunk };
     if e.encrypted_payload {
         return seen("(encrypted)".into());
     }
@@ -178,8 +186,9 @@ fn look(archive: &Archive, e: &Entry) -> Seen {
         Err(_) => return seen("?".into()),
     };
     let mut s = seen(tag(&head).unwrap_or_else(|| "-".into()));
-    if graphics > 0 {
-        s.textures = textures::scan(&head[..head.len().min(system as usize)], graphics);
+    if graphics > 0 && head.len() as u64 >= system {
+        s.parts = graphics::parts(&head[..system as usize], graphics);
+        s.system_read = true;
     }
     s
 }
@@ -204,11 +213,54 @@ struct TextureSums {
     by_class: [(u64, u64); 5],
     /// Dictionaries by the kind byte of their record.
     kind_bytes: BTreeMap<u8, u64>,
+    /// Textures by shape byte and whether they have layers or depth.
+    shapes: BTreeMap<(u8, bool), u64>,
+    /// Textures whose mips run down to 1x1 from their top mip.
+    full_chain: u64,
+}
+
+/// Where one resource kind byte's graphics bytes go.
+#[derive(Default)]
+struct GraphicsRow {
+    count: u64,
+    graphics: u64,
+    /// Covered bytes by class, in `graphics::CLASSES` order (a byte inside
+    /// two parts goes to the first class that claims it in that order).
+    by_class: [u64; graphics::CLASSES.len()],
+    overlap: u64,
+    /// Graphics bytes of resources whose system part was not read.
+    unread: u64,
+}
+
+impl GraphicsRow {
+    fn add(&mut self, graphics: u64, s: &Seen) {
+        self.count += 1;
+        self.graphics += graphics;
+        if !s.system_read {
+            self.unread += graphics;
+            return;
+        }
+        let mut claimed: Vec<Part> = Vec::new();
+        for (i, c) in graphics::CLASSES.iter().enumerate() {
+            let mine: Vec<Part> = s.parts.iter().filter(|p| p.class == *c).copied().collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let before = graphics::cover(&claimed).covered;
+            claimed.extend(mine);
+            self.by_class[i] += graphics::cover(&claimed).covered - before;
+        }
+        self.overlap += graphics::cover(&s.parts).overlap;
+    }
+
+    fn explained(&self) -> u64 {
+        self.by_class.iter().sum()
+    }
 }
 
 const CLASSES: [&str; 5] = ["<=256", "<=512", "<=1024", "<=2048", "4096+"];
 
-fn class(t: &textures::Texture) -> usize {
+fn size_class(t: &textures::Texture) -> usize {
     match t.width.max(t.height) {
         0..=256 => 0,
         257..=512 => 1,
@@ -231,6 +283,9 @@ fn run(a: &Args) -> Result<(), String> {
     let started = Instant::now();
     let mut table: BTreeMap<Key, Row> = BTreeMap::new();
     let mut sums = TextureSums::default();
+    let mut graphics_rows: BTreeMap<u8, GraphicsRow> = BTreeMap::new();
+    // Parts by class, record version and word: count, bytes.
+    let mut records: BTreeMap<(Class, u16, u32), (u64, u64)> = BTreeMap::new();
     let mut split = (0u64, 0u64);
     let mut per_file = Vec::new();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -298,19 +353,34 @@ fn run(a: &Args) -> Result<(), String> {
             if let Some(on) = s.split_on_chunk {
                 if on { split.0 += 1 } else { split.1 += 1 }
             }
-            if !s.textures.is_empty() {
+            if e.kind == Kind::Resource {
+                let size = e.size - e.system.unwrap_or(0);
+                if size > 0 {
+                    graphics_rows.entry(e.kind_byte).or_default().add(size, &s);
+                }
+            }
+            for p in &s.parts {
+                let r = records.entry((p.class, p.version, p.word)).or_default();
+                r.0 += 1;
+                r.1 += p.bytes;
+            }
+            let found: Vec<&textures::Texture> =
+                s.parts.iter().filter(|p| p.class == Class::Texture).filter_map(|p| p.texture.as_ref()).collect();
+            if !found.is_empty() {
                 sums.dictionaries += 1;
                 *sums.kind_bytes.entry(e.kind_byte).or_default() += 1;
-                for x in &s.textures {
+                for x in found {
                     sums.count += 1;
                     sums.bytes += x.bytes;
                     t.texture_bytes += x.bytes;
                     let f = sums.by_format.entry(x.format).or_default();
                     f.0 += 1;
                     f.1 += x.bytes;
-                    let c = &mut sums.by_class[class(x)];
+                    let c = &mut sums.by_class[size_class(x)];
                     c.0 += 1;
                     c.1 += x.bytes;
+                    *sums.shapes.entry((x.shape, x.depth > 1)).or_default() += 1;
+                    sums.full_chain += u64::from(u32::from(x.mips) == 16 - x.width.max(x.height).leading_zeros());
                 }
             }
         }
@@ -351,13 +421,46 @@ fn run(a: &Args) -> Result<(), String> {
         "resources with a graphics part: a chunk ends where the system part ends in {}, not in {}",
         split.0, split.1
     );
+    println!();
+    print!("graphics MiB by resource kind byte:\n{:>4} {:>8} {:>10}", "byte", "count", "graphics");
+    for c in graphics::CLASSES {
+        print!(" {:>9}", c.name());
+    }
+    println!(" {:>9} {:>9} {:>9} {:>7}", "unread", "unknown", "overlap", "known");
+    let mut total = GraphicsRow::default();
+    let row = |b: &str, r: &GraphicsRow| {
+        print!("{b:>4} {:>8} {:>10}", r.count, mib(r.graphics));
+        for x in r.by_class {
+            print!(" {:>9}", mib(x));
+        }
+        let unknown = r.graphics - r.unread - r.explained();
+        let share = if r.graphics > 0 { 100.0 * r.explained() as f64 / r.graphics as f64 } else { 0.0 };
+        println!(" {:>9} {:>9} {:>9} {share:>6.1}%", mib(r.unread), mib(unknown), mib(r.overlap));
+    };
+    for (b, r) in &graphics_rows {
+        row(&b.to_string(), r);
+        total.count += r.count;
+        total.graphics += r.graphics;
+        total.unread += r.unread;
+        total.overlap += r.overlap;
+        for (t, x) in total.by_class.iter_mut().zip(r.by_class) {
+            *t += x;
+        }
+    }
+    row("all", &total);
+    println!("allocations by class, record version and word: count, MiB");
+    for ((c, v, w), (n, b)) in &records {
+        println!("  {:<9} v{v} {w:#06x}: {n:>9} {:>11}", c.name(), mib(*b));
+    }
     println!(
-        "texture dictionaries: {} (record kind bytes {:?}), textures {}, {} MiB = {:.1}% of all resource bytes",
+        "textures (shape not 0) in {} resources (record kind bytes {:?}): {}, {} MiB = {:.1}% of all resource bytes; by shape and layered {:?}; {} with every mip down to 1",
         sums.dictionaries,
         sums.kind_bytes,
         sums.count,
         mib(sums.bytes),
-        if resource_bytes > 0 { 100.0 * sums.bytes as f64 / resource_bytes as f64 } else { 0.0 }
+        if resource_bytes > 0 { 100.0 * sums.bytes as f64 / resource_bytes as f64 } else { 0.0 },
+        sums.shapes,
+        sums.full_chain
     );
     let mut formats: Vec<_> = sums.by_format.iter().collect();
     formats.sort_by(|x, y| y.1.1.cmp(&x.1.1));
@@ -398,11 +501,25 @@ mod tests {
     }
 
     #[test]
+    fn graphics_bytes_are_classed_once() {
+        let part = |class, offset, bytes| Part { class, offset, bytes, texture: None, version: 0, word: 0 };
+        let seen = |parts, system_read| Seen { key: ("resource", 2, "-".into()), parts, system_read, split_on_chunk: None };
+        let mut r = GraphicsRow::default();
+        // Vertices 0..100 and a buffer 50..120 overlapping them; 30 unknown.
+        r.add(150, &seen(vec![part(Class::Buffer, 50, 70), part(Class::Vertices, 0, 100)], true));
+        r.add(1000, &seen(Vec::new(), false));
+        assert_eq!((r.count, r.graphics, r.unread, r.overlap), (2, 1150, 1000, 50));
+        let at = |c| graphics::CLASSES.iter().position(|x| *x == c).unwrap();
+        assert_eq!((r.by_class[at(Class::Vertices)], r.by_class[at(Class::Buffer)]), (100, 20));
+        assert_eq!(r.explained(), 120);
+    }
+
+    #[test]
     fn sizes_fall_into_classes() {
-        let t = |w, h| textures::Texture { format: 71, width: w, height: h, depth: 1, mips: 1, bytes: 0 };
-        assert_eq!(class(&t(256, 16)), 0);
-        assert_eq!(class(&t(64, 257)), 1);
-        assert_eq!(class(&t(2048, 2048)), 3);
-        assert_eq!(class(&t(4096, 8)), 4);
+        let t = |w, h| textures::Texture { format: 71, width: w, height: h, depth: 1, mips: 1, shape: 1, offset: 0, bytes: 0 };
+        assert_eq!(size_class(&t(256, 16)), 0);
+        assert_eq!(size_class(&t(64, 257)), 1);
+        assert_eq!(size_class(&t(2048, 2048)), 3);
+        assert_eq!(size_class(&t(4096, 8)), 4);
     }
 }

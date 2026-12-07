@@ -2772,6 +2772,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     };
     let block = host_block();
     let (piece, heap, again) = take_from_with_growth(pool, len, ALIGN, || Ripe::ALL, || BlockGrowth::Attempted((|| {
+        let _timed = crate::makestall::begin(crate::makestall::Kind::PoolBlock, block);
         let properties = match kind {
             CpuBuffer::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             CpuBuffer::Shared => D3D12_HEAP_PROPERTIES {
