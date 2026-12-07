@@ -8088,6 +8088,26 @@ impl State {
         }
     }
 
+    /// `DARNER_TABLE_BUFFERS=rows` with its self-check: one entry of every
+    /// `DARNER_TABLE_BUFFERS_CHECK` of the view tables `plan` reads is
+    /// resolved through the rows and compared with the host path
+    /// (`crate::table_buffers::rows::check`). Reads the title's slots only.
+    fn check_table_buffers(&self, plan: &TablePlan, compute: bool) {
+        for group in &plan.groups {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                continue;
+            };
+            if self.heap_of(table).is_none_or(|heap| heap.samplers()) {
+                continue;
+            }
+            let Some(u) = crate::table_buffers::rows::check_due(group.entries.len()).and_then(|k| group.entries.get(k)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            crate::table_buffers::rows::check(crate::descriptor::record_at(handle), crate::descriptor::view(handle).as_ref());
+        }
+    }
+
     /// The direct table entries of `plan` ([`Self::tables`]), with
     /// `DARNER_TABLEFILL` and `DARNER_TABLE_SAME` on: a group whose table the
     /// title filled, at the same version, for the same plan, brought up to
@@ -8267,6 +8287,8 @@ impl State {
         }
         if crate::table_buffers::census() {
             self.note_table_buffers(plan, compute);
+        } else if crate::table_buffers::rows::checking() {
+            self.check_table_buffers(plan, compute);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);

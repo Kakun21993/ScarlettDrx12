@@ -1943,6 +1943,11 @@ impl ViewShapes {
         let at = self.shapes.len() as u32;
         #[cfg(windows)]
         cache_shape_address(at, &shape);
+        // (Its view at address 0: what the address in a record is added to.)
+        #[cfg(windows)]
+        if crate::table_buffers::rows::on() {
+            crate::table_buffers::rows::shape_made(at, &placed_from(&shape, u64::from(at) << PLACED_ADDRESS_BITS));
+        }
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
         Some(at)
@@ -1997,6 +2002,8 @@ impl Views {
         }
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        #[cfg(windows)]
+        crate::table_buffers::rows::entry_freed(i, self.list[i as usize].1);
         self.free.push(i);
     }
 
@@ -2017,6 +2024,8 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
+                #[cfg(windows)]
+                crate::table_buffers::rows::entry_made(i, self.list[i as usize].1, &view);
                 self.index.insert(view, i);
                 i
             }
@@ -3020,6 +3029,8 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        #[cfg(windows)]
+        crate::table_buffers::rows::entry_freed(i, views.list[i as usize].1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -3085,6 +3096,20 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
 /// of the table of views, [`CONSTANT`] or [`PLACED`] a view named whole.
 pub(crate) fn record_kind(record: [u32; 3]) -> u32 {
     record[2] >> KIND_SHIFT
+}
+
+/// A placed view's record kind, as [`record_kind`] tells it
+/// (`crate::table_buffers::rows`).
+pub(crate) const RECORD_PLACED: u32 = PLACED;
+
+/// A placed view's record (`[tag, i, generation]` of kind [`PLACED`]): its
+/// shape number and the address it holds.
+pub(crate) fn placed_parts(record: [u32; 3]) -> Option<(u32, u64)> {
+    if record[2] >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    let payload = payload(record[1], record[2]);
+    Some(((payload >> PLACED_ADDRESS_BITS) as u32, payload & ((1 << PLACED_ADDRESS_BITS) - 1)))
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).

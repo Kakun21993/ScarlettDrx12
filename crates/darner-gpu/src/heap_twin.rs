@@ -136,6 +136,13 @@ pub(crate) fn range() -> Option<(u64, u64)> {
     active().then(|| (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed)))
 }
 
+/// The twin's card buffer and the title memory it stands for (start,
+/// bytes), once it is made (`crate::table_buffers::rows` views it).
+pub(crate) fn buffer() -> Option<(ID3D12Resource, u64, u64)> {
+    let t = TWIN.get()?;
+    Some((t.buffer.clone(), t.start as u64, (t.end - t.start) as u64))
+}
+
 /// Size of the single GPU_UPLOAD heap shared by all the twin's buffers.
 pub(crate) fn allocation_bytes() -> u64 {
     TWIN.get().map_or(0, |t| (t.end - t.start) as u64)

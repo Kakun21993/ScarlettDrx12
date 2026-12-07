@@ -3110,6 +3110,9 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+/// Lists of ours for copies ahead of a submission ([`Host::copies_send`]),
+/// each with the submission it went ahead of.
+type CopyLists = Mutex<Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>>;
 
 /// Preludes no list holds. Each host list kept its own from its first
 /// submission that needed one until the list went: 1,140 alive in a
@@ -12282,15 +12285,44 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        static LISTS: CopyLists = Mutex::new(Vec::new());
+        if self.copies_send(number, &copies, &LISTS, "the pieces' copies up") {
+            crate::pieces::sent(&copies);
+        }
+        // Sources and destinations until this submission, behind the copies, has finished.
+        retire(copies);
+    }
+
+    /// The table buffers' row changes (`DARNER_TABLE_BUFFERS=rows`), sent
+    /// ahead of submission `number`'s lists, behind the pieces' copies
+    /// ([`Host::pieces_send`]): rows that name a piece go to the card after
+    /// its bytes, on the same queue, before any list of the submission.
+    fn table_rows_send(&self, number: u64) {
+        if !crate::table_buffers::rows::on() {
+            return;
+        }
+        let copies = crate::table_buffers::rows::take(number);
+        if copies.is_empty() {
+            return;
+        }
+        static LISTS: CopyLists = Mutex::new(Vec::new());
+        self.copies_send(number, &copies, &LISTS, "the table buffers' rows up");
+        // (The upload memory is the rows' own, kept until `number` has finished.)
+        retire(copies);
+    }
+
+    /// `copies` in a list of ours from `lists`, sent on the queue ahead of
+    /// submission `number`'s lists: whether it was sent (a failure is fatal).
+    fn copies_send(&self, number: u64, copies: &[crate::pieces::CopyUp], lists: &CopyLists, label: &'static str) -> bool {
         // A list of ours that ran before a finished submission is free again.
-        static LISTS: Mutex<Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>> = Mutex::new(Vec::new());
         let finished = FINISHED.load(Ordering::Acquire);
         let free = {
-            let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lists = lists.lock().unwrap_or_else(|e| e.into_inner());
             lists.iter().position(|l| l.0 <= finished).map(|i| lists.swap_remove(i))
         };
         // SAFETY: an allocator no list of the card's uses any more, or a new one;
-        // live buffers, the ranges inside them (cut by `crate::pieces`).
+        // live buffers, the ranges inside them (cut by `crate::pieces` or
+        // `crate::table_buffers::rows`).
         let made = unsafe {
             (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
                 let (allocator, list) = match free {
@@ -12303,11 +12335,11 @@ impl Host {
                         let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                         let list: ID3D12GraphicsCommandList =
                             self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                        name(&list, || "the pieces' copies up".into());
+                        name(&list, || label.into());
                         (allocator, list)
                     }
                 };
-                for c in &copies {
+                for c in copies {
                     list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len);
                 }
                 list.Close()?;
@@ -12320,13 +12352,11 @@ impl Host {
         match made {
             Ok((allocator, list)) => {
                 self.card_sent();
-                crate::pieces::sent(&copies);
-                LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, allocator, list));
+                lists.lock().unwrap_or_else(|e| e.into_inner()).push((number, allocator, list));
+                true
             }
-            Err(e) => fail(format_args!("the pieces' copies up could not be sent ({e})")),
+            Err(e) => fail(format_args!("{label} could not be sent ({e})")),
         }
-        // Sources and destinations until this submission, behind the copies, has finished.
-        retire(copies);
     }
 
     /// The stream windows' fills (`DARNER_STREAM_WINDOWS=fill`), sent ahead
@@ -12717,6 +12747,8 @@ impl Host {
         crate::shadow::preparing(this_submission);
         // The pieces' mappings and bytes up, ahead of anything of this submission (`DARNER_PIECES`).
         self.pieces_send(this_submission);
+        // The table buffers' rows, behind the pieces' bytes (`DARNER_TABLE_BUFFERS=rows`).
+        self.table_rows_send(this_submission);
         let started = std::time::Instant::now();
         if crate::bench::on() {
             let before = started.saturating_duration_since(called).as_micros() as u64;

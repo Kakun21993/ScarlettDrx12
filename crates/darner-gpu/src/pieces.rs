@@ -603,6 +603,9 @@ impl State {
                         if let Some(f) = hooks().ended {
                             f(self.slot_address(slot), b.size);
                         }
+                        if self.marks {
+                            crate::table_buffers::rows::buffer_ended(slot, b.slots);
+                        }
                         // Lists not yet run that still hold the buffer keep it.
                         drop(b);
                     }
@@ -692,6 +695,9 @@ impl State {
         if let (Some(f), Some(r)) = (hooks().made, &resource) {
             f(self.slot_address(slot), size, r);
         }
+        if let (true, Some(r)) = (self.marks, &resource) {
+            crate::table_buffers::rows::buffer_made(slot, slots, size, r);
+        }
         let free = large.then(|| FreeRuns::full(UNITS));
         self.buffers.insert(slot, Buffer { resource, size, slots, free, sparse });
         if large {
@@ -773,6 +779,9 @@ impl State {
         let Some(p) = self.pieces.remove(&address) else { return };
         if let Some(f) = hooks().left {
             f(address, address + p.len.max(1));
+        }
+        if self.marks {
+            crate::table_buffers::rows::piece_left(address);
         }
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -1340,6 +1349,22 @@ pub(crate) fn piece_at(address: u64) -> Option<u64> {
     }
     let g = state();
     g.as_ref()?.at(address).map(|(&a, _)| a)
+}
+
+/// The live piece holding `address`: its first address and its bytes (on
+/// 256); none outside the range or where no piece lives
+/// (`crate::table_buffers::rows`).
+pub(crate) fn piece_span(address: u64) -> Option<(u64, u64)> {
+    if !holds(address, 1) {
+        return None;
+    }
+    let g = state();
+    g.as_ref()?.at(address).map(|(&a, p)| (a, p.len))
+}
+
+/// The first address of the range of pieces' addresses, once it is open.
+pub(crate) fn base() -> Option<u64> {
+    (RANGE[1].load(Relaxed) != 0).then(|| RANGE[0].load(Relaxed))
 }
 
 /// The system copy of piece address `address`: where the CPU finds the

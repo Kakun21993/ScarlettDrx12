@@ -4036,10 +4036,19 @@ impl HostHeap {
         } else {
             darner_shader::emit::raw_views()
         };
+        // `DARNER_TABLE_BUFFERS=rows`: fixed slots just below the null slot
+        // (`crate::table_buffers::rows`), taken from what the title's and the
+        // dynamic slots may have; with the switch off `room` is `null`.
+        let fixed = if sampler || null_override.is_some() || null == 0 {
+            0
+        } else {
+            crate::table_buffers::rows::fixed_slots()
+        };
+        let room = null.saturating_sub(fixed);
         let extra = if sampler {
             0
         } else {
-            dynamic_slots(count, null, requested_dynamic)
+            dynamic_slots(count, room, requested_dynamic)
         };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
@@ -4051,12 +4060,12 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
+            let fitted = if count + extra <= room {
                 count
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
-                let fitted = null - extra;
+                let fitted = room - extra;
                 tracing::warn!(
                     count,
                     fitted,
@@ -4195,6 +4204,9 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if fixed != 0 {
+            crate::table_buffers::rows::heap_made(&h.heap, h.cpu, h.step, null);
+        }
         Some(h)
     }
 

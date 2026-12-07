@@ -1,8 +1,8 @@
 //! `DARNER_TABLE_BUFFERS=census` (off by default): a census of the buffer
 //! entries of the title's descriptor tables, one line every 5 s ([`line`]).
 //! Logging only: nothing it counts changes what is translated, bound or
-//! submitted. Other values of the switch are kept for the path it measures
-//! for, and do nothing yet.
+//! submitted. `DARNER_TABLE_BUFFERS=rows` keeps the card tables of that path
+//! instead ([`rows`]); other values do nothing.
 //!
 //! Why: a planned path in which a buffer entry of a bound table needs no host
 //! view, the translated shader reading the entry's record and then the bytes
@@ -34,6 +34,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::descriptor::View;
+
+pub(crate) mod rows;
 
 /// Whether the census is asked for (`DARNER_TABLE_BUFFERS=census`).
 pub fn census() -> bool {

@@ -12941,6 +12941,15 @@ fn piece_copy_at(address: u64) -> Option<Arc<Shadow>> {
     found
 }
 
+/// The copy of the buffer of pieces holding `address` as [`piece_copy_at`]
+/// finds it, uncounted: its first address and the card address of that
+/// byte (`crate::table_buffers::rows`' self-check).
+pub(crate) fn piece_copy_seen(address: u64) -> Option<(u64, u64)> {
+    let copies = PIECE_COPIES.read().unwrap_or_else(|e| e.into_inner());
+    let (_, s) = copies.range(..=address).next_back().filter(|(_, s)| address < s.start + s.len)?;
+    Some((s.start, s.gpu))
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
