@@ -226,7 +226,7 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`DARNER_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -249,6 +249,26 @@ static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 #[inline]
 pub fn installed() -> bool {
     INSTALLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Darner's own stream arena (`darner_hle::pager`, `DARNER_STREAM_ARENA=1`): its start and
+/// length, told when it opens. The port source's arena is `crate::pager`'s.
+static DARNER_ARENA: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Darner's stream arena opened at `base`, `len` bytes ([`DARNER_ARENA`]).
+pub fn stream_arena_is(base: usize, len: usize) {
+    DARNER_ARENA[0].store(base as u64, Relaxed);
+    DARNER_ARENA[1].store(len as u64, Relaxed);
+}
+
+/// Whether `[at, at + len)` lies in a streaming arena: the port source's
+/// (`crate::pager::in_arena`) or Darner's ([`stream_arena_is`]).
+pub(crate) fn in_stream_arena(at: usize, len: usize) -> bool {
+    if crate::pager::in_arena(at, len) {
+        return true;
+    }
+    let (base, size) = (DARNER_ARENA[0].load(Relaxed) as usize, DARNER_ARENA[1].load(Relaxed) as usize);
+    size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
 /// The mip streaming replacements are placed ([`INSTALLED`]).
@@ -2511,7 +2531,7 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_ok_and(|r| r.loaded.is_some())).collect());
     let mut ranges = Vec::with_capacity(notes.len());
     for (&(_, at, len), live) in notes.iter().zip(live) {
-        if !crate::pager::in_arena(at, len.max(1)) {
+        if !in_stream_arena(at, len.max(1)) {
             add(OUTSIDE_ARENA, 1);
             add(OUTSIDE_BYTES, len as u64);
             continue;
@@ -2557,6 +2577,35 @@ pub(crate) fn given_up(discarded: u64, reset: u64, refused: u64) {
     if refused > 0 {
         premise(NOT_GIVEN, || format!("{refused:#x} bytes of loaded textures' pages the system would not take back"));
     }
+}
+
+/// One line for Darner's stream memory log (`apps/*/src/mips.rs`): the handles alive (mip and
+/// loaded) and the bytes of the host textures they show, the kept textures, the buffers waiting
+/// for bytes, and the loaded textures' pages given up since the start.
+pub fn summary() -> String {
+    let (mips, loaded, shown, kept, kept_bytes, buffers) = with_mips(|m| {
+        let mut seen = HashSet::new();
+        let (mut mips, mut loaded, mut shown) = (0u64, 0u64, 0u64);
+        for r in m.slots.iter().filter_map(|s| s.record.as_ref()) {
+            if r.loaded.is_some() {
+                loaded += 1;
+            } else {
+                mips += 1;
+            }
+            if let Some((_, _, hosted)) = &r.shown
+                && seen.insert(Arc::as_ptr(hosted) as usize)
+            {
+                shown += hosted.bytes().unwrap_or(0);
+            }
+        }
+        (mips, loaded, shown, m.store.kept.len(), m.store.kept_bytes, m.buffers.len())
+    });
+    format!(
+        "mip handles: {mips} mip and {loaded} loaded handles live, {} MB of textures shown; {kept} kept textures,          {} MB; {buffers} buffers waiting for bytes; {} MB of loaded textures' pages given up",
+        shown >> 20,
+        kept_bytes >> 20,
+        GIVEN_UP.load(Relaxed) >> 20
+    )
 }
 
 /// [`GIVEN_UP`].

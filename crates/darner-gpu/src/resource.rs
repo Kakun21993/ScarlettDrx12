@@ -2018,6 +2018,10 @@ enum Backing {
     },
     /// Memory the title mapped itself, at this address.
     Address(*mut u8),
+    /// No memory: an object at a loaded mip handle (`crate::mips`, from the
+    /// port source), whose host copy is the handle's texture. Its address is
+    /// the handle, which no one reads.
+    Handle(u64),
 }
 
 impl Drop for Backing {
@@ -7281,7 +7285,7 @@ pub(crate) fn creation(this: This) -> Creation {
         Backing::Committed(_) => Creation::Committed,
         Backing::Placed { .. } => Creation::Heap,
         Backing::Address(_) if r.host.placed.load(std::sync::atomic::Ordering::Relaxed) => Creation::PlacedView,
-        Backing::Address(_) => Creation::Address,
+        Backing::Address(_) | Backing::Handle(_) => Creation::Address,
     }
 }
 
@@ -7762,6 +7766,11 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
         return None;
     }
     let r = resource(this);
+    // An object at a loaded handle has no memory (its host copy is the
+    // handle's texture).
+    if matches!(r.backing, Backing::Handle(_)) {
+        return None;
+    }
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
@@ -7829,6 +7838,7 @@ impl Resource {
                     .add(offset as usize)
             },
             Backing::Address(at) => at,
+            Backing::Handle(handle) => handle as *mut u8,
         }
     }
 }
@@ -7858,6 +7868,36 @@ fn pagemap_host(r: &Resource, alive: bool) {
 
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
+/// A new resource's host side: no host copy yet; `state` and `clear` as the title created it.
+#[cfg(windows)]
+fn fresh_hosted(state: u32, clear: *const c_void) -> Hosted {
+    Hosted {
+        made: std::sync::Mutex::new(None),
+        state,
+        // SAFETY: the title passes a whole clear value (the format,
+        // then color or depth and stencil: 5 words) or null.
+        clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
+        used: std::sync::atomic::AtomicU64::new(0),
+        creation: std::sync::atomic::AtomicU8::new(0),
+        gone: std::sync::atomic::AtomicBool::new(false),
+        superseded: std::sync::atomic::AtomicBool::new(false),
+        superseded_gone: std::sync::atomic::AtomicU64::new(0),
+        placed: std::sync::atomic::AtomicBool::new(false),
+        wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
+        grown: std::sync::atomic::AtomicBool::new(false),
+        slot_evicted: std::sync::atomic::AtomicU64::new(0),
+        slot_returned: std::sync::atomic::AtomicU64::new(0),
+        twin_tried: std::sync::atomic::AtomicBool::new(false),
+        small: std::sync::atomic::AtomicU32::new(0),
+        asked: std::sync::atomic::AtomicU64::new(0),
+        park: std::sync::atomic::AtomicBool::new(false),
+        cut: std::sync::atomic::AtomicU32::new(0),
+        moved: std::sync::atomic::AtomicBool::new(false),
+        host_written: std::sync::atomic::AtomicBool::new(false),
+        locked: std::sync::atomic::AtomicBool::new(false),
+    }
+}
+
 fn hand_out_resource(
     desc: ResourceDesc,
     heap: HeapProperties,
@@ -7877,31 +7917,7 @@ fn hand_out_resource(
         heap_flags,
         backing,
         #[cfg(windows)]
-        host: Hosted {
-            made: std::sync::Mutex::new(None),
-            state,
-            // SAFETY: the title passes a whole clear value (the format,
-            // then color or depth and stencil: 5 words) or null.
-            clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
-            used: std::sync::atomic::AtomicU64::new(0),
-            creation: std::sync::atomic::AtomicU8::new(0),
-            gone: std::sync::atomic::AtomicBool::new(false),
-            superseded: std::sync::atomic::AtomicBool::new(false),
-            superseded_gone: std::sync::atomic::AtomicU64::new(0),
-            placed: std::sync::atomic::AtomicBool::new(false),
-            wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
-            grown: std::sync::atomic::AtomicBool::new(false),
-            slot_evicted: std::sync::atomic::AtomicU64::new(0),
-            slot_returned: std::sync::atomic::AtomicU64::new(0),
-            twin_tried: std::sync::atomic::AtomicBool::new(false),
-            small: std::sync::atomic::AtomicU32::new(0),
-            asked: std::sync::atomic::AtomicU64::new(0),
-            park: std::sync::atomic::AtomicBool::new(false),
-            cut: std::sync::atomic::AtomicU32::new(0),
-            moved: std::sync::atomic::AtomicBool::new(false),
-            host_written: std::sync::atomic::AtomicBool::new(false),
-            locked: std::sync::atomic::AtomicBool::new(false),
-        },
+        host: fresh_hosted(state, clear),
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]
@@ -8011,6 +8027,14 @@ impl Drop for Resource {
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+        }
+        // The title's last Release of an object at a loaded handle: the
+        // object names the handle no longer (its host copy, the handle's
+        // texture, was retired above with the lists that hold it).
+        #[cfg(windows)]
+        if let Backing::Handle(handle) = self.backing {
+            handle_objects_forget(handle);
+            crate::mips::object_gone(handle);
         }
     }
 }
@@ -8148,6 +8172,20 @@ pub(crate) extern "system" fn create_at_address(
     };
     if address == 0 {
         return E_INVALIDARG;
+    }
+    // With the mip streaming replacements placed (`crate::mips`): an object
+    // at a handle, and a texture object of the title's in the streaming
+    // arena counted.
+    #[cfg(windows)]
+    if crate::mips::installed() {
+        if crate::mips::is_handle(address) {
+            return at_handle(address, desc, clear, iid, out);
+        }
+        if desc.dimension != BUFFER && crate::mips::in_stream_arena(address as usize, 1) {
+            // SAFETY: 56 bytes in the description's layout.
+            let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+            crate::mips::arena_texture(address, false, &words);
+        }
     }
     tracing::debug!(
         address = format_args!("{address:#x}"),
@@ -8520,6 +8558,12 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // A mip handle (`crate::mips`) is no memory: its views are the texture
+    // registry's (`crate::descriptor::host`'s `make_mip`).
+    #[cfg(windows)]
+    if crate::mips::installed() && crate::mips::is_handle(address) {
+        return None;
+    }
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -8696,6 +8740,13 @@ pub(crate) extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    // An object at a loaded handle has no memory: the title's use of the
+    // pointer faults at the instruction that names the reader (said here
+    // first, counted).
+    #[cfg(windows)]
+    if let Backing::Handle(handle) = resource(this).backing {
+        crate::mips::object_mapped(handle);
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
@@ -8756,6 +8807,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
+            Backing::Handle(_) => "at a loaded mip handle".into(),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")
@@ -12314,4 +12366,85 @@ impl HostTexture {
     pub(crate) fn feed(&self) -> bool {
         false
     }
+}
+
+/// [`create_at_address`] at a handle (`crate::mips`; the port source's `at_handle`).
+///
+/// A mip handle: the title's `tex_create_d3d_resource` asks for an object at the texture's
+/// memory for a class that is always in place. Such a texture has no resource object, like
+/// every other mip texture: success, with none.
+///
+/// A loaded handle: a resource object whose host copy is the handle's own texture, so the
+/// title's lists use it as any object's. It has no memory ([`texture_memory`] has none), it
+/// counts as written by the host, and it is not in the table of textures, so no sweep, upload
+/// or let-go of Darner's reaches it; its GPU address is the handle. Its host copy starts in the
+/// texture's resting state; the handles' drain moves it from the state the lists left it in and
+/// back ([`handle_object_state`]).
+#[cfg(windows)]
+fn at_handle(handle: u64, desc: ResourceDesc, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+    // (The title's initial layout: Darner's objects at addresses are made in the common state.)
+    let (texture, rest) = match crate::mips::object_asked(handle, &words, 0) {
+        crate::mips::AtHandle::Mip => {
+            if !out.is_null() {
+                // SAFETY: the title's out pointer.
+                unsafe { out.write(std::ptr::null()) };
+            }
+            return S_OK;
+        }
+        crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
+        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+    };
+    const DEFAULT: HeapProperties = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+    let host = std::sync::Arc::new(HostTexture::new(texture, rest));
+    HANDLE_OBJECTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, std::sync::Arc::downgrade(&host));
+    let resource = Box::new(Resource {
+        object: Object::new(&RESOURCE_FUNCTIONS),
+        desc,
+        heap: DEFAULT,
+        heap_flags: 0,
+        backing: Backing::Handle(handle),
+        host: fresh_hosted(rest, clear),
+    });
+    *resource.host.made.lock().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+    resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
+    // (Refused, the object is dropped here, and names the handle no more.)
+    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+}
+
+/// The host copies of the objects at loaded handles, by handle ([`at_handle`]).
+#[cfg(windows)]
+static HANDLE_OBJECTS: std::sync::Mutex<BTreeMap<u64, std::sync::Weak<HostTexture>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(windows)]
+fn handle_objects_forget(handle: u64) {
+    HANDLE_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+}
+
+/// The host state the lists submitted so far left `texture` in, if it is the host copy of an
+/// object at a loaded handle ([`at_handle`]): the mip handles' drain moves it from there and
+/// back to it.
+#[cfg(windows)]
+pub(crate) fn handle_object_state(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Option<u32> {
+    use windows::core::Interface;
+    if !crate::mips::installed() {
+        return None;
+    }
+    let objects = HANDLE_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    objects
+        .values()
+        .filter_map(std::sync::Weak::upgrade)
+        .find(|h| h.texture.as_raw() == texture.as_raw())
+        .map(|h| h.state.load(std::sync::atomic::Ordering::Relaxed))
 }

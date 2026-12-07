@@ -39,14 +39,10 @@ use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use darner_formats::bcpack::{self, Tables};
 
-/// Where an address destination lies (the port source's `darner_gpu::mips::Destination`;
-/// that module was cut in the merge, so only `Title` is ever made).
-#[allow(dead_code)]
-enum Destination {
-    Title,
-    Buffer(()),
-    Refused,
-}
+/// Where an address destination lies (`darner_gpu::mips::Destination`, from the port source):
+/// title memory, unless the mip streaming replacements are placed and it lies in a mip handle's
+/// transient buffer or at a handle.
+use darner_gpu::mips::Destination;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -1590,9 +1586,9 @@ fn work(scheduler: &'static Scheduler) {
         // bytes in (or failed): the buffer it completes is detiled and its
         // copy queued here, before the status entry after it is written, and
         // its hold on the buffer's memory goes with it.
-        // (the port source's `darner_gpu::mips` was cut in the merge: `into` is never
-        // a transient buffer, so there is nothing to tell.)
-        let _ = into;
+        if let Some(into) = into {
+            darner_gpu::mips::landed(into, served.is_ok());
+        }
         stats::finished(&job.request, *served.as_ref().unwrap_or(&Served::Failed));
         let result = served.map(drop);
         reading.end();
@@ -2118,9 +2114,16 @@ impl Read {
     fn new(request: Request, note: Note) -> Self {
         let file = HeldFile::new(&request);
         let dest = HeldDestination::new(&request);
-        // The port source asked `darner_gpu::mips::destination` here; that module was cut
-        // in the merge, so every address destination is title memory.
-        let into = (request.options & PAGE_DESTINATION == 0).then_some(Destination::Title);
+        // Where an address destination lies (the port source's
+        // `darner_gpu::mips::destination`): title memory but with the mip
+        // streaming replacements placed.
+        let into = (request.options & PAGE_DESTINATION == 0).then(|| {
+            if darner_gpu::mips::installed() {
+                darner_gpu::mips::destination(request.destination as usize, request.destination_size as usize)
+            } else {
+                Destination::Title
+            }
+        });
         Self {
             request,
             note,

@@ -2633,6 +2633,18 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
 /// names, is an error that stops the run. Call before the title runs, after
 /// [`crate::hooks::stream_pager`].
 pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
+    place(blake3_hex, base, true)
+}
+
+/// Whether [`install`] would place every replacement for this build (its table, and each
+/// entry's bytes as the table names them), with nothing changed: asked before Darner's stream
+/// arena is placed, which must not be without them.
+pub fn check(blake3_hex: &str, base: usize) -> Result<(), String> {
+    place(blake3_hex, base, false)
+}
+
+/// [`install`], or with `apply` false only its checks ([`check`]).
+fn place(blake3_hex: &str, base: usize, apply: bool) -> Result<(), String> {
     let Some(m) = darner_game::mips::mips(blake3_hex) else {
         return Err("no table of mip streaming's functions for this build (mips): the layer serves mip levels only \
                     under handles, through their replacements"
@@ -2683,6 +2695,9 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             site.rva
         ));
     }
+    if !apply {
+        return Ok(());
+    }
     let _ = AT.set(At { m, base });
     for (name, site, hook) in sites {
         // SAFETY: a direct call of this exact image, compared above; the
@@ -2692,6 +2707,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             Err(e) => panic!("the colour ramp's call of {name} at title+{:#x} not changed after it was compared: {e}", site.rva),
         }
     }
+    let replaced = replacements.len() - m.fills.len().min(replacements.len());
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
@@ -2703,7 +2719,37 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
+    // Darner's descriptor, submission, resource and storage paths serve the handles from here on.
+    layer::set_installed();
+    tracing::info!(
+        "mips: installed: {replaced} title functions and {fills} view fills replaced, {sites} colour ramp calls \
+         changed; mip levels and loaded textures are held under handles",
+        fills = m.fills.len(),
+        sites = 2,
+    );
+    println!(
+        "mip streaming  the title's mip streaming functions replaced ({replaced} with {} view fills; levels under handles)",
+        m.fills.len()
+    );
+    stream_memory_log();
     Ok(())
+}
+
+/// Every 10 seconds (Darner's): what the stream arena has committed of what it reserved, and
+/// the mip handles alive and their textures' bytes (`darner_gpu::mips::summary`), at info.
+fn stream_memory_log() {
+    let _ = std::thread::Builder::new().name("darner stream memory".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            if let Some(arena) = darner_hle::pager::report() {
+                tracing::info!("{arena}");
+            }
+            if let Some(arena) = darner_hle::ported_pager::summary() {
+                tracing::info!("{arena}");
+            }
+            tracing::info!("{}", layer::summary());
+        }
+    });
 }
 
 #[cfg(test)]

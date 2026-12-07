@@ -153,7 +153,10 @@ mod staging;
 // `descriptor::stage`, the port source's staged views, not ported.
 #[cfg(feature = "diagnostics")]
 mod skinstat;
-/// The port source's texture events for placed textures and its texture registry.
+/// The port source's texture events and its texture registry. In Darner the registry serves the
+/// mip handles only (`mips`): its events of placed memory and of texture objects are not fed
+/// (Darner's own placed textures stay), so those parts are unused.
+#[allow(dead_code)]
 pub mod texevents;
 // cut (merge): `mod pickwatch` (diagnostics, `DARNER_WATCH_PICKS`; file
 // kept) needs the port source's host heap `pick_key`/`describe_pick`, not ported.

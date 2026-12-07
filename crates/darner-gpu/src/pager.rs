@@ -1065,6 +1065,20 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+/// One line for Darner's stream memory log (`apps/*/src/mips.rs`): what the arena has
+/// committed of what it reserved, when it is open.
+pub fn summary() -> Option<String> {
+    let reserved = ARENA[1].load(Relaxed);
+    (reserved != 0).then(|| {
+        format!(
+            "stream arena (ported pager): {} MB committed of {} MB reserved, {} broken invariants",
+            COMMITTED.load(Relaxed) >> 20,
+            reserved >> 20,
+            BREACHES.load(Relaxed)
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

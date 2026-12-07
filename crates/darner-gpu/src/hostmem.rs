@@ -394,9 +394,9 @@ pub(crate) fn second() {
     line(groups, passed);
 }
 
-/// The account's line. (the port source also named the kept mip textures' bytes in
-/// the streamed pool, `crate::mips::kept_bytes`; `crate::mips` is cut by
-/// the merge.)
+/// The account's line, with the kept mip textures' bytes in the streamed
+/// pool (`crate::mips::kept_bytes`) when the mip streaming replacements are
+/// placed.
 fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
@@ -458,7 +458,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
-        // (No kept mip textures without `crate::mips`.)
-        crate::cardmem::line(&a, 0)
+        // The kept mip textures' bytes (`crate::mips`), with its replacements placed.
+        crate::cardmem::line(&a, if crate::mips::installed() { crate::mips::kept_bytes() } else { 0 })
     );
 }

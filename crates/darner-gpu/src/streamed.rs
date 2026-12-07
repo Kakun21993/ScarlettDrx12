@@ -114,20 +114,65 @@ static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 /// `xmem_pager_writeback_ranges_if_unaliased_q`, on the thread whose place
 /// constructors ran.
 ///
-/// (cut (merge): the port source also gave the content of the place's loaded
-/// textures' pages back to the system here, `crate::mips::placed_pages` and
-/// `give_up`; `crate::mips` is not ported, so the pages stay.)
+/// **The loaded textures' pages** (the port source's; only with the mip
+/// streaming replacements placed, `crate::mips::installed`). The place's
+/// loaded textures were handed out with their bytes, detiled into upload
+/// memory then (`crate::mips::hand_out_loaded`), and noted for this thread.
+/// Here the 4 KiB pages that lie wholly inside those of this place's chunks
+/// and inside the streaming arena (`crate::mips::placed_pages`) have their
+/// content given up to the system with the range left committed
+/// ([`give_up`]). Nothing reads such a page after the place: its bytes are
+/// textures', whose views and objects are the handles'.
 pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     let _zone = darner_tracy::zone_fine!("streamed: chunks placed");
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
     let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
+    let mips = crate::mips::installed();
+    // In window A, where the title's memory is.
+    let given = if mips { crate::mips::placed_pages(&chunks) } else { Vec::new() };
+    if mips {
+        crate::mips::placed_arena_textures(&chunks);
+    }
     for &(title, size) in &chunks {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
     }
+    give_up(&given);
+}
+
+/// The content of `pages` (title memory, committed; sorted, apart) goes back
+/// to the system, the range left committed: `DiscardVirtualMemory`, else
+/// `VirtualAlloc` with `MEM_RESET`. What each did is counted
+/// (`crate::mips::given_up`). (From the port source.)
+fn give_up(pages: &[(usize, usize)]) {
+    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
+    if pages.is_empty() {
+        return;
+    }
+    let _zone = darner_tracy::zone!("streamed: loaded textures' pages given up");
+    let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
+    for &(a, b) in pages {
+        let len = b - a;
+        // SAFETY: committed pages of a chunk the title just placed that
+        // hold only loaded textures' bytes, which are on the card now and
+        // which nothing reads here again (above).
+        let done = unsafe { DiscardVirtualMemory(a as *mut _, len) } == 0;
+        if done {
+            discarded += len as u64;
+            continue;
+        }
+        // SAFETY: as above; the protection is ignored for a reset.
+        let done = !unsafe { VirtualAlloc(a as *const _, len, MEM_RESET, PAGE_NOACCESS) }.is_null();
+        if done {
+            reset += len as u64;
+        } else {
+            refused += len as u64;
+        }
+    }
+    crate::mips::given_up(discarded, reset, refused);
 }
 
 /// The title finished writing the vertices of a vertex-buffer editor copy
@@ -159,6 +204,11 @@ pub enum Release {
 /// the title's function runs, so before the range can be handed out again.
 pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     let _zone = darner_tracy::zone_fine!("streamed: released");
+    // Textures the title placed there leave `crate::texevents` (the mip
+    // handles' registry; with the replacements placed).
+    if crate::mips::installed() {
+        crate::texevents::released(windows.bound(title), size.max(1));
+    }
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[1].fetch_add(1, Relaxed);

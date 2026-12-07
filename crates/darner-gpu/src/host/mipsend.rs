@@ -239,14 +239,21 @@ impl Host {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
+            /// The state it ends the list in: its resting state, or for the
+            /// host copy of an object at a loaded handle the state the
+            /// title's lists left it in (Darner's lists move that object's
+            /// copy by the title's barriers, from the state they recorded).
+            end: D3D12_RESOURCE_STATES,
         }
         fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
+            let object = crate::resource::handle_object_state(&texture).map(|s| D3D12_RESOURCE_STATES(s as i32));
+            let end = object.unwrap_or_else(|| hosted.rest());
+            let state = if hosted.ready() { end } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            seen.push(Seen { hosted: hosted.clone(), texture, state, end });
             Some(seen.len() - 1)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
@@ -319,8 +326,8 @@ impl Host {
                 }
             }
             for i in 0..seen.len() {
-                let rest = seen[i].hosted.rest();
-                move_to(&mut seen, i, rest, &mut barriers);
+                let end = seen[i].end;
+                move_to(&mut seen, i, end, &mut barriers);
             }
             if !barriers.is_empty() {
                 list.ResourceBarrier(&barriers);

@@ -8769,8 +8769,9 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 /// Whether `view` is a shader view of a texture at a mip handle
 /// (`crate::mips`): its host view is the texture registry's.
 pub(crate) fn is_mip_view(view: &View) -> bool {
-    matches!(view, View::Placed(false, r, d) if r[0] != 1
-        && crate::mips::is_handle(u64::from(d[10]) | u64::from(d[11]) << 32))
+    crate::mips::installed()
+        && matches!(view, View::Placed(false, r, d) if r[0] != 1
+            && crate::mips::is_handle(u64::from(d[10]) | u64::from(d[11]) << 32))
 }
 
 /// The host view of a mip handle's texture, from what the registry has

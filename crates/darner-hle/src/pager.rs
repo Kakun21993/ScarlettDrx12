@@ -1,5 +1,5 @@
 //! The title's streaming pager replaced by an arena of ours
-//! (`DARNER_STREAM_ARENA=unsafe`: `=1` is refused, [`refused`] says why;
+//! (`DARNER_STREAM_ARENA=1`, with the mip streaming replacements, [`wanted`];
 //! ported from the port source's `pager.rs`, GPL-3.0 as ours).
 //!
 //! **What it replaces.** The title's pager hands streamed resources address
@@ -63,29 +63,14 @@ static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// Whether the pager was replaced ([`install`]).
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// Whether the arena is to be placed: only `DARNER_STREAM_ARENA=unsafe`, which crashes the
-/// title (see [`refused`]).
+/// Whether `DARNER_STREAM_ARENA=1` asks for the arena. It is placed only together with the mip
+/// streaming replacements (`apps/*/src/mips.rs` `install`, from the port source), as the port
+/// source runs it: with the arena the title's own `xmem_pager_init` never runs, so the pool's
+/// page table it builds (its pointer at title+0x71bfb08) stays null, and the title's mip
+/// streaming reads pool pages through it (title+0x523885b, under the mip functions at
+/// title+0x43c4839). The replacements hold mip levels under handles (`darner_gpu::mips`), so
+/// no title code reads that table.
 pub fn wanted() -> bool {
-    std::env::var_os("DARNER_STREAM_ARENA").is_some_and(|v| v == "unsafe")
-}
-
-/// Whether `DARNER_STREAM_ARENA=1` asked for the arena and it is refused: Darner has no compiled port of
-/// the port source's mip streaming replacements, and the title's mip streaming does not take its
-/// pages through the replaced entry points. With the arena placed, the title's own
-/// `xmem_pager_init` never runs, so the pool's page table it builds (its pointer at title
-/// +0x71bfb08, 0x30 bytes past the pager's lock at +0x71bfad8) stays null; the first mip
-/// residency job that maps pool pages for a texture's levels reads through it (log
-/// darner-play-20261207-163805: title+0x523885b `mov rax, [title+0x71bfb08]; mov rdx,
-/// [rax+rdi*8]`, read of 0x0, 10 s after the arena opened, called from the xmem stream code at
-/// title+0x221ba33 under the mip functions at title+0x43c4839, beside `tex_mip_commit_levels_q`
-/// at +0x43c4850). The port source replaces those functions whole (its `apps/*/src/mips.rs`
-/// `install`: `tex_mip_residency_update_q` and 22 more, levels held under handles of its
-/// `crates/*-gpu/src/mips.rs`), so no title code reads the pool's table there.
-/// Darner has that file as `apps/darner/src/mips.rs`, not compiled: it needs `darner_gpu::mips`,
-/// cut in the merge (`apps/darner/src/main.rs`). Porting that module and installing the
-/// replacements after the pager's is what makes the arena safe.
-/// `DARNER_STREAM_ARENA=unsafe` places the arena anyway (to see that crash).
-pub fn refused() -> bool {
     std::env::var_os("DARNER_STREAM_ARENA").is_some_and(|v| v == "1")
 }
 
@@ -112,8 +97,10 @@ pub fn open(base: usize, len: usize) {
         base = format_args!("{base:#x}"),
         mb = (pages as usize * PAGE) >> 20,
         "stream arena: the title's pager is replaced; streamed memory is committed as it is handed out \
-         (DARNER_STREAM_ARENA=unsafe)"
+         (DARNER_STREAM_ARENA=1)"
     );
+    // The mip handles' loaded textures give their pages in it back (`darner_gpu::mips`).
+    darner_gpu::mips::stream_arena_is(base, pages as usize * PAGE);
 }
 
 fn title() -> &'static Title {
@@ -820,10 +807,13 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     let (pre, pre_size) = (read(h.prereserved), read(h.prereserved_size));
     let size = if pre != 0 && pre_size != 0 { pre_size } else { window_size } as usize;
     const MEM_RESERVE: u32 = 0x2000;
-    // As the title's pool is asked for: graphics memory (flags 0x23), read
-    // and write for both processors (0x2004), so shader writes there are
-    // treated as the pool's were.
-    let arena = crate::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x23, 0x2004);
+    // As the port source reserves its arena: memory both processors reach
+    // (XMem flags 0x21: from 4 GiB to 2^40), read and write
+    // (`PAGE_READWRITE`). (Darner asked as the title's pool is asked for
+    // before, 0x23 and 0x2004; the port source's flags since the mip
+    // streaming port.)
+    const PAGE_READWRITE: u32 = 4;
+    let arena = crate::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
     if arena.is_null() {
         tracing::error!(len = format_args!("{size:#x}"), "stream arena: the arena could not be reserved; the pager's windows stay unset");
         return 0;
