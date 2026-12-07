@@ -120,7 +120,7 @@ pub(crate) const SWITCHES: &[(&str, &str)] = &[
     ("DARNER_PORTED_CORES_ONE_L3", "1"),
     ("DARNER_PORTED_STALL_S", "20"),
     // The title's 30 s watchdog left running, and fed while pipelines are waited for.
-    ("DARNER_TITLE_WATCHDOG", "1"),
+    // DARNER_TITLE_WATCHDOG left out: the title's watchdog ended the game during long shader builds in play.
     ("DARNER_PORTED_WATCHDOG_FEED", "1"),
     // ---- Audio
     ("DARNER_PORTED_XMA_SCHEDULE", "1"),
@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(s["DARNER_PORTED_HOLD"], "0");
         assert_eq!(s["DARNER_WINDOWS_BAR_MB"], "0");
         assert_eq!(s["DARNER_PORTED_SHADERS"], "1");
-        assert_eq!(s["DARNER_TITLE_WATCHDOG"], "1");
+        assert_eq!(s["DARNER_PORTED_WATCHDOG_FEED"], "1");
         assert_eq!(s["DARNER_RT_HEAP_MB"], "3840");
         assert_eq!(s["DARNER_SCENE_POOL_MB"], "2048");
         assert_eq!(s["DARNER_PIPELINE_WORKERS"], "12");
