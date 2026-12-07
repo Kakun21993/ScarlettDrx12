@@ -345,13 +345,14 @@ pub fn hw_rt() -> bool {
 }
 
 /// The host side of hardware ray tracing is the in-place one (`darner-gpu`'s
-/// `hwrt/larp.rs`, `DARNER_HW_RT_HOST=inplace`, the default): on unless
-/// `DARNER_HW_RT_HOST=legacy` (or its old spelling `own`). Read here so the
-/// offline compile and the game agree on [`hw_rt_triangles_only`];
-/// `darner_gpu::hwrt::larp::wanted` reads it too.
+/// `hwrt/larp.rs`): only with `DARNER_HW_RT_HOST=inplace` (or its old
+/// spelling `larp`); unset or `legacy` is the legacy side, the default (the
+/// in-place side bound the empty top level for every ray in a drive). Read
+/// here so the offline compile and the game agree on
+/// [`hw_rt_triangles_only`]; `darner_gpu::hwrt::larp::wanted` reads it too.
 pub fn hw_rt_ported_host() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DARNER_HW_RT_HOST").map_or(true, |v| !matches!(v.trim(), "legacy" | "own")))
+    *ON.get_or_init(|| std::env::var("DARNER_HW_RT_HOST").is_ok_and(|v| matches!(v.trim(), "inplace" | "larp")))
 }
 
 #[cfg(test)]
@@ -442,7 +443,7 @@ thread_local! {
 /// it got before (one facing the ray). Only for queries of a structure bound
 /// as a root view (`lower/rayquery.rs`, `pool_vertex`). The host makes the
 /// pool when it is on (`darner-gpu`'s `hwrt::larp`, with
-/// `DARNER_HW_RT_HOST=inplace`, the default). Part of the translation: the shader cache keys
+/// `DARNER_HW_RT_HOST=inplace`). Part of the translation: the shader cache keys
 /// on it.
 pub fn hw_rt_positions() -> bool {
     #[cfg(test)]

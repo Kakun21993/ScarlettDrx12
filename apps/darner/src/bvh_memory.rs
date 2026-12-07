@@ -1,5 +1,5 @@
 //! The title's ray-tracing structure memory as host buffers
-//! (`DARNER_HW_RT=1` with `DARNER_HW_RT_HOST=inplace`, the default): its two
+//! (`DARNER_HW_RT=1` with `DARNER_HW_RT_HOST=inplace`, off unless set): its two
 //! functions every block of structure memory comes from and goes back
 //! through (`xmem_alloc_wc_256_or_break`, `xmem_free_bvh`) are detoured into
 //! `darner_gpu::hwrt::larp` (`block`, `freed`), which builds the title's
@@ -56,7 +56,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     if !rt_host::wanted() {
         return;
     }
-    const WITHOUT: &str = "hardware ray tracing, in place, is not used: hardware ray tracing is off for this run (DARNER_HW_RT_HOST=legacy uses the legacy side)";
+    const WITHOUT: &str = "hardware ray tracing, in place, is not used: hardware ray tracing is off for this run (leave DARNER_HW_RT_HOST unset, or legacy, for the legacy side)";
     let hooks = darner_game::hooks::hooks(blake3_hex);
     let (Some(alloc), Some(free), Some(arena)) =
         (hooks.and_then(|h| h.bvh_alloc), hooks.and_then(|h| h.bvh_free), hooks.and_then(|h| h.bvh_arena))

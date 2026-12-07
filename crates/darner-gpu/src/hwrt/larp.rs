@@ -1,5 +1,5 @@
-//! `DARNER_HW_RT_HOST=inplace` (the default; `legacy` is the earlier side,
-//! `hwrt.rs`; `DARNER_HW_RT=1` still required): the host side of hardware ray
+//! `DARNER_HW_RT_HOST=inplace` (off unless set; unset or `legacy` is the
+//! earlier side, `hwrt.rs`; `DARNER_HW_RT=1` still required): the host side of hardware ray
 //! tracing as CNF-Larp has it, structures built inside the title's own
 //! structure memory.
 //! Ported from CNF-Larp (recklessfish, GPL-3.0-or-later),
@@ -78,23 +78,24 @@ use windows::core::{Interface, s};
 
 use crate::host::{HostList, transition};
 
-/// `DARNER_HW_RT_HOST=inplace` (the default) with `DARNER_HW_RT=1`: the two detours of the
+/// `DARNER_HW_RT_HOST=inplace` (off unless set) with `DARNER_HW_RT=1`: the two detours of the
 /// title's structure memory are to be placed (`apps/darner`), and with them
 /// in place the builder's calls are answered here.
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // The default host side of hardware ray tracing since 2026-12-07 (standstill at
-        // 2560x1440: the submitting thread 9.0 ms against 10.2, frame 24.4 against 25.6);
-        // `DARNER_HW_RT_HOST=legacy` keeps the earlier one (`inplace` is this one; the
-        // old spellings `larp` and `own` are taken silently).
+        // Off unless asked (unset or `legacy`: the earlier side). It was the default for
+        // a while from 2026-12-07 (standstill at 2560x1440: the submitting thread 9.0 ms
+        // against 10.2, frame 24.4 against 25.6), until a drive showed it binding the
+        // empty top level for every ray ("bound host 0 empty 459,983"): every ray missed.
+        // The old spellings `larp` and `own` are taken silently.
         // (The translator reads the same switch: its ray queries skip procedural
         // primitives with this side, `darner_shader::emit::hw_rt_ported_host`.)
         let asked = darner_shader::emit::hw_rt_ported_host();
         let set = std::env::var("DARNER_HW_RT_HOST").ok();
         let set = set.as_deref().map(str::trim);
         if set.is_some_and(|v| !["inplace", "legacy", "larp", "own"].contains(&v)) {
-            tracing::warn!("DARNER_HW_RT_HOST={}: not inplace or legacy, inplace is used", set.unwrap_or_default());
+            tracing::warn!("DARNER_HW_RT_HOST={}: not inplace or legacy, legacy is used", set.unwrap_or_default());
         }
         if set.is_some_and(|v| v == "inplace" || v == "larp") && !super::requested() {
             tracing::warn!("DARNER_HW_RT_HOST=inplace without DARNER_HW_RT=1: nothing changes");
@@ -135,7 +136,7 @@ pub(crate) fn refused() -> bool {
     SAID.call_once(|| {
         tracing::error!(
             "hardware ray tracing is off for this run: the in-place host side's memory detours were not placed, \
-             and the translated ray queries skip procedural primitives (DARNER_HW_RT_HOST=legacy uses the legacy side)"
+             and the translated ray queries skip procedural primitives (leave DARNER_HW_RT_HOST unset, or legacy, for the legacy side)"
         );
     });
     true
