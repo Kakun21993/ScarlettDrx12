@@ -1591,6 +1591,7 @@ For logs and tests:
 | `DARNER_DSP_GAIN` | a number | 2 | Loudness of the reverb and of speakers in the world (TVs, phone calls) that the console's audio chip makes. Raise it if TVs and calls sound too quiet next to the rest, lower it if too loud. | None. |
 | `DARNER_DSP_CONVOLVE` | 0 = off | on (not set) | *Advanced.* Computes the console audio chip's reverb and the sound of speakers in the world (TVs, phone calls). With 0 these are silent. Change only to test an audio problem. | Off saves a little CPU; not measured. |
 | `DARNER_XMA_PRIORITY` | -2 to 2 | 1 (above normal) | *Advanced.* Priority of the audio decoding thread. Above normal keeps sound from lagging and stuttering on 8-core CPUs; 0 puts it at normal on CPUs with many cores. | Lower can make audio stutter on CPUs with few cores. |
+| `DARNER_AUDIO_HEAP_LOCK` | 1 = on | off (not set) | *Advanced.* Keeps the console audio heap (compressed sound and its output rings), up to 1 GiB, in memory, so a long session whose memory Windows has paged out does not make new sounds wait and crackle. From larp. | Up to 1 GiB of RAM held; whether it stops the crackle is not shown. |
 
 For logs and tests:
 
