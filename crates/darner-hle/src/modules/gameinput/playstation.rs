@@ -936,12 +936,20 @@ mod host {
         }
     }
 
-    /// Asks every open pad to stop its motors (the game is ending: a pad
-    /// left rumbling would run on until it is switched off). Their readers
-    /// send it with their next report, within a few milliseconds.
+    /// Asks every open pad to stop its motors and release DualSense adaptive
+    /// triggers (the game is ending: a pad left rumbling or with latched trigger
+    /// resistance would stay active until switched off). Their readers send it
+    /// with their next report, within a few milliseconds (ported from larp
+    /// (larpcity), commit 33974a0).
     pub(in super::super) fn stop_rumble() -> bool {
+        *super::HOOKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Triggers::default();
+        *super::LEVELS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Triggers::default();
         let mut pads = lock();
-        let any = pads.iter().any(|pad| pad.rumble != (0, 0));
+        let any = !pads.is_empty();
         for pad in pads.iter_mut() {
             pad.rumble = (0, 0);
         }
@@ -1751,6 +1759,28 @@ mod tests {
         let released = resolve_trigger_transition(active, Triggers::default());
         assert_eq!(released.left, effect_off());
         assert_eq!(released.right, [0u8; 11]);
+    }
+
+    /// A zero-strength vibration must be the release (`0x05`), not an
+    /// all-zones payload with force 0, which a DualSense latches stiff
+    /// (ported from larp (larpcity), commit 33974a0; this tree encodes the
+    /// title's effects in `ps5_trigger`, not with `range_effect`).
+    #[test]
+    fn zero_strength_vibration_range_releases_trigger_off() {
+        use super::super::ps5_trigger::{Trigger, encode};
+        let zero = encode(Trigger::Vibration {
+            position: 0,
+            amplitude: 0,
+            frequency: 40,
+        });
+        assert_eq!(zero, effect_off());
+        assert_eq!(encode(Trigger::MultiFeedback([0; 10])), effect_off());
+        let active = Triggers {
+            left: [0; 11],
+            right: vibration(0.5),
+        };
+        let released = resolve_trigger_transition(active, Triggers::default());
+        assert_eq!(released.right, effect_off());
     }
 
     #[test]
