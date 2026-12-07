@@ -50,8 +50,8 @@
 //! [`POSITIONS`]), into 16-bit indices and R32G32B32_FLOAT positions, the
 //! formats the prebuild is told.
 //!
-//! With `DARNER_HW_RT_POSITIONS_MB` or `DARNER_HW_RT_POSITIONS=1` (ours:
-//! both unset, none; [`pool_bytes`]), each host bottom
+//! With `DARNER_HW_RT_POSITIONS_MB` or `DARNER_HW_RT_POSITIONS` (on unless
+//! `=0` on this side, as Larp's pool is; [`pool_bytes`]), each host bottom
 //! level also has a copy of its triangles' positions in one pool buffer
 //! ([`Range`]), written by a pass of ours ([`TRIANGLES`]) from the inputs its
 //! build reads, and each host top level an array of one dword an instance:
@@ -892,8 +892,9 @@ fn missed(title: u64, why: usize, w: Option<(u64, u64, u64)>) {
 
 /// The pool's size, `DARNER_HW_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool
 /// offset is a dword; Larp's `LARP_RT_POSITIONS_MB`, default 512 there).
-/// Unset: [`POOL_MB`] with `DARNER_HW_RT_POSITIONS=1` (the translated
-/// programs read the pool, `darner_shader::emit::hw_rt_positions`), else no
+/// Unset: [`POOL_MB`] with `DARNER_HW_RT_POSITIONS` on (the translated
+/// programs read the pool; on by default with this side,
+/// `darner_shader::emit::hw_rt_positions` decides), else no
 /// pool, no copies and no instance arrays (the pool here is a whole buffer,
 /// not Larp's reserved one).
 fn pool_bytes() -> Option<u64> {
@@ -908,7 +909,7 @@ fn pool_bytes() -> Option<u64> {
     })
 }
 
-/// [`pool_bytes`] with `DARNER_HW_RT_POSITIONS=1` and no size given: Larp's
+/// [`pool_bytes`] with `DARNER_HW_RT_POSITIONS` on and no size given: Larp's
 /// default. Not measured here (a copy is 36 bytes a triangle: 512 MiB hold
 /// 14.9 million); the pool is card memory for the process's life.
 const POOL_MB: u64 = 512;
