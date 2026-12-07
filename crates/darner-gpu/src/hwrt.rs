@@ -5906,6 +5906,10 @@ impl HwRtManager {
 }
 
 fn manager() -> Option<&'static HwRtManager> {
+    // (Not the earlier side in place of the ported one: [`larp::refused`].)
+    if larp::refused() {
+        return None;
+    }
     static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
         let host = host()?;

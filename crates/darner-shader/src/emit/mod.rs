@@ -344,19 +344,13 @@ pub fn hw_rt() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT").is_some_and(|v| v == "1"))
 }
 
-/// Told by the host ([`set_hw_rt_triangles_only`]): the host's structures
-/// hold triangles alone, no procedural boxes.
-static HW_RT_TRIANGLES_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The host's ray-tracing structures hold triangles alone (`darner-gpu`'s
-/// `DARNER_HW_RT_HOST=larp` host, once it answers the title's builder; not
-/// its own `hwrt.rs` path, which builds boxes): emitted ray queries then
-/// skip procedural primitives (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), the
-/// drivers' triangle-only walk. Part of [`host_settings`], so the shader
-/// cache keys on it. Off until told. (Ported from larp (larpcity), commit
-/// 7e0a7f0.)
-pub fn set_hw_rt_triangles_only(on: bool) {
-    HW_RT_TRIANGLES_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+/// The host side of hardware ray tracing is the ported one (`darner-gpu`'s
+/// `hwrt/larp.rs`, the default): on unless `DARNER_HW_RT_HOST=own`. Read
+/// here so the offline compile and the game agree on
+/// [`hw_rt_triangles_only`]; `darner_gpu::hwrt::larp::wanted` reads it too.
+pub fn hw_rt_ported_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_HW_RT_HOST").map_or(true, |v| v.trim() != "own"))
 }
 
 #[cfg(test)]
@@ -365,13 +359,24 @@ thread_local! {
     pub(super) static TEST_TRIANGLES_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`set_hw_rt_triangles_only`].
+/// The host's ray-tracing structures hold triangles alone: `DARNER_HW_RT=1`
+/// with the ported host side ([`hw_rt_ported_host`]; not the earlier
+/// `hwrt.rs` path, which builds boxes). Emitted ray queries then skip
+/// procedural primitives (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), the
+/// drivers' triangle-only walk. From the switches alone, so `darner preload`
+/// keys as the game does; the host turns ray tracing off for a run whose
+/// ported side cannot be placed rather than trace boxes with it. Part of
+/// [`host_settings`], so the shader cache keys on it. (Ported from larp
+/// (larpcity), commit 7e0a7f0.)
 pub(super) fn hw_rt_triangles_only() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_TRIANGLES_ONLY.get() {
         return on;
     }
-    HW_RT_TRIANGLES_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+    // (The variable itself, not [`hw_rt`]'s test override: a test's
+    // ray queries keep their flags unless it says otherwise.)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT").is_some_and(|v| v == "1") && hw_rt_ported_host())
 }
 
 #[cfg(test)]

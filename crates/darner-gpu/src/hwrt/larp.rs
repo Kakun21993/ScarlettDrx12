@@ -85,9 +85,10 @@ pub fn wanted() -> bool {
         // The default host side of hardware ray tracing since 2026-12-07 (standstill at
         // 2560x1440: the submitting thread 9.0 ms against 10.2, frame 24.4 against 25.6);
         // `DARNER_HW_RT_HOST=own` keeps the earlier one.
-        let set = std::env::var("DARNER_HW_RT_HOST").ok();
-        let asked = set.as_deref().map_or(true, |v| v.trim() != "own");
-        if set.as_deref().is_some_and(|v| v.trim() == "larp") && !super::requested() {
+        // (The translator reads the same switch: its ray queries skip procedural
+        // primitives with this side, `darner_shader::emit::hw_rt_ported_host`.)
+        let asked = darner_shader::emit::hw_rt_ported_host();
+        if std::env::var("DARNER_HW_RT_HOST").is_ok_and(|v| v.trim() == "larp") && !super::requested() {
             tracing::warn!("DARNER_HW_RT_HOST=larp without DARNER_HW_RT=1: nothing changes");
         }
         asked && super::requested()
@@ -101,13 +102,6 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// the title runs). Only then is anything answered here.
 pub fn memory_hooked() {
     HOOKED.store(true, Ordering::Release);
-    // The structures built here hold triangles alone (no procedural boxes):
-    // the translated ray queries skip procedural primitives (a setting of
-    // the translator's the shader cache keys on). (Ported from larp
-    // (larpcity), commit 7e0a7f0.)
-    if wanted() {
-        darner_shader::emit::set_hw_rt_triangles_only(true);
-    }
     tracing::info!(
         "host ray tracing (DARNER_HW_RT_HOST=larp): the title's structure memory (a block, a free) is the layer's; \
          prebuild, build, rehydrate and copy are answered with host structures built in it"
@@ -118,6 +112,25 @@ pub fn memory_hooked() {
 /// and the manager made (tier 1.1). Without it `super`'s own path answers.
 pub(crate) fn on() -> bool {
     wanted() && HOOKED.load(Ordering::Acquire) && super::manager().is_some()
+}
+
+/// Asked for, but the detours were not placed: the earlier side must not
+/// answer instead, since the translator emitted every ray query to skip
+/// procedural primitives ([`darner_shader::emit::hw_rt_ported_host`]) and
+/// that side builds boxes. [`super::manager`] is then `None`: no structure
+/// is built and every dispatch with a ray query is dropped, said once.
+pub(crate) fn refused() -> bool {
+    if !wanted() || HOOKED.load(Ordering::Acquire) {
+        return false;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::error!(
+            "hardware ray tracing is off for this run: the ported host side's memory detours were not placed, \
+             and the translated ray queries skip procedural primitives (DARNER_HW_RT_HOST=own keeps the earlier side)"
+        );
+    });
+    true
 }
 
 /// [`on`], without making the manager: whether anything here may have been

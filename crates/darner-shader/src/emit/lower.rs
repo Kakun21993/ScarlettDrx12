@@ -1183,7 +1183,7 @@ pub fn sampled_marks_on() -> bool {
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware, whether it reads table buffers, and
 /// whether the host's ray-tracing structures hold triangles alone
-/// ([`super::set_hw_rt_triangles_only`]).
+/// ([`super::hw_rt_triangles_only`], from `DARNER_HW_RT` and `DARNER_HW_RT_HOST`).
 pub fn host_settings() -> [u32; 6] {
     [
         host_max_wave(),

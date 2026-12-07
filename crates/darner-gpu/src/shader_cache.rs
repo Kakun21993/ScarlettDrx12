@@ -1364,8 +1364,8 @@ mod tests {
     #[test]
     fn every_switch_of_the_translator_is_in_the_key() {
         // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
-        // `DARNER_BVH_BUILDER` too), and `host_settings` (`host_rdna`; and the host's
-        // `DARNER_HW_RT_HOST=larp`, which the translator does not read: `hw_rt_triangles_only`).
+        // `DARNER_BVH_BUILDER` too), and `host_settings` (`host_rdna`; and
+        // `DARNER_HW_RT_HOST` beside `DARNER_HW_RT`: `hw_rt_triangles_only`).
         const ELSEWHERE: &[&str] = &[
             "DARNER_SHADER_LOOP_LIMIT",
             "DARNER_GROUP_SYNC",
@@ -1388,6 +1388,8 @@ mod tests {
             "DARNER_HW_RT_LIFT",
             // Keyed only when 1 and hardware ray tracing is on (the pass cap).
             "DARNER_HW_RT_CAP",
+            // In `host_settings` (triangles only, with DARNER_HW_RT=1).
+            "DARNER_HW_RT_HOST",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

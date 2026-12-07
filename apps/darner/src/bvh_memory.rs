@@ -49,13 +49,14 @@ extern "system" fn bvh_freed(memory: u64) -> u64 {
 /// `base`, both or neither (both entries compared first), and gives the
 /// layer the structure arena's global and the allocation-failure counts.
 /// Only when both are in place does the layer answer the builder's calls
-/// (`rt_host::memory_hooked`); otherwise hardware ray tracing keeps its own
-/// path. Call before the title runs.
+/// (`rt_host::memory_hooked`); otherwise hardware ray tracing is off for the
+/// run (`rt_host::refused`: the translated ray queries skip procedural
+/// primitives, which the earlier side builds). Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if !rt_host::wanted() {
         return;
     }
-    const WITHOUT: &str = "DARNER_HW_RT_HOST=larp is not used, hardware ray tracing keeps its own path";
+    const WITHOUT: &str = "the ported host side is not used, hardware ray tracing is off for this run (DARNER_HW_RT_HOST=own keeps the earlier side)";
     let hooks = darner_game::hooks::hooks(blake3_hex);
     let (Some(alloc), Some(free), Some(arena)) =
         (hooks.and_then(|h| h.bvh_alloc), hooks.and_then(|h| h.bvh_free), hooks.and_then(|h| h.bvh_arena))
