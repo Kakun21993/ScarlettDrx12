@@ -902,9 +902,10 @@ pub fn run(
             }
         }
     }
-    // `DARNER_RECORDING_THREADS=6|7|8` or `DARNER_TITLE_ASYNC_COMPUTE=0` (both off
-    // by default): more recording threads, or the title's async compute off
-    // (`subrender`, from CNF-Larp). Before any other hook or patch of the code
+    // `DARNER_RECORDING_THREADS=6|7|8` (unset: from the machine, 8 from 8 work
+    // units, 6 from 6; `=title` or `=5`: the title's own) or
+    // `DARNER_TITLE_ASYNC_COMPUTE=0` (off by default): more recording threads,
+    // or the title's async compute off (`subrender`, from CNF-Larp). Before any other hook or patch of the code
     // after loading: it aims the title's instructions at moved arrays, and a
     // detour's copy of some would not follow.
     #[cfg(windows)]
@@ -923,7 +924,8 @@ pub fn run(
         // buffer (`record_guard`, from Gimzzy-Larp 3.0.0).
         crate::record_guard::install(hash.as_str(), image.base());
         // Upstream's port (`DARNER_RECORD_THREADS`, off by default): nothing
-        // while ours above is asked for.
+        // while ours above is asked for (and ours, unset, steps aside for
+        // this one).
         crate::subrender_up::recording_threads(hash.as_str(), image.base());
     }
     // `DARNER_PIECES=1` (off by default): streamed buffers as pieces of our

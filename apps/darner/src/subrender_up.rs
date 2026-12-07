@@ -658,8 +658,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked(8) else { return };
     // Ours (`crate::subrender`, `DARNER_RECORDING_THREADS` or
-    // `DARNER_TITLE_ASYNC_COMPUTE=0`) patches the same code: it wins.
-    let ours = std::env::var("DARNER_RECORDING_THREADS").is_ok_and(|t| t.trim() != BUILT.to_string())
+    // `DARNER_TITLE_ASYNC_COMPUTE=0`) patches the same code: it wins. (Its
+    // default from the machine steps aside while this is asked for; `=5`
+    // and `=title` leave the title its own count.)
+    let ours = std::env::var("DARNER_RECORDING_THREADS").is_ok_and(|t| t.trim() != BUILT.to_string() && !t.trim().eq_ignore_ascii_case("title"))
         || std::env::var("DARNER_TITLE_ASYNC_COMPUTE").is_ok_and(|v| v.trim() == "0");
     if ours {
         say!("DARNER_RECORD_THREADS ignored: DARNER_RECORDING_THREADS or DARNER_TITLE_ASYNC_COMPUTE=0 (ours) is set");

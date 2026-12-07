@@ -125,6 +125,9 @@ pub use darner_gpu::replay;
 pub use darner_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use darner_gpu::heap_hooks;
+/// The title's recording threads by the machine's rule (`apps/darner`'s `subrender`).
+#[cfg(windows)]
+pub use darner_gpu::recording_threads_rule;
 
 use darner_loader::{ImportResolver, Provenance, Resolution};
 use darner_pe::ImportSymbol;

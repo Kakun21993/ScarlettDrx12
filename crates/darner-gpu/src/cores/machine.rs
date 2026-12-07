@@ -281,7 +281,8 @@ impl Usable {
     }
 
     /// The game's recording threads a rule from the machine would run: 8 from 8 work units,
-    /// 6 from 6, else `None` (the game's own count). Only logged: `DARNER_RECORDING_THREADS` decides.
+    /// 6 from 6, else `None` (the game's own count). Applied where `DARNER_RECORDING_THREADS` is
+    /// unset (apps/darner `subrender`); set, it decides.
     pub(crate) fn recording(self) -> Option<usize> {
         match self.units() {
             8.. => Some(8),
@@ -636,7 +637,7 @@ fn sets() -> Option<Vec<(u16, u8, u32)>> {
 }
 
 /// The startup line: the machine as read (counts only), the list threads started and why,
-/// and the placement; and once, what a rule from the machine would give the game's recording threads.
+/// and the placement; and once, what a rule from the machine gives the game's recording threads.
 pub(crate) fn list_threads_line(threads: usize, why: &str) {
     let how = placement();
     match machine() {
@@ -649,7 +650,7 @@ pub(crate) fn list_threads_line(threads: usize, why: &str) {
             if let Some(u) = usable() {
                 let rule = u.recording().map_or_else(|| "the game's own count".to_owned(), |n| n.to_string());
                 tracing::info!(
-                    "recording threads: a rule from the machine (8 from 8 work units, 6 from 6, else the game's own) would give {rule} ({} work units); not applied, DARNER_RECORDING_THREADS decides",
+                    "recording threads: a rule from the machine (8 from 8 work units, 6 from 6, else the game's own) gives {rule} ({} work units); applied where DARNER_RECORDING_THREADS is unset (the hook's own line says what was placed)",
                     u.units()
                 );
             }

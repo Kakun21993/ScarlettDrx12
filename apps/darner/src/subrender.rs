@@ -1,7 +1,11 @@
 //! More recording threads than the title's build has
-//! (`DARNER_RECORDING_THREADS=6|7|8`; off by default: unset or 5 leaves the
-//! title as it is), and the title's own async-compute switch turned off alone
-//! (`DARNER_TITLE_ASYNC_COMPUTE=0`, with the count left at five).
+//! (`DARNER_RECORDING_THREADS=6|7|8`; unset, a rule from the machine decides:
+//! 8 from 8 work units, 6 from 6, else the title's own; `=5` or `=title`
+//! leaves the title as it is; unset while upstream's `DARNER_RECORD_THREADS`
+//! is asked for, that port patches instead), and the title's own
+//! async-compute switch turned off alone
+//! (`DARNER_TITLE_ASYNC_COMPUTE=0`, with the count left at five where the
+//! count above is the title's own; more threads turn it off anyway).
 //!
 //! Ported from CNF-Larp (recklessfish, GPL-3.0-or-later),
 //! `apps/larp/src/subrender.rs`; adapted: the switches (Larp's default is
@@ -627,18 +631,102 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `DARNER_RECORDING_THREADS` asks for (`most` at the highest); unset or
-/// five, none.
-fn asked(most: usize) -> Option<usize> {
-    let text = std::env::var("DARNER_RECORDING_THREADS").ok()?;
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            log::say(true, format_args!("recording threads: DARNER_RECORDING_THREADS={text} is not {BUILT} to {most}; the title keeps its {BUILT}"));
-            None
+/// What decides the recording threads ([`decide`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decided {
+    /// `DARNER_RECORDING_THREADS=<n>`, 6 to `most`.
+    Asked(usize),
+    /// Unset: the machine's rule, no more than `most`.
+    Machine(usize),
+    /// `DARNER_RECORDING_THREADS=5` or `=title`: the title's own.
+    TitleAsked,
+    /// Unset, and the machine's rule gives the title's own (or the machine
+    /// is not known).
+    TitleByMachine,
+    /// Unset, and upstream's port (`DARNER_RECORD_THREADS`) is asked for: it
+    /// stays the one that patches, as before this default.
+    Upstream,
+    /// Not 5 to `most` nor `title`.
+    Bad,
+}
+
+impl Decided {
+    /// The count to run, if more than the build's.
+    fn threads(self) -> Option<usize> {
+        match self {
+            Decided::Asked(n) | Decided::Machine(n) => Some(n),
+            _ => None,
         }
+    }
+}
+
+/// The recording threads from `DARNER_RECORDING_THREADS` (`text`), the
+/// machine's rule (`rule`, [`darner_hle::recording_threads_rule`]) and
+/// whether upstream's port is asked for: the variable set decides; unset,
+/// the machine's rule (capped at `most`, the most this build's table gives),
+/// unless upstream's port is asked for.
+fn decide(text: Option<&str>, rule: Option<usize>, upstream: bool, most: usize) -> Decided {
+    let Some(text) = text.map(str::trim) else {
+        return match rule.map(|n| n.min(most)) {
+            _ if upstream => Decided::Upstream,
+            Some(n) if n > BUILT => Decided::Machine(n),
+            _ => Decided::TitleByMachine,
+        };
+    };
+    if text.eq_ignore_ascii_case("title") {
+        return Decided::TitleAsked;
+    }
+    match text.parse::<usize>() {
+        Ok(n) if n == BUILT => Decided::TitleAsked,
+        Ok(n) if (BUILT + 1..=most).contains(&n) => Decided::Asked(n),
+        _ => Decided::Bad,
+    }
+}
+
+/// [`decide`] on this process's variables and machine.
+fn decided(most: usize) -> Decided {
+    let text = std::env::var("DARNER_RECORDING_THREADS").ok();
+    // Upstream's port asked for as it reads it (`subrender_up::asked`).
+    let upstream = std::env::var("DARNER_RECORD_THREADS").is_ok_and(|t| !t.trim().is_empty() && t.trim() != BUILT.to_string());
+    decide(text.as_deref(), darner_hle::recording_threads_rule().and_then(|(n, _)| n), upstream, most)
+}
+
+/// Why [`Decided::Asked`] or [`Decided::Machine`] runs that count, for the
+/// log line.
+fn why(d: Decided) -> String {
+    match d {
+        Decided::Machine(_) => {
+            let units = darner_hle::recording_threads_rule().map_or(0, |(_, u)| u);
+            format!(
+                "from the machine ({units} work units: 8 from 8, 6 from 6, else the title's own; DARNER_RECORDING_THREADS=title keeps {BUILT})"
+            )
+        }
+        _ => format!("DARNER_RECORDING_THREADS={}", std::env::var("DARNER_RECORDING_THREADS").unwrap_or_default().trim()),
+    }
+}
+
+/// The one line for a decision that leaves the title its own count.
+fn say_kept(d: Decided, most: usize) {
+    match d {
+        Decided::TitleAsked => log::info(format_args!(
+            "recording threads: the title's {BUILT} (DARNER_RECORDING_THREADS={})",
+            std::env::var("DARNER_RECORDING_THREADS").unwrap_or_default().trim()
+        )),
+        Decided::TitleByMachine => match darner_hle::recording_threads_rule() {
+            Some((_, units)) => log::info(format_args!(
+                "recording threads: the title's {BUILT}: the machine has {units} work units (8 from 8, 6 from 6, else the title's own)"
+            )),
+            None => log::info(format_args!("recording threads: the title's {BUILT}: the machine's processors are not known")),
+        },
+        Decided::Upstream => log::info(format_args!("recording threads: left to upstream's port (DARNER_RECORD_THREADS is set)")),
+        Decided::Bad => log::say(
+            true,
+            format_args!(
+                "recording threads: DARNER_RECORDING_THREADS={} is not {BUILT} to {most} nor title; the title keeps its {BUILT}",
+                std::env::var("DARNER_RECORDING_THREADS").unwrap_or_default()
+            ),
+        ),
+        Decided::Asked(_) | Decided::Machine(_) => {}
     }
 }
 
@@ -648,14 +736,22 @@ fn async_compute_off_asked() -> bool {
     std::env::var("DARNER_TITLE_ASYNC_COMPUTE").is_ok_and(|v| v.trim() == "0")
 }
 
-/// What the two switches ask, in the image at `base` of the build with
-/// this hash: the recording threads (with async compute off), or async
-/// compute off alone. Neither set: nothing is read or changed. Call before
-/// any other hook is placed and before the title runs.
+/// What the two switches and the machine ask, in the image at `base` of the
+/// build with this hash: the recording threads (with async compute off), or
+/// async compute off alone. The title's own count and async compute on:
+/// nothing is changed. Call before any other hook is placed and before the
+/// title runs.
 pub fn install(blake3_hex: &str, base: usize) {
-    if std::env::var("DARNER_RECORDING_THREADS").is_ok_and(|t| t.trim() != BUILT.to_string()) {
+    let d = decided(8);
+    if d.threads().is_some() {
         recording_threads(blake3_hex, base);
-    } else if async_compute_off_asked() {
+        return;
+    }
+    let async_off = async_compute_off_asked();
+    if d == Decided::Bad || !async_off {
+        say_kept(d, 8);
+    }
+    if async_off {
         async_compute_off(blake3_hex, base);
     }
 }
@@ -680,7 +776,7 @@ fn async_compute_off(blake3_hex: &str, base: usize) {
 }
 
 /// Gives the title in the image at `base` the recording threads
-/// [`asked`] says, if it is a build we have the table
+/// [`decide`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
@@ -690,7 +786,12 @@ fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(darner_loader::MAX_ADDED)).min(8)) else { return };
+    let most = (BUILT + s.added.len().min(darner_loader::MAX_ADDED)).min(8);
+    let d = decided(most);
+    let Some(threads) = d.threads() else {
+        say_kept(d, most);
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = darner_loader::title_tls_index() else {
         log::say(true, format_args!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}"));
@@ -725,7 +826,8 @@ fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => log::info(format_args!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            "recording threads: {threads} instead of the title's {BUILT}, {} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off",
+            why(d)
         )),
         Err(e) => log::say(true, format_args!("recording threads: {e}; the title keeps its {BUILT}")),
     }
@@ -838,4 +940,40 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decided, decide};
+
+    /// The variable decides when set; unset, the machine's rule (8 from 8
+    /// work units, 6 from 6, else the title's own: `Some(8)`, `Some(6)`,
+    /// `None`), capped at what the build's table gives, unless upstream's
+    /// port is asked for.
+    #[test]
+    fn the_count_from_the_variable_or_the_machine() {
+        let (eight, six, four) = (Some(8), Some(6), None);
+        // Unset.
+        assert_eq!(decide(None, eight, false, 8), Decided::Machine(8));
+        assert_eq!(decide(None, six, false, 8), Decided::Machine(6));
+        assert_eq!(decide(None, four, false, 8), Decided::TitleByMachine);
+        assert_eq!(decide(None, eight, false, 7), Decided::Machine(7));
+        assert_eq!(decide(None, eight, false, 5), Decided::TitleByMachine);
+        assert_eq!(decide(None, eight, true, 8), Decided::Upstream);
+        // A number.
+        for rule in [eight, six, four] {
+            assert_eq!(decide(Some("8"), rule, false, 8), Decided::Asked(8));
+            assert_eq!(decide(Some(" 6 "), rule, true, 8), Decided::Asked(6));
+            assert_eq!(decide(Some("5"), rule, false, 8), Decided::TitleAsked);
+            assert_eq!(decide(Some("title"), rule, false, 8), Decided::TitleAsked);
+            assert_eq!(decide(Some("Title"), rule, true, 8), Decided::TitleAsked);
+            assert_eq!(decide(Some("9"), rule, false, 8), Decided::Bad);
+            assert_eq!(decide(Some("8"), rule, false, 7), Decided::Bad);
+            assert_eq!(decide(Some("4"), rule, false, 8), Decided::Bad);
+            assert_eq!(decide(Some("eight"), rule, false, 8), Decided::Bad);
+            assert_eq!(decide(Some(""), rule, false, 8), Decided::Bad);
+        }
+        assert_eq!(decide(None, eight, false, 8).threads(), Some(8));
+        assert_eq!(decide(Some("title"), eight, false, 8).threads(), None);
+    }
 }

@@ -517,6 +517,13 @@ pub fn on_frame_thread(start: fn()) {
 #[cfg(windows)]
 pub use cores::machine::TitleWorker;
 
+/// The title's recording threads by the machine's rule (8 from 8 work units, 6 from 6, else
+/// `None`: the title's own), and the work units; `None` where the machine is not known.
+#[cfg(windows)]
+pub fn recording_threads_rule() -> Option<(Option<usize>, usize)> {
+    cores::machine::usable().map(|u| (u.recording(), u.units()))
+}
+
 /// `DARNER_TITLE_CORES=workers`: reads the efficiency cores the game's worker threads are
 /// given one each and says so in one line (`mask`: the console processors a worker asks
 /// for, as text); whether any worker will be placed.
