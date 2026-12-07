@@ -191,8 +191,8 @@ pub(crate) struct Shadow {
     taken_over: std::sync::atomic::AtomicBool,
     /// A window's reads, made at its first read (`crate::winreads`, `DARNER_WINDOW_READS=1`).
     reads: std::sync::OnceLock<Box<crate::winreads::Reads>>,
-    // Ported from larp (the GPU-owned copy kinds, made only with
-    // `DARNER_LARP_OWNED=1`, [`larp_owned`]; every Darner copy has them off).
+    // Ported from the port source (the GPU-owned copy kinds, made only with
+    // `DARNER_PORTED_OWNED=1`, [`ported_owned`]; every Darner copy has them off).
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
@@ -231,7 +231,7 @@ pub(crate) struct Shadow {
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
 /// and the buffers placed in it from another 64 KiB line on
-/// ([`Shadow::on_element`]). Ported from larp (the fed heap).
+/// ([`Shadow::on_element`]). Ported from the port source (the fed heap).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
     /// The copy's buffer's bytes; the heap has [`LEAD`] more below them.
@@ -265,28 +265,27 @@ fn grid_start(offset: u64, element: u64, lead: u64) -> Option<u64> {
     above.chain(below).find(|&from| from <= at && (at - from).is_multiple_of(element))
 }
 
-/// `DARNER_LARP_OWNED=1`: larp's GPU-owned title memory (ported): buffers
+/// `DARNER_PORTED_OWNED=1`: the port source's GPU-owned title memory (ported): buffers
 /// of the write-combined heap the GPU owns (`crate::wcheap`), buffer
 /// objects uploaded from title memory (`crate::bufobj`), readback objects
 /// (`crate::copyback`), memory the GPU owns (`crate::regions::owned`) and
 /// the fed graphics heap (`crate::heapfeed`) get copies in the card's
 /// memory that are never refreshed from title memory (off: every title
 /// buffer is registered and copied as Darner does).
-pub(crate) fn larp_owned() -> bool {
+pub(crate) fn ported_owned() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_OWNED").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_OWNED").is_some_and(|v| v == "1"))
 }
 
-/// `DARNER_LARP_NULL_PAGE=1`: larp's refusal of copies in the first 64 KiB
+/// `DARNER_PORTED_NULL_PAGE=1`: the port source's refusal of copies in the first 64 KiB
 /// ([`NULL_PAGE`]): an ask there outside any buffer, or one whose window
 /// would begin there, gets no copy (off: Darner's windows, as before).
-fn larp_null_page() -> bool {
+fn ported_null_page() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_NULL_PAGE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_NULL_PAGE").is_some_and(|v| v == "1"))
 }
 
-/// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
-/// and advantyx/VIctyx 7f5497c8. The GPU reads the submission's snapshot, so a two-sided
+/// From contributors' forks. The GPU reads the submission's snapshot, so a two-sided
 /// shadow's CPU mirror can use pageable process memory. Single-sided buffers
 /// and the upload checker still need a D3D12 resource.
 enum CardCpu {
@@ -816,7 +815,7 @@ pub(crate) fn cards() -> bool {
 ///   and the card was 97% busy at 3 fps; at 2048 (1,979 MB on the card) the
 ///   three heaviest took 0.19, 0.25 and 0.41 ms, all of the title's commands
 ///   27-44 ms a frame, and the release build ran gameplay at 21-25 fps
-///   (2026-11-26, logs coolfox-20261126-134258 / -140021 / -140546).
+///   (2026-11-26, logs log-20261126-134258 / -140021 / -140546).
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
 ///   ~13.5–15.2 GiB): `(1, 2048)` MiB. It was `(4, 2048)`: on the RTX 5080
 ///   (budget 15,209 MB) the play run of 2026-11-26 made 57 copies in the
@@ -893,7 +892,7 @@ fn card_limits() -> (u64, u64) {
             env_mb("DARNER_CARD_BUFFERS_MIN_MB"),
             env_mb("DARNER_CARD_BUFFERS_MB"),
         );
-        // `DARNER_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
+        // `DARNER_CARD_BUFFERS_MIN_KB` (after a contributor's change) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
         // in the PC's memory every load, store and atomic a shader does on
@@ -1510,11 +1509,11 @@ fn window_card_most() -> u64 {
 /// on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
 /// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
 /// title's allocator off the bus: the release build's gameplay went from
-/// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+/// 3 to 21-25 fps (2026-11-26, log log-20261126-140546).
 ///
 /// Above 12 GiB, in the bands of [`default_card_limits_mb`], 2560 MiB (16 GB
 /// cards) and from 20 GiB 5120 MiB (24 GB and more), as the 16 and 24 GB
-/// tiers of crossducking/RAZDA4A-XEN (76b5813) have them. The windows came
+/// tiers of a contributor's fork (76b5813) have them. The windows came
 /// to 3,552 MB in run 104, and the pages of title memory by address count
 /// under this number too ([`by_address`]), so 1024 left most windows of a
 /// 16 GB card in the PC's memory.
@@ -1543,7 +1542,7 @@ fn window_card_percent(budget: u64) -> u64 {
 
 /// The default of [`window_card_percent`] for a budget of `budget` bytes:
 /// 80 up to 12 GiB, as before; 89 above that and 91 from 20 GiB, as the 16
-/// and 24 GB tiers of crossducking/RAZDA4A-XEN (76b5813) have them.
+/// and 24 GB tiers of a contributor's fork (76b5813) have them.
 fn default_window_card_percent(budget: u64) -> u64 {
     match budget >> 20 {
         mb if mb >= 20 * 1024 => 91,
@@ -3487,14 +3486,14 @@ fn give_back(v: Vec<u8>) {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|mb| mb.min(512) << 20)
     });
-    // (larp, `DARNER_LARP_SNAPSHOT_CAP=1`) At most 8 buffers of at most
+    // (the port source, `DARNER_PORTED_SNAPSHOT_CAP=1`) At most 8 buffers of at most
     // [`SNAPSHOT_POOL_KEPT`] bytes in all, no single buffer over it, none
     // of no capacity.
-    let larp = larp_snapshot_cap();
-    if larp && (v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT) {
+    let ported = ported_snapshot_cap();
+    if ported && (v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT) {
         return;
     }
-    let (cap, most) = if larp { (Some(SNAPSHOT_POOL_KEPT), 8) } else { (cap, snapshots_kept()) };
+    let (cap, most) = if ported { (Some(SNAPSHOT_POOL_KEPT), 8) } else { (cap, snapshots_kept()) };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if pool.critical {
         drop(pool);
@@ -3516,15 +3515,15 @@ fn give_back(v: Vec<u8>) {
     drop(gone);
 }
 
-/// larp's most bytes, and single-buffer ceiling, of snapshot buffers kept
-/// with `DARNER_LARP_SNAPSHOT_CAP=1` (64 MiB).
+/// The port source's most bytes, and single-buffer ceiling, of snapshot buffers kept
+/// with `DARNER_PORTED_SNAPSHOT_CAP=1` (64 MiB).
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 
-/// `DARNER_LARP_SNAPSHOT_CAP=1`: larp's snapshot pool cap in [`give_back`]
+/// `DARNER_PORTED_SNAPSHOT_CAP=1`: the port source's snapshot pool cap in [`give_back`]
 /// (off: Darner's [`snapshots_kept`] and `DARNER_LOWSPEC_SNAPSHOT_MB`).
-fn larp_snapshot_cap() -> bool {
+fn ported_snapshot_cap() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_SNAPSHOT_CAP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SNAPSHOT_CAP").is_some_and(|v| v == "1"))
 }
 
 /// Reclaim idle snapshots under ordinary pressure while keeping recently used
@@ -4200,7 +4199,7 @@ fn wide(jobs: Vec<Job>) {
         return;
     }
     let _wide = crate::timeline::span("work spread over threads");
-    // (larp's count of the calls and their wall time, [`WIDE_POOL`].)
+    // (the port source's count of the calls and their wall time, [`WIDE_POOL`].)
     let started = std::time::Instant::now();
     drop(Beside(Some(queued(jobs, 1))));
     let at = if WIDE_BEHIND.with(|b| b.get()) { 3 } else { 0 };
@@ -4215,7 +4214,7 @@ thread_local! {
 
 /// The calling thread's calls of [`wide`] are counted apart from the
 /// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
-/// Ported from larp.
+/// Ported from the port source.
 pub(crate) fn wide_behind() {
     WIDE_BEHIND.with(|b| b.set(true));
 }
@@ -4223,8 +4222,8 @@ pub(crate) fn wide_behind() {
 /// Since the last frame-rate line, of [`wide`] calls of more than one job:
 /// calls of the submitting side and their wall time (microseconds), the
 /// time those callers waited for the kept threads after their own jobs
-/// (larp's; not counted here, 0); the same for calls from behind
-/// ([`wide_behind`]); jobs of another call run by a caller (larp's, 0).
+/// (the port source's; not counted here, 0); the same for calls from behind
+/// ([`wide_behind`]); jobs of another call run by a caller (the port source's, 0).
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`WIDE_POOL`], taken.
@@ -4951,7 +4950,7 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`DARNER_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
-    // (larp) What `DARNER_LARP_STORE_RUNS` stored ([`store_runs`]).
+    // (ported) What `DARNER_PORTED_STORE_RUNS` stored ([`store_runs`]).
     #[cfg(feature = "diagnostics")]
     {
         let s = STORED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
@@ -5566,7 +5565,7 @@ mod wide_tests {
 /// `runs` takes the runs of the stretch (offsets into `title`, lengths)
 /// whose bytes are the GPU's and differ from the title's as read: only
 /// those are to be written, so a title write that lands between the read
-/// and the write elsewhere in the stretch stays (upstream VIctory #2009).
+/// and the write elsewhere in the stretch stays (upstream).
 /// `mask` is scratch.
 fn back_piece(
     host: &mut [u8],
@@ -5599,7 +5598,7 @@ fn back_piece(
     // the title's stays: the shader computed its byte from the copy's older
     // data (one cleared a bit of a record the title had already replaced,
     // and copying it back broke the title's object: an access violation
-    // through 0xffffffff00000000; PalmVIDev e0b70476, VIctory f39c6c2).
+    // through 0xffffffff00000000; e0b70476, upstream).
     mask.clear();
     mask.resize(n, 0);
     let mut differs = 0u8;
@@ -5639,7 +5638,7 @@ static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 
 fn note_stale(why: usize) {
     STALE_WHY.store(why, Ordering::Relaxed);
-    // (larp's count of the same, [`MERGE_SETTLES`]: not watched, journal
+    // (the port source's count of the same, [`MERGE_SETTLES`]: not watched, journal
     // silent, no snapshot, too many runs.)
     if let Some(&slot) = [0usize, 1, 3, 2].get(why) {
         MERGE_SETTLES[slot].fetch_add(1, Ordering::Relaxed);
@@ -5649,7 +5648,7 @@ fn note_stale(why: usize) {
 /// Since the last frame line, why `Shadow::merge_under_writes` asked for
 /// a settle: the copy not write-watched, the journal could not say what
 /// the title wrote, no snapshot, more changed runs than a submission
-/// takes for copies in the card's memory (ported from larp; fed by
+/// takes for copies in the card's memory (ported from the port source; fed by
 /// [`note_stale`]).
 pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -5749,7 +5748,7 @@ fn land_echo() -> bool {
 /// pages a landing wrote, and only the 4 KiB that changed go up (on by
 /// default; `DARNER_TAKE_BLOCKS=0`: the page goes up whole).
 ///
-/// Ported from ProjectLeonida/mandy (`6d0ba44f0`, `d920d850d`, GPL-3.0).
+/// Ported from a contributor's fork (`6d0ba44f0`, `d920d850d`, GPL-3.0).
 fn take_blocks() -> bool {
     crate::toggled!("DARNER_TAKE_BLOCKS")
 }
@@ -6351,7 +6350,7 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 /// sends, compare passes after the lists, fetches of the pieces that differ
 /// and their merge into title memory) keeps title memory the newest for the
 /// title's CPU. Of what the gameplay frame compared (log
-/// coolfox-20261126-184458), seven of the eight largest ranges, about 360 of
+/// log-20261126-184458), seven of the eight largest ranges, about 360 of
 /// 730 MB a frame, lie in the title's write-combined memory (protection
 /// 0x2404: 2.2 and 3.2 GB), and 36 MB a frame of it came back.
 ///
@@ -6855,10 +6854,10 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
         }
     }
     let _record_epoch = RecordEpochOnDrop(at, title.len());
-    // (larp, `DARNER_LARP_STORE_RUNS=1`) The runs of bytes that changed,
+    // (the port source, `DARNER_PORTED_STORE_RUNS=1`) The runs of bytes that changed,
     // byte-exact, all of them under one hold of the guards' lock
     // ([`store_runs`]).
-    if larp_store_runs() {
+    if ported_store_runs() {
         let runs = changed_runs(merged, title);
         return store_runs(at, merged, &runs);
     }
@@ -6906,14 +6905,14 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     written
 }
 
-/// `DARNER_LARP_STORE_RUNS=1`: what shaders wrote goes into title memory as
-/// larp stores it ([`store_runs`]; off: Darner's [`put_changed`] runs).
-fn larp_store_runs() -> bool {
+/// `DARNER_PORTED_STORE_RUNS=1`: what shaders wrote goes into title memory as
+/// The port source stores it ([`store_runs`]; off: Darner's [`put_changed`] runs).
+fn ported_store_runs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_STORE_RUNS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_STORE_RUNS").is_some_and(|v| v == "1"))
 }
 
-/// Stores runs of a merge into title memory (larp's): `runs` are (offset,
+/// Stores runs of a merge into title memory (the port source's): `runs` are (offset,
 /// bytes) in `bytes`, whose offset 0 is title address `start`, in order.
 /// One [`crate::watch::our_write`] over the runs' cover, from the first
 /// run's first byte to the last run's last: the notices of a layer write
@@ -7033,7 +7032,7 @@ mod merge_tests {
     /// A byte the shader and the title both changed while the GPU ran keeps
     /// the title's (the shader computed it from the copy's older data); a
     /// byte only the shader changed goes back, and only such bytes are in
-    /// the runs to write (PalmVIDev e0b70476, upstream #2009).
+    /// the runs to write (e0b70476, upstream #2009).
     #[test]
     fn a_byte_both_changed_keeps_the_titles_and_only_gpu_bytes_are_written() {
         let old = vec![1u8, 2, 3, 4, 5, 6];
@@ -7271,14 +7270,14 @@ impl Drop for Shadow {
             crate::residency::placement_freed(place.backing, self.window, self.len);
             return;
         }
-        // (larp) A buffer of pieces is never counted (`Shadow::pieces`).
+        // (ported) A buffer of pieces is never counted (`Shadow::pieces`).
         if self.pieces {
             return;
         }
         crate::residency::fallback_freed(self.fallback.0, self.fallback.1);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
-        // (larp) The GPU-owned kinds' counts (`DARNER_LARP_OWNED`).
+        // (ported) The GPU-owned kinds' counts (`DARNER_PORTED_OWNED`).
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
@@ -7427,7 +7426,7 @@ mod piece_tests {
 /// at `written` alone, so a page of a range shaders may be writing that the
 /// copy never took, and the title had not written lately, was neither
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
-/// shaders read zeros there (fxceless/victory-fork#206: missing geometry
+/// shaders read zeros there (an upstream report: missing geometry
 /// with `DARNER_LATE_WAIT`/`DARNER_RELAY`).
 #[cfg(test)]
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
@@ -8474,7 +8473,7 @@ impl Shadow {
         if self.place.is_some() && crate::heap_twin::contains(self.start, self.len) {
             return;
         }
-        // (larp) The layer's card buffer (`DARNER_LARP_OWNED`): only held.
+        // (ported) The layer's card buffer (`DARNER_PORTED_OWNED`): only held.
         if self.owned {
             self.owned_hold(list, address, len);
             return;
@@ -8830,7 +8829,7 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        // (larp, `DARNER_LARP_OWNED`) The fed heap, a buffer object's copy,
+        // (the port source, `DARNER_PORTED_OWNED`) The fed heap, a buffer object's copy,
         // memory the GPU owns: nothing is snapshotted or copied back.
         if self.owned {
             self.owned_writes(list, address, len);
@@ -9576,7 +9575,7 @@ impl Shadow {
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
-        // (larp) Memory the GPU owns: the title's bytes are never put in.
+        // (ported) Memory the GPU owns: the title's bytes are never put in.
         if from >= to || self.owned {
             return false;
         }
@@ -9843,7 +9842,7 @@ impl Shadow {
     }
 
     fn update_ranges(&self, address: usize, len: usize) -> usize {
-        // In place: the card reads title memory itself. (larp) Memory the
+        // In place: the card reads title memory itself. (ported) Memory the
         // GPU owns: the copy holds its bytes.
         if self.place.is_some() || self.owned {
             return 0;
@@ -9853,10 +9852,10 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        // (larp, `DARNER_LARP_OWNED`) Final ranges there (`crate::finals`):
+        // (the port source, `DARNER_PORTED_OWNED`) Final ranges there (`crate::finals`):
         // taken once per generation, never asked about; the rest as below.
-        if larp_owned() && crate::finals::touches(from, to) {
-            let busy: Vec<(usize, usize)> = self.larp_busy(from, to);
+        if ported_owned() && crate::finals::touches(from, to) {
+            let busy: Vec<(usize, usize)> = self.ported_busy(from, to);
             if let Some(bytes) = self.update_final(&outside(from, to, busy)) {
                 return bytes;
             }
@@ -11404,7 +11403,7 @@ impl Shadow {
     /// The bytes of the copy the card's hashes cover: the title buffer's own,
     /// rounded up to the hash's 16-byte step. The card's buffer is the title
     /// buffer rounded up to 64 KiB, of which a title buffer of 288 bytes can
-    /// give nothing back but those (after fxceless c36971b2).
+    /// give nothing back but those (after a contributor's change).
     /// `DARNER_CARD_HASH_LEN=0`: the whole buffer.
     pub(crate) fn card_hash_size(&self) -> u64 {
         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -12073,7 +12072,7 @@ struct Entry {
     end: u64,
     allow_uav: bool,
     shadow: Option<Arc<Shadow>>,
-    /// (larp, `DARNER_LARP_OWNED`) A buffer of the write-combined heap the
+    /// (the port source, `DARNER_PORTED_OWNED`) A buffer of the write-combined heap the
     /// GPU owns (`crate::wcheap`): its copy is made in the card's memory,
     /// never from title memory.
     taken: bool,
@@ -12144,7 +12143,7 @@ impl Buffers {
         );
     }
 
-    /// [`Buffers::insert_with_flags`] of a whole entry (larp's classes,
+    /// [`Buffers::insert_with_flags`] of a whole entry (the port source's classes,
     /// [`insert_class`]); returns the entry it replaced, if any.
     fn insert_entry(&mut self, resource: usize, start: u64, len: u64, entry: Entry) -> Option<u64> {
         let mut replaced = None;
@@ -12340,7 +12339,7 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
 
 /// A title buffer exists at `start` (`len` bytes).
 ///
-/// (larp, `DARNER_LARP_OWNED=1`) Inside the title's creation of a buffer the
+/// (the port source, `DARNER_PORTED_OWNED=1`) Inside the title's creation of a buffer the
 /// write-combined heap gives to the GPU (`crate::wcheap::registering`), it
 /// is taken here, before anything can ask for its copy; inside the creation
 /// of a buffer object of `crate::bufobj` this registration is the object's
@@ -12351,7 +12350,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// A title buffer exists at `start` (`len` bytes) with `ALLOW_UNORDERED_ACCESS` flag metadata (``).
 pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, allow_uav: bool) {
-    if larp_owned() {
+    if ported_owned() {
         let class = crate::wcheap::registering(start as usize, len as usize);
         insert_class(resource, start, len, allow_uav, class);
         return;
@@ -12359,17 +12358,17 @@ pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, allow_u
     buffers().insert_with_flags(resource, start, len, allow_uav);
 }
 
-/// (larp) The staged buffer views (`crate::descriptor::stage`) are told the
+/// (ported) The staged buffer views (`crate::descriptor::stage`) are told the
 /// copy that answers for `[start, end)` may be another from now on. Only
-/// with `DARNER_LARP_OWNED=1`, whose copies change under the views.
-/// Merge note: `descriptor::stage` (larp's staged views) is cut, so there
-/// are no staged views to tell; kept as the place larp tells them.
+/// with `DARNER_PORTED_OWNED=1`, whose copies change under the views.
+/// Merge note: `descriptor::stage` (the port source's staged views) is cut, so there
+/// are no staged views to tell; kept as the place the port source tells them.
 fn stage_changed(start: u64, end: u64) {
     let _ = (start, end);
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`;
-/// ported from larp, used with `DARNER_LARP_OWNED=1`).
+/// ported from the port source, used with `DARNER_PORTED_OWNED=1`).
 pub(crate) enum Registered {
     /// Mirrored, as any title memory.
     Mirrored,
@@ -12395,7 +12394,7 @@ pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     buffers_read().map.range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
 }
 
-/// larp's registration by class: a taken buffer or a buffer object lets go
+/// The port source's registration by class: a taken buffer or a buffer object lets go
 /// of the copies of other title buffers still registered over its bytes
 /// first, and windows outside buffers already over a taken one are counted
 /// (`crate::regions::Refused::WindowBefore`).
@@ -12834,7 +12833,7 @@ pub(crate) fn with_read_only_parent(host: &crate::host::Host, start: u64, len: u
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut state = buffers();
-    // (larp) Another buffer or a window answers for its range from now on
+    // (ported) Another buffer or a window answers for its range from now on
     // (told under the lock).
     if let Some(entry) = state.remove(resource, start) {
         stage_changed(start, entry.end);
@@ -12948,15 +12947,15 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    // (larp, `DARNER_LARP_OWNED`) A piece's address (`crate::pieces`): its
+    // (the port source, `DARNER_PORTED_OWNED`) A piece's address (`crate::pieces`): its
     // buffer's host copy object.
-    if larp_owned() && crate::pieces::holds(address, len) {
+    if ported_owned() && crate::pieces::holds(address, len) {
         return crate::pieces::answer(address);
     }
     lookup(address, len, false)
 }
 
-/// A copy [`found`] gives (ported from larp). larp counts a copy a thread
+/// A copy [`found`] gives (ported from the port source). The port source counts a copy a thread
 /// kept answering for the fed heap on that thread alone (`Kept`); here
 /// every answer is [`Found::Shared`]: Darner's own answers a thread keeps
 /// ([`remembered`]) do that job. [`Found::shared`] takes the copy.
@@ -12987,20 +12986,20 @@ impl Found {
     }
 }
 
-/// [`find`], with the copy as larp's callers take it ([`Found`]).
+/// [`find`], with the copy as the port source's callers take it ([`Found`]).
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
     #[cfg(feature = "diagnostics")]
-    if larp_owned() && crate::pager::in_arena(address as usize, 1) {
+    if ported_owned() && crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
     find(address, len).map(Found::Shared)
 }
 
 /// Asks for the fed heap answered by a kept answer, and by the table
-/// (diagnostics builds; larp's count, 0 here: see [`Found`]).
+/// (diagnostics builds; the port source's count, 0 here: see [`Found`]).
 #[cfg(feature = "diagnostics")]
 static KEPT_ASKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -13009,11 +13008,11 @@ static KEPT_ASKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static OPENED_SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// Copies made and let go because another thread stored one first
-/// (diagnostics builds, for [`kept_report`]; larp's count).
+/// (diagnostics builds, for [`kept_report`]; the port source's count).
 #[cfg(feature = "diagnostics")]
 static LOST: AtomicU64 = AtomicU64::new(0);
 
-/// The diagnostics report's line of [`KEPT_ASKS`] and [`LOST`] (larp's).
+/// The diagnostics report's line of [`KEPT_ASKS`] and [`LOST`] (the port source's).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn kept_report(frames: f64) {
     let n = |k: usize| KEPT_ASKS[k].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -13221,18 +13220,18 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         BufferHit::Found(shadow) => shadow,
         BufferHit::Miss => {
             let end = address.checked_add(len.max(1))?;
-            // (larp, `DARNER_LARP_NULL_PAGE=1`) An ask in the first 64 KiB,
+            // (the port source, `DARNER_PORTED_NULL_PAGE=1`) An ask in the first 64 KiB,
             // which nothing maps: no copy ([`NULL_PAGE`]).
-            if larp_null_page() && address < NULL_PAGE {
+            if ported_null_page() && address < NULL_PAGE {
                 #[cfg(feature = "diagnostics")]
                 say_null_ask(address, len, std::panic::Location::caller());
                 NULL_ASKS.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            // (larp's miss count, `crate::bufobj`: an ask in the two heaps
+            // (the port source's miss count, `crate::bufobj`: an ask in the two heaps
             // that finds no registered object.)
             #[cfg(feature = "diagnostics")]
-            if larp_owned() && crate::bufobj::counts_miss(address as usize) {
+            if ported_owned() && crate::bufobj::counts_miss(address as usize) {
                 let crossing = {
                     let state = buffers_read();
                     state.map.range(..=(address, usize::MAX)).rev().take(64).any(|(k, e)| k.0 <= address && e.end > address)
@@ -13248,7 +13247,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
 /// under Wine), and no title memory on the console. With
-/// `DARNER_LARP_NULL_PAGE=1` (larp's) an ask for title memory there outside
+/// `DARNER_PORTED_NULL_PAGE=1` (the port source's) an ask for title memory there outside
 /// any buffer gets no copy, nor an ask outside buffers whose window would
 /// begin there ([`loose`]): the caller then does what it does for memory
 /// with no copy, and a root view there may be bound to a buffer of zeros
@@ -13258,7 +13257,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 const NULL_PAGE: u64 = 0x1_0000;
 
 /// Asks for a copy of memory in the first 64 KiB outside any buffer since
-/// the start (refused with `DARNER_LARP_NULL_PAGE=1`).
+/// the start (refused with `DARNER_PORTED_NULL_PAGE=1`).
 pub(crate) static NULL_ASKS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `address` lies in the first 64 KiB, where nothing is mapped.
@@ -13327,10 +13326,10 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     {
         let state = buffers_read();
         match state.find(address, end).and_then(|k| state.map.get(&k)) {
-            // The copy is made already (nearly always). (larp: not an
+            // The copy is made already (nearly always). (the port source: not an
             // uploaded copy of a buffer object that left its class.)
             Some(e @ Entry { shadow: Some(shadow), .. }) if !stale_uploaded(e) => {
-                // (larp) A buffer object's copy is not kept by the thread:
+                // (ported) A buffer object's copy is not kept by the thread:
                 // its class may change with no change of the table.
                 if quick && e.object.is_none() {
                     // (Nobody changes the map while this lock is held.)
@@ -13351,19 +13350,19 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let Some(key) = state.find(address, end) else {
         return BufferHit::Miss;
     };
-    // (larp, `DARNER_LARP_OWNED`) An uploaded copy of a buffer object that
+    // (the port source, `DARNER_PORTED_OWNED`) An uploaded copy of a buffer object that
     // left its class goes (the lists and views holding it keep it), and
     // another is made as for any title buffer; a buffer object in its
-    // class, memory the GPU owns and the fed graphics heap get larp's
-    // copies ([`larp_make`]).
-    if larp_owned() {
-        match larp_make(&mut state, key) {
-            Some(Larp::Hit(hit)) => return hit,
+    // class, memory the GPU owns and the fed graphics heap get the port source's
+    // copies ([`ported_make`]).
+    if ported_owned() {
+        match ported_make(&mut state, key) {
+            Some(Ported::Hit(hit)) => return hit,
             // The fed heap is made and filled with the table's lock let go:
             // the fill reads the whole heap's title memory and takes the
             // feed's lock, which announcements hold ([`fed_for`]). Then the
-            // copy goes in as larp's would, if the buffer still has none.
-            Some(Larp::Fed { bytes, from, to }) => {
+            // copy goes in as the port source's would, if the buffer still has none.
+            Some(Ported::Fed { bytes, from, to }) => {
                 drop(state);
                 let fed = fed_for(key.0, bytes, from, to);
                 state = buffers();
@@ -13498,7 +13497,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
-        // (larp's count) A small one in the PC's memory alone: counted
+        // (the port source's count) A small one in the PC's memory alone: counted
         // alive until its drop ([`SMALL`]).
         if shadow.card.is_none() && size < SMALL_LEAST {
             shadow.small = true;
@@ -13520,20 +13519,20 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     BufferHit::Found(entry.shadow.clone())
 }
 
-/// (larp) Whether `entry` holds the uploaded copy of a buffer object that
+/// (ported) Whether `entry` holds the uploaded copy of a buffer object that
 /// has left its class (`crate::bufobj`): replaced at the next ask.
 fn stale_uploaded(entry: &Entry) -> bool {
     entry.object.as_ref().is_some_and(|o| !o.in_class()) && entry.shadow.as_ref().is_some_and(|s| s.uploaded.is_some())
 }
 
-/// The smallest title buffer copy larp counted apart from the small ones
-/// ([`SMALL`]; larp's `CARD_LEAST`, 1 MiB).
+/// The smallest title buffer copy the port source counted apart from the small ones
+/// ([`SMALL`]; the port source's `CARD_LEAST`, 1 MiB).
 const SMALL_LEAST: u64 = 1 << 20;
 
 /// Small title buffers' copies (under [`SMALL_LEAST`]), alive (they stay
 /// in the PC's memory). Then, since the frame-rate line that last logged
 /// them (it takes them): 1/2 copies asked for in the card's memory and in
-/// the PC's only (larp's count).
+/// the PC's only (the port source's count).
 pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Counts an ask for a small title buffer's copy once a frame ([`SMALL`]).
@@ -13548,7 +13547,7 @@ fn note_small(shadow: &Shadow) {
     }
 }
 
-/// How [`larp_make`] makes a title buffer's copy (larp's `Plan`).
+/// How [`ported_make`] makes a title buffer's copy (the port source's `Plan`).
 enum Plan {
     /// A buffer object in its class (`crate::bufobj`): its copy
     /// ([`Shadow::uploaded_copy`]), to which title memory's bytes go up
@@ -13562,17 +13561,17 @@ enum Plan {
     Fed(u64, u64),
 }
 
-/// (larp, `DARNER_LARP_OWNED=1`) Under the table's write lock (`state`),
-/// the copy of the buffer `key` if larp makes it: a buffer object in its
+/// (the port source, `DARNER_PORTED_OWNED=1`) Under the table's write lock (`state`),
+/// the copy of the buffer `key` if the port source makes it: a buffer object in its
 /// class, memory the GPU owns, or the fed graphics heap. An uploaded copy
 /// of a buffer object that left its class is let go first. `None`: the
 /// copy is there, or any other title memory, made as Darner makes it. A
 /// taken buffer whose title memory holds bytes the CPU wrote, and a buffer
 /// object, have their bytes go up once, ahead of the next submission,
 /// queued before another thread can find the copy ([`first_sends`]).
-/// The fed heap is not made here: [`Larp::Fed`] has the caller make it
+/// The fed heap is not made here: [`The port source::Fed`] has the caller make it
 /// with the lock let go.
-fn larp_make(state: &mut Buffers, key: (u64, usize)) -> Option<Larp> {
+fn ported_make(state: &mut Buffers, key: (u64, usize)) -> Option<Ported> {
     // While the fed heap's card buffer is not yet made, the heap's own
     // title buffer is what is fed, whichever buffer of the heap is asked
     // for first ([`heap_buffer_in`]).
@@ -13609,7 +13608,7 @@ fn larp_make(state: &mut Buffers, key: (u64, usize)) -> Option<Larp> {
         Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
         // Made by the caller with the table's lock let go ([`fed_for`]
         // fills it: no lock may be held across that).
-        Plan::Fed(from, to) => return Some(Larp::Fed { bytes, from, to }),
+        Plan::Fed(from, to) => return Some(Ported::Fed { bytes, from, to }),
     };
     let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
     let mut upload: Option<crate::staging::Made> = None;
@@ -13646,11 +13645,11 @@ fn larp_make(state: &mut Buffers, key: (u64, usize)) -> Option<Larp> {
     }
     drop(upload);
     note_small(&copy);
-    Some(Larp::Hit(BufferHit::Found(Some(copy))))
+    Some(Ported::Hit(BufferHit::Found(Some(copy))))
 }
 
-/// What [`larp_make`] did.
-enum Larp {
+/// What [`ported_make`] did.
+enum Ported {
     /// The copy, made.
     Hit(BufferHit),
     /// The buffer (`bytes` long) is to share the fed heap's copy, the
@@ -13662,7 +13661,7 @@ enum Larp {
 /// the buffer `[start, end)` of `map`, as `[start, end)`: the heap's own
 /// title buffer (the title's resource over its transient pool, frame heaps
 /// and pools), inside which every other buffer of the heap lies. `None` if
-/// it is not in the graphics heap (larp's `heap_buffer`).
+/// it is not in the graphics heap (the port source's `heap_buffer`).
 fn heap_buffer_in(map: &BTreeMap<(u64, usize), Entry>, start: u64, end: u64) -> Option<(u64, u64)> {
     if !crate::regions::in_graphics_heap(start as usize, end as usize) {
         return None;
@@ -14145,21 +14144,21 @@ pub(crate) fn heap_used(shadow: &Shadow) {
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    // (larp, `DARNER_LARP_NULL_PAGE=1`) A window that would begin in the
+    // (the port source, `DARNER_PORTED_NULL_PAGE=1`) A window that would begin in the
     // first 64 KiB, for an ask above it ([`NULL_PAGE`]): none either. Such
     // asks come from the directory of title memory by address
     // (`crate::memory`); on Wine 0x10000 holds a thread's stack.
-    if larp_null_page() && cell < NULL_PAGE {
+    if ported_null_page() && cell < NULL_PAGE {
         #[cfg(feature = "diagnostics")]
         say_null_ask(address, end - address, std::panic::Location::caller());
         NULL_ASKS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let named = named_window(address, end, unsized_ask, window(), reach());
-    // (larp, `DARNER_LARP_OWNED`) Every ask is checked as when a window is
+    // (the port source, `DARNER_PORTED_OWNED`) Every ask is checked as when a window is
     // made: a buffer taken since the window was made may lie in its reach.
     let reach_check = |start: u64, len: u64| {
-        if larp_owned() {
+        if ported_owned() {
             let (at, bytes) = ask_reach(address, end, start + len, unsized_ask);
             if crate::regions::touches_taken(at as usize, bytes as usize) {
                 crate::regions::ask_reaches_taken(
@@ -14235,10 +14234,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // (larp, `DARNER_LARP_OWNED`) Memory the GPU owns: a window of its own
+    // (the port source, `DARNER_PORTED_OWNED`) Memory the GPU owns: a window of its own
     // in the card's memory, kept for the run (said once: no such ask is
     // expected, the title's pool holds buffer and texture objects only).
-    if larp_owned() && crate::regions::owned(start as usize, len as usize) {
+    if ported_owned() && crate::regions::owned(start as usize, len as usize) {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
         let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
         note(&shadow);
@@ -14246,9 +14245,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         stage_changed(start, start + len);
         return Some(shadow);
     }
-    // (larp) Partly over a taken buffer (`crate::wcheap`): mirrored as any
+    // (ported) Partly over a taken buffer (`crate::wcheap`): mirrored as any
     // window, its bytes there title memory's (counted).
-    if larp_owned() && crate::regions::touches_taken(start as usize, len as usize) {
+    if ported_owned() && crate::regions::touches_taken(start as usize, len as usize) {
         crate::regions::window_over_taken(
             address as usize,
             (end - address) as usize,
@@ -14260,7 +14259,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     let shadow = made_window(start, len)?;
     #[cfg(feature = "diagnostics")]
-    if larp_owned() && crate::bufobj::counts_miss(address as usize) {
+    if ported_owned() && crate::bufobj::counts_miss(address as usize) {
         padded::window_made();
     }
     note(&shadow);
@@ -14272,7 +14271,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// The title memory an ask through a window reads, as (address, bytes):
 /// its own range `[address, end)`, or, for an ask without a length (a root
 /// view, which reads on to its copy's end), from its address to the
-/// window's end (larp's `window_reach`).
+/// window's end (the port source's `window_reach`).
 fn ask_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (u64, u64) {
     let until = if unsized_ask { window_end } else { end };
     (address, until.max(address.saturating_add(1)) - address)
@@ -14929,7 +14928,7 @@ fn trim_exact_pool(pressured: bool) {
 /// view starts at any address, and the title places views at ring
 /// positions inside its big GPU heap. Such a view was refused and its slot
 /// read zeros ("buffer view not on an element of its host copy", in every
-/// run; upstream VIctory 86a5ed6 found its meshlet culling constants and
+/// run; upstream found its meshlet culling constants and
 /// colour-bake parameter blocks among them and gives each a copy of its
 /// own bytes, as here).
 ///
@@ -15920,8 +15919,8 @@ mod exact_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Ported from larp: the copies of memory the GPU owns (`DARNER_LARP_OWNED`),
-// the views of padded buffers, and larp's counts and memory line.
+// Ported from the port source: the copies of memory the GPU owns (`DARNER_PORTED_OWNED`),
+// the views of padded buffers, and the port source's counts and memory line.
 // ---------------------------------------------------------------------------
 
 /// Mapped windows (Darner's [`window_mapped_for`]): bytes alive, windows
@@ -15962,7 +15961,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
-/// ranges ([`Shadow::update`]) and the gaps they refreshed (larp's count;
+/// ranges ([`Shadow::update`]) and the gaps they refreshed (the port source's count;
 /// Darner's refresh does not feed it).
 #[cfg(feature = "diagnostics")]
 static GAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -15973,7 +15972,7 @@ pub(crate) fn gaps_stats() -> [u64; 2] {
     std::array::from_fn(|i| GAPS[i].swap(0, Ordering::Relaxed))
 }
 
-/// Diagnostics, since the last frame-rate line, of larp's
+/// Diagnostics, since the last frame-rate line, of the port source's
 /// `Shadow::writing` (13 counts; Darner's `writing` does not feed it).
 #[cfg(feature = "diagnostics")]
 static SNAP_STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
@@ -16068,7 +16067,7 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
     out
 }
 
-/// larp's memory line, once a minute and at the first report: the
+/// The port source's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it. Diagnostics builds (Darner's count of placed textures,
 /// `crate::resource::placed_textures`, is kept only there).
@@ -16128,7 +16127,7 @@ pub(crate) fn memory_line() {
 /// The bytes from `base` a buffer view described as `[base, base + width)`
 /// is found by, the view's elements ending at `read_end`: `width`, or the
 /// size of the buffer registered at `base` where the description pads it
-/// (ported from larp).
+/// (ported from the port source).
 ///
 /// The title describes the placed views of its vertex and index buffers
 /// with the buffer's count x stride rounded up to 16 B, while their memory
@@ -16167,7 +16166,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
 }
 
 /// Diagnostics of [`view_extent`] and of the windows outside buffers in the
-/// two heaps (larp's).
+/// two heaps (the port source's).
 #[cfg(feature = "diagnostics")]
 mod padded {
     use std::collections::{HashMap, HashSet};
@@ -16310,7 +16309,7 @@ fn windows_in_heaps() -> (u64, u64) {
         .fold((0, 0), |(n, bytes), s| (n + 1, bytes + s.len))
 }
 
-/// Merge adapter for larp's `HostList::hold_copy`: `list` keeps the copy
+/// Merge adapter for the port source's `HostList::hold_copy`: `list` keeps the copy
 /// until it is reset (Darner's [`HostList::hold`]). Whether this was the
 /// list's first hold of it: Darner's list does not tell, so always.
 fn hold_copy(list: &HostList, copy: &Arc<Shadow>) -> bool {
@@ -16318,17 +16317,17 @@ fn hold_copy(list: &HostList, copy: &Arc<Shadow>) -> bool {
     true
 }
 
-/// Merge adapter for larp's `HostList::note_open_use`: larp notes a list's
+/// Merge adapter for the port source's `HostList::note_open_use`: the port source notes a list's
 /// use of a buffer object while a write lock on it is open, and its bytes
-/// go up again ahead of that list's submission (larp's submission steps).
+/// go up again ahead of that list's submission (the port source's submission steps).
 /// Darner's list has no such step, so nothing is noted (`false`): with
-/// `DARNER_LARP_OWNED=1` such a list reads the copy as last uploaded.
+/// `DARNER_PORTED_OWNED=1` such a list reads the copy as last uploaded.
 fn note_open_use(list: &HostList, object: &Arc<crate::bufobj::Object>) -> bool {
     let _ = (list, object);
     false
 }
 
-/// Merge adapter for larp's `Host::uav_buffer_in_heap`: a host heap of
+/// Merge adapter for the port source's `Host::uav_buffer_in_heap`: a host heap of
 /// `lead + size` bytes of the card's memory and a buffer shaders may write
 /// placed `lead` bytes into it, `size` long (both zeroed by the heap's
 /// creation).
@@ -16355,7 +16354,7 @@ fn uav_buffer_in_heap(
     Some((buffer, heap))
 }
 
-/// Merge adapter for larp's `Host::uav_buffer_from`: a buffer shaders may
+/// Merge adapter for the port source's `Host::uav_buffer_from`: a buffer shaders may
 /// write, `bytes` long, placed at byte `at` of `heap`, in the common state.
 fn uav_buffer_from(heap: &windows::Win32::Graphics::Direct3D12::ID3D12Heap, at: u64, bytes: u64) -> Option<ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -16381,7 +16380,7 @@ fn uav_buffer_from(heap: &windows::Win32::Graphics::Direct3D12::ID3D12Heap, at: 
     made
 }
 
-/// larp's kinds of copy (`DARNER_LARP_OWNED`), and its other ways of asking
+/// The port source's kinds of copy (`DARNER_PORTED_OWNED`), and its other ways of asking
 /// for one.
 impl Shadow {
     /// Bytes from a title address to the end of the host buffer: a copy in
@@ -16425,7 +16424,7 @@ impl Shadow {
         self.window
     }
 
-    // (larp's `refresh_asked`, the bind path's repeat check of larp's draw
+    // (the port source's `refresh_asked`, the bind path's repeat check of the port source's draw
     // core, is cut: it needs `HostList::holds_copy`/`refresh_asked`, which
     // Darner's list does not have, and nothing here calls it.)
 
@@ -16453,7 +16452,7 @@ impl Shadow {
             return first;
         }
         if self.fed {
-            // (larp has the heap's check note the read here,
+            // (the port source has the heap's check note the read here,
             // `HostList::fed_read`; Darner's list has no such note, and the
             // heap is never fed in this build, `crate::heapfeed`.)
             let _ = ask;
@@ -16479,7 +16478,7 @@ impl Shadow {
     }
 
     /// Shaders write `[address, address + len)` of a copy whose card buffer
-    /// is the layer's (larp's `gpu_writes` of such copies): the fed heap's
+    /// is the layer's (the port source's `gpu_writes` of such copies): the fed heap's
     /// writes stay in its card buffer; a buffer object writing it leaves its
     /// class; memory the GPU owns keeps what shaders write, and of a
     /// readback object it is copied back behind the submission.
@@ -16498,7 +16497,7 @@ impl Shadow {
             crate::pieces::gpu_written(address, len);
         }
         hold_copy(list, self);
-        // (larp notes a readback object's written range on the list here,
+        // (the port source notes a readback object's written range on the list here,
         // `HostList::note_readback`, for the copy back behind the
         // submission: cut with `crate::copyback`'s `behind`.)
         #[cfg(feature = "diagnostics")]
@@ -16516,7 +16515,7 @@ impl Shadow {
             return;
         }
         let len = len.min(self.start + self.len - address);
-        // larp's `HostList::defer_exact` (an exact step, `take_exact`) is not
+        // The port source's `HostList::defer_exact` (an exact step, `take_exact`) is not
         // in Darner's step engine: Darner's refresh of the range.
         list.defer_refresh(self, address as usize, len as usize);
         let _ = ask;
@@ -16561,8 +16560,8 @@ impl Shadow {
     /// share memory (`crate::poolheap`).
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        // Merge note: larp places a copy in the alias pool's heap
-        // (`crate::poolheap`, larp's `Host::owned_title_buffer` with a heap)
+        // Merge note: the port source places a copy in the alias pool's heap
+        // (`crate::poolheap`, the port source's `Host::owned_title_buffer` with a heap)
         // where the title has its resources share pages; that rests on the
         // enhanced-barrier layouts (`crate::barriers` passing the title's
         // discards on), which were not ported. So every copy has memory of
@@ -16713,7 +16712,7 @@ impl Shadow {
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
-    /// title bytes behind, and why (larp's form of
+    /// title bytes behind, and why (the port source's form of
     /// [`Shadow::stale_under_writes`]): 0 the memory is not write-watched,
     /// 1 the submission's asking did not cover the range, 2 the journal has
     /// a page there that the title wrote since the copy took it.
@@ -16723,7 +16722,7 @@ impl Shadow {
         if from >= to {
             return None;
         }
-        let busy = self.larp_busy(from, to);
+        let busy = self.ported_busy(from, to);
         if busy.is_empty() {
             return None;
         }
@@ -16740,8 +16739,8 @@ impl Shadow {
 
     /// The ranges shaders of a submission not yet copied back may be
     /// writing, cut to title memory `[from, to)`: what a refresh leaves
-    /// alone (larp's `busy`).
-    fn larp_busy(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+    /// alone (the port source's `busy`).
+    fn ported_busy(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         if !self.has_pending.load(Ordering::Acquire) {
             return Vec::new();
         }
@@ -16789,7 +16788,7 @@ impl Shadow {
             let plain: usize = pieces.iter().map(|p| p.1 - p.0).sum();
             crate::askwhy::finals(all - plain);
         }
-        // shortcut (Darner's form of larp's `update_pieces`): each piece is
+        // shortcut (Darner's form of the port source's `update_pieces`): each piece is
         // asked about on its own; a page a final range splits stays stale
         // and is asked about again next time.
         Some(bytes + pieces.into_iter().map(|(a, b)| self.update_free(a, b)).sum::<usize>())
@@ -16809,7 +16808,7 @@ impl Shadow {
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
-        let busy = self.larp_busy(from, to);
+        let busy = self.ported_busy(from, to);
         let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
         let mut copied = 0;
         for &(lo, hi) in &free {
@@ -16854,7 +16853,7 @@ impl Shadow {
 /// Diagnostics. Nothing here changes a copy or counts as a use of it.
 #[cfg(feature = "diagnostics")]
 impl Shadow {
-    /// Where shaders find the copy (larp's names): "pieces", "uploaded",
+    /// Where shaders find the copy (the port source's names): "pieces", "uploaded",
     /// "fed", "owned", "placed" (Darner's in-place copies), "card" (a card
     /// side), "mapped" (the card's memory the CPU maps), "pcw" and "pcb" (a
     /// window, a title buffer's copy, in the PC's memory).

@@ -1,7 +1,7 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
 //! cache folder, keyed by the container's content and by the translator
 //! (the BLAKE3 of its sources) and its settings, so a changed translator
-//! never serves an old translation (larp: the host's wave mode, the end of
+//! never serves an old translation (the port source: the host's wave mode, the end of
 //! the title's view slots and the crate's own `darner_shader::SWITCHES`
 //! are in that key too, and a program whose translation differs in a
 //! diagnostics build is kept apart). Entries go through
@@ -23,7 +23,7 @@ use darner_shader::{HwStage, RootType};
 /// The form of an entry. This file is not part of the translator's
 /// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
 /// entries do not read back right must raise it.
-/// 2: larp's records (half views, half accesses, LDS meetings, constant
+/// 2: the port source's records (half views, half accesses, LDS meetings, constant
 /// reads, slot views) after the indexed views, before the ray queries.
 pub(crate) const FORMAT: u32 = 2;
 
@@ -272,7 +272,7 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(b"DARNER_HW_RT_LIFT=0\0");
             }
         }
-        // (larp) The switches the translator crate lists itself
+        // (ported) The switches the translator crate lists itself
         // (`darner_shader::SWITCHES`) that are not in [`KEYED`]: only when
         // set, so the translations cached without them keep their key.
         for name in darner_shader::SWITCHES.iter().copied().filter(|n| !KEYED.contains(n)) {
@@ -292,7 +292,7 @@ fn build() -> [u8; 32] {
     for value in darner_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
-    // (larp) The null slot that ends the title's slots in the view heap (it
+    // (ported) The null slot that ends the title's slots in the view heap (it
     // follows from the host's own regions, `descriptor/host.rs`) and whether
     // the host runs waves of 32: a translation made for another must not be served.
     hash.update(&darner_shader::emit::view_title_limit().to_le_bytes());
@@ -409,7 +409,7 @@ pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String>
     shader_variant_as(container, None, true)
 }
 
-/// (larp) The quad mask variant of a pixel program's translation
+/// (ported) The quad mask variant of a pixel program's translation
 /// (`darner_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -498,7 +498,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     shader_variant_with(container, link, masked, false)
 }
 
-/// `quad`: larp's quad mask variant (`host_shader_quad_masked`), keyed apart.
+/// `quad`: the port source's quad mask variant (`host_shader_quad_masked`), keyed apart.
 fn shader_variant_with(
     container: &[u8],
     link: Option<MeshLink<'_>>,
@@ -539,7 +539,7 @@ fn shader_variant_with(
         .map_err(|e| e.to_string())
     };
     let mut key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
-    // (larp) The quad mask variant and a translation a diagnostics build makes
+    // (ported) The quad mask variant and a translation a diagnostics build makes
     // differently (`darner_shader::emit::differs_by_diagnostics`) are kept apart;
     // every other key stays as it was.
     for (apart, tag) in [
@@ -693,7 +693,7 @@ fn encoded_len(s: &HostShader) -> usize {
         + s.root_srvs.len()
         + s.root_uavs.len()
         + 20 * s.root_indexed_views.len()
-        // (larp's records: three counts, the half accesses and the two LDS meetings)
+        // (the port source's records: three counts, the half accesses and the two LDS meetings)
         + 24
         + 8 * s.half_views.len()
         + 16 * s.constant_reads.len()
@@ -1360,7 +1360,7 @@ mod tests {
                 !KEYED.contains(s)
                     && !ELSEWHERE.contains(s)
                     && !NOT_TRANSLATION.contains(s)
-                    // (larp's own list, keyed when set, `build`)
+                    // (the port source's own list, keyed when set, `build`)
                     && !darner_shader::SWITCHES.contains(s)
             })
             .collect();
@@ -1454,7 +1454,7 @@ cache-key-of-child={}", blake3::Hash::from_bytes(build()));
 #[path = "../../darner-shader/tests/page_boundaries/dispatch.rs"]
 mod page_boundary;
 
-/// (larp) A dispatch's translation is translated once into an empty cache and
+/// (ported) A dispatch's translation is translated once into an empty cache and
 /// served from the disk the second time.
 #[cfg(all(test, windows))]
 #[test]

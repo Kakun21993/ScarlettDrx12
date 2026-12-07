@@ -334,7 +334,7 @@ type File = *mut c_void;
 /// some 80,000 small synchronous calls, each of which then waits for the
 /// drive. The bytes are the same either way. Opens for writing keep their
 /// flags, and so do overlapped ones (`ReadFileScatter` needs no buffering).
-/// The same change as Marvisak/VIctory#2427's for packs.
+/// The same change as an upstream report's for packs.
 mod title_io {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -1370,7 +1370,7 @@ pub extern "system" fn ReadFile(
 /// faulting into the guard. By default the kernel's write is announced
 /// (`darner_gpu::kernel_writing`) and goes straight in.
 ///
-/// `DARNER_LARP_FREAD_BESIDE=1` (larp's way, off by default): the bytes are
+/// `DARNER_PORTED_FREAD_BESIDE=1` (the ported way, off by default): the bytes are
 /// read beside, a chunk at a time (a caller may ask for far more than the
 /// file holds), and copied in from user mode, where a guarded block faults
 /// into the guard like the title's own writes. Returns the items read, as
@@ -1380,7 +1380,7 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
     let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
     static BESIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let beside =
-        *BESIDE.get_or_init(|| std::env::var_os("DARNER_LARP_FREAD_BESIDE").is_some_and(|v| v == "1"));
+        *BESIDE.get_or_init(|| std::env::var_os("DARNER_PORTED_FREAD_BESIDE").is_some_and(|v| v == "1"));
     let total = size.saturating_mul(count);
     if !beside || buffer.is_null() || total == 0 {
         // Darner's way; or the CRT's own checks and answer (EINVAL, or

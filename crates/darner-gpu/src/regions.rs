@@ -683,7 +683,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
                 };
                 tracing::debug!("alias pool dump: begins, {} physical pages, {} textures, {} buffers", names.len(), all.len(), buffer_raw.len());
                 for &(start, end, host, kind) in all {
-                    // (larp's `resource::KINDS` names; Darner's `KINDS` is
+                    // (the port source's `resource::KINDS` names; Darner's `KINDS` is
                     // a set of counters.)
                     const KIND_NAMES: [&str; 4] = ["depth", "render target", "unordered access only", "none of these"];
                     line(KIND_NAMES.get(kind).copied().unwrap_or("?"), start, end, host);

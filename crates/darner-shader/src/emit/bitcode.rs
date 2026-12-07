@@ -639,14 +639,13 @@ impl Module {
     /// outer edge gets a dedicated latch and the block stays the inner loop's
     /// exiting latch, as in DXC output.
     ///
-    /// Adapted from powplusplus's 364c1bc and desplmfao's 91e3bdf in
-    /// Marvisak/VIctory#2309 (head ec845d633b47e4f98789a8f0353c172f3070d942).
+    /// Adapted from a contributor's change and a contributor's change in an upstream report (head ec845d633b47e4f98789a8f0353c172f3070d942).
     ///
-    /// `DARNER_LARP_SINGLE_LATCHES=1` uses larp's two passes instead
-    /// ([`Self::larp_single_latches`]).
+    /// `DARNER_PORTED_SINGLE_LATCHES=1` uses the port source's two passes instead
+    /// ([`Self::ported_single_latches`]).
     pub fn single_latches(&mut self) {
-        if larp_single_latches_on() {
-            self.larp_single_latches();
+        if ported_single_latches_on() {
+            self.ported_single_latches();
             return;
         }
         let n = self.blocks.len();
@@ -852,9 +851,9 @@ impl Module {
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
     ///
-    /// larp's way (`DARNER_LARP_SINGLE_LATCHES=1`); [`Self::single_latches`]
+    /// the ported way (`DARNER_PORTED_SINGLE_LATCHES=1`); [`Self::single_latches`]
     /// is the default.
-    pub fn larp_single_latches(&mut self) {
+    pub fn ported_single_latches(&mut self) {
         if self.blocks.is_empty() {
             return;
         }
@@ -1442,12 +1441,12 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
     }
 }
 
-/// `DARNER_LARP_SINGLE_LATCHES=1`: larp's latch passes (split shared latches,
+/// `DARNER_PORTED_SINGLE_LATCHES=1`: the port source's latch passes (split shared latches,
 /// then one latch per header, by dominators) in place of Darner's
 /// depth-first [`Module::single_latches`]. Off by default.
-fn larp_single_latches_on() -> bool {
+fn ported_single_latches_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_SINGLE_LATCHES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SINGLE_LATCHES").is_some_and(|v| v == "1"))
 }
 
 /// A block's successors (at most two), without allocating.

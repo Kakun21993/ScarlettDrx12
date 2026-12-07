@@ -32,16 +32,16 @@
 //! proxies (the device that makes the direct queue, the factory that makes
 //! the swap chain, and what they make).
 //!
-//! larp v1.1.0's `reference/larp/crates/larp-gpu/src/dlss.rs` and `reflex.rs`
+//! The port source's `reference/port-source/crates/*-gpu/src/dlss.rs` and `reflex.rs`
 //! (roadmap E5c) have nothing this file lacks. Both are the files on Darner's
 //! `Merge` branch (commit 56d937bf5, 2026-12-05) with three changes: DittoSR, a
 //! second FidelityFX runtime, as a third answer to the title's upscaler (left
 //! out: see `darner-hle`'s `fidelityfx/pc.rs` and roadmap E5b); their status texts
-//! through larp's translations (this file has no such status text; its notices
+//! through the port source's translations (this file has no such status text; its notices
 //! are drawn in capitals by the picture's own font); and Reflex sent through
-//! Streamline while larp's Streamline frame generation runs, forced on there,
+//! Streamline while the port source's Streamline frame generation runs, forced on there,
 //! which this file already does (`slReflexSleep`, `slReflexSetOptions`, PCL
-//! markers, and `effective_reflex_mode`). Neither larp's `dlss.rs` nor this
+//! markers, and `effective_reflex_mode`). Neither the port source's `dlss.rs` nor this
 //! file changes the DLSS preset while the title runs (the Merge branch does);
 //! here `DARNER_DLSS_PRESET` and the F1 menu pick it for the next start.
 
@@ -1149,7 +1149,7 @@ pub fn device_shader_model(device: &ID3D12Device) -> Option<(u32, u32)> {
 /// The highest shader model of the card the title's device is made on
 /// (`hardware_adapter`; else the first adapter), from a device made for the
 /// question; `None` without one. Windows' first adapter can be an integrated GPU
-/// (foxhound issue #14), whose answer is not the card's. Windows 10's own
+/// (upstream issue #14), whose answer is not the card's. Windows 10's own
 /// Direct3D 12 stops at 6.5; Microsoft's newer runtime (`D3D12\D3D12Core.dll`
 /// beside the program, which darner.exe asks for) runs 6.6. Made in a process of
 /// its own (`darner shader-model`), since a process keeps the first runtime it loads.
@@ -2686,7 +2686,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
 
 /// `DARNER_DLSS_PLANES_ORDER=1` (read once; off by default): DLSS upscaling
 /// is told the camera's planes in order, nearer first ([`plan::Camera::for_upscaling`];
-/// from stasadance's PR #3743 on the old GitHub repo), and its constants are logged
+/// from a contributor's PR #3743 on the old GitHub repo), and its constants are logged
 /// 8 in a row every 240 upscalings. Unset or any other value: the planes as named.
 fn dlss_planes_order_on() -> bool {
     crate::asked_for!("DARNER_DLSS_PLANES_ORDER")
@@ -2797,7 +2797,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     }
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     // `DARNER_DLSS_PLANES_ORDER=1` (read once, off by default; from
-    // stasadance's PR #3743 on the old GitHub repo, a48d4df058 + 29cdc4af46): the nearer
+    // a contributor's PR #3743 on the old GitHub repo): the nearer
     // plane as the near one, as frame generation has it. The title names the
     // far plane first (near 10000, far 0.05, inverted depth), which as named
     // made an endless projection from 10000 on and DLSS linearised depth
@@ -2887,7 +2887,7 @@ pub fn upscaler_destroyed(context: usize) {
 /// in every frame listing of 2026-11-26 (stock 3840x2160 output: once a
 /// frame, after the scene's composite into the same texture) and bound from
 /// frame 3 on in the 1440p runs with DLSS; `draw::State::native_frontend_viewport`
-/// (DexNom's) names the same draw.
+/// (a contributor's) names the same draw.
 const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface: frame

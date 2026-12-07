@@ -1,7 +1,7 @@
 //! More render recording threads than the title's build has, behind
 //! `DARNER_RECORD_THREADS`: unset, empty or 5, the title keeps its own five
-//! and nothing here runs; 6 to 8, that many (8 is CNF's choice). Ported
-//! from CNF's larp `subrender.rs`; the loader side is
+//! and nothing here runs; 6 to 8, that many (8 is the port source's choice). Ported
+//! from the port source's `subrender.rs`; the loader side is
 //! `darner_loader::subthreads`, the build's table `darner_game::subrender`.
 //!
 //! The title records its parallel render phases on five threads, a count
@@ -633,17 +633,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// `DARNER_RECORD_THREADS` asks for (6 to `most`); unset, empty or 5, the
 /// title keeps its own count and nothing is changed.
 fn asked(most: usize) -> Option<usize> {
-    // larp's name for the same switch, `DARNER_SUBRENDER_WORKERS`, where Darner's is unset.
+    // The port source's name for the same switch, `DARNER_SUBRENDER_WORKERS`, where Darner's is unset.
     let text = std::env::var("DARNER_RECORD_THREADS")
         .ok()
         .filter(|t| !t.trim().is_empty())
         .or_else(|| std::env::var("DARNER_SUBRENDER_WORKERS").ok())
         .unwrap_or_default();
     if text.trim().is_empty() {
-        // larp's default, eight (as many as the build's table allows), only with
-        // `DARNER_LARP_RECORD_THREADS=1`; Darner's is the title's own five.
-        let larp = std::env::var("DARNER_LARP_RECORD_THREADS").is_ok_and(|v| v.trim() == "1");
-        return (larp && most > BUILT).then_some(most);
+        // The port source's default, eight (as many as the build's table allows), only with
+        // `DARNER_PORTED_RECORD_THREADS=1`; Darner's is the title's own five.
+        let ported = std::env::var("DARNER_PORTED_RECORD_THREADS").is_ok_and(|v| v.trim() == "1");
+        return (ported && most > BUILT).then_some(most);
     }
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,

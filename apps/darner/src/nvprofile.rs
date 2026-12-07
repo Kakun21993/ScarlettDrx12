@@ -334,7 +334,7 @@ pub fn status(exes: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Read-only query for the startup advisor (from larp; `advisor::check`, `run::menu_choices`):
+/// Read-only query for the startup advisor (from the port source; `advisor::check`, `run::menu_choices`):
 /// `Some(Some(mb))` if an NVIDIA driver is present and the shader heap is set, `Some(None)` if
 /// it is present and the heap is still at the default 512 MiB, `None` without an NVIDIA driver.
 pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
@@ -410,8 +410,8 @@ mod tests {
 
     #[test]
     fn exe_names_are_file_names_once_each() {
-        let extra = vec![r"C:\Games\x\Victory.EXE".to_owned(), "scarlett".to_owned(), "DARNER.exe".to_owned(), " ".to_owned()];
-        assert_eq!(exe_names(Some("darner-test.exe"), &extra), ["darner.exe", "darner-test.exe", "Victory.EXE", "scarlett.exe"]);
+        let extra = vec![r"C:\Games\x\Other.EXE".to_owned(), "custom".to_owned(), "DARNER.exe".to_owned(), " ".to_owned()];
+        assert_eq!(exe_names(Some("darner-test.exe"), &extra), ["darner.exe", "darner-test.exe", "Other.EXE", "custom.exe"]);
         assert_eq!(exe_names(Some("darner.exe"), &[]), ["darner.exe"]);
     }
 

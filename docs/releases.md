@@ -1,6 +1,6 @@
 # Releases — which one do I download?
 
-Releases are on [GitHub](https://github.com/gamingwithhomie/darner/releases) and mirrored (same files) on [Codeberg](https://codeberg.org/gamingwithhomie/darner/releases).
+Releases are on [git.gtahub.st](https://git.gtahub.st/TrustNo1/Darner/releases).
 
 ## Channels
 
@@ -23,7 +23,7 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 | `darner-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
 | `darner-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\darner.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No separate base/CNF package is needed, and no game files are included** — you supply your own game folder.
+The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\darner.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No separate base package is needed, and no game files are included** — you supply your own game folder.
 
 ## Updating without recompiling shaders
 

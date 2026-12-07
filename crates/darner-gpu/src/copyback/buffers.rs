@@ -438,7 +438,7 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
-// Merge note: larp's `written` (the buffers to copy behind a submission, from
+// Merge note: the port source's `written` (the buffers to copy behind a submission, from
 // `HostList::wrote`) is cut with `super::behind` (see there).
 
 /// Records the copies of `work` ([`written`]) into `list`: each host

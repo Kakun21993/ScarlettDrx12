@@ -134,13 +134,13 @@ const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
 const MAX_MEETS: usize = 1 << 18;
 
-/// (larp) `DARNER_LARP_MEET_FREE=1`: conditions [`Meets`] already found that no
+/// (ported) `DARNER_PORTED_MEET_FREE=1`: conditions [`Meets`] already found that no
 /// lane satisfies cost nothing when met again, so a search can finish where
 /// one that splits them anew gives up. Off: they cost the case splits they
 /// took (the same answer as splitting anew).
-fn larp_meet_free() -> bool {
+fn ported_meet_free() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_MEET_FREE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_MEET_FREE").is_some_and(|v| v == "1"))
 }
 
 /// What [`Bools::meet`] found out about one [`Bools`], for its later calls:
@@ -290,7 +290,7 @@ impl Bools {
 
     /// Evaluates an if-then-else without making native recursion proportional
     /// to the ordered decision diagram's depth. Adapted from ghptc's
-    /// trustno1-coder/VIctory-NVIDIA#1103, commit 1a35cb3.
+    /// old tracker #1103, commit 1a35cb3.
     fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
         struct Branch {
             key: (Bool, Bool, Bool),
@@ -357,7 +357,7 @@ impl Bools {
 
     /// [`Self::meet`], which looks up in `seen` what earlier calls on these
     /// `Bools` found out and adds what it finds. The answer is the one
-    /// `meet` gives. (larp, `DARNER_LARP_MEET_FREE=1`: where `meet` answers
+    /// `meet` gives. (the port source, `DARNER_PORTED_MEET_FREE=1`: where `meet` answers
     /// that no lane satisfies them, so does this; it can also answer so where
     /// `meet` gives up.)
     pub fn meet_seen(&self, all: &[(Bool, bool)], seen: &mut Meets) -> bool {
@@ -388,7 +388,7 @@ impl Bools {
     /// makes all those splits or runs out among them), and gives the same
     /// answer.
     ///
-    /// (larp, `DARNER_LARP_MEET_FREE=1`: meeting such conditions again costs
+    /// (the port source, `DARNER_PORTED_MEET_FREE=1`: meeting such conditions again costs
     /// nothing: the budget counts the splits this search makes, and it gives
     /// up only when the distinct conditions are that many. A search that
     /// splitting everything anew gives up for the paths through one large
@@ -430,7 +430,7 @@ impl Bools {
         }
         work.truncate(end);
         if let Some(&splits) = seen.none.get(&work[at..]) {
-            if larp_meet_free() {
+            if ported_meet_free() {
                 work.truncate(at);
                 return false;
             }
@@ -718,9 +718,9 @@ pub fn live_quad_sources(program: &Program) -> HashSet<Value> {
 }
 
 thread_local! {
-    /// Off inside [`without_live_quads`], and everywhere unless `DARNER_LARP_LIVE_QUADS=1`
-    /// ([`crate::emit::larp_live_quads`]): Darner's structure for every caller.
-    static LIVE_QUADS: std::cell::Cell<bool> = std::cell::Cell::new(crate::emit::larp_live_quads());
+    /// Off inside [`without_live_quads`], and everywhere unless `DARNER_PORTED_LIVE_QUADS=1`
+    /// ([`crate::emit::ported_live_quads`]): Darner's structure for every caller.
+    static LIVE_QUADS: std::cell::Cell<bool> = std::cell::Cell::new(crate::emit::ported_live_quads());
 }
 
 /// `f` with a pixel program's killed lanes leaving at the kill on their own bit, as every

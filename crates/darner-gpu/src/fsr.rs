@@ -23,7 +23,7 @@
 //! transparency masks, left as its mask pass wrote them,
 //! `gctx_ffx_dispatch_pass_q`) is moved for the
 //! dispatch and back (in Darner by the list's legacy state tracking,
-//! `crate::list::ensure_state`; larp used an enhanced-barrier transition of
+//! `crate::list::ensure_state`; the port source used an enhanced-barrier transition of
 //! the title's kind). Not known, the SDK having no
 //! backend source: whether the runtime records barriers of its own on what
 //! it is handed.
@@ -410,7 +410,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
             .collect();
         // (Darner tracks a title texture's legacy state per list: moved
-        // with `crate::list::ensure_state`, larp's `barriers::title_transition`
+        // with `crate::list::ensure_state`, the port source's `barriers::title_transition`
         // being an enhanced-barrier layout change.)
         for &(i, _from, to) in &moved {
             crate::list::ensure_state(list, named[i], to);

@@ -123,9 +123,9 @@ pub fn on() -> bool {
     SENT && HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
 }
 
-/// Merge note: larp sends the queued copies on a copy queue of its own
+/// Merge note: the port source sends the queued copies on a copy queue of its own
 /// ahead of each host submission (`Host::copy_send`, `Host::behind_copies`,
-/// larp's `send`). That two-queue relay was not ported to Darner, so the
+/// The port source's `send`). That two-queue relay was not ported to Darner, so the
 /// heap is never fed: [`on`] is false, [`feeding`] refuses and the heap's
 /// title buffers keep Darner's host copies.
 const SENT: bool = false;
@@ -137,7 +137,7 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
         return false;
     }
     if !SENT {
-        refused(start, len, "the copies' sends ahead of submissions (larp's copy-queue relay) are not in this build");
+        refused(start, len, "the copies' sends ahead of submissions (the port source's copy-queue relay) are not in this build");
         return false;
     }
     if made() {
@@ -1644,6 +1644,6 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     Some((queued, buffer))
 }
 
-// Merge note: larp's `send` (every queued copy to the copy queue ahead of a
+// Merge note: the port source's `send` (every queued copy to the copy queue ahead of a
 // submission, `Host::copy_send`) is not here: Darner has no copy-queue relay
 // ([`SENT`]).

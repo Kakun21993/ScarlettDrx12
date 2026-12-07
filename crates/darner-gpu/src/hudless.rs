@@ -4,7 +4,7 @@
 //! presents by one triangle of the interface composite, the texture as it
 //! is before that draw is copied into one of our textures in front of it,
 //! and the present after the list's submission tags the frame with the
-//! copy. Mirrors `victory-gpu`'s `streamline.rs` hudless capture.
+//! copy. Mirrors an earlier tree's `streamline.rs` hudless capture.
 //!
 //! A copy is recorded by [`before_target_draw`], called from
 //! `crate::draw` before a draw into a single colour target with no
@@ -34,7 +34,7 @@ use crate::pipeline::host::HostPipeline;
 /// present: one triangle that blends the interface target over the
 /// frame's colour, the frame's last draw into the texture it presents.
 /// The hashes are the shaders' content hashes (`pipeline.rs` `Shader::hash`,
-/// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
+/// blake3's first 16 hex digits), as an earlier tree names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface:
@@ -155,7 +155,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let Some(copy) = hudless_texture(texture, id) else { return };
     // The target as a copy's source in Darner's legacy state tracking (as
     // `crate::streamline::before_target_draw`): the draw's own preparation
-    // makes it a render target again. (larp brackets the copy with
+    // makes it a render target again. (the port source brackets the copy with
     // enhanced-barrier layouts, which Darner has not.)
     const COPY_SOURCE: u32 = 0x800;
     crate::list::ensure_state(list, target, COPY_SOURCE);

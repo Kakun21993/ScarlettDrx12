@@ -113,7 +113,7 @@
         "look.start.display_mode.label": "Fenstermodus",
         "look.start.ds_triggers.about": "Sendet die Trigger-Effekte und -Vibration des Spiels an einen DualSense.",
         "look.start.ds_triggers.label": "Adaptive Trigger des DualSense",
-        "look.start.fg_backend.about": "Wer die von DLSS erzeugten Bilder ausgibt und taktet: larps eigener Taktgeber oder NVIDIA Streamline (gleichmäßigere Bildzeiten). Streamline braucht seine DLLs (sl.interposer.dll und seine Plugins) in einem Ordner streamline neben darner.exe oder dort, wohin DARNER_STREAMLINE_DIR zeigt. Gilt ab dem nächsten Start.",
+        "look.start.fg_backend.about": "Wer die von DLSS erzeugten Bilder ausgibt und taktet: darners eigener Taktgeber oder NVIDIA Streamline (gleichmäßigere Bildzeiten). Streamline braucht seine DLLs (sl.interposer.dll und seine Plugins) in einem Ordner streamline neben darner.exe oder dort, wohin DARNER_STREAMLINE_DIR zeigt. Gilt ab dem nächsten Start.",
         "look.start.fg_backend.label": "Takt der Bildgenerierung",
         "look.start.fixed": "Durch Umgebung oder Befehlszeile festgelegt: hier nicht geändert.",
         "look.start.fixed_by": "Durch {0} festgelegt: die Wahl im Menü wird nicht verwendet.",

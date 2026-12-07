@@ -4525,12 +4525,9 @@ pub(crate) fn merged_settings(previous: &str, changed: &[(&str, &str)]) -> Strin
     let mut kept: Vec<(String, String)> = previous
         .lines()
         .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
-        // (A line still under the name from before the rename is kept under the new one:
-        // saving dropped it, codeberg #75.)
-        .map(|(k, v)| match k.strip_prefix("VICTORY_") {
-            Some(rest) => (format!("DARNER_{rest}"), v),
-            None => (k, v),
-        })
+        // (A line still under a name from before a rename is kept under the new one:
+        // saving dropped it, old tracker #75.)
+        .map(|(k, v)| (darner_core::renamed::new_name(&k), v))
         .filter(|(k, _)| k.starts_with("DARNER_"))
         .collect();
     for &(var, value) in changed {

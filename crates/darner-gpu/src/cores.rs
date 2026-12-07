@@ -1,7 +1,7 @@
 //! Which processors our own threads run on, where a processor has two kinds
 //! of cores, and the whole process where it has two sizes of last-level cache
-//! (`DARNER_CACHE_CORES`). `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
-//! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
+//! (`DARNER_CACHE_CORES`). `cpu_sets` and `keep_on_fast_cores` come from a contributor's fork
+//! (GPL-3.0-or-later, as this).
 
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster), its logical processor and its physical core index.

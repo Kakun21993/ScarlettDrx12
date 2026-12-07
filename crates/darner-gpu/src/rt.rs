@@ -1849,7 +1849,7 @@ impl Drop for Remake {
                 }
             }
         }
-        // cut (merge): larp remade each such slot here through its descriptor design's
+        // cut (merge): the port source remade each such slot here through its descriptor design's
         // `remake` (decision 0007, not ported). Darner's descriptor host never calls
         // [`show`], so no slot is registered and `now` is empty.
         let _ = now;
@@ -1887,7 +1887,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         }
         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
     };
-    // cut (merge): larp remade the slots made before [`Ready`] here through its descriptor
+    // cut (merge): the port source remade the slots made before [`Ready`] here through its descriptor
     // design's `remake` (decision 0007, not ported); none are registered under Darner's.
     let _ = unmade;
     let mut titles: Vec<u64> = Vec::new();

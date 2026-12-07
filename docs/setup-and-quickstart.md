@@ -14,7 +14,7 @@ To run the game, you need **two things**:
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `darner.exe` outside a `Darner\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/gamingwithhomie/darner/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Darner\` folder to update without losing saves or caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://git.gtahub.st/TrustNo1/Darner/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Darner\` folder to update without losing saves or caches.
 
 Expected `Darner\` folder layout:
 ```text
@@ -47,7 +47,7 @@ Double-click **`configure.cmd`** inside your `Darner\` folder and select your un
 ### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
 
-With the Enhanced `darner.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Darner\bin\darner.exe` path):
+With `darner.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Darner\bin\darner.exe` path):
 
 - **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
   ```powershell
@@ -99,14 +99,12 @@ your controller, keyboard, and mouse will immediately work!
 
 ---
 
-## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Darner)
+## 4. Moving Game Saves
 
-Saves are **100% compatible** across Darner, VIctory, FoxHound, and Darner because they all use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
+Saves use the console's save container format: copy **both** `saves` and `storage`, into the exact folder level.
 
 1. **Close the game completely.**
-2. Open your source save directory:
-   - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
-   - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
+2. Open your source save directory: `%LOCALAPPDATA%\darner\data\7952987A\` (an older install's folder is moved there at the first start).
 3. Copy **both** the **`saves`** folder and the **`storage`** folder.
 4. Paste them directly into **`Darner\data\7952987A\`** so the final paths are:
    - `Darner\data\7952987A\saves\`
@@ -114,33 +112,3 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Darner becau
 
 > [!IMPORTANT]
 > If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Darner\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
-
----
-
-## 5. Using `darner` Inside AmericasLauncher (Optional)
-
-Darner does not require an external launcher, but if you want to build and launch this fork from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
-
-1. Close **AmericasLauncher**.
-2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
-3. Add a comma `,` after the last `}` entry before the closing `]`, and add:
-   ```json
-   {
-     "id": "darner",
-     "name": "Darner (Enhanced)",
-     "gitUrl": "https://github.com/gamingwithhomie/darner.git",
-     "dependencies": [
-       { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
-       { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
-       { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
-     ],
-     "buildCommands": [
-       "cargo build --release -p darner"
-     ],
-     "exe": "target\\release\\darner.exe",
-     "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "Community Enhanced Darner fork.",
-     "recommended": {}
-   }
-   ```
-4. Note that when launching outside `Darner\bin\`, you must also point `DARNER_SHADER_REPLACE`, `DARNER_DLSS_PATH`, and `DARNER_FSR_PATH` to the folders from the Darner runtime package.

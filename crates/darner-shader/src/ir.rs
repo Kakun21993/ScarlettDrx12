@@ -788,7 +788,7 @@ pub(crate) fn thread_edges(
 /// body is then code every lane runs, which a console wave run as two host
 /// waves needs for the barriers of its exchanges and LDS accesses.
 ///
-/// Under [`gone_on`] (larp's mark mode, for the programs
+/// Under [`gone_on`] (the port source's mark mode, for the programs
 /// `emit::by_hash::STRIPPED_GONE` names):
 /// Vector instructions and every effect are masked by EXEC, as on the
 /// console. Scalar code is not: the console takes the branch when no lane of
@@ -1422,7 +1422,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 && p.blocks[x].insts.last().is_some_and(|last| last.reads.iter().any(|r| steered.contains(&r.1)))
         });
         let start: State = (first, b, facts);
-        // larp: the cautious half of the guard (a lane read steering a region with any
+        // The port source: the cautious half of the guard (a lane read steering a region with any
         // loop) is left out under `stall_guard_off` ([`without_stall_guard`]); a loop that
         // provably never ends for a wave with no lane is guarded either way.
         decided_cycle(start.clone()) || !stall_guard_off() && lanes_steer && any_cycle(start)
@@ -1581,7 +1581,7 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
 /// In [`Reg`] order, which is also index order. Walks the set's words by
 /// their lowest bit, not every one of the `REGS` places: a set holds a few
 /// registers, and this runs twice a block (slatefield's change,
-/// Marvisak/VIctory#1833: `ir::build` 4.5 % faster on programs of 12,000
+/// an upstream report: `ir::build` 4.5 % faster on programs of 12,000
 /// and 24,000 instructions). Only [`insert`] sets bits, so none lies past
 /// `REGS`; one there would end the walk.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {

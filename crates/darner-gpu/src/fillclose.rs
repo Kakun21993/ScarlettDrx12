@@ -15,7 +15,7 @@
 //! recording context before it closes the list (the premise; the check
 //! below counts it).
 //!
-//! Merge note: cut. It needs larp's submission step engine
+//! Merge note: cut. It needs the port source's submission step engine
 //! (`crate::host::StepFrom`, the table fills as steps of a submission),
 //! which was not ported, and nothing calls it. The module is compiled out
 //! until its `mod` line in `lib.rs` goes.

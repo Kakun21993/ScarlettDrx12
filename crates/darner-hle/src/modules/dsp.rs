@@ -12,8 +12,8 @@
 //! Mono convolutions of 1024-frame blocks, the only kind the title has been
 //! seen to use, are computed here ([`convolve`]): reverb, and the speakers in
 //! the world (TVs, phone calls), whose sound goes through the DSP alone.
-//! `DARNER_DSP_CONVOLVE=0` turns that off. `DARNER_LARP_DSP_CONVOLVE=1`
-//! computes them with larp's convolver instead ([`ConvolutionState`]: the
+//! `DARNER_DSP_CONVOLVE=0` turns that off. `DARNER_PORTED_DSP_CONVOLVE=1`
+//! computes them with the port source's convolver instead ([`ConvolutionState`]: the
 //! impulse response read as ready-made 1024-bin spectra, the command's gains
 //! ramped inside it).
 // shortcut: stereo and 512-frame convolutions and the other block transforms
@@ -31,11 +31,11 @@ use crate::{HleModule, hle_export};
 
 mod convolve;
 
-/// Whether larp's convolver computes mono convolutions instead of
-/// [`convolve`] (`DARNER_LARP_DSP_CONVOLVE=1`; off by default).
-fn larp_convolve_on() -> bool {
+/// Whether the port source's convolver computes mono convolutions instead of
+/// [`convolve`] (`DARNER_PORTED_DSP_CONVOLVE=1`; off by default).
+fn ported_convolve_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_DSP_CONVOLVE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_DSP_CONVOLVE").is_some_and(|v| v == "1"))
 }
 
 /// Whether mono convolutions are computed (`DARNER_DSP_CONVOLVE=0`: not).
@@ -65,7 +65,7 @@ const CONVOLUTION: u32 = 1;
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
-// larp's convolver (`DARNER_LARP_DSP_CONVOLVE=1`): partitioned
+// The port source's convolver (`DARNER_PORTED_DSP_CONVOLVE=1`): partitioned
 // frequency-domain convolution with its own 2048-point radix-2 FFT.
 const BLOCK_SIZE: usize = 1024;
 const FFT_SIZE: usize = 2048;
@@ -312,8 +312,8 @@ struct SubmitState {
     last: u32,
     /// Set for a stream whose convolution is computed.
     convolver: Option<convolve::Convolver>,
-    /// Set instead when `DARNER_LARP_DSP_CONVOLVE=1` computes it.
-    larp: Option<ConvolutionState>,
+    /// Set instead when `DARNER_PORTED_DSP_CONVOLVE=1` computes it.
+    ported: Option<ConvolutionState>,
 }
 
 pub struct Stream {
@@ -412,8 +412,8 @@ pub extern "system" fn XDspActivate(
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
-    let larp = if larp_convolve_on() { ConvolutionState::from_desc(desc) } else { None };
-    let convolver = if larp.is_none() && convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
+    let ported = if ported_convolve_on() { ConvolutionState::from_desc(desc) } else { None };
+    let convolver = if ported.is_none() && convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
         // SAFETY: the title's description says the impulse response holds this many floats.
         convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) })
     } else {
@@ -425,8 +425,8 @@ pub extern "system" fn XDspActivate(
         frames,
         channels,
         ir_floats,
-        computed = convolver.is_some() || larp.is_some(),
-        larp = larp.is_some(),
+        computed = convolver.is_some() || ported.is_some(),
+        ported = ported.is_some(),
         "audio DSP stream activated"
     );
     {
@@ -442,7 +442,7 @@ pub extern "system" fn XDspActivate(
         dsp,
         frames: desc.frames,
         channels: desc.channels,
-        submit: Mutex::new(SubmitState { last: 0, convolver, larp }),
+        submit: Mutex::new(SubmitState { last: 0, convolver, ported }),
         status: Box::new(Status {
             submitted: AtomicU32::new(0),
             completed: AtomicU32::new(0),
@@ -505,13 +505,13 @@ pub extern "system" fn XDspSubmitCommand(
     submit.last = next;
     stream.status.submitted.store(next, Ordering::Release);
     let samples = (stream.frames * stream.channels) as usize;
-    if !command.output.is_null() && !command.input.is_null() && let Some(conv) = submit.larp.as_mut() {
+    if !command.output.is_null() && !command.input.is_null() && let Some(conv) = submit.ported.as_mut() {
         // SAFETY: a mono 1024-frame convolution stream; the title's input and
         // output buffers each hold one `BLOCK_SIZE` block.
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, BLOCK_SIZE), std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE))
         };
-        // larp's convolver ramps the command's gains itself.
+        // The port source's convolver ramps the command's gains itself.
         conv.process(input, output, command.gains);
     } else if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = submit.convolver.as_mut() {
         // SAFETY: the title's input and output buffers each hold one block of the stream.
@@ -949,7 +949,7 @@ mod tests {
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 
-    // larp's convolver (`DARNER_LARP_DSP_CONVOLVE=1`).
+    // The port source's convolver (`DARNER_PORTED_DSP_CONVOLVE=1`).
     fn make_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
         StreamDesc {
             kind,

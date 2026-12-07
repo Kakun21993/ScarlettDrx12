@@ -288,7 +288,7 @@ impl SameEntryCache {
 /// sky's light it gives each ray, a white grain on floors at a grazing angle (2026-11-27, the
 /// house's parquet); with the stand-in that light is replaced by the estimate along the reflected
 /// direction, and the fork's run with it kept had clean floors, mirror and glass. Port of
-/// BaRian29's fork commit 5c212d21b (fork PR #3580), where it was on whenever the stand-in was.
+/// a contributor's fork commit 5c212d21b (fork PR #3580), where it was on whenever the stand-in was.
 fn miss_left_out(keep: Option<bool>, estimated: impl FnOnce() -> bool) -> bool {
     match keep {
         Some(keep) => !keep,
@@ -517,8 +517,8 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 13] = [
     "fa455c8a3c32577b",
     "d126bcae5d5d8d26",
     "fcee612943c008e0",
-    // From larp: one-time env BRDF / area light / hair phase LUT integration
-    // (larp e4d137db, #335): dropped once, these targets stay zeroed (black
+    // From the port source: one-time env BRDF / area light / hair phase LUT integration
+    // (the port source e4d137db, #335): dropped once, these targets stay zeroed (black
     // skin, crushed interiors).
     "a467d848ace5810d",
     "8992ac65c3b6b5eb",
@@ -731,7 +731,7 @@ pub(crate) struct State {
     pipeline: usize,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
-    /// From larp: the HUD layout's radar group (`crate::hud_layout`): 1 while
+    /// From the port source: the HUD layout's radar group (`crate::hud_layout`): 1 while
     /// the radar's stencil quad group is drawn, 2 after the radar texture
     /// (its clock and glyph follow), 0 otherwise ([`State::hud_viewport`]).
     hud_radar_group: u8,
@@ -1017,7 +1017,7 @@ pub(crate) fn dropped_all() -> u64 {
 /// Draws and dispatches not run on purpose since the start: of a pipeline left out by design
 /// (`pipeline::is_left_out`, also in the frame line's left-out count) or a stage of the
 /// ray-tracing structure builder while it is off. Kept out of [`DROPPED`], which the F2 advisor
-/// reads as shaders that cannot be converted yet (CodeFloe #250: 3,124 shown with RT off and no
+/// reads as shaders that cannot be converted yet (old tracker #250: 3,124 shown with RT off and no
 /// shader failing).
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -1066,27 +1066,27 @@ pub(crate) static HEAP_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
-/// From larp (for its memory line, `crate::host`): buffer views the pass
+/// From the port source (for its memory line, `crate::host`): buffer views the pass
 /// looked at, and the host copies it refreshed ([`heap_buffer_pass`]).
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// From larp: of the views looked at, by what named them: the slot was
+/// From the port source: of the views looked at, by what named them: the slot was
 /// written; a release ended its view; the host copies of its memory changed;
 /// a pass over every slot; the sweep's share. Darner's pass
 /// ([`heap_buffer_pass`]) counts only "written" (0) and "every slot" (3).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-/// From larp: what its event-driven pass's sweep found that no event had
+/// From the port source: what its event-driven pass's sweep found that no event had
 /// named. Darner's pass has no such sweep: these stay 0 (kept for the
 /// report that reads them).
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SWEEP_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// From larp: draws that recorded their vertex buffers or index buffer on
+/// From the port source: draws that recorded their vertex buffers or index buffer on
 /// the host list, and draws that found both as recorded. Darner sets them
 /// on every draw: nothing counts here yet.
 #[cfg(feature = "diagnostics")]
 static INPUT_SETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// The diagnostics report's line of [`INPUT_SETS`] (from larp).
+/// The diagnostics report's line of [`INPUT_SETS`] (from the port source).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn input_report(frames: f64) {
     let n = |k: usize| INPUT_SETS[k].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -1098,9 +1098,9 @@ pub(crate) fn input_report(frames: f64) {
     );
 }
 
-/// Diagnostics (from larp): the quad sample mask's counts ([`quad_report`]).
+/// Diagnostics (from the port source): the quad sample mask's counts ([`quad_report`]).
 /// Darner draws a quad mask with `USER_PIXEL_MASK` in the masked pixel
-/// shaders ([`State::set_sample_mask`]); the set counts and larp's variant
+/// shaders ([`State::set_sample_mask`]); the set counts and the port source's variant
 /// counts (from `crate::pipeline`) are kept here.
 #[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy)]
@@ -1186,8 +1186,8 @@ fn quad_report(frames: f64) {
     );
 }
 
-/// The indirect lines (diagnostics, from larp): the quad sample mask's.
-/// (larp's split-dispatch and list-block root view lines have no Darner
+/// The indirect lines (diagnostics, from the port source): the quad sample mask's.
+/// (the port source's split-dispatch and list-block root view lines have no Darner
 /// counterpart.)
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_report(frames: f64) {
@@ -1851,7 +1851,7 @@ fn queue_batch() -> bool {
 /// the queue [`Tells::BATCH`] slots at a time and when the pass ends
 /// (`HostHeap::texture_slots_told`): a take of the queue's lock for a batch,
 /// where each slot took it once or twice (90,000-250,000 slots in 5 s of a
-/// cutscene, coolfox-20261126-233017, while the recording threads took it for
+/// cutscene, log-20261126-233017, while the recording threads took it for
 /// every record they made). A slot's entry is told of after a few more slots'
 /// work, as it would be if the pass's thread had been held up for that long;
 /// the queue drops what is told of a write that is not the one it holds
@@ -2154,7 +2154,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         changed
     };
     *passes += 1;
-    // (larp's memory line: the slots looked at, by why: written, or every slot.)
+    // (the port source's memory line: the slots looked at, by why: written, or every slot.)
     HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
     HEAP_PASS_WHY[if all { 3 } else { 0 }].fetch_add(slots.len() as u64, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
@@ -2414,16 +2414,16 @@ impl State {
         }
     }
 
-    /// From larp (`State::clear`, for its spare states of lists that have
+    /// From the port source (`State::clear`, for its spare states of lists that have
     /// run): as dropping the state and taking `State::default()`; the drop
-    /// gives the dynamic slots and shared tables back first. (larp kept the
+    /// gives the dynamic slots and shared tables back first. (the port source kept the
     /// containers' capacity; Darner's state does not keep a pool of them.)
     pub(crate) fn clear(&mut self) {
         drop(std::mem::take(self));
     }
 
-    /// From larp: the list handed `[at, at + len)` out to the title
-    /// (`list.rs`, `allocate_upload`). larp showed root views inside such
+    /// From the port source: the list handed `[at, at + len)` out to the title
+    /// (`list.rs`, `allocate_upload`). The port source showed root views inside such
     /// blocks from the list's upload memory; Darner reads those blocks as it
     /// reads any title memory (`list.rs`'s own handling of
     /// `allocate_upload`), so nothing is kept here.
@@ -2431,9 +2431,9 @@ impl State {
         let _ = (at, len);
     }
 
-    /// From larp: the title's quad sample mask (slot 142, vt+0x470). Darner
+    /// From the port source: the title's quad sample mask (slot 142, vt+0x470). Darner
     /// draws it through the masked pixel shaders ([`Self::set_sample_mask`]);
-    /// larp's diagnostics counts are kept.
+    /// The port source's diagnostics counts are kept.
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
         self.set_sample_mask(mask);
         #[cfg(feature = "diagnostics")]
@@ -2446,7 +2446,7 @@ impl State {
         }
     }
 
-    /// From larp: work of the layer's recorded on the host list set its own
+    /// From the port source: work of the layer's recorded on the host list set its own
     /// compute root signature and pipeline (`crate::rt`): the next dispatch
     /// sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
@@ -2454,7 +2454,7 @@ impl State {
         self.host_roots[1] = 0;
     }
 
-    /// From larp: something not of ours recorded into `list` and left it in
+    /// From the port source: something not of ours recorded into `list` and left it in
     /// a state of its own (NGX, `crate::dlss`; `crate::fsr`,
     /// `crate::sharpen`): as after a cut ([`Self::replay`]), the next draw or
     /// dispatch sets the heaps, root signatures and pipeline, and the
@@ -2463,7 +2463,7 @@ impl State {
         self.replay(list);
     }
 
-    /// From larp: a title draw on `list`, recorded on the host if `ran`. The
+    /// From the port source: a title draw on `list`, recorded on the host if `ran`. The
     /// title's occlusion queries open there are told when it was not
     /// (Darner's way, `HostList::taint_queries`, as its own draws do).
     pub(crate) fn queried(&self, list: &HostList, ran: bool) {
@@ -3536,7 +3536,7 @@ impl State {
                         // console structure whose address is in the buffer
                         // descriptor the title's table holds there (an empty
                         // structure until it is built: every ray misses).
-                        // (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0.)
+                        // (Ported from a contributor's fork.)
                         let console_va = t
                             .host
                             .ray_queries
@@ -5857,7 +5857,7 @@ impl State {
     /// half-size image is resolved from the frame before, so they are fed back frame after frame.
     /// Seen as coloured blocks, glitter and white frost on glass while that layer's program was
     /// left out too (fork reports, 2026-11-29). Cleared, they hold no reflected light instead.
-    /// Port of a fork commit by Leonard Wernke (accfd9fe0); diego's fork commit ab37f19a7 is the
+    /// Port of a contributor's fork commit (accfd9fe0); another fork's commit ab37f19a7 is the
     /// same fix with a pass of its own, on by default there.
     fn clear_miss_image(&mut self, list: &HostList, p: &HostPipeline) {
         if !crate::asked_for!("DARNER_RAYMISS_CLEAR") {
@@ -7434,7 +7434,7 @@ impl State {
             return;
         }
         let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
-        // The fullscreen velocity pass verified in Marvisak/VIctory PR #2751.
+        // The fullscreen velocity pass verified in an upstream report.
         if !pipeline.stages.iter().any(|stage| stage.shader.hash == "4adcfeaa24ae6450")
             || !pipeline.stages.iter().any(|stage| stage.shader.hash == "9ab96b7a002d6ac8")
         {
@@ -7482,7 +7482,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            // (From larp: the HUD layout's viewport, `crate::hud_layout`.)
+            // (From the port source: the HUD layout's viewport, `crate::hud_layout`.)
             let hud = self.hud_viewport();
             let frontend =
                 hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
@@ -7547,7 +7547,7 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// From larp: the title's scissors, authored on the 3840x2160 canvas,
+    /// From the port source: the title's scissors, authored on the 3840x2160 canvas,
     /// mapped into the HUD layout's `viewport` ([`Self::hud_viewport`]) and
     /// clamped to the bound targets as Darner's own are. The draw puts the
     /// title's back after it ([`Self::sync_scissors`]).
@@ -7573,7 +7573,7 @@ impl State {
         scissors(list, &rects);
     }
 
-    /// From larp: with the HUD layout on (`crate::hud_layout::active`, the
+    /// From the port source: with the HUD layout on (`crate::hud_layout::active`, the
     /// F1 minimap placement and scale on a native output), the viewport a
     /// HUD draw into the 3840x2160 interface target is made under: the
     /// radar group (its stencil quad, the radar texture, then its clock and
@@ -7643,7 +7643,7 @@ impl State {
     /// the projection lands on the output-sized target (2560x1440, or the
     /// output the runner names in `DARNER_NATIVE_OUTPUT`, 3440x1440 on a
     /// 21:9 monitor). The scissor and target stay the output's. From
-    /// DexNom's fork (`State::native_frontend_viewport`, GPL-3.0-or-later).
+    /// a contributor's fork (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("DARNER_NATIVE_1440P").as_deref() == Ok("1"))
@@ -7774,7 +7774,7 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
-            // (From larp: the HUD layout's viewport, `crate::hud_layout`.)
+            // (From the port source: the HUD layout's viewport, `crate::hud_layout`.)
             let hud = self.hud_viewport();
             if let Some(viewport) = hud {
                 self.set_hud_scissors(list, viewport);
@@ -7991,7 +7991,7 @@ impl State {
         // that shader. The title's meshlet culling runs three indirect dispatches with no wait
         // between them, the last reading arguments the first two write; clamped in their batch,
         // it read stale ones, and an Arc A770 lost its device there, about 110 s in, in both
-        // fast runs, but not with each dispatch clamped on its own (VIctory-NVIDIA's docs/arc-a770.md).)
+        // fast runs, but not with each dispatch clamped on its own (an earlier note on the Arc A770).)
         if batches() >= 2 && self.batch.is_some() && list.batch_written(arguments, len) {
             self.batch = None;
             #[cfg(feature = "diagnostics")]
@@ -8436,7 +8436,7 @@ fn unsettle_indirect(list: &HostList) {
 }
 
 /// `DispatchX`: the counts are threads (the console's dispatch initiator bit
-/// "use thread dimensions"; DexNom/VIctory bc3cd4b0). Taken for groups, a
+/// "use thread dimensions"; a contributor's fork). Taken for groups, a
 /// rehydration stage of the structure builder ran up to 64 times its threads
 /// and stored over the structures after its own (runs light-1 to light-9).
 const THREAD_DIMENSIONS: u32 = 0x20;

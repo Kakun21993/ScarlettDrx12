@@ -21,7 +21,7 @@
 //! resource file written here, so no resource compiler is needed. It is the icon of the file
 //! in Explorer and on the taskbar; a launcher that starts darner.exe shows its own.
 //!
-//! From larp: the build also compiles the replacement shaders.
+//! From the port source: the build also compiles the replacement shaders.
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
@@ -59,14 +59,14 @@ fn main() {
             icon();
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
-            // From larp, only in a build made with `DARNER_LARP_DELAYLOAD_WINMM=1`: a
+            // From the port source, only in a build made with `DARNER_PORTED_DELAYLOAD_WINMM=1`: a
             // `winmm.dll` proxy beside the program is then loaded by `mods::load_winmm`
-            // (`DARNER_LARP_MODS=1`), not while Windows starts the process, so mods
+            // (`DARNER_PORTED_MODS=1`), not while Windows starts the process, so mods
             // that read the host's name see `DARNER_HOST_NAME` (`src/host_name.rs`).
             // Off by default: Darner's MFG Unlocker proxy (`winmm.dll` beside
             // darner.exe) is loaded by Windows at the start, before the device.
-            println!("cargo:rerun-if-env-changed=DARNER_LARP_DELAYLOAD_WINMM");
-            if std::env::var("DARNER_LARP_DELAYLOAD_WINMM").is_ok_and(|v| v.trim() == "1") {
+            println!("cargo:rerun-if-env-changed=DARNER_PORTED_DELAYLOAD_WINMM");
+            if std::env::var("DARNER_PORTED_DELAYLOAD_WINMM").is_ok_and(|v| v.trim() == "1") {
                 println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
             }
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");

@@ -50,7 +50,7 @@ pub fn view_start_remainder() -> bool {
 }
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
-/// (After VIctory 4243a96a.)
+/// (After upstream.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
@@ -91,7 +91,7 @@ pub const SLOT_SHIFTS: u8 = 253;
 /// ([`BYTES_IN_HEAP`]), except where the shader takes the dword as a slot
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
 /// of them.
-/// (larp used `t252`, which is Darner's [`SLOT_TABLE_STRIDES`].)
+/// (the port source used `t252`, which is Darner's [`SLOT_TABLE_STRIDES`].)
 pub const SLOT_TABLES: u8 = 251;
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
@@ -201,8 +201,7 @@ pub const SLOT_PAIR_MISSES: u8 = 250;
 /// the host binds to the host structure it built for the console one the
 /// title's descriptor names. Twelve slots, `t230..=t241`: below our own root
 /// views (250 and up), above any title root parameter.
-/// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by
-/// dakisback2/VIctory-Nvidia-Linux 85b0b11b, which used `t240..=t251`.)
+/// (Ported from a contributor's fork, which used `t240..=t251`.)
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
@@ -265,7 +264,7 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
 
-// Codes from larp's port start at 0x110: in larp they were 0x104 (group
+// Codes from the port source's port start at 0x110: in the port source they were 0x104 (group
 // base, Darner's USER_ROOT_ADDRESS), 0x105..=0x108 (`sites::USER_RTAS`,
 // over Darner's 0x105, 0x106 and 0x108) and 0x109 (quad mask, moved with
 // the rest). `sites::USER_RTAS` belongs at 0x112.
@@ -303,16 +302,16 @@ pub(crate) mod flags {
     pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
-    /// larp's name for [`EARLY_DEPTH_STENCIL`]: ForceEarlyDepthStencil (no `SFI0` bit).
+    /// The port source's name for [`EARLY_DEPTH_STENCIL`]: ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = EARLY_DEPTH_STENCIL;
-    // (larp's RAYTRACING_TIER_1_1, for `crate::emit::sites`' inline ray queries,
+    // (the port source's RAYTRACING_TIER_1_1, for `crate::emit::sites`' inline ray queries,
     // and ROVS, for `Shader::ordered_views`, are the ones above.)
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
 /// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1).
-/// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by dakisback2 85b0b11b.)
+/// (Ported from a contributor's fork.)
 #[allow(dead_code)]
 pub(crate) mod rq_op {
     pub const ALLOCATE: u32 = 178;
@@ -514,10 +513,10 @@ impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
     ///
-    /// larp's way, behind `DARNER_LARP_FLAT_GROUP=1` (off by default): Darner
+    /// the ported way, behind `DARNER_PORTED_FLAT_GROUP=1` (off by default): Darner
     /// declares the console's group as it is (always false here then).
     pub fn flat_group(&self) -> bool {
-        if !larp_flat_group() {
+        if !ported_flat_group() {
             return false;
         }
         match (self.threads, self.wave_size, self.mesh) {
@@ -665,10 +664,10 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
-        // larp's way, behind `DARNER_LARP_BOUND_OFFSETS=1` (off by default).
+        // the ported way, behind `DARNER_PORTED_BOUND_OFFSETS=1` (off by default).
         let bounded: Vec<V>;
         let args = match opcode {
-            _ if !larp_bound_offsets() => args,
+            _ if !ported_bound_offsets() => args,
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
@@ -1179,7 +1178,7 @@ impl Shader {
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
-        // picked from the heap (VIctory a1a2077a).
+        // picked from the heap (upstream).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
@@ -1674,20 +1673,20 @@ impl Shader {
     }
 }
 
-/// `DARNER_LARP_FLAT_GROUP=1` (off by default): larp's one-row thread group for a
+/// `DARNER_PORTED_FLAT_GROUP=1` (off by default): the port source's one-row thread group for a
 /// compute program whose wave size does not divide its group's width
 /// ([`Shader::flat_group`]). Part of the translation.
-fn larp_flat_group() -> bool {
+fn ported_flat_group() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DARNER_LARP_FLAT_GROUP").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("DARNER_PORTED_FLAT_GROUP").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `DARNER_LARP_BOUND_OFFSETS=1` (off by default): larp's bound on buffer byte
+/// `DARNER_PORTED_BOUND_OFFSETS=1` (off by default): the port source's bound on buffer byte
 /// offsets and element indices (below 2 GiB of bytes) in every buffer access
 /// ([`Shader::op`]). Part of the translation.
-fn larp_bound_offsets() -> bool {
+fn ported_bound_offsets() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DARNER_LARP_BOUND_OFFSETS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("DARNER_PORTED_BOUND_OFFSETS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Ensures elements sharing a signature row declare one DXIL interpolation

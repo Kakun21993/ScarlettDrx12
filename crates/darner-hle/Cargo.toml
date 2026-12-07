@@ -19,7 +19,7 @@ opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
-# Profiling zones and thread names (from larp).
+# Profiling zones and thread names (from the port source).
 darner-tracy.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -86,7 +86,7 @@ ab = ["darner-gpu/ab"]
 bench-remote = ["darner-gpu/bench-remote"]
 # The frame recorder in a build without the rest of diagnostics (darner-gpu's `record`).
 record = ["darner-gpu/record"]
-# NVIDIA's Aftermath (`darner-gpu` `aftermath.rs`), from larp.
+# NVIDIA's Aftermath (`darner-gpu` `aftermath.rs`), from the port source.
 aftermath = ["darner-gpu/aftermath"]
 
 [lints]

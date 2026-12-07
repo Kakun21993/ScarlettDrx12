@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Re
 
 #[cfg(feature = "diagnostics")]
 pub(crate) use on::{WHAT, gone};
-// (larp's callers of these, in its host heap, draw and frame line, were not
+// (the port source's callers of these, in its host heap, draw and frame line, were not
 // ported: nothing calls them yet.)
 #[cfg(feature = "diagnostics")]
 #[allow(unused_imports)]

@@ -1,8 +1,8 @@
 //! Title query heaps and optional host occlusion measurements.
 //!
 //! Darner's measurements (`DARNER_QUERIES=1`, [`Recording`]) are the
-//! default way. `DARNER_LARP_QUERIES=1` instead runs the title's occlusion
-//! queries the larp way, as host queries in segments ([`OnList`]): at every
+//! default way. `DARNER_PORTED_QUERIES=1` instead runs the title's occlusion
+//! queries the ported way, as host queries in segments ([`OnList`]): at every
 //! title Begin or End the host query open on the host list is ended, and if
 //! title queries are still open a new one is begun, so at most one host
 //! occlusion query is active at a time although the title nests them. Each
@@ -76,7 +76,7 @@ struct Heap {
     native: std::sync::OnceLock<Option<windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap>>,
     #[cfg(windows)]
     results: std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<Slot>>>,
-    /// The answers of the larp way (`DARNER_LARP_QUERIES`), one per query.
+    /// The answers of the ported way (`DARNER_PORTED_QUERIES`), one per query.
     answers: Arc<Answers>,
 }
 
@@ -149,12 +149,12 @@ static FUNCTIONS: Table<24> = {
 };
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::QUERY_HEAP);
 
-/// `DARNER_LARP_QUERIES=1`: the title's occlusion queries are counted the
-/// larp way, in segments on each host list ([`OnList`]); Darner's
+/// `DARNER_PORTED_QUERIES=1`: the title's occlusion queries are counted the
+/// The port source way, in segments on each host list ([`OnList`]); Darner's
 /// measurements (`DARNER_QUERIES`) are off then. Off by default.
-pub(crate) fn larp_enabled() -> bool {
+pub(crate) fn ported_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_QUERIES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_QUERIES").is_some_and(|v| v == "1"))
 }
 
 #[cfg(windows)]
@@ -202,7 +202,7 @@ mod occlusion {
     pub(crate) fn enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
-            std::env::var_os("DARNER_QUERIES").is_some_and(|v| v == "1") && !super::larp_enabled()
+            std::env::var_os("DARNER_QUERIES").is_some_and(|v| v == "1") && !super::ported_enabled()
         })
     }
 
@@ -421,7 +421,7 @@ mod occlusion {
 pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
     count(C_RESOLVES + type_place(kind), 1);
     count(C_RESOLVED + type_place(kind), u64::from(n));
-    if kind != OCCLUSION || !larp_enabled() {
+    if kind != OCCLUSION || !ported_enabled() {
         return None;
     }
     let heap = heap(this).filter(|h| h.desc.kind == HEAP_OCCLUSION)?;
@@ -459,8 +459,8 @@ pub(crate) fn landed(at: usize) -> u64 {
 #[cfg(windows)]
 pub(crate) use segments::*;
 
-/// The larp way of counting the title's occlusion queries
-/// (`DARNER_LARP_QUERIES`), on the host lists.
+/// The ported way of counting the title's occlusion queries
+/// (`DARNER_PORTED_QUERIES`), on the host lists.
 #[cfg(windows)]
 mod segments {
     use super::*;
@@ -695,11 +695,11 @@ mod segments {
     /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
     pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
         count(C_BEGINS + type_place(kind), 1);
-        if kind != OCCLUSION || !larp_enabled() {
+        if kind != OCCLUSION || !ported_enabled() {
             return;
         }
         let Some(heap) = occlusion_of(heap, index) else { return };
-        let mut q = list.larp_queries().state();
+        let mut q = list.ported_queries().state();
         q.hold(&heap.answers);
         q.end_segment(list);
         // Begun again while open: what it counted so far is not its answer.
@@ -730,17 +730,17 @@ mod segments {
             lost: false,
         });
         q.begin_segment(list);
-        list.larp_queries().open.store(true, Ordering::Relaxed);
+        list.ported_queries().open.store(true, Ordering::Relaxed);
     }
 
     /// The title's `EndQuery(heap, kind, index)` on host list `list`.
     pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
         count(C_ENDS + type_place(kind), 1);
-        if kind != OCCLUSION || !larp_enabled() {
+        if kind != OCCLUSION || !ported_enabled() {
             return;
         }
         let Some(heap) = occlusion_of(heap, index) else { return };
-        let mut q = list.larp_queries().state();
+        let mut q = list.ported_queries().state();
         q.hold(&heap.answers);
         match q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
             None => {
@@ -756,7 +756,7 @@ mod segments {
                 q.begin_segment(list);
             }
         }
-        list.larp_queries().open.store(!q.open.is_empty(), Ordering::Relaxed);
+        list.ported_queries().open.store(!q.open.is_empty(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             heap.answers.pending(index).store(1, Ordering::Relaxed);
@@ -769,10 +769,10 @@ mod segments {
     /// queries open there: they note it. `what` describes the host pipeline
     /// and targets it drew with (diagnostics).
     pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce() -> String) {
-        if !list.larp_queries().open() {
+        if !list.ported_queries().open() {
             return;
         }
-        let mut q = list.larp_queries().state();
+        let mut q = list.ported_queries().state();
         if q.open.is_empty() {
             return;
         }
@@ -797,21 +797,21 @@ mod segments {
     /// title's queries: the open segment ends before it and another begins
     /// after, so no query counts its samples.
     pub(crate) fn outside(list: &crate::host::HostList, work: impl FnOnce()) {
-        if !list.larp_queries().open() {
+        if !list.ported_queries().open() {
             return work();
         }
-        list.larp_queries().state().end_segment(list);
+        list.ported_queries().state().end_segment(list);
         work();
-        list.larp_queries().state().begin_segment(list);
+        list.ported_queries().state().begin_segment(list);
     }
 
     /// `list` is closed where its title list waits for a memory value
     /// (`crate::list` `cut`): the open segment ends there, and the open
     /// queries go on in the next part ([`take_over`]).
     pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
-        let mut q = list.larp_queries().state();
+        let mut q = list.ported_queries().state();
         q.end_segment(list);
-        list.larp_queries().open.store(false, Ordering::Relaxed);
+        list.ported_queries().open.store(false, Ordering::Relaxed);
         let mut open = std::mem::take(&mut q.open);
         for o in &mut open {
             q.flush(list, o);
@@ -825,25 +825,25 @@ mod segments {
         if open.is_empty() {
             return;
         }
-        let mut q = list.larp_queries().state();
+        let mut q = list.ported_queries().state();
         for o in &open {
             q.hold(&o.answers);
         }
         q.open = open;
         q.begin_segment(list);
-        list.larp_queries().open.store(true, Ordering::Relaxed);
+        list.ported_queries().open.store(true, Ordering::Relaxed);
     }
 
     /// Before `list` closes: its open segment ends, queries still open get the
     /// old answer, and the counts are resolved into the chunks' buffers.
     pub(crate) fn close(list: &crate::host::HostList) {
         use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
-        let mut q = list.larp_queries().state();
+        let mut q = list.ported_queries().state();
         if q.used == 0 && q.open.is_empty() {
             return;
         }
         q.end_segment(list);
-        list.larp_queries().open.store(false, Ordering::Relaxed);
+        list.ported_queries().open.store(false, Ordering::Relaxed);
         for o in std::mem::take(&mut q.open) {
             count(C_OPEN_AT_CLOSE, 1);
             list.defer_write(o.answers.answer(o.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
@@ -865,12 +865,12 @@ mod segments {
 
     /// `list` is reset: its slots are free, the answers it held let go.
     pub(crate) fn reset(list: &crate::host::HostList) {
-        let mut q = list.larp_queries().state();
+        let mut q = list.ported_queries().state();
         q.used = 0;
         q.segment = None;
         q.open.clear();
         q.held.clear();
-        list.larp_queries().open.store(false, Ordering::Relaxed);
+        list.ported_queries().open.store(false, Ordering::Relaxed);
     }
 }
 

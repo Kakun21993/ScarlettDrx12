@@ -54,8 +54,8 @@ pub struct KnownBuild {
 }
 
 /// The title's first-person view, which no control of its reaches
-/// (`DARNER_FIRST_PERSON=1`, `darner_hle::firstperson`). Taken from larp
-/// v1.1.0's table for this build (`reference/larp/crates/larp-game/src/hooks.rs`,
+/// (`DARNER_FIRST_PERSON=1`, `darner_hle::firstperson`). Taken from the port source
+/// v1.1.0's table for this build (`reference/port-source/crates/*-game/src/hooks.rs`,
 /// `FirstPerson`; GPL-3.0, as ours).
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
@@ -70,7 +70,7 @@ pub struct FirstPerson {
 }
 
 /// The allocator of the title's write-combined heap (memtype 2, the heap
-/// `xmem_init_memtype_heaps` commits whole at start). Taken from the CNF
+/// `xmem_init_memtype_heaps` commits whole at start). Taken from the port source
 /// layer's table for this build (GPL-3.0, as ours).
 #[derive(Debug, Clone, Copy)]
 pub struct WcHeap {
@@ -106,7 +106,7 @@ pub struct ReadbackCalls {
 }
 
 /// The streaming pager's entry points and globals (offsets in the image).
-/// Taken from the CNF layer's table for this build (GPL-3.0, as ours).
+/// Taken from the port source's table for this build (GPL-3.0, as ours).
 #[derive(Debug, Clone, Copy)]
 pub struct StreamPager {
     pub init: TitleFn,
@@ -215,7 +215,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     // FidelityFX upscaler's capability, FSR 4 (type 7), else its own
     // (type 6, as on a Series X). Both functions that make the choice
     // return 6, so a Series S runs its own render profile with its own
-    // upscaler. (From fxceless/victory-fork#798, where FSR 4's frames were
+    // upscaler. (From an upstream report, where FSR 4's frames were
     // black with `--console series-s`.) On this tree FSR 4 runs, through
     // the translator, and costs: in the prologue's cell (RTX 3090 Ti,
     // 4,300 to 4,700 draws a frame) a median of 28.5 frames a second with
@@ -364,7 +364,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         window_size: 0x9e1_dac8,
         window_b: 0x9e1_dad0,
     }),
-    // From the CNF layer's table for this build: each fill begins with
+    // From the port source's table for this build: each fill begins with
     // eight pushes; the first four (r15, r14, r13, r12) are the prologue.
     table_fills: Some([
         TitleFn { rva: 0x4d9_efd0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
@@ -377,7 +377,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         // Three pushes (rsi, rdi, rbx) and the frame's allocation.
         free: TitleFn { rva: 0x53e_a000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20] },
     }),
-    // From larp v1.1.0's table for this build (larp-game `hooks.rs`
+    // From the port source's table for this build (*-game `hooks.rs`
     // `FirstPerson`); seen working on foot and in a car there.
     first_person: Some(FirstPerson {
         // Five pushes (r15, r14, rsi, rdi, rbx).

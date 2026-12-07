@@ -1701,7 +1701,7 @@ pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
 /// The two legacy transitions that take title texture `texture` from the
 /// state the title's submitted lists left it in (`HostTexture::state`) to
 /// one a copy reads and back, or none if that state already holds a
-/// copy's read. (Darner's adaptation of larp's `crate::barriers::bracket`,
+/// copy's read. (Darner's adaptation of the port source's `crate::barriers::bracket`,
 /// which brackets enhanced-barrier layouts subresource by subresource.)
 fn copy_read_bracket(
     texture: &crate::resource::HostTexture,

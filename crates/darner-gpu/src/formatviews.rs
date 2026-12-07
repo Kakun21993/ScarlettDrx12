@@ -14,9 +14,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 
-// cut (merge): larp's `casting` (the host device that makes castable
+// cut (merge): the port source's `casting` (the host device that makes castable
 // textures, `Host::format_casting`), its pair table (`CASTS`, `pair`) and
-// `casts_for` belong to larp's castable host
+// `casts_for` belong to the port source's castable host
 // textures (`crate::resource` `host_texture`, `cast_at`), not ported. The
 // counters below stay: `crate::texture::alias` counts its copies here.
 

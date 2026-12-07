@@ -60,85 +60,84 @@ mod strides_wb_tests {
 }
 
 /// Bound dynamic raw views to their host buffer. Set DARNER_RAW_VIEW_CLAMP=0
-/// to use the requested range without querying the host width. From
-/// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
-/// carried in CuteBooty/victory-8gb.
+/// to use the requested range without querying the host width. From an upstream report, as
+/// carried in a contributor's fork.
 fn raw_view_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
 }
 
-// Switches for what larp does differently in this file, ported from larp's
+// Switches for what the port source does differently in this file, ported from the port source's
 // `descriptor/host.rs`; each is off unless set to 1, so Darner's behaviour
 // stays the default.
 
-/// Whether the larp switch `name` is set to 1 (read once per switch through
+/// Whether the ported switch `name` is set to 1 (read once per switch through
 /// the `OnceLock` its caller holds).
-fn larp_on(cell: &std::sync::OnceLock<bool>, name: &str) -> bool {
+fn ported_on(cell: &std::sync::OnceLock<bool>, name: &str) -> bool {
     *cell.get_or_init(|| std::env::var_os(name).is_some_and(|v| v == "1"))
 }
 
-/// The fewest slots a sampler heap has with [`larp_sampler_pad`]: shaders
+/// The fewest slots a sampler heap has with [`ported_sampler_pad`]: shaders
 /// clamp a computed sampler index to 2,047.
-const LARP_SAMPLERS: u32 = 2048;
+const PORTED_SAMPLERS: u32 = 2048;
 
-/// `DARNER_LARP_SAMPLER_PAD=1`: sampler heaps of at least [`LARP_SAMPLERS`]
-/// slots, those past the title's plain samplers (larp `HostHeap::new`).
-fn larp_sampler_pad() -> bool {
+/// `DARNER_PORTED_SAMPLER_PAD=1`: sampler heaps of at least [`PORTED_SAMPLERS`]
+/// slots, those past the title's plain samplers (the port source `HostHeap::new`).
+fn ported_sampler_pad() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    larp_on(&ON, "DARNER_LARP_SAMPLER_PAD")
+    ported_on(&ON, "DARNER_PORTED_SAMPLER_PAD")
 }
 
-/// `DARNER_LARP_NULL_CHANNELS=1`: a null unordered view has the channel class
+/// `DARNER_PORTED_NULL_CHANNELS=1`: a null unordered view has the channel class
 /// of the title's view format (float or unsigned), and a null unordered
-/// buffer view is raw unless the title's view is typed (larp `null_for`,
+/// buffer view is raw unless the title's view is typed (the port source `null_for`,
 /// `null_uav_buffer_desc`): GPU-based validation reports an R32_UINT null
 /// under a float handle and a typed null under a raw handle. Off: R32_UINT
 /// typed nulls, as Darner makes them.
-fn larp_null_channels() -> bool {
+fn ported_null_channels() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    larp_on(&ON, "DARNER_LARP_NULL_CHANNELS")
+    ported_on(&ON, "DARNER_PORTED_NULL_CHANNELS")
 }
 
-/// `DARNER_LARP_TYPELESS_FLOAT=1`: a typed shader view of a buffer in a
+/// `DARNER_PORTED_TYPELESS_FLOAT=1`: a typed shader view of a buffer in a
 /// typeless format of 32-bit channels is made in its float format
 /// ([`typeless_as_float`]) instead of being left null as one the host refuses.
-fn larp_typeless_float() -> bool {
+fn ported_typeless_float() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    larp_on(&ON, "DARNER_LARP_TYPELESS_FLOAT")
+    ported_on(&ON, "DARNER_PORTED_TYPELESS_FLOAT")
 }
 
-/// `DARNER_LARP_CLAMP_ELEMENTS=1`: a buffer view that reaches past the end of
+/// `DARNER_PORTED_CLAMP_ELEMENTS=1`: a buffer view that reaches past the end of
 /// its host copy keeps the elements that lie inside ([`elements_inside`])
 /// instead of being left null.
-fn larp_clamp_elements() -> bool {
+fn ported_clamp_elements() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    larp_on(&ON, "DARNER_LARP_CLAMP_ELEMENTS")
+    ported_on(&ON, "DARNER_PORTED_CLAMP_ELEMENTS")
 }
 
-/// `DARNER_LARP_TYPED_STORES=1`: an unordered texture view in a format the
+/// `DARNER_PORTED_TYPED_STORES=1`: an unordered texture view in a format the
 /// host has no typed stores for is left null ([`stores`]) instead of made (a
 /// host without them removes the device: NVIDIA and B5G5R5A1_UNORM).
-fn larp_typed_stores() -> bool {
+fn ported_typed_stores() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    larp_on(&ON, "DARNER_LARP_TYPED_STORES")
+    ported_on(&ON, "DARNER_PORTED_TYPED_STORES")
 }
 
-/// `DARNER_LARP_IN_TEXTURE=1`: a texture view of a mip or slice its host
+/// `DARNER_PORTED_IN_TEXTURE=1`: a texture view of a mip or slice its host
 /// texture does not have is left null ([`in_texture`]) instead of made.
-fn larp_in_texture() -> bool {
+fn ported_in_texture() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    larp_on(&ON, "DARNER_LARP_IN_TEXTURE")
+    ported_on(&ON, "DARNER_PORTED_IN_TEXTURE")
 }
 
-/// `DARNER_LARP_PADDED_EXTENT=1`: a placed buffer view's extent is its
+/// `DARNER_PORTED_PADDED_EXTENT=1`: a placed buffer view's extent is its
 /// description's width cut to the registered buffer it pads to 16 bytes
-/// (`crate::shadow::view_extent`, larp `buffer_extent`) instead of the
+/// (`crate::shadow::view_extent`, the port source `buffer_extent`) instead of the
 /// description's width. (Not Darner's `DARNER_VIEW_EXTENT`, which is
 /// whether the whole extent is used at all.)
-fn larp_padded_extent() -> bool {
+fn ported_padded_extent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    larp_on(&ON, "DARNER_LARP_PADDED_EXTENT")
+    ported_on(&ON, "DARNER_PORTED_PADDED_EXTENT")
 }
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
@@ -416,8 +415,7 @@ pub(crate) struct HostHeap {
     /// Hardware ray tracing (`DARNER_HW_RT=1`): the title's slots holding a
     /// ray-tracing structure's view, by the console structure's address, so
     /// [`HostHeap::refresh_tlas`] points them at the host structure when it
-    /// is built or made again elsewhere. (Ported from
-    /// Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
+    /// is built or made again elsewhere. (Ported from a contributor's fork.)
     has_tlas_slots: std::sync::atomic::AtomicBool,
     tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
 }
@@ -428,7 +426,7 @@ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std:
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
 /// when the slot is not in it ([`HostHeap::spanned`]; `DARNER_SPANS_QUICK=0`:
-/// off; on by default). Ported from Belobug/VIctory-Belobug-AMD a284ca7
+/// off; on by default). Ported from a contributor's fork
 /// (on by default there). Saved 4 of the 16 ms the submitting thread waited
 /// for the records pass with six recording threads (run city4, timeline 113).
 fn spans_quick() -> bool {
@@ -528,7 +526,7 @@ pub(crate) fn show_after() -> bool {
 /// (`DARNER_SHOW_NEW_LATER=1`; off: at once, as before). Also an A/B switch
 /// in diag builds (`DARNER_AB`).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 4cd2d13 and 91018a5, where it is
+/// Ported from a contributor's fork, where it is
 /// on by default: [`show_after`] leaves out slots made "at once" from a
 /// draw's table, the texture pass's paths that are no upload of theirs, and
 /// the heap's own look at buffer views; that fork's device losses with the
@@ -1493,7 +1491,7 @@ fn record_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     }
 }
 
-/// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
+/// Ranges of memory, those that touch made one (a contributor's fork:
 /// several threads map and write, some 5,000 ranges a frame, the same
 /// textures' over and over, and each was looked up).
 fn join(ranges: &mut Vec<(u64, u64)>) {
@@ -1534,8 +1532,7 @@ const TABLED_READ: u32 = 1 << 31;
 /// `cutoff`, seen from frame `frame`. A stamp without [`TABLED_READ`] counts
 /// too (a table showed the slot; whether the shader read it then is not
 /// known): the answer errs toward "used". For slot eviction
-/// (`crate::resource::slot_evict`; memory stack by skornuta,
-/// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+/// (`crate::resource::slot_evict`; the memory-stack patches).
 pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
     let stamp = stamp & !TABLED_READ;
     if stamp == 0 {
@@ -1575,7 +1572,7 @@ fn tabled_out() -> bool {
 /// for a draw, and the draws that read it in the same frame do not take it
 /// out: the pass takes it 8 frames later and finds it uploaded by those
 /// draws, or nothing to do (17,000-58,000 slots in 5 s of a cutscene,
-/// coolfox-20261126-223059; analysis 6.6). On, such a read takes it out
+/// log-20261126-223059; analysis 6.6). On, such a read takes it out
 /// (asked by the queue's marks: needs `DARNER_QUEUE_MARKS` on), and the
 /// draw's gate for records it told of already (`Listed::tabled`) lets a
 /// slot the queue holds through. Off by default: what a shader that picks
@@ -1640,7 +1637,7 @@ const _: () = assert!(std::mem::size_of::<Entry>() == 32);
 /// every slot record they make here: the line split by place (18ff932) says
 /// how many of the lock's takings changed nothing, and how long everyone
 /// waited for it (33-44 s of other threads in a run of 150 s before, against
-/// 3.8-5.2 s of the pass: coolfox-20261126-232343, -233017).
+/// 3.8-5.2 s of the pass: log-20261126-232343, -233017).
 /// `DARNER_QUEUE_MARKS=0`: the lock is taken every time, as before.
 /// Number of descriptor heaps that currently hold texture slots back for lack
 /// of card room, tracked lock-free so sampled-mark readback can accelerate while
@@ -1766,7 +1763,7 @@ fn not_taken(site: usize) {
 /// date"). The title writes such views into its tables' slots every frame,
 /// so they are queued again and again, take the queue's lock, and stand
 /// among the slots due (58,978 of 90,699 slots the pass took in 5 s of a
-/// cutscene found nothing to do, coolfox-20261126-233017 18:02:23; the line
+/// cutscene found nothing to do, log-20261126-233017 18:02:23; the line
 /// of 18ff932 says how many of those were such views). Off by default: the
 /// slots due are fewer, so a pass reaches others sooner, the catch-up budget
 /// (`DARNER_TEXTURE_CATCHUP`, by the count due) starts less often, and a
@@ -2775,7 +2772,7 @@ impl TextureQueue {
     /// again ([`TextureQueue::recheck`]). (Those were counted as waiting
     /// for their memory, and their writes as the oldest: 19,023 of a
     /// cutscene's 19,277 "waiting for their memory" were such slots,
-    /// coolfox-20261126-223059 17:02:04, where 1,700 looks in all had found
+    /// log-20261126-223059 17:02:04, where 1,700 looks in all had found
     /// memory not there.) Then the benchmark record's three ([`CENSUS`]),
     /// with `bench` only.
     fn census_for(&self, frame: u64, bench: bool) -> [u64; CENSUS] {
@@ -3143,7 +3140,7 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// (larp) Slots of a view heap the title gave back to its pool
+/// (ported) Slots of a view heap the title gave back to its pool
 /// ([`HostHeap::buffer_slot_freed`]), and those of them that held a buffer
 /// view, since the last frame-rate line.
 #[allow(dead_code)]
@@ -3657,14 +3654,14 @@ impl HostHeap {
         } else {
             dynamic_slots(count, null, requested_dynamic)
         };
-        // (larp) `DARNER_LARP_SAMPLER_PAD=1`: a sampler heap of at least
-        // [`LARP_SAMPLERS`] slots. Shaders that pick a sampler by an index
+        // (ported) `DARNER_PORTED_SAMPLER_PAD=1`: a sampler heap of at least
+        // [`PORTED_SAMPLERS`] slots. Shaders that pick a sampler by an index
         // they compute clamp it to 2,047, and an index past a smaller heap
         // read what the host had after it (under vkd3d-proton an MMU fault in
         // a draw whose title heap has 128 samplers). The slots past the
         // title's are neither title nor dynamic slots: `fill_null` makes them
         // plain point samplers with the rest of the heap.
-        let pad = if sampler && larp_sampler_pad() { LARP_SAMPLERS.saturating_sub(count) } else { 0 };
+        let pad = if sampler && ported_sampler_pad() { PORTED_SAMPLERS.saturating_sub(count) } else { 0 };
         let (heap, count, size) = if null == 0 {
             match make(count + extra + pad) {
                 Ok(heap) => (heap, count, count + extra + pad),
@@ -5188,8 +5185,7 @@ impl HostHeap {
         flipped + late_flipped
     }
 
-    /// For `crate::resource::slot_evict` (`DARNER_SLOT_EVICT=1`; memory
-    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0):
+    /// For `crate::resource::slot_evict` (`DARNER_SLOT_EVICT=1`; the memory-stack patches):
     /// every slot (title or dynamic) showing one of the host textures `raws`
     /// (raw pointers), as (index, raw, whether letting it go is safe, whether
     /// a draw's table showed it after frame `cutoff`). Safe: a title slot a
@@ -5281,8 +5277,7 @@ impl HostHeap {
 
     /// [`HostHeap::slots_showing`] again for one slot found there, when the
     /// look ran a while ago (`crate::resource` slot eviction aside,
-    /// `DARNER_SLOT_EVICT_ASIDE`; memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): it still keeps the
+    /// `DARNER_SLOT_EVICT_ASIDE`; the memory-stack patches): it still keeps the
     /// host texture `raw`, no draw's table showed it after frame `cutoff`,
     /// and it is still of the kind it was found to be: a title slot a draw
     /// makes again by itself, or (`indexed`) one shaders pick by index.
@@ -5331,8 +5326,7 @@ impl HostHeap {
     }
 
     /// Title slot `index` goes back to null at once, its host copy about to
-    /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
+    /// be let go by `crate::resource::slot_evict` (the memory-stack patches): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
     /// there and goes now. True if the slot was reset. `None` if another
     /// thread holds the slot's lock or the slot no longer matches the plan.
@@ -5708,7 +5702,7 @@ impl HostHeap {
         self.changed.take()
     }
 
-    /// (larp) Up to `most` of the title slots that hold buffer views, from
+    /// (ported) Up to `most` of the title slots that hold buffer views, from
     /// slot `from` up, in order.
     #[cfg(feature = "diagnostics")]
     #[allow(dead_code)]
@@ -5719,14 +5713,14 @@ impl HostHeap {
         slots
     }
 
-    /// (larp) How many title slots hold buffer views.
+    /// (ported) How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     #[allow(dead_code)]
     pub(crate) fn buffer_slot_count(&self) -> usize {
         self.buffers.all(|_| true).len()
     }
 
-    /// (larp) Whether title slot `index` is among those the next
+    /// (ported) Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     #[allow(dead_code)]
@@ -5734,7 +5728,7 @@ impl HostHeap {
         self.changed.contains(index)
     }
 
-    /// (larp) The title gave title slot `index` back to its view pool
+    /// (ported) The title gave title slot `index` back to its view pool
     /// (`super::view_slot_freed`): if the slot is among those holding
     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
@@ -5749,7 +5743,7 @@ impl HostHeap {
         }
     }
 
-    /// (larp) Whether title slot `index` holds a host resource for what it
+    /// (ported) Whether title slot `index` holds a host resource for what it
     /// shows.
     #[allow(dead_code)]
     pub(crate) fn keeps(&self, index: u32) -> bool {
@@ -7687,9 +7681,9 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
         View::Placed(_, resource, desc) if resource[0] == 1 => {
             let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-            // (larp, `DARNER_LARP_PADDED_EXTENT=1`) The resource description's
+            // (the port source, `DARNER_PORTED_PADDED_EXTENT=1`) The resource description's
             // width, cut to the buffer it pads (`crate::shadow::view_extent`).
-            if larp_padded_extent() {
+            if ported_padded_extent() {
                 let read_end = buffer_range(view).map_or(base.saturating_add(width), |(at, len)| at.saturating_add(len));
                 return Some((base, crate::shadow::view_extent(base, width, read_end)));
             }
@@ -7969,7 +7963,7 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
-/// (larp, [`larp_clamp_elements`]) How many of `count` elements of `element`
+/// (the port source, [`ported_clamp_elements`]) How many of `count` elements of `element`
 /// bytes from `first` on lie in `width` bytes: the console lets a view reach
 /// past its buffer's end, the host refuses one (and the slot was left null:
 /// every read of it zero). A view with no element inside keeps its count
@@ -7982,7 +7976,7 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     }
 }
 
-/// (larp, [`larp_typeless_float`]) The typed format a typed shader view of a
+/// (the port source, [`ported_typeless_float`]) The typed format a typed shader view of a
 /// typeless format is made in, for the typeless formats of 32-bit channels
 /// (R32G32B32A32, R32G32B32, R32G32, R32): its float one. The host takes no
 /// typeless typed view; translated shaders declare every typed buffer they
@@ -7999,7 +7993,7 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// (larp, [`larp_in_texture`]) Whether the mips and slices a view names are
+/// (the port source, [`ported_in_texture`]) Whether the mips and slices a view names are
 /// ones `texture` has. `words` is the view's description in the host's
 /// layout, `at` the dword its union starts on (4 for a shader view, 2 for an
 /// unordered access view), `unordered` which of the two it is. The console
@@ -8051,7 +8045,7 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
     ok
 }
 
-/// (larp) A view's description as dwords.
+/// (ported) A view's description as dwords.
 pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
     let mut words = [0u32; 10];
     let n = std::mem::size_of::<T>().min(40);
@@ -8060,7 +8054,7 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
     words
 }
 
-/// (larp, [`larp_typed_stores`]) Whether the host supports typed unordered
+/// (the port source, [`ported_typed_stores`]) Whether the host supports typed unordered
 /// access views in `format`.
 fn typed_store(format: u32) -> bool {
     static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
@@ -8088,7 +8082,7 @@ fn typed_store(format: u32) -> bool {
     ok
 }
 
-/// (larp, [`larp_typed_stores`]) Whether an unordered view in `format` can be
+/// (the port source, [`ported_typed_stores`]) Whether an unordered view in `format` can be
 /// made (any other view can): a host without typed stores to that format
 /// removes the device for one (NVIDIA and B5G5R5A1_UNORM:
 /// DXGI_ERROR_INVALID_CALL). Such a view is null instead: its writes are
@@ -8101,7 +8095,7 @@ fn stores(format: u32, unordered: bool) -> bool {
     false
 }
 
-/// (larp) Why a placed shader view of a buffer has no [`fed_bytes`].
+/// (ported) Why a placed shader view of a buffer has no [`fed_bytes`].
 pub(crate) enum NotFed {
     /// Typed: the title gave it a format.
     Typed,
@@ -8111,7 +8105,7 @@ pub(crate) enum NotFed {
     Outside,
 }
 
-/// (larp; used by larp's `descriptor/stage.rs`) The bytes the view
+/// (the port source; used by the port source's `descriptor/stage.rs`) The bytes the view
 /// `resource`, `desc` reads (a placed shader view of a buffer), their address
 /// and length, if the title describes it as raw or structured and its buffer
 /// and they lie in the graphics heap fed in the card's memory
@@ -8207,9 +8201,9 @@ fn buffer_srv_on(
             Flags: D3D12_BUFFER_SRV_FLAG_RAW,
         };
     }
-    // (larp, `DARNER_LARP_TYPELESS_FLOAT=1`) A typed view of a typeless
+    // (the port source, `DARNER_PORTED_TYPELESS_FLOAT=1`) A typed view of a typeless
     // format of 32-bit channels: in its float format (`typeless_as_float`).
-    if window.is_none() && larp_typeless_float() {
+    if window.is_none() && ported_typeless_float() {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
         if b.StructureByteStride == 0
@@ -8233,8 +8227,8 @@ fn buffer_srv_on(
         }
         buffer.FirstElement += offset / element;
     }
-    // (larp, `DARNER_LARP_CLAMP_ELEMENTS=1`) The elements inside the copy.
-    if larp_clamp_elements() {
+    // (the port source, `DARNER_PORTED_CLAMP_ELEMENTS=1`) The elements inside the copy.
+    if ported_clamp_elements() {
         let unit = if window.is_some() { 4 } else { element };
         buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     }
@@ -8375,8 +8369,8 @@ fn buffer_uav(
         buffer.FirstElement += offset / element;
     }
     buffer.CounterOffsetInBytes = 0;
-    // (larp, `DARNER_LARP_CLAMP_ELEMENTS=1`) The elements inside the copy.
-    if larp_clamp_elements() {
+    // (the port source, `DARNER_PORTED_CLAMP_ELEMENTS=1`) The elements inside the copy.
+    if ported_clamp_elements() {
         // SAFETY: a live buffer.
         let width = unsafe { shadow.buffer.GetDesc() }.Width;
         let unit = if window.is_some() { 4 } else { element };
@@ -8830,10 +8824,10 @@ fn make_twinned(
                     let levels = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, levels);
                 }
-                // (larp) `DARNER_LARP_IN_TEXTURE=1`: not a view of a mip or
+                // (ported) `DARNER_PORTED_IN_TEXTURE=1`: not a view of a mip or
                 // slice the host texture does not have (after the levels
                 // above are moved to those it holds).
-                if larp_in_texture()
+                if ported_in_texture()
                     && let Some(d) = &desc
                     && !in_texture(texture, &view_words(d), 4, false)
                 {
@@ -8900,10 +8894,10 @@ fn make_twinned(
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
-            // (larp) `DARNER_LARP_TYPED_STORES=1`: not in a format the host
-            // cannot store; `DARNER_LARP_IN_TEXTURE=1`: not of a mip or slice
+            // (ported) `DARNER_PORTED_TYPED_STORES=1`: not in a format the host
+            // cannot store; `DARNER_PORTED_IN_TEXTURE=1`: not of a mip or slice
             // the texture does not have.
-            if larp_typed_stores() {
+            if ported_typed_stores() {
                 let named = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                 // SAFETY: a live resource.
                 let format = if named != 0 { named } else { unsafe { texture.GetDesc() }.Format.0 as u32 };
@@ -8911,7 +8905,7 @@ fn make_twinned(
                     return None;
                 }
             }
-            if larp_in_texture()
+            if ported_in_texture()
                 && let Some(d) = &desc
                 && !in_texture(texture, &view_words(d), 2, true)
             {
@@ -9710,7 +9704,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         _ => return null_view(at),
     };
-    let desc = if buffer && larp_null_channels() {
+    let desc = if buffer && ported_null_channels() {
         null_uav_buffer_desc(view)
     } else if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -9718,7 +9712,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             ..Default::default()
         }
-    } else if larp_null_channels() {
+    } else if ported_null_channels() {
         null_uav_desc_in(dimension, unordered_format(view))
     } else {
         null_uav_desc(dimension)
@@ -9742,14 +9736,14 @@ pub(super) fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VI
     null_uav_desc_of(dimension, DXGI_FORMAT_R32_UINT)
 }
 
-/// (larp, [`larp_null_channels`]) [`null_uav_desc`] with channels of the
+/// (the port source, [`ported_null_channels`]) [`null_uav_desc`] with channels of the
 /// class of the title's view `format` ([`null_uav_format`]), unsigned if it
 /// names none.
 fn null_uav_desc_in(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     null_uav_desc_of(dimension, null_uav_format(format))
 }
 
-/// How a shader takes the channels of a view's format (larp).
+/// How a shader takes the channels of a view's format (ported).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channels {
     /// Float and normalized formats (`FLOAT`, `UNORM`, `SNORM`, sRGB).
@@ -9760,7 +9754,7 @@ enum Channels {
     Signed,
 }
 
-/// The channel class of a view in the title's `format` (larp). Depth formats
+/// The channel class of a view in the title's `format` (ported). Depth formats
 /// are read as their colour formats and a typeless format as floats; a
 /// stencil plane is unsigned. `None` for no format, and for block-compressed,
 /// video and other formats no unordered or buffer view has.
@@ -9776,7 +9770,7 @@ fn channels(format: u32) -> Option<Channels> {
     })
 }
 
-/// The format the title names for unordered view `view` (larp): its
+/// The format the title names for unordered view `view` (ported): its
 /// description's, or the resource description's for a placed view that
 /// names none. `None` where it names none.
 fn unordered_format(view: &View) -> Option<u32> {
@@ -9790,7 +9784,7 @@ fn unordered_format(view: &View) -> Option<u32> {
 }
 
 /// The format of the null typed unordered view standing for a view in the
-/// title's `format` (larp): R32_FLOAT where that format's channels are float
+/// title's `format` (ported): R32_FLOAT where that format's channels are float
 /// or normalized, R32_UINT for every other and for none. A shader's handle
 /// names its channels' class and the view under it must be of that class, a
 /// null one too. Never the title's own format: the host refuses a null view
@@ -9802,14 +9796,14 @@ fn null_uav_format(format: Option<u32>) -> DXGI_FORMAT {
     }
 }
 
-/// Whether the null unordered buffer view standing for `view` is raw (larp):
+/// Whether the null unordered buffer view standing for `view` is raw (ported):
 /// it is unless `view` is typed (a format, no stride, not raw). A view with
 /// no description is taken as raw, as most buffer reads are.
 fn null_uav_buffer_raw(view: &View) -> bool {
     !matches!(view_elements(view), Some((0, false, format)) if format != 0)
 }
 
-/// The null unordered buffer view standing for `view` (larp), of the kind
+/// The null unordered buffer view standing for `view` (ported), of the kind
 /// its own view would be ([`null_uav_buffer_raw`]); a typed one has the
 /// channel class of the view's format ([`null_uav_format`]).
 fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -9883,7 +9877,7 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
-/// [`null_buffer_view`]'s description (split out as larp does, for its
+/// [`null_buffer_view`]'s description (split out as the port source does, for its
 /// tests).
 fn null_buffer_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -9950,7 +9944,7 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
-/// [`null_view`]'s description (split out as larp does, for its tests).
+/// [`null_view`]'s description (split out as the port source does, for its tests).
 fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -14415,8 +14409,8 @@ thread_local! {
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// ---- Ported from larp (descriptor/host.rs): per-frame counters of the
-// bind path larp's `crate::draw` and `descriptor/stage.rs` record
+// ---- Ported from the port source (descriptor/host.rs): per-frame counters of the
+// bind path the port source's `crate::draw` and `descriptor/stage.rs` record
 // (diagnostics builds only; nothing in Darner's own paths counts into them).
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
@@ -14784,11 +14778,11 @@ pub(crate) mod drawstat {
     }
 }
 
-/// Tests of what was ported from larp's `descriptor/host.rs` (larp's own
+/// Tests of what was ported from the port source's `descriptor/host.rs` (the port source's own
 /// tests, with the parts about its per-slot null kinds left out: Darner has
 /// no such field).
 #[cfg(test)]
-mod larp_port_tests {
+mod ported_port_tests {
     use super::*;
 
     /// An unordered view of the title's: format, dimension, then zeros (a
@@ -14798,7 +14792,7 @@ mod larp_port_tests {
     }
 
     /// The null unordered view standing for `view`, as `null_for` makes it
-    /// with `DARNER_LARP_NULL_CHANNELS=1`.
+    /// with `DARNER_PORTED_NULL_CHANNELS=1`.
     fn null_unordered(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
         let (buffer, dimension) = match view {
             View::Unordered(_, _, desc) => (desc.is_some_and(|d| d[1] == 1), desc.map(|d| d[1])),
@@ -14975,7 +14969,7 @@ mod larp_port_tests {
     /// FLOAT/UNORM/SNORM, Component Type In Descriptor: UINT". Translated
     /// shaders store to float and normalized views through float handles;
     /// the null under one was R32_UINT, for a typed buffer view and for a
-    /// texture view of any dimension (with `DARNER_LARP_NULL_CHANNELS=1`).
+    /// texture view of any dimension (with `DARNER_PORTED_NULL_CHANNELS=1`).
     #[test]
     fn gbv_uav_channel_class_float_expected_uint_in_descriptor() {
         let class = |view: &View| channels(null_unordered(view).Format.0 as u32);

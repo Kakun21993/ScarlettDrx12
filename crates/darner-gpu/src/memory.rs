@@ -67,10 +67,10 @@
 //! has looked at lately go back first, so later faults can still be mapped.
 //! `DARNER_RT_FAULT_KEEP=0` keeps the old, once-only budget.
 //!
-//! A page of a piece's address (`crate::pieces`, larp's, with
-//! `DARNER_LARP_OWNED`) has no memory of the process behind it: it is in its
+//! A page of a piece's address (`crate::pieces`, the port source's, with
+//! `DARNER_PORTED_OWNED`) has no memory of the process behind it: it is in its
 //! buffer of pieces, numbered whole as a title buffer's copy is (ported from
-//! larp; such a buffer is one raw-view section).
+//! The port source; such a buffer is one raw-view section).
 //!
 //! shortcut: a page held for anything else is kept for the rest of the run.
 //! shortcut: pages a list does not name are looked at again in turn, over
@@ -121,12 +121,12 @@ const FAULTS_ALL: usize = 2048;
 const SWEEP: usize = 128;
 /// The faulted pages' budget in MiB when none is given.
 const FAULT_MB: u64 = 1024;
-/// A buffer of pieces is numbered whole only up to this size (larp: a raw
+/// A buffer of pieces is numbered whole only up to this size (the port source: a raw
 /// view reaches 2^27 dwords at most, and a directory offset is 32 bits).
 const SECTION_MOST: u64 = 2 * crate::pieces::LARGE;
 
 /// Pages left without a copy for want of a number, since the last
-/// [`numbered`] (diagnostics; larp's count).
+/// [`numbered`] (diagnostics; the port source's count).
 static NO_NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// The number of pages `DARNER_RT_FAULT_MB` asks for (1024 MiB by default).
@@ -569,10 +569,10 @@ impl Memory {
         true
     }
 
-    /// [`Memory::map`] of a page of a piece's address (ported from larp:
+    /// [`Memory::map`] of a page of a piece's address (ported from the port source:
     /// `crate::pieces`). No memory of the process is behind it, so not
     /// [`Memory::possible`]: the page is its buffer of pieces' (the copy
-    /// [`crate::shadow::find`] gives with `DARNER_LARP_OWNED`), numbered
+    /// [`crate::shadow::find`] gives with `DARNER_PORTED_OWNED`), numbered
     /// whole as a title buffer's copy is, and closed to stores until a
     /// builder dispatch is given it to write ([`Memory::opens`]).
     fn map_piece(&mut self, page: u64) -> bool {
@@ -1478,8 +1478,8 @@ pub(crate) fn release_heap(key: usize) {
     }
 }
 
-/// For the memory line (`crate::shadow::memory_line`, larp's): the copies
-/// numbered now and their bytes; then larp's idle copies and copies let go
+/// For the memory line (`crate::shadow::memory_line`, the port source's): the copies
+/// numbered now and their bytes; then the port source's idle copies and copies let go
 /// (as numbers and bytes), which are 0 here: every numbered copy is kept for
 /// the run (see the module), none is idle-tracked or let go.
 pub(crate) fn held() -> [u64; 6] {
@@ -1493,13 +1493,13 @@ pub(crate) fn held() -> [u64; 6] {
     out
 }
 
-/// Where the directory's copy on the card is (diagnostics, larp's): 0 not
+/// Where the directory's copy on the card is (diagnostics, the port source's): 0 not
 /// made yet, 1 the PC's memory, 2 the card's.
 #[cfg(feature = "diagnostics")]
 static DIRECTORY_ON_CARD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether the directory of title memory by address shaders read is in the
-/// PC's memory (diagnostics, larp's; `None` before it is made).
+/// PC's memory (diagnostics, the port source's; `None` before it is made).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn directory_in_pc() -> Option<bool> {
     match DIRECTORY_ON_CARD.load(Relaxed) {
@@ -1510,7 +1510,7 @@ pub(crate) fn directory_in_pc() -> Option<bool> {
 }
 
 /// What a program that reads title memory by address may reach, for the
-/// timing run's report on the slowest programs (diagnostics, larp's): the
+/// timing run's report on the slowest programs (diagnostics, the port source's): the
 /// heaps of the directory and the fault notes, and the numbered copies by
 /// placement (how many, MB).
 #[cfg(feature = "diagnostics")]
@@ -1545,14 +1545,14 @@ pub(crate) fn where_text() -> String {
 /// Copies numbered now, of them named lately (all: they are kept for the
 /// run), how many can be, and since the last call: numbers given back (none
 /// here) and pages left without a copy for want of a number (diagnostics,
-/// larp's shape).
+/// The port source's shape).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn numbered() -> (usize, usize, u32, u64, u64) {
     let now = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.copies.len());
     (now, now, COPIES, 0, NO_NUMBER.swap(0, Relaxed))
 }
 
-/// larp's report line of title memory by address (diagnostics, called by
+/// The port source's report line of title memory by address (diagnostics, called by
 /// `crate::bvh::report`): the numbered copies and the pages held, per frame
 /// where it counts. Darner's own line ([`Memory::report`], every ten
 /// seconds) is unchanged.

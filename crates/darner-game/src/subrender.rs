@@ -1,6 +1,6 @@
 //! More recording threads than the build has (`DARNER_RECORD_THREADS`):
 //! what is changed in the title for it, for one exact executable. Ported
-//! from CNF's larp-game `subrender.rs`; the mechanism and the order are in
+//! from the port source's *-game `subrender.rs`; the mechanism and the order are in
 //! `apps/darner` `subrender.rs`.
 //!
 //! The title records its parallel render phases on five threads. A thread's
@@ -227,7 +227,7 @@ pub struct Subrender {
 }
 
 /// A direct call in the title's code: where, and its five bytes (`E8 rel32`).
-/// One type with larp's `mips` and `hooks` tables (`crate::mips::CallSite`),
+/// One type with the port source's `mips` and `hooks` tables (`crate::mips::CallSite`),
 /// kept reachable here by its old path.
 pub use crate::mips::CallSite;
 

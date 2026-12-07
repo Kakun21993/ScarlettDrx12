@@ -210,7 +210,7 @@ impl Object {
     }
 
     /// It leaves the class for `why` (the first reason only): counted and
-    /// said once per reason and creation chain. (larp also had its staged
+    /// said once per reason and creation chain. (the port source also had its staged
     /// views over it made again here, `crate::descriptor::stage`, which the
     /// merge cut: Darner has no staged views.)
     pub(crate) fn leave(&self, why: Leave) {

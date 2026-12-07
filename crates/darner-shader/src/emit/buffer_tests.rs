@@ -1,14 +1,13 @@
-//! Typed buffer accesses as the console's buffer unit makes them, after
-//! cool_fox 9a6c829d6 (whose `valu_tests` these follow):
+//! Typed buffer accesses as the console's buffer unit makes them, after a contributor's change (whose `valu_tests` these follow):
 //!
 //! - Normalized buffer codes load as the float nearest their quotient
-//!   (`lower.rs` `norm_quotient`, `exact_norm`; VIctory da82e444). The
+//!   (`lower.rs` `norm_quotient`, `exact_norm`; upstream). The
 //!   method itself is checked for every code of every width it takes, on
 //!   the CPU, by a model of the emitted arithmetic (`u32` integers,
 //!   conversions of integers below 2^24 to `f32`).
 //! - d16 data through a typed view of an integer format the program picks
 //!   from the view heap keeps its 16 bits (`lower.rs` `integer_view`,
-//!   `shader.rs` `VIEW_INTEGER`; VIctory 4243a96a).
+//!   `shader.rs` `VIEW_INTEGER`; upstream).
 //!
 //! On Windows, synthetic console programs are translated and run on the
 //! host GPU and on WARP, their results compared bit for bit.
@@ -299,7 +298,7 @@ mod gpu {
     }
 
     /// One GPU test at a time (several at once on WARP have hung or
-    /// crashed the test process in cool_fox's runs).
+    /// crashed the test process in a contributor's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn device(warp: bool) -> Result<Host, String> {

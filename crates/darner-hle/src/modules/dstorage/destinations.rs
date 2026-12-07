@@ -1,5 +1,5 @@
 //! The destinations of the storage reads in flight, indexed for the stream
-//! arena's queries (ported from larp's `dstorage/destinations.rs`, GPL-3.0
+//! arena's queries (ported from the port source's `dstorage/destinations.rs`, GPL-3.0
 //! as ours).
 //!
 //! The pager asks while holding its allocator lock. Do not walk thousands of

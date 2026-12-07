@@ -256,7 +256,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        // (larp) A buffer view the program only counts (`by_hash::COUNTED_VIEWS`): a raw view
+        // (ported) A buffer view the program only counts (`by_hash::COUNTED_VIEWS`): a raw view
         // of it, as a used one is read, whose size in bytes over the entry's stride is the
         // record count below. A null view has none, as the console's has none.
         let unused = match unused {
@@ -399,21 +399,21 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        // (larp, `DARNER_LARP_UNREAD_DESCRIPTORS=1`) Every descriptor load comes through here,
+        // (the port source, `DARNER_PORTED_UNREAD_DESCRIPTORS=1`) Every descriptor load comes through here,
         // and most only hand the descriptor to the instructions that read through it. Nothing
         // is asked of the view then: no handle of it, no measure, and its entry stays what
-        // those instructions make of it. (larp asks this of its own reader index; here
+        // those instructions make of it. (the port source asks this of its own reader index; here
         // `read_as_number` of each dword written.)
-        if super::larp_unread_descriptors() && !inst.writes.iter().any(|w| self.read_as_number(w.1)) {
+        if super::ported_unread_descriptors() && !inst.writes.iter().any(|w| self.read_as_number(w.1)) {
             for w in &inst.writes {
                 self.vals.insert(w.1, Val::Missing(OTHER));
                 self.stale.insert(w.1);
             }
             return Ok(());
         }
-        // (larp) the table entry measured, for `HostShader::slot_views`
+        // (ported) the table entry measured, for `HostShader::slot_views`
         self.note_slot(&src);
-        let h = self.size_view_handle(site, first, &src, props, image.is_none())?; // amd.rs (DexNom PR 62)
+        let h = self.size_view_handle(site, first, &src, props, image.is_none())?; // amd.rs (an upstream report)
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -467,7 +467,7 @@ impl<'a> Lower<'a> {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let n = field(self, 0);
                 let mut n = self.view_size_without_prefix(h, &src, n);
-                // (larp, `DARNER_LARP_VIEW_SHIFTS`) not the bytes the host's raw view begins
+                // (the port source, `DARNER_PORTED_VIEW_SHIFTS`) not the bytes the host's raw view begins
                 // early by (a null view counts none)
                 if props.0 & 0xFF == 11
                     && let Some(shift) = self.view_shift(&src)?

@@ -11,16 +11,16 @@
 //! `[this + 0x34]`) and added directly into the output radian deltas
 //! `[this + 0x00]` (`Heading`) and `[this + 0x04]` (`Pitch`).
 //!
-//! With larp's mouse and keyboard (`DARNER_LARP_INPUT=1`,
-//! [`gameinput::larp_input`]) the same look hook is placed larp's way instead
-//! (larp `crates/larp-hle/src/mousehook.rs`, itself a port of ours): on by
-//! default while larp's mouse and keyboard is active, `DARNER_MOUSE_CAMERA=stick`
+//! With the port source's mouse and keyboard (`DARNER_PORTED_INPUT=1`,
+//! [`gameinput::ported_input`]) the same look hook is placed the ported way instead
+//! (the port source `crates/*-hle/src/mousehook.rs`, itself a port of ours): on by
+//! default while the port source's mouse and keyboard is active, `DARNER_MOUSE_CAMERA=stick`
 //! (or `0`/`off`) leaves the mouse on the right stick. The raw motion comes
-//! from larp's `WM_INPUT` handler ([`add_motion`]), scaled by
-//! `DARNER_MOUSE_CAMERA_SENS` (radians per count) times larp's look
+//! from the port source's `WM_INPUT` handler ([`add_motion`]), scaled by
+//! `DARNER_MOUSE_CAMERA_SENS` (radians per count) times the port source's look
 //! sensitivity; while the weapon / radio wheel is open, or the title has not
 //! asked for the camera lately (menus, the map), the mouse goes to the right
-//! stick ([`camera_live`]). Only the look hook is placed then: larp's own
+//! stick ([`camera_live`]). Only the look hook is placed then: the port source's own
 //! `crate::vehicle` and `crate::mapmouse` do the vehicle camera and the map.
 
 use std::cell::RefCell;
@@ -163,8 +163,8 @@ static LOGGED_MAP_DRAG: AtomicBool = AtomicBool::new(false);
 static LOGGED_MAP_ZOOM: AtomicBool = AtomicBool::new(false);
 static LAST_LOGGED_SEAT: AtomicU8 = AtomicU8::new(0);
 
-// larp's direct camera (`DARNER_LARP_INPUT=1`).
-/// Radians per mouse count at `sensitivity = 1.0` (larp's default).
+// The port source's direct camera (`DARNER_PORTED_INPUT=1`).
+/// Radians per mouse count at `sensitivity = 1.0` (the port source's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
@@ -172,9 +172,9 @@ const LIVE_US: u64 = 100_000;
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
-/// The look hook was placed larp's way: [`look_returned`] takes larp's motion.
-static LARP_LOOK: AtomicBool = AtomicBool::new(false);
-/// Cached radial-wheel flag refreshed on larp's 8 ms poll so `look_returned`
+/// The look hook was placed the ported way: [`look_returned`] takes the port source's motion.
+static PORTED_LOOK: AtomicBool = AtomicBool::new(false);
+/// Cached radial-wheel flag refreshed on the port source's 8 ms poll so `look_returned`
 /// avoids walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
@@ -184,7 +184,7 @@ static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera ([`now_us`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static LARP_BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+static PORTED_BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
@@ -194,9 +194,9 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
     }
 }
 
-/// larp: the direct 1:1 camera is on by default while its mouse and keyboard
+/// The port source: the direct 1:1 camera is on by default while its mouse and keyboard
 /// is active, unless opted out via `DARNER_MOUSE_CAMERA=stick|0|off|false|emulated`.
-static LARP_WANTED: LazyLock<bool> = LazyLock::new(|| {
+static PORTED_WANTED: LazyLock<bool> = LazyLock::new(|| {
     gameinput::mouse::mnk_enabled() && parse_direct_camera(std::env::var("DARNER_MOUSE_CAMERA").ok().as_deref())
 });
 /// Radians per count at `sensitivity = 1.0` (`DARNER_MOUSE_CAMERA_SENS`).
@@ -218,7 +218,7 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Refreshes the cached radial-wheel state from larp's 8 ms input poll.
+/// Refreshes the cached radial-wheel state from the port source's 8 ms input poll.
 pub fn refresh_radial_wheel_cache() -> bool {
     let open = is_radial_wheel_active();
     RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
@@ -235,10 +235,10 @@ fn cached_radial_wheel_active() -> bool {
     }
 }
 
-/// Raw mouse motion (counts), from larp's `WM_INPUT` while the mouse is
-/// captured; kept only while the look hook is placed larp's way.
+/// Raw mouse motion (counts), from the port source's `WM_INPUT` while the mouse is
+/// captured; kept only while the look hook is placed the ported way.
 pub fn add_motion(dx: i32, dy: i32) {
-    if LARP_LOOK.load(Ordering::Relaxed) {
+    if PORTED_LOOK.load(Ordering::Relaxed) {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
     }
@@ -250,11 +250,11 @@ pub fn clear_motion() {
     CAM_DY.store(0, Ordering::Relaxed);
 }
 
-/// Whether the mouse turns the camera directly now (larp's way): the hook
+/// Whether the mouse turns the camera directly now (the ported way): the hook
 /// is in, the title asked for the camera lately, and no weapon / radio wheel
-/// is open. Otherwise larp's mouse goes to the right stick.
+/// is open. Otherwise the port source's mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if !LARP_LOOK.load(Ordering::Relaxed) || gameinput::mouse::right_stick_mouse_active() {
+    if !PORTED_LOOK.load(Ordering::Relaxed) || gameinput::mouse::right_stick_mouse_active() {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
@@ -267,7 +267,7 @@ pub fn camera_live() -> bool {
 fn take_motion(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = LARP_BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut latch = PORTED_BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
@@ -279,11 +279,11 @@ fn take_motion(block: usize) -> (i32, i32) {
     (dx, dy)
 }
 
-/// [`look_returned`] for the hook placed larp's way.
+/// [`look_returned`] for the hook placed the ported way.
 ///
 /// # Safety
 /// `block` is the live `LookInputBlock` whose callee just filled it.
-unsafe fn larp_look_returned(block: u64) {
+unsafe fn ported_look_returned(block: u64) {
     if !gameinput::mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -327,14 +327,14 @@ unsafe fn larp_look_returned(block: u64) {
     });
 }
 
-/// Places only the look hook, larp's way (`DARNER_LARP_INPUT=1`), when its
+/// Places only the look hook, the ported way (`DARNER_PORTED_INPUT=1`), when its
 /// direct camera is wanted and the image is build 1.0.2.1.
 ///
 /// # Safety
 /// As [`install`].
-unsafe fn install_larp(base: usize, known: bool) {
-    if !*LARP_WANTED {
-        tracing::info!("mouse camera: no direct camera (larp's mouse and keyboard off, or DARNER_MOUSE_CAMERA): the mouse stays on the right stick");
+unsafe fn install_ported(base: usize, known: bool) {
+    if !*PORTED_WANTED {
+        tracing::info!("mouse camera: no direct camera (the port source's mouse and keyboard off, or DARNER_MOUSE_CAMERA): the mouse stays on the right stick");
         return;
     }
     if !known {
@@ -352,18 +352,18 @@ unsafe fn install_larp(base: usize, known: bool) {
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
-    LARP_LOOK.store(true, Ordering::Release);
+    PORTED_LOOK.store(true, Ordering::Release);
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
             radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (larp's, DARNER_LARP_INPUT=1)"
+            "mouse camera: direct 1:1 camera hook installed (the port source's, DARNER_PORTED_INPUT=1)"
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);
-            LARP_LOOK.store(false, Ordering::Release);
+            PORTED_LOOK.store(false, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
     }
@@ -469,9 +469,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if LARP_LOOK.load(Ordering::Relaxed) {
+    if PORTED_LOOK.load(Ordering::Relaxed) {
         // SAFETY: as below.
-        unsafe { larp_look_returned(block) };
+        unsafe { ported_look_returned(block) };
         return;
     }
 
@@ -2067,9 +2067,9 @@ pub unsafe fn install(base: usize) {
         READ_BASE.store(base, Ordering::Release);
     }
     darner_gpu::frame::set_pause_probe(is_pause_menu_open);
-    if gameinput::larp_input() {
+    if gameinput::ported_input() {
         // SAFETY: the caller's promise.
-        unsafe { install_larp(base, known) };
+        unsafe { install_ported(base, known) };
         return;
     }
     if !gameinput::native_mouse_enabled() {
@@ -2789,7 +2789,7 @@ mod tests {
         assert!((oob.0[1] - 0.5).abs() < 1e-6 && (oob.1[1] - 0.5).abs() < 1e-6);
     }
 
-    /// larp's `DARNER_MOUSE_CAMERA` (with `DARNER_LARP_INPUT=1`).
+    /// The port source's `DARNER_MOUSE_CAMERA` (with `DARNER_PORTED_INPUT=1`).
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
         assert!(parse_direct_camera(None));

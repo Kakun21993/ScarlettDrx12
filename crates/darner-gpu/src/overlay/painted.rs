@@ -1,7 +1,7 @@
 //! The small performance panel, painted: the frame thread only records frame times ([`frame`]); a
 //! thread of its own paints the panel twice a second (GDI, Windows' own fonts) into a picture the
 //! overlay blends over the output. The drawing is the author's own, ported from his panels for
-//! VIctory and Darner (`painted/*`).
+//! Darner (`painted/*`).
 
 mod canvas;
 mod paint;

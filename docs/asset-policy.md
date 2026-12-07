@@ -37,12 +37,12 @@ accepted.
 The project's own logo (`docs/darner-logo.png`) and icon (`apps/darner/darner.ico`) are the owner's
 pictures, not anything from a title, and are entered in `xtask/src/policy.rs` the same way.
 
-## The larp reference
+## The port source
 
-`reference/larp/` holds larp v1.1.0 as it was published, kept read-only so
+`reference/port-source/` holds an upstream copy as it was published, kept read-only so
 contributors can port its improvements (see the ROADMAP issue). Its
-replacement shaders under `reference/larp/shaders/replace/` are decompiled
-programs of the title, edited by larp's authors; they are here by the project
+replacement shaders under `reference/port-source/shaders/replace/` are decompiled
+programs of the title, edited by the port source's authors; they are here by the project
 owner's decision (2026-12-06), entered as a folder exception in
 `xtask/src/policy.rs`. Binary files are still refused there. Nothing in that
 folder is built, run or shipped, and nothing outside it may copy from those

@@ -177,7 +177,7 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
-    // larp's TLS write watch (diagnostics builds, `DARNER_LARP_TLS_WATCH=1`).
+    // The port source's TLS write watch (diagnostics builds, `DARNER_PORTED_TLS_WATCH=1`).
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
 }
@@ -685,11 +685,11 @@ fn tls_array() -> usize {
     array
 }
 
-/// Ported from larp v1.1.0 (`reference/larp/crates/larp-loader/src/crash.rs`,
+/// Ported from the port source (`reference/port-source/crates/*-loader/src/crash.rs`,
 /// GPL-3.0-or-later): at a breakpoint (usually a title assertion), the ten words at +0x180 to
-/// +0x1c8 of the thread's title TLS block (slot `index` of the TLS array at `array`). larp saw
+/// +0x1c8 of the thread's title TLS block (slot `index` of the TLS array at `array`). The port source saw
 /// one assertion fire on a pointer read from the texture-request job's lists there; the words
-/// show how wide the write that spoiled it was. larp loads them directly; here every read goes
+/// show how wide the write that spoiled it was. The port source loads them directly; here every read goes
 /// through [`read_memory`], so a bad array or block pointer gives `None` instead of a second
 /// fault inside the reporter. `None` also when the array or the slot is 0 (no block).
 fn title_tls_words(array: usize, index: u32) -> Option<String> {
@@ -828,13 +828,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         line(format!("  code in memory around the fault: {code}"));
     }
     // At a breakpoint (usually a title assertion), the words of the faulting thread's title TLS
-    // block (from larp's crash.rs, see `title_tls_words`). This runs on the faulting thread.
+    // block (from the port source's crash.rs, see `title_tls_words`). This runs on the faulting thread.
     if code == EXCEPTION_BREAKPOINT
         && let Some(index) = crate::tls::title_tls_index()
         && let Some(words) = title_tls_words(tls_array(), index)
     {
         line(words);
-        // What larp's TLS write watch saw of this thread's words.
+        // What the port source's TLS write watch saw of this thread's words.
         #[cfg(feature = "diagnostics")]
         {
             let mut slot = [0u8; 8];

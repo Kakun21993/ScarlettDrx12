@@ -387,7 +387,7 @@ impl Tables {
         Tables::parse_with(bytes, old_bc7_reading())
     }
 
-    /// (larp) [`Tables::parse`], with the BC7 dictionary's indices read as
+    /// (ported) [`Tables::parse`], with the BC7 dictionary's indices read as
     /// before the fix when `old_bc7` is set (see [`old_bc7_reading`]).
     pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
@@ -538,7 +538,7 @@ impl Tables {
                 // index, so the stored indices land one pixel late and the
                 // last spills into set 1, which no entry uses (0 bits).
                 if old_bc7 {
-                    // (larp A/B) The reading before the fix: skip the word, 31 indices.
+                    // (the port source A/B) The reading before the fix: skip the word, 31 indices.
                     r.u16();
                     for v in &mut ix.ix.as_flattened_mut()[..31] {
                         *v = r.u16() as i16;
@@ -570,23 +570,23 @@ impl Tables {
     }
 }
 
-/// `DARNER_BCPACK_OLD_BC7=1` (from larp): read the BC7 dictionary's indices
+/// `DARNER_BCPACK_OLD_BC7=1` (from the port source): read the BC7 dictionary's indices
 /// as before the fix (skip the word after the widths, 31 indices), for an
 /// A/B. Off by default: that reading differs from the console's decoder.
 pub fn old_bc7_reading() -> bool {
     std::env::var_os("DARNER_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
-/// `DARNER_LARP_BCPACK_TAIL=1` (larp's way): bytes after the last one the
+/// `DARNER_PORTED_BCPACK_TAIL=1` (the ported way): bytes after the last one the
 /// lanes need are ignored instead of having to be zero. Off by default:
 /// Darner rejects a nonzero tail. Read once.
-pub fn larp_ignore_tail() -> bool {
+pub fn ported_ignore_tail() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_BCPACK_TAIL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_BCPACK_TAIL").is_some_and(|v| v == "1"))
 }
 
 /// Tables read at run time from the file named by `DARNER_BCPACK_TABLES`
-/// (larp's loader without a built-in copy): `None` when the variable is unset
+/// (the port source's loader without a built-in copy): `None` when the variable is unset
 /// or the file is missing or invalid, and callers then keep
 /// [`Tables::builtin`]. Read once per process.
 pub fn tables_from_env() -> Option<&'static Tables> {
@@ -923,7 +923,7 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             }) {
                 return Err(Error("invalid lane terminal state"));
             }
-            if !larp_ignore_tail() && src[*src_pos..].iter().any(|&b| b != 0) {
+            if !ported_ignore_tail() && src[*src_pos..].iter().any(|&b| b != 0) {
                 return Err(Error("nonzero data after the stream"));
             }
             return Ok(());
@@ -3942,13 +3942,13 @@ mod tests {
         );
     }
 
-    /// (larp) The BC7 dictionary as the console's decoder reads it: the word
+    /// (ported) The BC7 dictionary as the console's decoder reads it: the word
     /// after the widths is pixel 0's index (the widths again in all entries
     /// but the first), so set 1 holds only the spilled 32nd word. The old
     /// reading (`DARNER_BCPACK_OLD_BC7=1`) is the same words one pixel
     /// earlier. Needs the table file in `DARNER_BCPACK_TABLES`; skipped without it.
     #[test]
-    fn larp_bc7_dictionary_indices_line_up() {
+    fn ported_bc7_dictionary_indices_line_up() {
         let Some(path) = std::env::var_os("DARNER_BCPACK_TABLES") else {
             return;
         };

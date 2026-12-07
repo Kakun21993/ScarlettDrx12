@@ -1,10 +1,10 @@
 @echo off
 setlocal
-title Larp - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
-set "LARP_ROOT=%~dp0"
-if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
-set "PIPELINES=%LARP_ROOT%\cache\pipelines"
-if not "%LARP_PIPELINE_CACHE_DIR%"=="" set "PIPELINES=%LARP_PIPELINE_CACHE_DIR%"
+title Darner - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
+set "DARNER_ROOT=%~dp0"
+if "%DARNER_ROOT:~-1%"=="\" set "DARNER_ROOT=%DARNER_ROOT:~0,-1%"
+set "PIPELINES=%DARNER_ROOT%\cache\pipelines"
+if not "%DARNER_PIPELINE_CACHE_DIR%"=="" set "PIPELINES=%DARNER_PIPELINE_CACHE_DIR%"
 
 net session >nul 2>&1
 if errorlevel 1 (

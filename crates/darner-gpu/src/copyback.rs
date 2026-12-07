@@ -205,14 +205,14 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-// Merge note: larp's `behind` (the list behind a submission that copies the
+// Merge note: the port source's `behind` (the list behind a submission that copies the
 // textures and readback objects its lists wrote into their readback buffers)
-// is cut. It needs larp's host-list design (`HostList::record_behind`,
+// is cut. It needs the port source's host-list design (`HostList::record_behind`,
 // `wrote`, `readback_writes`, `defer_texture_backs`, `defer_readback_backs`,
 // `layouts_submitted`), the enhanced-barrier layouts (`crate::barriers`
-// `bracket`, `record_textures`) and larp's `Host::submit` to call it; none
-// was ported. So with `DARNER_LARP_HOOKS=1` (the front end's copyback hooks)
-// and `DARNER_LARP_OWNED=1` (readback objects taken as the GPU's) nothing is
+// `bracket`, `record_textures`) and the port source's `Host::submit` to call it; none
+// was ported. So with `DARNER_PORTED_HOOKS=1` (the front end's copyback hooks)
+// and `DARNER_PORTED_OWNED=1` (readback objects taken as the GPU's) nothing is
 // ever copied back; Darner's defaults never reach this module.
 
 /// The copies into textures' readback buffers of a submission that has

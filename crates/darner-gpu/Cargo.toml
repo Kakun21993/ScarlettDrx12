@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
-# mimalloc (MIT) as the global allocator instead of the Windows heap (after HotScarlett).
+# mimalloc (MIT) as the global allocator instead of the Windows heap (after a contributor's build).
 mimalloc = { version = "0.1.52", default-features = false }
 zlib-rs.workspace = true
 tracing.workspace = true
@@ -20,7 +20,7 @@ darner-formats.workspace = true
 darner-simd.workspace = true
 darner-pipeline.workspace = true
 darner-shader = { workspace = true, features = ["host"] }
-# larp: Tracy profiler zones (crates/darner-tracy).
+# The port source: Tracy profiler zones (crates/darner-tracy).
 darner-tracy.workspace = true
 
 [build-dependencies]
@@ -40,7 +40,7 @@ bench-remote = []
 # The frame recorder (`DARNER_RECORD`, crate::replay::record) without the rest of diagnostics:
 # the offline player stays in diagnostics builds.
 record = []
-# NVIDIA's Aftermath (`aftermath.rs`, from larp): off in every build unless asked for.
+# NVIDIA's Aftermath (`aftermath.rs`, from the port source): off in every build unless asked for.
 aftermath = []
 
 [lints]

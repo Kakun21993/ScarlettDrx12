@@ -1,6 +1,6 @@
 # Frequently Asked Questions (Community Q&A)
 
-Answers to the most common questions from Reddit and GitHub Issues.
+Answers to the most common questions.
 
 ---
 
@@ -25,25 +25,25 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 
 ### 3. How do I go Fullscreen?
 - Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen.
-- Or, in Enhanced `darner.exe`, add `$env:DARNER_DISPLAY_MODE = 'borderless'` inside `Darner\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
+- Or, in `darner.exe`, add `$env:DARNER_DISPLAY_MODE = 'borderless'` inside `Darner\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
 
 ---
 
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
 Two possibilities:
 1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Darner\` folder.
-2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://github.com/gamingwithhomie/darner/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Darner\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\darner.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Darner\` folder.
+2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://git.gtahub.st/TrustNo1/Darner/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Darner\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\darner.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Darner\` folder.
 
 ---
 
 ### 5. Do I still need NVIDIA Profile Inspector? Why did Profile Inspector not stop my crashes?
-- **With Enhanced `darner.exe`:** **No** — just run `& "C:\path\to\Darner\bin\darner.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
-- **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add `victory.exe` in step 10 instead of **`darner.exe`**! Because the executable is named **`darner.exe`**, adding `victory.exe` leaves `darner.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `darner.exe` is still at 512 MiB).
-- **Manual NVIDIA Profile Inspector steps (if using stock `darner.exe`):**
+- **With `darner.exe`:** **No** — just run `& "C:\path\to\Darner\bin\darner.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
+- **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add the old executable name in step 10 instead of **`darner.exe`**! Because the executable is named **`darner.exe`**, adding another name leaves `darner.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `darner.exe` is still at 512 MiB).
+- **Manual NVIDIA Profile Inspector steps (if you prefer to set it by hand):**
   1. Open `nvidiaProfileInspector.exe`, click **Create new profile** (sun/star icon), name it `darner`.
   2. Enable the **Show unknown settings** filter icon (top bar) so hidden driver hex keys appear.
   3. Find **`0x001ABC0F`** and set it to **`0x80000000`** (2 GB, for 12 GB+ GPUs) or **`0x40000000`** (1 GB, for 8–10 GB GPUs).
-  4. Click **Add application to current profile** and select **`Darner\bin\darner.exe`** *(NOT `victory.exe`!)*.
+  4. Click **Add application to current profile** and select **`Darner\bin\darner.exe`** *(no other name)*.
   5. Click **Apply changes** (top right).
 
 ---
@@ -70,11 +70,10 @@ Two possibilities:
 
 ### 8. Copying saves crashed Darner or started a new game from scratch!
 - **Started from scratch:** You must copy **both** `saves\` **and** `storage\` into `Darner\data\7952987A\` (so you have `Darner\data\7952987A\saves\` and `Darner\data\7952987A\storage\`), with no extra nested folder.
-- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Darner\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+- **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from another install — only copy the **`saves`** and **`storage`** folders! Delete `Darner\data\7952987A\settings.ini` if you accidentally copied another install's settings file.
 
 ---
 
-### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
-- The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
-- The [`stock-original`](https://github.com/gamingwithhomie/darner/tree/stock-original) branch is the **exact, unmodified** source archive.
-- Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p darner` yourself.
+### 9. Where does the source code come from, and what if I don't trust prebuilt `.exe` files?
+- The source is this repository, under GPL-3.0-or-later (see `LICENSE` and `THIRD-PARTY-NOTICES.md`).
+- Every line is public and auditable in its commit history. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p darner` yourself.

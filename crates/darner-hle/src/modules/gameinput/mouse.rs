@@ -33,7 +33,7 @@ pub enum ControlsMode {
 pub fn controls_mode() -> ControlsMode {
     static MODE: OnceLock<ControlsMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let v = std::env::var("DARNER_LARP_CONTROLS")
+        let v = std::env::var("DARNER_PORTED_CONTROLS")
             .or_else(|_| std::env::var("DARNER_CONTROLS"))
             .unwrap_or_default()
             .trim()
@@ -47,9 +47,9 @@ pub fn controls_mode() -> ControlsMode {
 }
 
 pub fn mnk_enabled() -> bool {
-    // Darner merge: larp's mouse and keyboard runs only with larp's input
-    // routing (`DARNER_LARP_INPUT=1`); Darner's own MnK is the default.
-    if !super::larp_input() {
+    // Darner merge: the port source's mouse and keyboard runs only with the port source's input
+    // routing (`DARNER_PORTED_INPUT=1`); Darner's own MnK is the default.
+    if !super::ported_input() {
         return false;
     }
     if controls_mode() == ControlsMode::Pad {

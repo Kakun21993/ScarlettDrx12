@@ -3,7 +3,7 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-// (larp's `agility` is left out: Darner's `match_d3d12_core` below picks the runtime and exports
+// (the port source's `agility` is left out: Darner's `match_d3d12_core` below picks the runtime and exports
 // the same two symbols.)
 #[cfg(windows)]
 mod advisor;
@@ -43,10 +43,10 @@ mod subrender;
 mod translate;
 #[cfg(windows)]
 mod warm;
-// From larp (`apps/larp`): title hooks and replaced title functions (`DARNER_LARP_HOOKS=1`),
-// the mods' host name, the startup advisor and larp's log zip.
+// From the port source (`apps/*`): title hooks and replaced title functions (`DARNER_PORTED_HOOKS=1`),
+// the mods' host name, the startup advisor and the port source's log zip.
 #[cfg(windows)]
-// cut (merge): `mod mips` (larp's mip streaming hooks need darner_gpu::mips, which was cut).
+// cut (merge): `mod mips` (the port source's mip streaming hooks need darner_gpu::mips, which was cut).
 #[cfg(windows)]
 mod pieces;
 #[cfg(windows)]
@@ -556,13 +556,13 @@ enum Command {
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit. (From larp: placed with
-        /// `DARNER_LARP_HOOKS=1`; Darner's own is `DARNER_STREAM_BUDGET_MB`.)
+        /// only; the title drops levels to fit. (From the port source: placed with
+        /// `DARNER_PORTED_HOOKS=1`; Darner's own is `DARNER_STREAM_BUDGET_MB`.)
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
-        /// programs share, or to run as a smaller card. (From larp.)
+        /// programs share, or to run as a smaller card. (From the port source.)
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
@@ -657,10 +657,10 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
 }
 
 /// The most a budget option takes, in MB (1 TiB): more would overflow `<< 20` on the way
-/// to bytes (from larp).
+/// to bytes (from the port source).
 const MAX_BUDGET_MB: u64 = 1_048_576;
 
-/// `--stream-budget` and `--card-budget` (from larp): 1 to [`MAX_BUDGET_MB`].
+/// `--stream-budget` and `--card-budget` (from the port source): 1 to [`MAX_BUDGET_MB`].
 fn parse_budget_mb(value: &str) -> Result<u64, String> {
     let mb = value
         .parse::<u64>()
@@ -672,17 +672,17 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
-/// larp's start, before anything that can load a mod: the main module shown under
-/// `DARNER_HOST_NAME` while mods load (`host_name`), larp's advisor
-/// (`DARNER_LARP_ADVISOR=1`), Darner's MFG Unlocker and mods folder unless larp's loaders are
-/// asked for, then larp's (`mods::load_all`: `DARNER_LARP_MFG=1`, `DARNER_LARP_MODS=1`).
+/// The port source's start, before anything that can load a mod: the main module shown under
+/// `DARNER_HOST_NAME` while mods load (`host_name`), the port source's advisor
+/// (`DARNER_PORTED_ADVISOR=1`), Darner's MFG Unlocker and mods folder unless the port source's loaders are
+/// asked for, then the port source's (`mods::load_all`: `DARNER_PORTED_MFG=1`, `DARNER_PORTED_MODS=1`).
 #[cfg(windows)]
 fn load_mods_and_mfg(darner_mfg: impl FnOnce()) {
     let host = host_name::apply();
-    if std::env::var("DARNER_LARP_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+    if std::env::var("DARNER_PORTED_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         advisor::check();
     }
-    if !mods::larp_mfg_wanted() {
+    if !mods::ported_mfg_wanted() {
         darner_mfg();
     }
     // The mods folder (off unless DARNER_MODS=1).
@@ -693,7 +693,7 @@ fn load_mods_and_mfg(darner_mfg: impl FnOnce()) {
 fn main() -> Result<()> {
     let command_line: Vec<_> = std::env::args_os().collect();
     // Settings, saves and caches kept under the project's earlier name are found under this one.
-    // Not for a look at the help or the version (codeberg #171): those moved the old folder.
+    // Not for a look at the help or the version (old tracker #171): those moved the old folder.
     let only_looking = command_line.iter().skip(1).filter_map(|arg| arg.to_str())
         .any(|arg| matches!(arg, "-h" | "--help" | "-V" | "--version" | "help"));
     darner_core::renamed::carry_over_with(!only_looking);
@@ -729,7 +729,7 @@ fn main() -> Result<()> {
         }
     };
     i18n::initialize(explicit);
-    // The Tracy profiler (from larp; nothing without the `tracy` feature).
+    // The Tracy profiler (from the port source; nothing without the `tracy` feature).
     darner_tracy::thread_name("darner-main");
     darner_tracy::wait_for_profiler();
     if let Some(language) = explicit.filter(|tag| !tag.trim().is_empty()) {
@@ -800,7 +800,7 @@ fn main() -> Result<()> {
             darner_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             // The mods folder (off unless DARNER_MODS=1): after MFG's slot, before the title runs.
-            // (larp's host name, advisor and loaders around them: `load_mods_and_mfg`.)
+            // (the port source's host name, advisor and loaders around them: `load_mods_and_mfg`.)
             load_mods_and_mfg(play::load_mfg);
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             // Every question is asked and answered: the console goes out of the way.
@@ -995,12 +995,12 @@ fn main() -> Result<()> {
             title_args,
         } => {
             darner_hle::runtime::set_title_args(title_args);
-            // larp's start options chosen in its settings menu, where the environment and the
-            // command line leave them, and its two budgets (`run::larp_start`).
+            // The port source's start options chosen in its settings menu, where the environment and the
+            // command line leave them, and its two budgets (`run::ported_start`).
             #[cfg(windows)]
             {
                 let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
-                run::larp_budgets(stream_budget, card_budget);
+                run::ported_budgets(stream_budget, card_budget);
             }
             #[cfg(not(windows))]
             let _ = (stream_budget, card_budget);
@@ -1031,9 +1031,9 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         #[cfg(windows)]
-        // larp's zip (the Windows user name taken out of the logs) with DARNER_LARP_ZIP_LOGS=1.
+        // The port source's zip (the Windows user name taken out of the logs) with DARNER_PORTED_ZIP_LOGS=1.
         Command::ZipLogs => {
-            if std::env::var("DARNER_LARP_ZIP_LOGS").is_ok_and(|v| v.trim() == "1") {
+            if std::env::var("DARNER_PORTED_ZIP_LOGS").is_ok_and(|v| v.trim() == "1") {
                 ziplogs::run()
             } else {
                 zip_logs()
@@ -1097,7 +1097,7 @@ fn show_config() -> Result<()> {
             .as_ref()
             .map_or("(none)".into(), |p| p.display().to_string())
     );
-    // The display language (from larp).
+    // The display language (from the port source).
     let tag = darner_core::i18n::language();
     let lang_name = darner_core::i18n::language_name(tag).unwrap_or(tag);
     println!("language    : {tag} ({lang_name})");

@@ -6,7 +6,7 @@
 //! intros), `all` those that loop too (menu backgrounds, which then stay
 //! dark). Either way only until the world is first shown: movies in play
 //! (missions' cutscenes) always play, as skipping one crashed the title's
-//! script at +0x3de5030 (codefloe #211). `DARNER_SKIP_INTRO=1` (from larp,
+//! script at +0x3de5030 (old tracker #211). `DARNER_SKIP_INTRO=1` (from the port source,
 //! used when `DARNER_SKIP_BINK` is off) skips only the intro, straight to the
 //! menu: the title opens its movies from memory, so no name reaches the DLL,
 //! and the intro is the first movie, skipped only when its size and length
@@ -36,16 +36,15 @@
 //! frame generation that a movie is being shown. Only the first Bink DLL's
 //! export address can be wrapped; a second one is reported and left alone.
 //!
-//! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
-//! code written anew for Darner's loader), as carried in
-//! CuteBooty/victory-8gb; moved under `modules` for this tree.
+//! Written by a contributor (code written anew for Darner's loader); moved under `modules` for
+//! this tree.
 //!
-//! larp v1.1.0's `bink.rs` (roadmap F9a) is an older copy of this file, from
+//! The port source's `bink.rs` (roadmap F9a) is an older copy of this file, from
 //! before the pause, the frame copies, the `GetProcAddress` exports and the
 //! rule that only movies before the world are skipped, plus one addition:
-//! `LARP_SKIP_INTRO=1`, which skips the first movie only, and only when it is
+//! `*_SKIP_INTRO=1`, which skips the first movie only, and only when it is
 //! the intro (3840x2160, 450 frames), ported as `DARNER_SKIP_INTRO=1`
-//! ([`Mode::Intro`]). larp needs it because its `LARP_SKIP_BINK=1` also skips
+//! ([`Mode::Intro`]). The port source needs it because its `*_SKIP_BINK=1` also skips
 //! mission movies, which this file's world rule never does. In starts that
 //! load a save, the intro is the only movie the title opens before the world
 //! (10 logs, 2026-12-06: the intro skipped 10 times out of 10, the other 76
@@ -69,7 +68,7 @@ enum Mode {
     /// Movies that play once.
     NotLooping,
     All,
-    /// Only the intro (`DARNER_SKIP_INTRO=1`, from larp).
+    /// Only the intro (`DARNER_SKIP_INTRO=1`, from the port source).
     Intro,
 }
 
@@ -260,7 +259,7 @@ fn skipped(movie: *mut Movie) -> bool {
             }
             // Only before the world is first shown (logos, intros, menus): a mission's movie
             // in play is waited for by its script, which read a null object at +0x3de5030
-            // when the movie ended at once (codefloe #211, #162).
+            // when the movie ended at once (old tracker #211, #162).
             let in_world = darner_gpu::world_since().is_some();
             let wanted = if mode == Mode::Intro as u8 {
                 first_movie && (m.width, m.height, m.frames) == INTRO
@@ -550,7 +549,7 @@ mod tests {
         close(&mut *intro, 0, 0, 0);
         close(&mut *menu, 0, 0, 0);
 
-        // The intro only (larp's DARNER_SKIP_INTRO): the first movie, when it
+        // The intro only (the port source's DARNER_SKIP_INTRO): the first movie, when it
         // is the 4K one of 450 frames; not another movie, nor a later one
         // like the intro.
         FIRST_SEEN.store(false, Ordering::Relaxed);

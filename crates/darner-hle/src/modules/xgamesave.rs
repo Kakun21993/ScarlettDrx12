@@ -2008,7 +2008,7 @@ mod tests {
         assert!(!slot.join("v2").exists());
     }
 
-    /// From larp: a torn newer manifest, a newer version missing a blob, a
+    /// From the port source: a torn newer manifest, a newer version missing a blob, a
     /// version of another slot and a non-canonical `v09` together neither
     /// displace the last complete save nor stop the next update going above
     /// them all.

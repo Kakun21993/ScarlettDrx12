@@ -18,8 +18,7 @@
 //! their own ([`screen_budget`]): the title fills its lighting tables with
 //! such draws once, at the world's first frame, and behind a world's worth of
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
-//! its end (run textures-d2, the first after a new translation; Belobug
-//! 18e57db8 found the same).
+//! its end (run textures-d2, the first after a new translation; 18e57db8 found the same).
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -295,7 +294,7 @@ fn leave_out() -> &'static [String] {
 /// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
 /// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
-/// fxceless/victory-fork's README of 2026-11-27 names the same two programs and form). Left
+/// a contributor's fork README of 2026-11-27 names the same two programs and form). Left
 /// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739);
 /// `DARNER_WATER_LIGHT=1` (or WATER LIGHT in the F1 menu) runs them again.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
@@ -309,16 +308,16 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
 /// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Left out on AMD GPUs
-/// with `DARNER_LARP_AMD_GLASS_SKIP=1` (larp does it by default; Darner keeps
+/// with `DARNER_PORTED_AMD_GLASS_SKIP=1` (the port source does it by default; Darner keeps
 /// the shader unless asked), kept even then with `DARNER_AMD_GLASS_PREPASS=1`.
-/// From larp.
+/// From the port source.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     if *KEEP.get_or_init(|| {
         std::env::var_os("DARNER_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")
-            || !std::env::var_os("DARNER_LARP_AMD_GLASS_SKIP").is_some_and(|v| v == "1")
+            || !std::env::var_os("DARNER_PORTED_AMD_GLASS_SKIP").is_some_and(|v| v == "1")
     }) {
         return false;
     }
@@ -383,7 +382,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
 /// map, which the title dispatches once: a dispatch dropped while its pipeline
 /// was still being made left the faces without their skin, eyes and teeth
 /// floating (the pipeline was made 29.8 s after its first bind on an RTX 4090,
-/// TaynanGT/Vice-Tay#372; avatarmanz/VIctory-7900XTX#166). Made at creation it
+/// an upstream report; an upstream report). Made at creation it
 /// was ready 48 s before that bind there.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
@@ -564,7 +563,7 @@ fn reserve_driver_retry(next: &AtomicU64, now: u64) -> bool {
 /// for it makes it again from there (a library load, milliseconds). Each
 /// pipeline kept alive holds the driver's code for it in the PC's memory for
 /// the whole run, and a session draws with a few thousand of the tens of
-/// thousands made ahead (CNF's layer measured 11.7 GB resident with all of
+/// thousands made ahead (the port source's layer measured 11.7 GB resident with all of
 /// them kept). Compute pipelines are kept: the title creates each it uses,
 /// and they are the slowest to make again. Off by default until measured.
 fn release_ahead() -> bool {
@@ -574,14 +573,14 @@ fn release_ahead() -> bool {
     })
 }
 
-/// larp's graphics pipeline residency, set at the start by the launcher
+/// The port source's graphics pipeline residency, set at the start by the launcher
 /// (`DARNER_KEEP_GRAPHICS_PIPELINES=1` or `keep_graphics_pipelines = on`;
 /// off unless asked): kept, every graphics pipeline made ahead stays made
 /// for the run, as if `DARNER_PIPELINE_RELEASE=0`.
 static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 
-/// Sets [`KEEP_GRAPHICS_PIPELINES`] before any host pipeline is made. From larp.
-/// shortcut: larp's commit-headroom report and its keeping of the pipelines
+/// Sets [`KEEP_GRAPHICS_PIPELINES`] before any host pipeline is made. From the port source.
+/// shortcut: the port source's commit-headroom report and its keeping of the pipelines
 /// drawn in earlier runs (its list of creations) are not ported.
 pub fn configure_graphics_pipeline_residency(keep: bool) {
     if KEEP_GRAPHICS_PIPELINES.set(keep).is_ok() {
@@ -804,15 +803,15 @@ pub(crate) fn waiting() -> u64 {
 /// The title's watchdog heartbeat (0: not known for this build).
 static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
 
-/// `DARNER_LARP_WATCHDOG_FEED=1` (off by default): the title's watchdog is
-/// fed while pipelines are queued, as larp does ([`feeder`]). Darner keeps its
+/// `DARNER_PORTED_WATCHDOG_FEED=1` (off by default): the title's watchdog is
+/// fed while pipelines are queued, as the port source does ([`feeder`]). Darner keeps its
 /// waits under the watchdog's 30 s instead ([`held_limit`]).
 fn watchdog_feed_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_WATCHDOG_FEED").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_WATCHDOG_FEED").is_some_and(|v| v == "1"))
 }
 
-/// The title's watchdog heartbeat is at `at` (`darner_loader::watchdog_heartbeat`). From larp.
+/// The title's watchdog heartbeat is at `at` (`darner_loader::watchdog_heartbeat`). From the port source.
 pub(crate) fn feed_watchdog_at(at: usize) {
     HEARTBEAT.store(at, Ordering::Relaxed);
     if watchdog_feed_on() {
@@ -823,7 +822,7 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 /// Whether the watchdog is fed for the whole run and not only while
 /// pipelines are queued: with GPU-based validation on (`DARNER_D3D12_DEBUG`
 /// and `DARNER_D3D12_GBV`), which patches every shader and makes a
-/// pipeline's first use take up to a second. From larp.
+/// pipeline's first use take up to a second. From the port source.
 fn feeds_always() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -836,7 +835,7 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 
 /// Starts the thread that feeds the title's watchdog every half second while
 /// pipelines are queued ([`WAITING`]), the title stands in
-/// [`wait_until_all_made`], or [`feeds_always`]. From larp: at its start the
+/// [`wait_until_all_made`], or [`feeds_always`]. From the port source: at its start the
 /// title maps its memory pool for some hundred frames' worth of time without
 /// ending a frame, and that stretch grows with what the workers compile
 /// beside it.
@@ -861,7 +860,7 @@ fn feeder() {
                         fed = true;
                         tracing::info!(
                             whole_run = feeds_always(),
-                            "title's watchdog: fed while pipelines are being made (DARNER_LARP_WATCHDOG_FEED=1)"
+                            "title's watchdog: fed while pipelines are being made (DARNER_PORTED_WATCHDOG_FEED=1)"
                         );
                     }
                 }
@@ -873,12 +872,12 @@ fn feeder() {
     });
 }
 
-/// `DARNER_LARP_HOLD=1` (off by default): the title gets no input from its
+/// `DARNER_PORTED_HOLD=1` (off by default): the title gets no input from its
 /// first pipeline creation until the workers' queue has been empty for
-/// [`HOLD_EMPTY`], as larp holds it at its menu while its pipelines are made.
+/// [`HOLD_EMPTY`], as the port source holds it at its menu while its pipelines are made.
 fn hold_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_HOLD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_HOLD").is_some_and(|v| v == "1"))
 }
 
 /// A title pipeline has been created ([`adopt`]).
@@ -889,7 +888,7 @@ static HOLD_OVER: AtomicBool = AtomicBool::new(false);
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
-/// Whether the title is kept at its menu ([`hold_on`]). From larp.
+/// Whether the title is kept at its menu ([`hold_on`]). From the port source.
 pub(crate) fn holding_input() -> bool {
     static EMPTY_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
     if !hold_on() || HOLD_OVER.load(Ordering::Relaxed) || !CREATED_ANY.load(Ordering::Relaxed) {
@@ -905,7 +904,7 @@ pub(crate) fn holding_input() -> bool {
         return true;
     }
     if !HOLD_OVER.swap(true, Ordering::Relaxed) {
-        tracing::info!("pipelines: the queue is empty, the title gets its input (DARNER_LARP_HOLD=1)");
+        tracing::info!("pipelines: the queue is empty, the title gets its input (DARNER_PORTED_HOLD=1)");
     }
     false
 }
@@ -914,18 +913,18 @@ pub(crate) fn holding_input() -> bool {
 /// meanwhile with [`watchdog_feed_on`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
-/// `DARNER_LARP_WAIT_ALL_MADE=1` (off by default): [`wait_until_all_made`]
+/// `DARNER_PORTED_WAIT_ALL_MADE=1` (off by default): [`wait_until_all_made`]
 /// holds the title's thread until no pipeline is queued.
 fn wait_all_made_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_WAIT_ALL_MADE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_WAIT_ALL_MADE").is_some_and(|v| v == "1"))
 }
 
 /// Called on the title's thread at the end of the routine that builds its
 /// render phases, where the title itself waits for all its pipeline jobs
 /// (`frame_render_phases_create`): with [`wait_all_made_on`] it returns when no
 /// pipeline is queued, so the world does not start with its second batch
-/// still being made; otherwise at once. From larp.
+/// still being made; otherwise at once. From the port source.
 pub(crate) fn wait_until_all_made() {
     if !wait_all_made_on() {
         return;
@@ -1591,7 +1590,7 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
 /// in the whole run, passes over the screen included; past the cap its draws
 /// are dropped at once while the workers build it. The frame's budget is
 /// shared by what asks in a frame, so a slow pipeline bound every frame takes
-/// it again every frame (fxceless/victory-fork#1181: a median of 761 ms a
+/// it again every frame (an upstream report: a median of 761 ms a
 /// frame, 1.3 fps, under vkd3d-proton), and re-waits nearly never pay: every
 /// screen wait that ran out its 10 s once ran out again (55 waits, 550 s; 34
 /// of the 43 waits after such a one too), while every wait under 5 s got its

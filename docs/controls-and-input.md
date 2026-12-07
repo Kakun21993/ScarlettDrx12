@@ -4,7 +4,7 @@
 
 ## 1. Mouse & Keyboard (`DARNER_CONTROLS=auto|mnk|pad`)
 
-Stock `darner` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
+Earlier builds only supported keyboard-as-gamepad buttons with no mouse input. Darner now has Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
@@ -71,7 +71,7 @@ $env:DARNER_PROMPTS = 'keys'
 
 ## 2. PlayStation DualSense / DualSense Edge / DualShock 4
 
-Enhanced `darner.exe` includes **native HID support** over **both USB and Bluetooth** — no third-party remappers needed!
+`darner.exe` includes **native HID support** over **both USB and Bluetooth** — no third-party remappers needed!
 
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
@@ -117,11 +117,11 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ---
 
-## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 4. Native `mods\` Loader & Trainers
 
-Enhanced `darner.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
+`darner.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 
 1. Create a **`mods`** folder inside your `Darner\` folder (`Darner\mods\`).
-2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Darner\mods\`.
-3. **Z-ROX Controller Hold (`DARNER_TRAINER=1`):** When `DARNER_TRAINER=1` is set, `darner.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
+2. Drop your trainer `.dll` or `.asi` (e.g., `trainer.dll`) into `Darner\mods\`.
+3. **Trainer Controller Hold (`DARNER_TRAINER=1`):** When `DARNER_TRAINER=1` is set, `darner.exe` maps the trainer's shared memory page (`0x5A52_4F58_0000`) so navigating the trainer's menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:DARNER_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.

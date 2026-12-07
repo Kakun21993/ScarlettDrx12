@@ -182,7 +182,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the mappings reach the queues (larp's `Host::tiles_send`, not in Darner): off, so
+/// Whether the mappings reach the queues (the port source's `Host::tiles_send`, not in Darner): off, so
 /// [`tier`] is 0 and every buffer is made whole.
 const SENT: bool = false;
 
@@ -213,8 +213,8 @@ fn tier(device: &ID3D12Device) -> i32 {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
     let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
-    // Merge note: the mappings go to the queues through larp's `Host::tiles_send` and
-    // `Host::geometry_tiles_sent`, called from larp's `Host::submit` ([`send`]); neither was
+    // Merge note: the mappings go to the queues through the port source's `Host::tiles_send` and
+    // `Host::geometry_tiles_sent`, called from the port source's `Host::submit` ([`send`]); neither was
     // ported to Darner, so a reserved buffer would never have memory mapped: every buffer is
     // made whole ([`SENT`]).
     if !SENT {
@@ -535,7 +535,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
-    // Merge note: larp sends these through `Host::tiles_send` (unmaps behind the compute
+    // Merge note: the port source sends these through `Host::tiles_send` (unmaps behind the compute
     // flights, maps marked for the compute queue) and signals the pieces' fence
     // (`Host::geometry_tiles_sent`); neither is in Darner. No reserved buffer is made there
     // ([`SENT`]), so there is nothing to send.

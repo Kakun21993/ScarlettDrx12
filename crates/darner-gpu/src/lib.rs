@@ -30,7 +30,7 @@ mod bench;
 pub use bench::flush_frame_csv_on_exit;
 #[cfg(windows)]
 mod mirror;
-// Public and in every Windows build (larp): `darner-hle` calls `capture::key()` (F7).
+// Public and in every Windows build (ported): `darner-hle` calls `capture::key()` (F7).
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
@@ -67,7 +67,7 @@ mod copystat {
 
 /// mimalloc instead of the Windows heap: our threads make and free many
 /// small blocks a frame (lists, steps, tables). Diagnostics builds count
-/// every block over it (`copystat`'s `Counting`). After HotScarlett (GPL-3.0),
+/// every block over it (`copystat`'s `Counting`). After a contributor's build (GPL-3.0),
 /// which measured it with fat LTO; mimalloc is MIT.
 #[cfg(not(all(windows, feature = "diagnostics")))]
 #[global_allocator]
@@ -85,7 +85,7 @@ mod draw;
 #[cfg(windows)]
 pub mod dxr;
 
-// larp's modules (ported in the larp merge), declared with larp's gating.
+// The port source's modules (ported in the port-source merge), declared with the port source's gating.
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -107,7 +107,7 @@ mod passes;
 pub mod pager;
 pub mod pieces;
 // cut (merge): `mod mips` (streamed mip levels on the card under handles;
-// file kept) needs larp's texture events (`crate::texevents`) and host
+// file kept) needs the port source's texture events (`crate::texevents`) and host
 // texture queue, not ported.
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -136,7 +136,7 @@ pub mod passrec;
 mod perf_flags;
 mod finals;
 pub mod cardzones;
-// cut (merge, gB): `mod fillclose` (file kept) needs larp's `host::StepFrom`
+// cut (merge, gB): `mod fillclose` (file kept) needs the port source's `host::StepFrom`
 // copy steps, not ported.
 mod formatviews;
 mod halves;
@@ -151,16 +151,16 @@ mod rt;
 pub mod shader_replace;
 mod staging;
 // cut (merge): `mod nullviews` (diagnostics; file kept): its only writer is
-// `descriptor::stage`, larp's staged views, not ported.
+// `descriptor::stage`, the port source's staged views, not ported.
 #[cfg(feature = "diagnostics")]
 mod skinstat;
-// cut (merge): `mod texevents` (larp's texture events for placed textures;
-// file kept) needs larp's descriptor design (decision 0007, `host::By`
+// cut (merge): `mod texevents` (the port source's texture events for placed textures;
+// file kept) needs the port source's descriptor design (decision 0007, `host::By`
 // makings, slot lists), resource registry (`resource::object_at`,
 // `textures_at`, `evented`, `AtAddress`, `host_copy_stated`) and
 // enhanced-barrier layouts, none ported.
 // cut (merge): `mod pickwatch` (diagnostics, `DARNER_WATCH_PICKS`; file
-// kept) needs larp's host heap `pick_key`/`describe_pick`, not ported.
+// kept) needs the port source's host heap `pick_key`/`describe_pick`, not ported.
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod titleviews;
@@ -489,7 +489,7 @@ mod root_args;
 
 #[cfg(windows)]
 pub use host::on_failure;
-// larp's host hooks (Darner's own `on_frame_thread` below stays).
+// The port source's host hooks (Darner's own `on_frame_thread` below stays).
 #[cfg(windows)]
 pub use host::{alt_enter, on_every_report, on_report, set_borderless};
 pub use output_mode::{set_default_present_cap, set_present_size};
@@ -594,7 +594,7 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_committed, title_memory_section_gone};
 
 /// A view of title memory mapped at `[at, at + len)` from `section` at
-/// `offset`: Darner's `inplace` keeps it, and larp's `titleviews` (the
+/// `offset`: Darner's `inplace` keeps it, and the port source's `titleviews` (the
 /// aliases `watch` reads) is told as well.
 #[cfg(windows)]
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
@@ -613,7 +613,7 @@ pub use watch::{
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views,
     stream_written as stream_memory_written, writing as kernel_will_write, Remapping,
 };
-// larp's: view counts and the kernel's writes (Darner's signatures of the
+// The port source's: view counts and the kernel's writes (Darner's signatures of the
 // reading/remapping functions above stay the exported ones).
 #[cfg(windows)]
 pub use watch::{

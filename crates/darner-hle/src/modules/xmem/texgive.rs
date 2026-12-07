@@ -1,6 +1,6 @@
 //! `DARNER_TEX_DISCARD=1`: the runtime's half of giving up title textures'
-//! memory (`darner_gpu` `texdiscard`). Ported from CNF's `streamed.rs`
-//! (`give_up`); CNF knows a page holds only loaded textures' bytes from its
+//! memory (`darner_gpu` `texdiscard`). Ported from the port source's `streamed.rs`
+//! (`give_up`); the port source knows a page holds only loaded textures' bytes from its
 //! own texture registry, here it is known from what wrote it.
 //!
 //! **The book.** For every physical page (a section's 64 KiB slice), which

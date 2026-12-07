@@ -1,5 +1,5 @@
 //! The title's alias pool on the card only (`DARNER_ALIAS_ON_CARD=1`; off by
-//! default). Ported from CNF's regions.rs / xmem.rs (the uncommitted alias
+//! default). Ported from the port source's regions.rs / xmem.rs (the uncommitted alias
 //! pool section), adapted to Darner's xmem and fault handler.
 //!
 //! The title reserves one pool of addresses for the render targets and

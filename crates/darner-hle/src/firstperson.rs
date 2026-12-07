@@ -1,7 +1,7 @@
 //! The title's first-person view, which no control of its reaches
-//! (`DARNER_FIRST_PERSON=1`, `darner_game::FirstPerson`). Ported from larp
-//! v1.1.0's `crates/larp-hle/src/firstperson.rs` and the hook of
-//! `apps/larp/src/hooks.rs` (`first_person`; GPL-3.0, as ours), written as
+//! (`DARNER_FIRST_PERSON=1`, `darner_game::FirstPerson`). Ported from the port source
+//! v1.1.0's `crates/*-hle/src/firstperson.rs` and the hook of
+//! `apps/*/src/hooks.rs` (`first_person`; GPL-3.0, as ours), written as
 //! an entry hook through `darner_loader::callhook`, like [`crate::tablefill`].
 //!
 //! The title's own test for that view is true when its view mode is 2; its
@@ -10,7 +10,7 @@
 //! which runs on the title's camera thread; switched off, the value found
 //! there is put back. A short black cut, as when the title changes view.
 //!
-//! What did not work (larp `crates/larp-game/src/hooks.rs`, `FirstPerson`):
+//! What did not work (the port source `crates/*-game/src/hooks.rs`, `FirstPerson`):
 //! the title's camera switch, the director's phone flags, and its class
 //! factory for the camera; only the view mode answers.
 //!
@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// The view mode the title's first-person test finds true (larp
+/// The view mode the title's first-person test finds true (the port source
 /// `firstperson.rs:14`).
 const FIRST_PERSON: u32 = 2;
 
@@ -31,7 +31,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicU32 = AtomicU32::new(0);
 
-/// The option's value (also from larp's settings `first_person`, its menu
+/// The option's value (also from the port source's settings `first_person`, its menu
 /// row and F7: `crate::settings`).
 pub fn set(on: bool) {
     ON.store(on, Ordering::Release);
@@ -42,7 +42,7 @@ pub fn on() -> bool {
 }
 
 /// What to write over the title's mode `now`, given the option and what is
-/// held (`Some(saved)`): `(write, held after)`. Larp `firstperson.rs:37-52`.
+/// held (`Some(saved)`): `(write, held after)`. The port source `firstperson.rs:37-52`.
 fn step(on: bool, now: u32, held: Option<u32>) -> (Option<u32>, Option<u32>) {
     if on {
         if now != FIRST_PERSON {
@@ -98,7 +98,7 @@ static MODE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// and first whole instructions) and turns the view on. `view_state` is the
 /// address of the accessor (no arguments) that returns the object holding
 /// the view mode, a u32 `mode_at` bytes into it. The accessor is called,
-/// not hooked, and larp gives no bytes for it to check.
+/// not hooked, and the port source gives no bytes for it to check.
 ///
 /// # Safety
 /// The addresses are this build's, in its mapped image, the prologue
@@ -116,7 +116,7 @@ pub unsafe fn install(select: (usize, &[u8]), view_state: usize, mode_at: usize)
 }
 
 /// At the selector's entry. Its arguments are not known: the thunk keeps
-/// every volatile register (larp `hooks.rs:2151-2159`).
+/// every volatile register (the port source `hooks.rs:2151-2159`).
 #[cfg(windows)]
 unsafe extern "C" fn select_entered(_regs: *mut darner_loader::callhook::Regs) {
     let accessor = VIEW_STATE.load(Ordering::Acquire);
@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(step(true, 1, None), (Some(FIRST_PERSON), Some(1)));
         assert_eq!(step(true, FIRST_PERSON, Some(1)), (None, Some(1)));
         assert_eq!(step(false, FIRST_PERSON, Some(1)), (Some(1), None));
-        // The sequence of larp's test: 1, on, 2, 2, off, 1, 1.
+        // The sequence of the port source's test: 1, on, 2, 2, off, 1, 1.
         let (w, held) = step(true, 1, None);
         assert_eq!(w, Some(2));
         let (w, held) = step(true, 2, held);

@@ -36,7 +36,7 @@ pub mod descriptor_sites;
 #[cfg(windows)]
 pub mod heap_sites;
 pub mod frame_rate;
-// Per-build addresses of the title's watchdog (from larp).
+// Per-build addresses of the title's watchdog (from the port source).
 mod hooks;
 pub mod prepare;
 #[cfg(any(windows, test))]
@@ -62,7 +62,7 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
-// larp's TLS write watch (diagnostics builds, `DARNER_LARP_TLS_WATCH=1`).
+// The port source's TLS write watch (diagnostics builds, `DARNER_PORTED_TLS_WATCH=1`).
 #[cfg(all(windows, feature = "diagnostics"))]
 mod tls_watch;
 #[cfg(windows)]
@@ -84,7 +84,7 @@ pub use crash::save_on_crash;
 pub use crash::note_at_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
-// larp's crate-root names for the detour, relocation and replay helpers,
+// The port source's crate-root names for the detour, relocation and replay helpers,
 // which Darner keeps in `subthreads`.
 #[cfg(windows)]
 pub use subthreads::{

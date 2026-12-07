@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const LANGUAGE: &str = "DARNER_MENU_LANGUAGE";
 
-/// larp's name for the same switch, read when [`LANGUAGE`] is unset or empty.
-pub const LARP_LANGUAGE: &str = "DARNER_LANGUAGE";
+/// The port source's name for the same switch, read when [`LANGUAGE`] is unset or empty.
+pub const PORTED_LANGUAGE: &str = "DARNER_LANGUAGE";
 
 struct Catalog {
     tag: &'static str,
@@ -105,7 +105,7 @@ pub fn initialize(explicit: Option<&str>) {
         let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
         let env = specified.is_none().then(|| {
             std::env::var(LANGUAGE).ok().filter(|tag| !tag.trim().is_empty())
-                .or_else(|| std::env::var(LARP_LANGUAGE).ok())
+                .or_else(|| std::env::var(PORTED_LANGUAGE).ok())
         }).flatten();
         let has_env = env.as_deref().is_some_and(|tag| !tag.trim().is_empty());
         let saved = (specified.is_none() && !has_env).then(saved_language).flatten();

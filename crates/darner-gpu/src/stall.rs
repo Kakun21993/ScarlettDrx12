@@ -6,12 +6,12 @@
 //! line after it but our timers', and nothing told the two apart (Fluxer reports,
 //! 2026-12-02). The diagnostics build's timeline (`DARNER_TIMELINE_STALL`) says more.
 //!
-//! Also (ported from larp): what our threads are waiting for. Each thread
+//! Also (ported from the port source): what our threads are waiting for. Each thread
 //! that waits at one of our locks or conditions notes it in a slot of its
 //! own ([`doing`]), and [`say`] tells every slot that is not idle and the
-//! state of the locks. larp's watcher thread ([`start`]), which says them when
+//! state of the locks. The port source's watcher thread ([`start`]), which says them when
 //! no frame has begun for a while, is off by default here (Darner's report
-//! above is the default): `DARNER_LARP_STALL_S=<seconds>` turns it on.
+//! above is the default): `DARNER_PORTED_STALL_S=<seconds>` turns it on.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -166,7 +166,7 @@ fn threads() -> Vec<Thread> {
     Vec::new()
 }
 
-// ---- larp: what our threads wait for (slots, notes, the watcher) ----
+// ---- the port source: what our threads wait for (slots, notes, the watcher) ----
 //
 // What our threads are waiting for when the title stops making frames.
 //
@@ -178,8 +178,8 @@ fn threads() -> Vec<Thread> {
 // on the paths that do not wait.
 //
 // A thread of ours ([`start`]) looks at the frame count once a second.
-// When no frame has begun for `DARNER_LARP_STALL_S` seconds (unset or 0:
-// off, Darner's default; larp's own default was 20) it says, once per stall, every slot that is not idle: the
+// When no frame has begun for `DARNER_PORTED_STALL_S` seconds (unset or 0:
+// off, Darner's default; the port source's own default was 20) it says, once per stall, every slot that is not idle: the
 // thread (its id and name), what it waits for, where, and for how long;
 // and the state of the locks it can look at without waiting (the guards'
 // and the journal's: held or free, and the thread that last took each).
@@ -277,7 +277,7 @@ static SLOT: [Slot; SLOTS] = [const {
 static COARSE: AtomicU64 = AtomicU64::new(0);
 
 /// [`COARSE`], or the clock itself while nothing keeps it (the watching
-/// thread not started, or `DARNER_LARP_STALL_S=0`).
+/// thread not started, or `DARNER_PORTED_STALL_S=0`).
 fn coarse() -> u64 {
     match COARSE.load(Relaxed) {
         0 => now_ms(),
@@ -406,15 +406,15 @@ pub(crate) fn took(which: usize) {
 }
 
 /// The seconds without a new frame after which the stall is said
-/// (`DARNER_LARP_STALL_S`; unset or 0: never, Darner's default).
+/// (`DARNER_PORTED_STALL_S`; unset or 0: never, Darner's default).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| parse_stall_s(std::env::var("DARNER_LARP_STALL_S").ok().as_deref()))
+    *S.get_or_init(|| parse_stall_s(std::env::var("DARNER_PORTED_STALL_S").ok().as_deref()))
 }
 
-/// `DARNER_LARP_STALL_S`'s value in seconds: 0 (off) when unset, 20 when
+/// `DARNER_PORTED_STALL_S`'s value in seconds: 0 (off) when unset, 20 when
 /// set but not a number.
-/// Trimmed like the other env numbers: `set DARNER_LARP_STALL_S=0 && ...` in
+/// Trimmed like the other env numbers: `set DARNER_PORTED_STALL_S=0 && ...` in
 /// cmd keeps the space, and a padded `0` must still turn the watcher off.
 fn parse_stall_s(value: Option<&str>) -> u64 {
     value.map_or(0, |v| v.trim().parse().unwrap_or(20))
@@ -467,7 +467,7 @@ pub(crate) fn stacks_with(dump: fn()) {
 
 /// Every thread's stack, once per run: where each thread waits during a
 /// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `DARNER_LARP_STALL_S` without a frame: a
+/// report of a stall, three times `DARNER_PORTED_STALL_S` without a frame: a
 /// title that has stopped for good says nothing else, and no debugger
 /// attaches from outside under Proton. `DARNER_STACKS` (diagnostics
 /// builds) prints them at set times instead.

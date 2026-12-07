@@ -44,7 +44,7 @@ Both runs used `darner.exe` on its own (Series X, native 1440p, DLSS Quality, no
 |---|---|
 | Stops before starting if a `darner.exe` is still running, and offers to end it | the F1 menu's SAVE AND RESTART can leave one behind without a window, holding its memory |
 | Checks free commit: wants about 32 GB, lists what holds the most if there is less | the crash above |
-| `DARNER_PIPELINE_WORKERS=4` under 32 GB free, `2` under 26 GB (the layer's own choice here: 8) | the 32 GB reports in windows-memory.md ran out while pipelines were being made; fxceless #777 throttles the same workers. A preload leaves few to make in play |
+| `DARNER_PIPELINE_WORKERS=4` under 32 GB free, `2` under 26 GB (the layer's own choice here: 8) | the 32 GB reports in windows-memory.md ran out while pipelines were being made; an upstream report throttles the same workers. A preload leaves few to make in play |
 | Recommends a page file that puts the commit limit at RAM + 32 GB (here: 32,768 MB or "System managed") | a change only you make: sysdm.cpl, then a restart |
 | Preloads shaders (`play --preload`) once for each darner.exe and graphics driver, asked first | the 2-3 fps stretch above; both change what the pipelines are |
 | DLSS frame generation 2x | an RTX 40 with GPU scheduling on; the layer renders near 30 fps, so this is where smoothness comes from |

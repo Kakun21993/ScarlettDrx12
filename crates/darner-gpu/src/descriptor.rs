@@ -18,13 +18,13 @@ pub(crate) mod noneutral;
 mod slots;
 #[cfg(test)]
 mod read_tests;
-// cut (merge): `mod stage` (larp's staged views, file kept on disk) needs
-// larp's descriptor design (decision 0007: slot lists, `Shifts`, texture
+// cut (merge): `mod stage` (the port source's staged views, file kept on disk) needs
+// The port source's descriptor design (decision 0007: slot lists, `Shifts`, texture
 // uses, `buffer_copy_by`), not ported.
 
 /// Offline translation as on a host whose view heap ends in the null slot
 /// `null_slot`: the translator gets the clamp the game sets from its heap
-/// (`host::probe_view_limit`), the heap's null slot. (larp; adapted: larp
+/// (`host::probe_view_limit`), the heap's null slot. (the port source; adapted: the port source
 /// also set the end of the title's slots from its heap layout of single
 /// and staged slots, which Darner's host heap does not have, and Darner's
 /// host sets no title limit.)
@@ -33,20 +33,20 @@ pub fn translate_as_host(null_slot: u32) {
     darner_shader::emit::set_view_heap_limit(null_slot);
 }
 
-// cut (merge): `DARNER_LARP_VIEW_EVENTS` (larp's texture events, mip
-// handles and staged views for views of placed memory) needs larp's
+// cut (merge): `DARNER_PORTED_VIEW_EVENTS` (the port source's texture events, mip
+// handles and staged views for views of placed memory) needs the port source's
 // descriptor design (host heap `mirror_by`/`remake`/`unmake_shown`/`apart`,
 // `host::By`), `crate::texevents`, `crate::mips` and `descriptor::stage`,
 // none of them ported. Darner's records and placed views are kept.
 
-/// `DARNER_LARP_RECORD_STRIPES=1`: larp's torn-read guard for view records:
+/// `DARNER_PORTED_RECORD_STRIPES=1`: the port source's torn-read guard for view records:
 /// the layer's writes of a record are counted in a stripe of record
 /// addresses ([`writing`]) and [`view`] reads a record with [`read_record`],
 /// which reads again over a write under way. Off: records written and read
 /// as Darner did.
-fn larp_record_stripes() -> bool {
+fn ported_record_stripes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_LARP_RECORD_STRIPES"))
+    *ON.get_or_init(|| crate::switch::on("DARNER_PORTED_RECORD_STRIPES"))
 }
 
 thread_local! {
@@ -301,7 +301,7 @@ fn mirror(handle: u64) {
 
 /// Runs `f` with the shader-visible heap holding `handle` and the
 /// descriptor's index, while `SHADER_HEAPS` is held (so the heap cannot be
-/// dropped meanwhile). larp's `shader_slot`, over Darner's lock: larp
+/// dropped meanwhile). The port source's `shader_slot`, over Darner's lock: the port source
 /// publishes leaked copies of the list instead (`SHADER_HEAPS_READ`), which
 /// Darner does not take.
 #[cfg(windows)]
@@ -316,9 +316,9 @@ fn with_shader_slot<R>(handle: u64, f: impl FnOnce(&Heap, u32) -> R) -> Option<R
 }
 
 /// The title is about to give the view slot at `handle` back to its pool
-/// of single views (`desc_view_pool_free`). (larp: what the slot showed of
+/// of single views (`desc_view_pool_free`). (the port source: what the slot showed of
 /// the texture registry ended here, `crate::texevents::slot_freed`; cut
-/// (merge) with `crate::texevents`, larp's texture events, not ported. Kept
+/// (merge) with `crate::texevents`, the port source's texture events, not ported. Kept
 /// as an inert entry point for `darner_hle`.)
 #[cfg(windows)]
 pub fn view_slot_freeing(handle: u64) {
@@ -327,7 +327,7 @@ pub fn view_slot_freeing(handle: u64) {
 
 /// The title gave the view slot at `handle` back to its pool of single
 /// views: the pass over the buffer views shaders pick by index is told the
-/// slot changed. (larp)
+/// slot changed. (ported)
 #[cfg(windows)]
 pub fn view_slot_freed(handle: u64) {
     with_shader_slot(handle, |heap, index| {
@@ -340,7 +340,7 @@ pub fn view_slot_freed(handle: u64) {
 /// `crate::slotfree` is about to give the view slot at `handle` back to
 /// the title's pool: a host slot that still holds a host resource is made
 /// from its record, which names no view (null), and lets the resource go.
-/// (larp; adapted: larp made the slot as its drain does, `mirror_now`, a
+/// (the port source; adapted: the port source made the slot as its drain does, `mirror_now`, a
 /// making of its descriptor design; here Darner's [`mirror`].)
 #[cfg(windows)]
 pub(crate) fn view_slot_returning(handle: u64) {
@@ -351,7 +351,7 @@ pub(crate) fn view_slot_returning(handle: u64) {
 }
 
 /// The title address of the top level that the structure view at `handle`
-/// names, if a shader-visible heap holds one there. (larp)
+/// names, if a shader-visible heap holds one there. (ported)
 #[cfg(windows)]
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
     with_shader_slot(handle, |_, _| ())?;
@@ -360,7 +360,7 @@ pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
 
 /// The title address of the top level a structure view (a shader view of
 /// dimension 11, `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`)
-/// names: description words 4 and 5. (larp)
+/// names: description words 4 and 5. (ported)
 pub(crate) fn structure_address(view: &View) -> Option<u64> {
     match view {
         View::Shader(_, Some(d)) if d[1] == 11 => Some(u64::from(d[4]) | u64::from(d[5]) << 32),
@@ -368,9 +368,9 @@ pub(crate) fn structure_address(view: &View) -> Option<u64> {
     }
 }
 
-// cut (merge): larp's `mirror_by`, `mirror_now`, `remake`, `unmake_shown`
+// cut (merge): the port source's `mirror_by`, `mirror_now`, `remake`, `unmake_shown`
 // and `apart_from_makings` (makings of a slot by `host::By`, the linger's
-// null, writes apart from makings) need larp's host heap design (decision
+// null, writes apart from makings) need the port source's host heap design (decision
 // 0007), not ported.
 
 /// Mirrors a sequence of `(dst, count)` ranges of stride `step`, hoisting
@@ -659,8 +659,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
 
 /// [`begin_sync_heaps`] for a submission that needs round `mark` (one that
 /// began after what it reads was written, `crate::heap_marks`): asked for if
-/// it has not been. 0: as [`begin_sync_heaps`]. Ported from
-/// Belobug/VIctory-Belobug-AMD 673be0e and a609a2f.
+/// it has not been. 0: as [`begin_sync_heaps`]. Ported from a contributor's fork.
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     if mark == 0 || !sync_aside() {
@@ -750,7 +749,7 @@ impl Drop for SyncedHeaps {
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
 ///
-/// Upstream VIctory 86a5ed6 does the same and counts 1,300 to 14,400 such
+/// upstream does the same and counts 1,300 to 14,400 such
 /// slots a frame in the world of the title this fork works on, against a
 /// few hundred views made by calls; without it those host slots stayed
 /// null, or went on showing what they showed before.
@@ -824,7 +823,7 @@ pub(crate) fn sync_heaps() {
             let began = std::time::Instant::now();
             let taken = written.take(start as usize, end as usize);
             spent[0] += since(began);
-            // Whole records, each in one part only (foxhound #504).
+            // Whole records, each in one part only (upstream #504).
             parts = sync_record_parts(taken, start as usize, step, mirrored_count);
         }
         // The hooks' runs are short: more of them a job.
@@ -855,7 +854,7 @@ pub(crate) fn sync_heaps() {
                 // a watch-page boundary is a part of its own. (Before, a record
                 // that straddled a page's start was left to the page holding its
                 // first byte, which was skipped when only the second page was
-                // written: foxhound #504.)
+                // written: upstream #504.)
                 let first = slots.start;
                 let lead = from;
                 let to = (start + slots.end * step) as usize;
@@ -1010,7 +1009,7 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// a time (`DARNER_SYNC_IN_PLACE=1`; off by default: into a copy of the page
 /// first, through the kernel, then compared, as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 15ab94e (measured there: the copy
+/// Ported from a contributor's fork (measured there: the copy
 /// and the compare were each a pass over all of the page, 7.4 and 5.3 ms a
 /// frame of the six threads for 35 MB, run heapsync-ab1; on by default there
 /// since 8822ed4). Here the round's "reading and comparing" was 2.6-3.1 ms a
@@ -1068,7 +1067,7 @@ const SYNC_AT_A_TIME_FINE: usize = 64;
 /// (`DARNER_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
 /// off by default: [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`], as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7: a round for a submission
+/// Ported from a contributor's fork: a round for a submission
 /// finds a dozen pages or so; by eight a job that was two jobs, on two of the
 /// six threads, while the submission waited for the round (2 to 3.4 ms at a
 /// time, their run city4).
@@ -1171,7 +1170,7 @@ pub(crate) fn sync_line(frames: f64) {
 /// touches, each in exactly one part. A part is a run of whole records within
 /// one watch page, or a single record that crosses a page boundary, so that a
 /// failed read of one page cannot hide the records of its neighbour.
-/// Ported from foxhound #504 (GPL-3.0).
+/// Ported from upstream #504 (GPL-3.0).
 #[cfg(windows)]
 fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, count: u32) -> Vec<(usize, usize)> {
     if !taken.is_sorted_by_key(|part| part.0) {
@@ -1373,7 +1372,7 @@ pub(crate) fn constant_slots_batch(
 /// Hardware ray tracing: points the shader-visible heaps' slots that view the
 /// console structure at `console_va` at the host structure `host_va`, just
 /// built or made again elsewhere ([`host::HostHeap::refresh_tlas`]). (Ported
-/// from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
+/// from a contributor's fork.)
 #[cfg(windows)]
 pub(crate) fn refresh_tlas_views(
     console_va: u64,
@@ -1439,7 +1438,7 @@ pub(crate) struct RtvRecord {
     pub(crate) resource: This,
     desc: [u32; 6],
 }
-// SAFETY: (larp) the record's resource pointer is a title object, used
+// SAFETY: (ported) the record's resource pointer is a title object, used
 // from any thread as the title does.
 unsafe impl Send for RtvRecord {}
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
@@ -1832,12 +1831,12 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
 
 /// Shapes numbered, by where the number was had: the thread's own copy or
 /// the table read, the table read under its lock, a new shape under the
-/// write lock (diagnostics builds; larp's `shapes_line`, counted at
+/// write lock (diagnostics builds; the port source's `shapes_line`, counted at
 /// Darner's lookups).
 #[cfg(feature = "diagnostics")]
 static SHAPES_NUMBERED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// The report's line (diagnostics builds). (larp)
+/// The report's line (diagnostics builds). (ported)
 #[cfg(feature = "diagnostics")]
 pub(crate) fn shapes_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2239,9 +2238,9 @@ static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new(
 #[cfg(windows)]
 static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-// cut (merge): larp's `stated_late`/`waits` and the `MAKINGS` diagnostics
+// cut (merge): the port source's `stated_late`/`waits` and the `MAKINGS` diagnostics
 // (host copies made at the title's statements, found by slots made inside
-// a drain) need larp's resource statements (`resource::host_copy_stated`)
+// a drain) need the port source's resource statements (`resource::host_copy_stated`)
 // and texture events, not ported.
 
 /// Title texture `resource` was given its host copy (called under that
@@ -2339,8 +2338,7 @@ pub(crate) fn make_waiting() {
     }
 }
 
-// Slot eviction (`DARNER_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
-// skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
+// Slot eviction (`DARNER_SLOT_EVICT=1`, `crate::resource::slot_evict`): the memory-stack patches, patch 06 and its base.
 
 /// A host descriptor observed by the eviction scan.
 #[cfg(windows)]
@@ -2928,7 +2926,7 @@ fn record(handle: u64, view: View) {
     }
     let [i, generation] = words_for(view);
     let words = [VIEW_TAG, i, generation];
-    let _writing = larp_record_stripes().then(|| writing(handle));
+    let _writing = ported_record_stripes().then(|| writing(handle));
     // Descriptor heap hooks: into the hooked view heap through our view of
     // it (its pages are read-only at the title's address), and noted.
     #[cfg(windows)]
@@ -2950,9 +2948,9 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
-// cut (merge): larp's `write_words`, `write_mip_view`, `event_record` and
-// `larp_placed_record` (records carrying staged views, texture events)
-// need `descriptor::stage`, `crate::texevents`, `crate::mips` and larp's
+// cut (merge): the port source's `write_words`, `write_mip_view`, `event_record` and
+// `ported_placed_record` (records carrying staged views, texture events)
+// need `descriptor::stage`, `crate::texevents`, `crate::mips` and the port source's
 // host heap makings, not ported.
 
 /// A slot's record is read by threads other than the one that writes it,
@@ -2961,8 +2959,8 @@ fn record(handle: u64, view: View) {
 /// layer makes is counted in a stripe of record addresses ([`writing`]):
 /// the low bits of the stripe's word count the writes under way, the bits
 /// above ([`STRIPE_DONE`]) the writes done; a reader reads the word, the
-/// record and the word again ([`read_record`]). (larp; Darner's own
-/// records use it with `DARNER_LARP_RECORD_STRIPES=1`.)
+/// record and the word again ([`read_record`]). (the port source; Darner's own
+/// records use it with `DARNER_PORTED_RECORD_STRIPES=1`.)
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
 const STRIPES: usize = 64;
@@ -2988,7 +2986,7 @@ impl Drop for Writing {
 
 /// The layer is about to write the record at `handle` (its stores follow,
 /// and end when the guard goes): readers of the stripe read again until it
-/// is done ([`Stripe`]). Holds no lock. (larp)
+/// is done ([`Stripe`]). Holds no lock. (ported)
 pub(crate) fn writing(handle: u64) -> Writing {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
@@ -3000,7 +2998,7 @@ pub(crate) fn writing(handle: u64) -> Writing {
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
-/// ([`Stripe`]). (larp)
+/// ([`Stripe`]). (ported)
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
@@ -3030,7 +3028,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
 }
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
-/// title's heaps) by 16-byte loads, each one access. (larp)
+/// title's heaps) by 16-byte loads, each one access. (ported)
 #[cfg_attr(test, allow(dead_code))]
 fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
@@ -3050,14 +3048,14 @@ fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     unsafe { (handle as *const [u32; N]).read_unaligned() }
 }
 
-// cut (merge): larp's `RECORDS`/`records_line` diagnostics (texture-event
+// cut (merge): the port source's `RECORDS`/`records_line` diagnostics (texture-event
 // writes, lingers, remakes), the `ENDED` log of released table entries
 // (`ended_count`, `ended_in`, `entry_at`) and the staged `Record`
-// (`staged_record`): their readers are larp's texture events, staged views
+// (`staged_record`): their readers are the port source's texture events, staged views
 // and descriptor design, not ported. (The `ENDED` log also took a lock in
 // every `forget`.)
 
-/// Diagnostics: what the record at a handle names ([`named`]). (larp)
+/// Diagnostics: what the record at a handle names ([`named`]). (ported)
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) enum Named {
     /// The handle is no slot of a shader-visible view heap.
@@ -3070,7 +3068,7 @@ pub(crate) enum Named {
 }
 
 /// Diagnostics: what the record at `handle` names, for a reader of slot
-/// numbers the title wrote into data (`crate::tableslots`). (larp)
+/// numbers the title wrote into data (`crate::tableslots`). (ported)
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn named(handle: u64) -> Named {
     if with_shader_slot(handle, |heap, _| !heap.samplers()) != Some(true) {
@@ -3173,7 +3171,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
-    let [tag, i, generation] = if larp_record_stripes() {
+    let [tag, i, generation] = if ported_record_stripes() {
         read_record::<3>(handle)
     } else {
         // SAFETY: the handle is a descriptor slot the title passes back.
@@ -3196,7 +3194,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// A null `desc` writes a null constant buffer view (`Constant(0, 0)`, which
 /// the host makes as a null view), as D3D12's `CreateConstantBufferView`
 /// does. It left the slot as it was, so the view written there before
-/// stayed live (makmatvey's fix, Marvisak/VIctory#2449).
+/// stayed live (a contributor's fix, an upstream report).
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let view = match words(desc) {
         Some([lo, hi, size, _]) => View::Constant(u64::from(lo) | u64::from(hi) << 32, size),
@@ -3815,10 +3813,10 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
-    /// larp's `normalize_placed_desc` test, on Darner's [`normal_placed`]:
+    /// The port source's `normalize_placed_desc` test, on Darner's [`normal_placed`]:
     /// a Texture1DArray shader view keeps its min LOD clamp (word 8), and
     /// its padding (word 3) and union tail (word 9) are cleared. (Darner
-    /// keeps the console words 12 to 15, which larp clears.)
+    /// keeps the console words 12 to 15, which the port source clears.)
     #[test]
     fn placed_tex1d_array_srv_keeps_min_lod_clamp() {
         let mut a = [0xDEAD_BEEF; 16];
@@ -3988,7 +3986,7 @@ mod tests {
 
     /// Written ranges become parts of whole records, each record touched in
     /// exactly one part, none across a watch page unless it is one record
-    /// (foxhound #504).
+    /// (upstream #504).
     #[cfg(windows)]
     #[test]
     fn dirty_parts_cover_only_touched_records_once() {
@@ -4107,7 +4105,7 @@ mod tests {
 
     /// A sampler written as bytes across a watch-page boundary (eight bytes
     /// each side) is mirrored at the next sync, and its neighbour is not
-    /// (foxhound #504: before, the record was left to the unwritten first
+    /// (upstream #504: before, the record was left to the unwritten first
     /// page and never made). It needs a host GPU; without one it says it was
     /// skipped.
     #[cfg(windows)]

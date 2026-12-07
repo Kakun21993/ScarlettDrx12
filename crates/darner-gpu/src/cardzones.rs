@@ -924,7 +924,7 @@ pub(crate) fn report() {
     );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
-    // (larp also reported its staged views' ways here, `crate::descriptor::stage`, not ported.)
+    // (the port source also reported its staged views' ways here, `crate::descriptor::stage`, not ported.)
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (DARNER_CARD_TIMES), per frame over {frames:.0} frames, by the \

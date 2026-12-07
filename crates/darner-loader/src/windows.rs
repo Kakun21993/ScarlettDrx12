@@ -368,7 +368,7 @@ impl LoadedImage {
 
     /// The IAT slot (RVA) of the import of a DLL whose name holds `dll`
     /// (any case) and whose symbol name holds `symbol`, and the address it
-    /// was bound to; None if the image has no such import. (From larp.)
+    /// was bound to; None if the image has no such import. (From the port source.)
     pub fn bound_import(&self, dll: &str, symbol: &str) -> Option<(u32, usize)> {
         let dll = dll.to_ascii_lowercase();
         let entry = self
@@ -387,7 +387,7 @@ impl LoadedImage {
     /// Puts `hook` in the IAT slot [`Self::bound_import`] finds, once
     /// imports are bound; returns what the slot held (the function to call
     /// on). None if the image has no such import. The title must not run
-    /// yet. (From larp.)
+    /// yet. (From the port source.)
     pub fn hook_import(&self, dll: &str, symbol: &str, hook: usize) -> Result<Option<usize>> {
         let Some((rva, original)) = self.bound_import(dll, symbol) else {
             return Ok(None);

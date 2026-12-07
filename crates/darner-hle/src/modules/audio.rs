@@ -516,7 +516,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
-    xma.larp = larp_xma_schedule();
+    xma.ported = ported_xma_schedule();
     S_OK
 }
 
@@ -671,7 +671,7 @@ struct Taken {
 /// waits for others to decode (the title sends them from its time-critical
 /// mixer thread), only for its own.
 ///
-/// `DARNER_LARP_XMA_SCHEDULE=1` (larp's way): the mixer's read command only
+/// `DARNER_PORTED_XMA_SCHEDULE=1` (the ported way): the mixer's read command only
 /// takes `ring`, held only for live context snapshots and masked word
 /// updates, so it never waits for decoding. Decoding uses a local snapshot
 /// (`DecoderContext`), and a decoder pass takes `voice` for one block before
@@ -688,24 +688,24 @@ struct Xma {
     array: usize,
     /// One entry per context; its voice is `Some` while enabled.
     slots: Vec<Slot>,
-    /// larp's snapshots and one-block-per-voice passes
-    /// (`DARNER_LARP_XMA_SCHEDULE=1`).
-    larp: bool,
+    /// The port source's snapshots and one-block-per-voice passes
+    /// (`DARNER_PORTED_XMA_SCHEDULE=1`).
+    ported: bool,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         slots: Vec::new(),
-        larp: false,
+        ported: false,
     };
 }
 
-/// Whether XMA contexts made from now on are decoded larp's way
-/// (`DARNER_LARP_XMA_SCHEDULE=1`; off by default).
-fn larp_xma_schedule() -> bool {
+/// Whether XMA contexts made from now on are decoded the ported way
+/// (`DARNER_PORTED_XMA_SCHEDULE=1`; off by default).
+fn ported_xma_schedule() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("DARNER_LARP_XMA_SCHEDULE"))
+    *ON.get_or_init(|| env_switch_on("DARNER_PORTED_XMA_SCHEDULE"))
 }
 
 /// Written only when the context arrays are allocated or released.
@@ -716,7 +716,7 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
 }
 
 /// What decoding reads and writes of a context: its live words in title
-/// memory (`Context`) or larp's private snapshot of them (`DecoderContext`,
+/// memory (`Context`) or the port source's private snapshot of them (`DecoderContext`,
 /// `ContextWords`).
 trait Words {
     fn get(&self, word: usize) -> u32;
@@ -785,7 +785,7 @@ impl Words for Context {
 }
 
 /// A worker's private view of the shared words, captured under `ring`
-/// (`DARNER_LARP_XMA_SCHEDULE`). Different fields in a word are still the
+/// (`DARNER_PORTED_XMA_SCHEDULE`). Different fields in a word are still the
 /// same memory location: the mixer's writable-bit update conflicts with an
 /// unguarded format read.
 #[derive(Clone, Copy)]
@@ -825,7 +825,7 @@ impl Words for ContextWords {
 }
 
 /// Decode from a private snapshot without holding `ring`
-/// (`DARNER_LARP_XMA_SCHEDULE`). Changes to cursor/error/input state are
+/// (`DARNER_PORTED_XMA_SCHEDULE`). Changes to cursor/error/input state are
 /// applied immediately, but only their bit fields are merged into the live
 /// words under the short ring lock. Never write back a whole stale snapshot
 /// over the mixer's updates.
@@ -884,7 +884,7 @@ impl Xma {
         };
         let slot = &self.slots[index as usize];
         let mut voice = lock(&slot.voice);
-        let (decoder, skip) = if self.larp {
+        let (decoder, skip) = if self.ported {
             let words = {
                 let mut ring = lock(&slot.ring);
                 context.set_field(2, 26, 6, 0);
@@ -973,10 +973,10 @@ impl Xma {
             return;
         };
         let slot = &self.slots[index as usize];
-        // By default the decoder writes the same words under `voice`. larp's
+        // By default the decoder writes the same words under `voice`. The port source's
         // decoder merges its writes under `ring` alone and never holds it
         // over decoding or copying output samples.
-        let voice = (!self.larp).then(|| lock(&slot.voice));
+        let voice = (!self.ported).then(|| lock(&slot.voice));
         let mut taken = lock(&slot.ring);
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
@@ -1001,7 +1001,7 @@ impl Xma {
         let slot = &self.slots[index as usize];
         let mut voice = lock(&slot.voice);
         let Some(voice) = voice.as_mut() else { return false };
-        if self.larp {
+        if self.ported {
             while step(context, voice, &slot.ring) {}
         } else {
             pump(context, voice);
@@ -1010,13 +1010,13 @@ impl Xma {
     }
 
     /// Fills every enabled context's output as far as it has room: by
-    /// default one voice after another; larp's way one block per voice per
+    /// default one voice after another; the ported way one block per voice per
     /// round, releasing the voice's lock between blocks (`busy` is the
     /// worker's list, reused between passes).
     fn pump(&self, busy: &mut Vec<u32>) {
         let start = Instant::now();
         let mut active = 0;
-        if self.larp {
+        if self.ported {
             busy.clear();
             busy.extend(0..self.slots.len() as u32);
             let mut first = true;
@@ -1091,7 +1091,7 @@ fn pump(context: Context, voice: &mut Voice) {
     }
 }
 
-/// Decode and publish at most one output block (`DARNER_LARP_XMA_SCHEDULE`).
+/// Decode and publish at most one output block (`DARNER_PORTED_XMA_SCHEDULE`).
 /// The mixer can advance its read position throughout decoding; shared
 /// words are read from a snapshot.
 fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
@@ -1813,7 +1813,7 @@ mod tests {
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
             slots: vec![Slot { voice: Mutex::new(Some(voice)), ring: Mutex::new(Taken::default()) }],
-            larp: true,
+            ported: true,
         });
         let context = state.context(0).unwrap();
         context.set(0, 2 | 20 << 12 | 1 << 20 | 4 << 22);
@@ -1852,7 +1852,7 @@ mod tests {
     fn xma_snapshot_keeps_format_and_merges_only_changed_fields() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()], larp: true };
+        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()], ported: true };
         let context = state.context(0).unwrap();
         context.set(0, 2 | 1 << 20 | 4 << 22 | 3 << 27);
         // Input 1 size, loop end/start skips, initial skip, 48 kHz stereo;
@@ -1888,7 +1888,7 @@ mod tests {
     fn xma_publication_uses_the_live_read_position() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()], larp: true };
+        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()], ported: true };
         let context = state.context(0).unwrap();
         context.set(0, 4 << 22 | 3 << 27);
         context.set(1, 1 << 31);
@@ -1916,7 +1916,7 @@ mod tests {
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
             slots: vec![Slot::default()],
-            larp: true,
+            ported: true,
         });
         let context = state.context(0).unwrap();
         context.set(0, 4 << 22);
@@ -1965,7 +1965,7 @@ mod tests {
                 voice: Mutex::new(Some(queued_voice(4))),
                 ring: Mutex::new(Taken::default()),
             }).collect(),
-            larp: true,
+            ported: true,
         });
         let mut outputs = Vec::new();
         for i in 0..2 {

@@ -200,7 +200,7 @@ pub(crate) fn send() {
             w.remove(&slot);
         }
         // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold. (larp
+        // on another thread is made at once and must find no hold. (the port source
         // also told `crate::texevents` here; cut by the merge.)
         crate::descriptor::view_slot_returning(slot);
         push(slot);

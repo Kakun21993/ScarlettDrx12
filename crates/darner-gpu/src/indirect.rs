@@ -33,13 +33,13 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 //!
-//! larp's way (ported, off by default): dispatches of programs with a group
+//! the ported way (ported, off by default): dispatches of programs with a group
 //! base executed in [`SPLIT`] parts of at most [`PART`] groups
-//! ([`bound_split`], `DARNER_LARP_SPLIT=1`, [`larp_split`]) instead of one
+//! ([`bound_split`], `DARNER_PORTED_SPLIT=1`, [`ported_split`]) instead of one
 //! wide dispatch ([`widest`]); which programs need it ([`bounded`]); a
 //! diagnostics check of records executed as made ([`record_check`]); and
 //! the clamp's notes of records whose counts it changed (budget words 5
-//! and 6, `DARNER_LARP_CLAMP_NOTES=1`).
+//! and 6, `DARNER_PORTED_CLAMP_NOTES=1`).
 
 #[cfg(test)]
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -65,9 +65,9 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 1: the records are a
     // window clamped ahead of their draws: one that asks for more than can
-    // run is left empty and costs nothing. Bit 2 (larp): one dispatch,
+    // run is left empty and costs nothing. Bit 2 (ported): one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3
-    // (larp): the check below.
+    // (ported): the check below.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -100,7 +100,7 @@ groupshared uint all_asked;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
-    // Bit 3 (larp): the check of one dispatch record executed as made (one
+    // Bit 3 (ported): the check of one dispatch record executed as made (one
     // group, diagnostics): budget word 7 counts a record that asks more than
     // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
     // tag of a program whose record did. No record is active then: nothing
@@ -157,7 +157,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Up to WIDEST groups in x run as asked (`widest`).
         uint3 g = min(given, uint3(given.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
         if (split) {
-            // In parts (larp): one dimension, and not the garbage of an
+            // In parts (ported): one dimension, and not the garbage of an
             // argument nothing wrote, up to SPLIT parts of 65,535 in x;
             // else 65,535 at most, as one part.
             g = min(given, uint3(65535u, 65535u, 65535u));
@@ -251,9 +251,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool over = fits[gi] == 0;
-#if LARP_NOTES
+#if PORTED_NOTES
     {
-        // Diagnostics (larp, DARNER_LARP_CLAMP_NOTES=1), budget words 5 and
+        // Diagnostics (the port source, DARNER_PORTED_CLAMP_NOTES=1), budget words 5 and
         // 6: the records whose counts leave here other than the title wrote
         // them (5), all (6).
         bool changed;
@@ -286,7 +286,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
-            // In parts (larp): SPLIT records, 12 bytes apart, the first with
+            // In parts (ported): SPLIT records, 12 bytes apart, the first with
             // the first 65,535 groups in x and the next the ones after
             // (empty if there are none).
             for (uint part = 0; part < SPLIT; part++) {
@@ -398,29 +398,29 @@ fn rest() -> u32 {
 }
 
 /// Whether the clamp notes, in its list's budget words 5 and 6, the records
-/// whose counts it changed and all it clamped (larp's diagnostics;
-/// `DARNER_LARP_CLAMP_NOTES=1`, off by default: two more atomics a record).
-fn larp_notes() -> bool {
-    std::env::var("DARNER_LARP_CLAMP_NOTES").is_ok_and(|v| v == "1")
+/// whose counts it changed and all it clamped (the port source's diagnostics;
+/// `DARNER_PORTED_CLAMP_NOTES=1`, off by default: two more atomics a record).
+fn ported_notes() -> bool {
+    std::env::var("DARNER_PORTED_CLAMP_NOTES").is_ok_and(|v| v == "1")
 }
 
 /// Whether indirect dispatches of programs with a group base that can pass
 /// [`PART`] groups in x ([`bounded`] says `None`) are executed in parts
-/// through [`bound_split`], as larp does (`DARNER_LARP_SPLIT=1`; off by
+/// through [`bound_split`], as the port source does (`DARNER_PORTED_SPLIT=1`; off by
 /// default: Darner runs them as one wide dispatch, [`widest`]).
-pub(crate) fn larp_split() -> bool {
+pub(crate) fn ported_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_SPLIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SPLIT").is_some_and(|v| v == "1"))
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define LARP_NOTES {}\n{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define PORTED_NOTES {}\n{source}",
         widest(wide_card(device)),
         rest(),
-        u32::from(larp_notes())
+        u32::from(ported_notes())
     );
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
@@ -516,21 +516,21 @@ pub(crate) fn bound_ahead(
 /// Bits of the clamp's `has_count` beyond bit 0 (a count buffer): a window
 /// clamped ahead ([`bound_ahead`]).
 const AHEAD: u32 = 2;
-/// One dispatch in parts ([`bound_split`], larp).
+/// One dispatch in parts ([`bound_split`], the port source).
 const IN_PARTS: u32 = 4;
-/// The check of a record executed as made ([`record_check`], larp).
+/// The check of a record executed as made ([`record_check`], the port source).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them (larp).
+/// and the bytes between them (ported).
 pub(crate) const SPLIT: u32 = 2;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
 /// The clamp's pipeline: one of our own that any run can make, for what
 /// the host says of itself in a pipeline's cached blob
-/// (`crate::pipeline::blobs`; larp). `None` until it is made (made aside,
+/// (`crate::pipeline::blobs`; the port source). `None` until it is made (made aside,
 /// [`clamp`]) or if it cannot be.
 pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
     clamp().map(|c| &c.pso)
@@ -545,8 +545,8 @@ pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
 /// runs 115,200 groups in one dispatch (the title's final gather of
 /// indirect light: 8 for each 16x16 tile of 2560x1440); clamped to what the
 /// host runs, the tiles at the bottom of the screen kept what they showed
-/// before. The scratch buffer, and where in it the records are (larp's
-/// way, `DARNER_LARP_SPLIT=1`; Darner's is one wide dispatch, [`widest`]).
+/// before. The scratch buffer, and where in it the records are (the port source's
+/// way, `DARNER_PORTED_SPLIT=1`; Darner's is one wide dispatch, [`widest`]).
 /// Waits for earlier shader writes to the record first, as [`bound`] does
 /// when asked.
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
@@ -558,7 +558,7 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
 }
 
 /// Why an indirect dispatch of a program with a group base is executed as
-/// the title made it, not in parts ([`bounded`]; larp): what keeps its
+/// the title made it, not in parts ([`bounded`]; the port source): what keeps its
 /// record at or below [`PART`] groups in x at every render size the layer
 /// gives (at most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing
 /// read says it can pass them.
@@ -686,8 +686,8 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`] (larp; used only
-/// with [`larp_split`]).
+/// made it, and why: every program but those of [`OVER`] (the port source; used only
+/// with [`ported_split`]).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
@@ -695,7 +695,7 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
-/// Diagnostics (larp): in `list`, before the execution of the record at
+/// Diagnostics (ported): in `list`, before the execution of the record at
 /// `src` of a program [`bounded`] exempts, one group of the clamp's
 /// pipeline that reads the record and notes in the list's budget words
 /// whether a dimension passes [`PART`] (word 7), the largest x (word 8) and
@@ -743,7 +743,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     true
 }
 
-/// Diagnostics (larp), from the budget words of a list's last run (word 7:
+/// Diagnostics (ported), from the budget words of a list's last run (word 7:
 /// exempt records that asked more than [`PART`] groups in a dimension; word
 /// 8: the largest x one asked; word 9: the tag of a program one of them was
 /// of, its hash's first eight digits), since the last report.

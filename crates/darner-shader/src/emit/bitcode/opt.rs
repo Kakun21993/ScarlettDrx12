@@ -74,16 +74,16 @@ pub const FACTS: u32 = 8;
 /// forwarding, non-aliasing shared read reuse, and overwritten dead store elimination.
 pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
-/// blocks above it. From larp, where it is bit 64 (Darner's [`WIDE`]); here
+/// blocks above it. From the port source, where it is bit 64 (Darner's [`WIDE`]); here
 /// 512, outside [`ALL`] (so `DARNER_SHADER_OPT` keeps its meaning): on with
-/// `DARNER_LARP_FIXED=1` ([`larp_fixed`]).
+/// `DARNER_PORTED_FIXED=1` ([`ported_fixed`]).
 pub const FIXED: u32 = 512;
 
-/// `DARNER_LARP_FIXED=1`: larp's [`FIXED`] pass runs with the others (off by
+/// `DARNER_PORTED_FIXED=1`: the port source's [`FIXED`] pass runs with the others (off by
 /// default).
-pub fn larp_fixed() -> bool {
+pub fn ported_fixed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_FIXED").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_FIXED").is_some_and(|v| v == "1"))
 }
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
@@ -94,7 +94,7 @@ pub const FIRST: u32 = 32;
 /// console load (`s_buffer_load_dwordx2` to `x16` from an SRV, a
 /// `global_load_dwordx2` to `x4`) by one call for every four of them, not
 /// by a call each (`lower.rs`, `raw_dwords`). The same bytes are read.
-/// From fxceless/victory-fork c36971b2. On an RX 7900 XTX it is worth nothing:
+/// From a contributor's fork. On an RX 7900 XTX it is worth nothing:
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
@@ -1786,7 +1786,7 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let escaped = self.escaped_globals(&tree.order);
-        let fixed = (passes & FIXED != 0 || larp_fixed()).then(|| !self.stores_to_buffers());
+        let fixed = (passes & FIXED != 0 || ported_fixed()).then(|| !self.stores_to_buffers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave

@@ -76,17 +76,17 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
-    /// Programs whose code was replaced by our own (larp's `shader_replace`,
-    /// `DARNER_LARP_SHADER_REPLACE=1`).
+    /// Programs whose code was replaced by our own (the port source's `shader_replace`,
+    /// `DARNER_PORTED_SHADER_REPLACE=1`).
     replaced: usize,
     /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
     /// without a live lane leaves there; every lane goes on), and those translated with
-    /// killed lanes leaving at the kill, as before (`structure::without_live_quads`). From larp.
+    /// killed lanes leaving at the kill, as before (`structure::without_live_quads`). From the port source.
     live_quads: usize,
     live_quad_kills: [usize; 2],
     live_quads_before: usize,
     /// Compute programs emitted as console waves in two host waves that meet around their LDS
-    /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out. From larp.
+    /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out. From the port source.
     lds_split: usize,
     lds_meetings: [usize; 2],
     /// Reason → programs stopped by it, and the first one.
@@ -181,13 +181,13 @@ struct Checks<'a> {
     host: Option<(Host, emit::HostShader)>,
 }
 
-/// larp's replacement shaders in the offline translation (`DARNER_LARP_SHADER_REPLACE=1`, off
+/// The port source's replacement shaders in the offline translation (`DARNER_PORTED_SHADER_REPLACE=1`, off
 /// by default), as the layer applies them: read once; a folder that cannot be read is said and
 /// the translation goes on without replacements.
 fn replacing() -> bool {
     static OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OPEN.get_or_init(|| {
-        if !std::env::var("DARNER_LARP_SHADER_REPLACE").is_ok_and(|v| v.trim() == "1") {
+        if !std::env::var("DARNER_PORTED_SHADER_REPLACE").is_ok_and(|v| v.trim() == "1") {
             return false;
         }
         match shader_replace::open() {
@@ -325,7 +325,7 @@ pub fn run(
         darner_core::ensure_outside_repo(Path::new(dir))?;
     }
     let paths = crate::default_paths(paths)?;
-    // As the layer does, with larp's replacements when asked for (`DARNER_LARP_SHADER_REPLACE=1`).
+    // As the layer does, with the port source's replacements when asked for (`DARNER_PORTED_SHADER_REPLACE=1`).
     let _ = replacing();
     // `DARNER_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
@@ -921,7 +921,7 @@ fn translate_programs(
     for p in programs {
         // A pixel program whose killed lanes go on with their quad and does not translate so:
         // once more with them leaving at the kill, as `emit::translate` does
-        // (`structure::without_live_quads`; from larp).
+        // (`structure::without_live_quads`; from the port source).
         let mut first = Tally { list: t.list, ..Tally::default() };
         let emitted = translate_program(container, bytes, hash, &p, example, &mut first, checks);
         let quads = || {
@@ -966,7 +966,7 @@ fn translate_program(
     t.programs += 1;
     match darner_shader::spill::build(p) {
         Ok(program) => {
-            // Listed structure walks as host ray queries, as the layer translates them (from larp).
+            // Listed structure walks as host ray queries, as the layer translates them (from the port source).
             let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
             t.translated += 1;
             t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
@@ -1031,7 +1031,7 @@ fn translate_program(
                     Ok(mut shader) => {
                         emitted = true;
                         census_line(&label(), p, &program, &shader);
-                        // Kills whose killed lanes go on with their quad (from larp).
+                        // Kills whose killed lanes go on with their quad (from the port source).
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {
                             t.live_quads += 1;
@@ -1053,8 +1053,8 @@ fn translate_program(
                                 t.lines.push(format!("{}  LDS meetings: {made} made, {left} left out", label()));
                             }
                         }
-                        // larp's replacement in place of the translation's code, as the layer
-                        // does (`DARNER_LARP_SHADER_REPLACE=1`); the checks below are then of it.
+                        // The port source's replacement in place of the translation's code, as the layer
+                        // does (`DARNER_PORTED_SHADER_REPLACE=1`); the checks below are then of it.
                         if replacing()
                             && let Some(file) = shader_replace::stage_name(shader.stage)
                                 .and_then(|stage| shader_replace::apply(hash, stage, &mut shader))

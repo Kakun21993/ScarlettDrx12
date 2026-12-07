@@ -24,7 +24,7 @@ pub fn watchdog_heartbeat(base: usize, hash: &blake3::Hash) -> Option<usize> {
 }
 
 /// The watchdog's quit flag (bit 0 of the byte at title+0x71b6340): set,
-/// its thread leaves before it counts (found in VIctory-NVIDIA #1428).
+/// its thread leaves before it counts (found in old tracker #1428).
 const WATCHDOG_QUIT: usize = 0x71b6340;
 
 /// Where the watchdog kills the process (title+0x23cf683):

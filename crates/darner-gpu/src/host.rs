@@ -179,13 +179,13 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// larp moves its coarse clock here at every submission and frame; Darner's
+/// The port source moves its coarse clock here at every submission and frame; Darner's
 /// [`coarse_ms`] reads the system's tick and needs no moving. Kept for
-/// larp's callers.
+/// The port source's callers.
 #[allow(dead_code)]
 pub(crate) fn tick() {}
 
-/// A number no earlier call gave, never 0 (from larp): what a container
+/// A number no earlier call gave, never 0 (from the port source): what a container
 /// takes each time it is emptied, so that a note of the number says "this
 /// container, with nothing emptied since", whichever one is pooled and used
 /// again.
@@ -195,7 +195,7 @@ pub(crate) fn fresh_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Notes in `used` that it was used at this [`moment`] (from larp): stored
+/// Notes in `used` that it was used at this [`moment`] (from the port source): stored
 /// only where that changes, so that threads binding the same object within
 /// a tenth of a second read its line and leave it shared.
 #[allow(dead_code)]
@@ -231,7 +231,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 
 /// The least free physical RAM, in MiB, for making new host copies
 /// (`DARNER_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
-/// From larp (ported there from Kelvaroq's 0091 host RAM floor: a run died
+/// From the port source (ported there from a contributor's 0091 host RAM floor: a run died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident; commit charge is not the resource that ran out).
 /// Only [`host_ram_ok`] reads it, where a copy is optional.
@@ -259,7 +259,7 @@ fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
 /// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
 /// run's floor and the RAM available at this moment. For where a copy is
 /// *optional* (a card-side shadow copy): paths that return host memory
-/// (uploads) are never gated on it. From larp.
+/// (uploads) are never gated on it. From the port source.
 #[allow(dead_code)]
 pub(crate) fn host_ram_ok() -> bool {
     host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
@@ -390,7 +390,7 @@ fn wait_resident() -> bool {
 /// `DARNER_WAIT_RESIDENT=textures` waits for texture blocks and textures
 /// only: the device losses above lay in texture blocks, and the waits for
 /// buffers are most of them (an RTX 4090 run: 59,000 waits, 18.1 s, the
-/// longest 1.2 s; on an RTX 3080, 212,000 waits, 60.8 s, Belobug issue #346).
+/// longest 1.2 s; on an RTX 3080, 212,000 waits, 60.8 s, an upstream report).
 fn wait_resident_buffers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_WAIT_RESIDENT").is_none_or(|v| v != "0" && v != "textures"))
@@ -1022,7 +1022,7 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-// From larp: `DARNER_NOTE_BUFFERS` notes of host objects and their ends,
+// From the port source: `DARNER_NOTE_BUFFERS` notes of host objects and their ends,
 // and the diagnostics' notes of textures let go at a held slot's null.
 
 /// `DARNER_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -1532,29 +1532,29 @@ pub(crate) fn submissions() -> (u64, u64) {
 }
 
 /// The number of the last submission finished (waited for, or landed).
-/// From larp.
+/// From the port source.
 #[allow(dead_code)]
 pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
 }
 
-/// The number of the last submission started. From larp.
+/// The number of the last submission started. From the port source.
 #[allow(dead_code)]
 pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
-/// larp's retirement of release-only objects (upload buffers, shadow
+/// The port source's retirement of release-only objects (upload buffers, shadow
 /// copies) whose drop only releases COM objects or frees memory. Darner's
 /// [`retire`] already drops off the submitting thread ([`bury_pool`]), so
-/// this is [`retire`]; `bytes` is larp's size note, unused here.
+/// this is [`retire`]; `bytes` is the port source's size note, unused here.
 #[allow(dead_code)]
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let _ = bytes;
     retire(object);
 }
 
-/// larp's bounded background reaper for release-only objects already
+/// The port source's bounded background reaper for release-only objects already
 /// settled ([`reap_now`]): a below-normal thread that drops what it is
 /// sent, under [`REAPER_BYTE_BUDGET`] bytes queued.
 type ReleaseEntry = (usize, Box<dyn std::any::Any + Send>);
@@ -1590,7 +1590,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 }
 
 /// Drops an already-settled release-only object: on `darner-reaper` with
-/// larp's `DARNER_OPT_RELEASE_HELD` (off by default) and within the budget;
+/// The port source's `DARNER_OPT_RELEASE_HELD` (off by default) and within the budget;
 /// else here, at once.
 #[allow(dead_code)]
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
@@ -1618,7 +1618,7 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     drop(object);
 }
 
-/// For the memory line (larp's `crate::shadow::memory_line`): the objects
+/// For the memory line (the port source's `crate::shadow::memory_line`): the objects
 /// that wait for a submission to finish now.
 #[allow(dead_code)]
 pub(crate) fn retired_waiting() -> usize {
@@ -2033,7 +2033,7 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
-/// What the submitting thread is doing now and for how long (larp: the
+/// What the submitting thread is doing now and for how long (the port source: the
 /// stall observer's report, `crate::stall::say`).
 #[allow(dead_code)]
 pub(crate) fn submitting_now() -> String {
@@ -2088,7 +2088,7 @@ pub(crate) fn removal_context() -> String {
     let _ = write!(text, "{}", landing_waits_note(now, thread_id_of_submitter()));
     // Command allocators alive, one per host list and per prelude: on AMD cards each was said
     // to take about 1 MiB of the card's 2 GB aperture, filled by 1,000 to 1,600 lists at the
-    // world-load burst (NominalDegu's traces, RX 6950 XT). Whether the losses here line up.
+    // world-load burst (a contributor's traces, RX 6950 XT). Whether the losses here line up.
     let _ = write!(
         text,
         "; host lists alive {} ({} never used), preludes alive {}",
@@ -2387,7 +2387,7 @@ fn private_bytes() -> u64 {
 
 /// The process's private memory that is in the PC's physical memory (the
 /// memory lines of the log; a walk of the working set, so off the frame's
-/// path; from larp). The private bytes are not that on
+/// path; from the port source). The private bytes are not that on
 /// Windows: they count every page committed, touched or not, and whatever
 /// else the system charges to the process's commit. Windows reports the
 /// private working set in the longer form of the counters
@@ -2440,7 +2440,7 @@ pub fn on_failure(report: fn(&str) -> !) {
 
 /// What the runtime prints with the diagnostics report, after the GPU side's
 /// lines (`darner-hle`: the storage module's counts, the settings
-/// manager's update), in the order they were added. From larp.
+/// manager's update), in the order they were added. From the port source.
 static ON_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
 /// Adds to what the runtime prints with each diagnostics report.
@@ -2449,7 +2449,7 @@ pub fn on_report(report: fn()) {
 }
 
 /// What the runtime prints with each report in every build, release too
-/// (`darner-hle` gameinput's line). From larp.
+/// (`darner-hle` gameinput's line). From the port source.
 static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
 
 /// Sets what the runtime prints with each report, in every build.
@@ -2457,7 +2457,7 @@ pub fn on_every_report(report: fn()) {
     let _ = ON_EVERY_REPORT.set(report);
 }
 
-/// Called first by each of the layer's frame threads (larp's
+/// Called first by each of the layer's frame threads (the port source's
 /// `crate::host::frame_thread`): Darner keeps what it runs in `crate::cores`
 /// (`on_frame_thread`, `DARNER_CORES=fast`), so this asks the same hook.
 pub(crate) fn frame_thread() {
@@ -2501,7 +2501,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off
-    // (from larp).
+    // (from the port source).
     #[cfg(feature = "aftermath")]
     if removed {
         crate::aftermath::wait_dump();
@@ -2509,7 +2509,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     // vkd3d-proton marks the device removed before it writes its fault
     // report (up to 5 s to see the loss, 1 s for the driver's report: its
     // `device.c`, `d3d12_device_report_fault`); ending the process at once
-    // would cut the report off (from larp).
+    // would cut the report off (from the port source).
     if removed && let Some(config) = vkd3d_reports_faults() {
         tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
         std::thread::sleep(std::time::Duration::from_secs(6));
@@ -2526,7 +2526,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
 /// breadcrumbs (`fault`, `breadcrumbs`, `breadcrumbs_sync`,
 /// `breadcrumbs_trace`: whole names between commas or semicolons, as it
-/// reads them). From larp.
+/// reads them). From the port source.
 fn vkd3d_reports_faults() -> Option<String> {
     let config = std::env::var("VKD3D_CONFIG").ok()?;
     config
@@ -2789,10 +2789,10 @@ fn say_separation_switches() {
 
 fn create() -> anyhow::Result<Host> {
     // PIX's capture libraries hook the device's making (`DARNER_PIX`, from
-    // larp).
+    // The port source).
     crate::pix::load();
     // NVIDIA's Aftermath takes no device made before it was enabled (from
-    // larp; a build with the `aftermath` feature).
+    // The port source; a build with the `aftermath` feature).
     #[cfg(feature = "aftermath")]
     crate::aftermath::enable();
     // SAFETY: plain D3D12 object creation with valid descriptions.
@@ -3622,10 +3622,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
-    /// larp's occlusion-query segments of this list (`crate::query`'s larp
-    /// path, `DARNER_LARP_QUERIES=1`; idle otherwise).
-    larp_queries: crate::query::OnList,
-    /// larp's timestamps of the card's clock for the profiler's zones
+    /// The port source's occlusion-query segments of this list (`crate::query`'s the port source
+    /// path, `DARNER_PORTED_QUERIES=1`; idle otherwise).
+    ported_queries: crate::query::OnList,
+    /// The port source's timestamps of the card's clock for the profiler's zones
     /// (`crate::cardzones`); marks are taken only with `DARNER_CARD_TIMES`
     /// or a profiler build, idle otherwise.
     pub(crate) zones: crate::cardzones::OnList,
@@ -3744,7 +3744,7 @@ fn lazy_prelude() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_LAZY_PRELUDE").is_none_or(|v| v != "0"))
 }
 
-// Allocator trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
+// Allocator trim: the memory-stack patches,
 // patches 13 and 17.
 
 /// Whether host command allocators are taken anew now and then
@@ -4591,8 +4591,7 @@ fn indirect_give_back() -> bool {
     })
 }
 
-// Indirect budgets packed: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
-// GPL-3.0), patch 23.
+// Indirect budgets packed: the memory-stack patches, patch 23.
 
 /// Whether host lists' indirect-work budgets in memory the CPU maps share
 /// buffers (`DARNER_BUDGET_PACK=1`; off by default). Those words are 256
@@ -4772,7 +4771,7 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
 }
 
 /// `crate::aftermath::wanted`, in a build with the `aftermath` feature
-/// (from larp).
+/// (from the port source).
 fn aftermath_wanted() -> bool {
     #[cfg(feature = "aftermath")]
     return crate::aftermath::wanted();
@@ -4780,7 +4779,7 @@ fn aftermath_wanted() -> bool {
     false
 }
 
-/// Whether host objects are named (from larp): with device-removed data
+/// Whether host objects are named (from the port source): with device-removed data
 /// on, whose report names the allocations a page fault hit; with NVIDIA's
 /// Aftermath on (a build with the `aftermath` feature), whose dump names the
 /// resource a faulting address lay in; or with `DARNER_NAME_OBJECTS` set (in
@@ -4792,14 +4791,14 @@ pub(crate) fn names_on() -> bool {
     *ON.get_or_init(|| dred_any() || aftermath_wanted() || std::env::var_os("DARNER_NAME_OBJECTS").is_some())
 }
 
-/// [`timing`] for the other modules (from larp).
+/// [`timing`] for the other modules (from the port source).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn timing_run() -> bool {
     timing()
 }
 
 /// The heap a host resource was made in, as the device says
-/// (diagnostics, from larp): its type, and for a custom heap its memory
+/// (diagnostics, from the port source): its type, and for a custom heap its memory
 /// pool (L0 the PC's memory, L1 the card's) and CPU page property.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
@@ -4832,7 +4831,7 @@ pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
 }
 
 /// A root parameter of `num_32bit_values` constants at `b<shader_register>`
-/// (from larp).
+/// (from the port source).
 pub(crate) fn root_param_constants(
     shader_register: u32,
     num_32bit_values: u32,
@@ -4851,7 +4850,7 @@ pub(crate) fn root_param_constants(
 }
 
 /// A root descriptor parameter of `parameter_type` at `shader_register`
-/// (from larp).
+/// (from the port source).
 pub(crate) fn root_param_descriptor(
     parameter_type: D3D12_ROOT_PARAMETER_TYPE,
     shader_register: u32,
@@ -4869,7 +4868,7 @@ pub(crate) fn root_param_descriptor(
 }
 
 /// Serializes and creates a root signature from `params` without relying on
-/// HLSL `[RootSignature(...)]`, which Wine's `vkd3d-shader` drops (from larp).
+/// HLSL `[RootSignature(...)]`, which Wine's `vkd3d-shader` drops (from the port source).
 pub(crate) fn root_signature_from_params(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER],
@@ -5012,8 +5011,7 @@ struct Spare<T> {
     kept: Vec<(T, u64)>,
     bytes: u64,
     /// The fewest bytes kept since the last [`Spare::trim`]: kept all that
-    /// while and never asked for (memory stack by skornuta,
-    /// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    /// while and never asked for (the memory-stack patches).
     low: u64,
 }
 
@@ -5372,8 +5370,7 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
         }
     }
     // With `DARNER_ALLOCATOR_TRIM=1`, every ten seconds: the chunks kept all
-    // that while and never taken go too (memory stack by skornuta,
-    // skornuta/victory-memory-stack 57fb136, GPL-3.0). No list holds them.
+    // that while and never taken go too (the memory-stack patches). No list holds them.
     if allocator_trim().is_some() {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
@@ -6636,7 +6633,7 @@ fn trimmed_room(len: usize, room: usize) -> Option<usize> {
 }
 
 /// Whether a list's tables keep their room over its reset up to
-/// [`KEEP_BYTES`] each, whatever they held (`DARNER_LIST_REUSE=1`, CNF's
+/// [`KEEP_BYTES`] each, whatever they held (`DARNER_LIST_REUSE=1`, the port source's
 /// `Reuse`); one past it is let go and starts empty. Off: [`trimmed_room`]
 /// as before.
 fn list_reuse() -> bool {
@@ -6652,7 +6649,7 @@ fn list_reuse() -> bool {
 
 /// With [`list_reuse`]: the most bytes of room one table keeps over the
 /// list's reset. A list's reset gave back what each recording grew (in
-/// CNF's profile heap allocation was 6% of the recording threads'
+/// the port source's profile heap allocation was 6% of the recording threads'
 /// samples); the bound keeps one large recording from holding its memory
 /// on a host list that later records little (host lists move between the
 /// title's lists through `crate::list`'s idle ones), and bounds what
@@ -6665,15 +6662,15 @@ fn past_keep(capacity: usize, size: usize) -> bool {
     capacity.saturating_mul(size) > KEEP_BYTES
 }
 
-/// larp's per-list maps' and sets' hasher: their keys are pointers,
+/// The port source's per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, mixed by Darner's
-/// [`AddressHash`] in place of SipHash (larp's `KeyHasher` lived in its
+/// [`AddressHash`] in place of SipHash (the port source's `KeyHasher` lived in its
 /// descriptor stage, not ported).
 pub(crate) type FastHash = std::hash::BuildHasherDefault<AddressHash>;
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
-/// larp's `Reuse`: emptied for the next use, with its capacity kept up to
+/// The port source's `Reuse`: emptied for the next use, with its capacity kept up to
 /// [`KEEP_BYTES`] (always, where Darner's [`Trim`] does so only with
 /// [`list_reuse`]). The elements are dropped in the same order either way.
 pub(crate) trait Reuse {
@@ -7286,7 +7283,7 @@ struct Sent {
 /// unset: written on the line's thread, exactly as before; `DARNER_AB` can
 /// switch it in diagnostics builds).
 ///
-/// Ported from Biskwit/VIctory-reloaded (commit 821867c, "perf(host): the
+/// Ported from a contributor's fork (commit 821867c, "perf(host): the
 /// card steps' slots and list closes off the line", GPL-3.0-or-later), where
 /// it is on by default with the split. Only its slots half is here: its
 /// other half closed host lists when they are reset instead of when one is
@@ -7308,7 +7305,7 @@ struct Sent {
 /// - Records the title copied before the submission are made first, and
 ///   the slot after them, as the card's fill comes after them on the
 ///   console. (Before, the line's thread wrote the slot first and the
-///   records' round after it.) In Biskwit's cell, no slot such a step fills
+///   records' round after it.) In a contributor's cell, no slot such a step fills
 ///   had its title record changed at all (counted, split-now-cnt-1): the
 ///   order changed nothing there.
 /// - The title writes such a slot again only once the submission ran (its
@@ -7332,10 +7329,10 @@ pub(crate) fn off_line() -> bool {
 /// flight in the line as given to the queue already (`line().target`,
 /// [`QUEUE_ORDER`]), which a published one is not until it is sent.
 ///
-/// Ported from Biskwit/VIctory-reloaded (commit d5bd9d8, "perf(host): prepare
+/// Ported from a contributor's fork (commit d5bd9d8, "perf(host): prepare
 /// a submission while one is sent", GPL-3.0-or-later), where it is on by
 /// default; here it is off until measured on more machines. It was also
-/// carried, off by default, in Keel62155/VIctoryUnified.
+/// carried, off by default, in a contributor's fork.
 ///
 /// One thread did both, 45 of a 47 ms frame (timeline split-tl-1), some 7 ms
 /// of it after the submission was prepared: the lists that send to copies
@@ -8471,7 +8468,7 @@ fn stale_of(
 /// host as one (`DARNER_JOIN_PARTS=<n>`; off by default, 1; `DARNER_JOIN_LISTS`,
 /// 48).
 ///
-/// The idea is fxceless/victory-fork's, commit 39731795 (GPL-3.0-or-later, as
+/// The idea is a contributor's fork (GPL-3.0-or-later, as
 /// this): the title's lists wait for memory values, which cuts a frame into
 /// some 29 parts, each prepared on its own: the write watch asked, the heaps'
 /// records, the title's bytes under the flights' writes, a list that sends
@@ -8809,7 +8806,7 @@ fn lands_before_remap() -> bool {
 /// addresses too). `DARNER_LAND_BEFORE_REMAP=0` turns it off
 /// ([`lands_before_remap`]).
 ///
-/// Ported from Steenax6/VIctory-NVID 20315a5. From a thread of the title's
+/// Ported from a contributor's fork. From a thread of the title's
 /// that holds none of our locks, as [`settle_for_fence`] is called; never
 /// from the thread that lands flights, which it waits for.
 pub(crate) fn land_before_remap(address: u64, len: u64) {
@@ -10114,7 +10111,7 @@ fn hand_back(back: &[Declared]) {
 impl Host {
     /// Host queue `queue`'s clock (0: the direct queue, 1: the second queue
     /// of `compute_queue`, when made): what it reads now and its ticks a
-    /// second (larp, for `crate::cardzones`).
+    /// second (the port source, for `crate::cardzones`).
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
         let q = match queue {
             0 => self.queue.clone(),
@@ -10353,7 +10350,7 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
-                larp_queries: crate::query::OnList::default(),
+                ported_queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
             })
         }
@@ -14138,10 +14135,10 @@ fn refresh_within_covers_or_insert(spans: &mut Vec<(usize, usize)>, start: usize
 }
 
 impl HostList {
-    /// larp's occlusion-query segments of the list (`crate::query`,
-    /// `DARNER_LARP_QUERIES=1`).
-    pub(crate) fn larp_queries(&self) -> &crate::query::OnList {
-        &self.larp_queries
+    /// The port source's occlusion-query segments of the list (`crate::query`,
+    /// `DARNER_PORTED_QUERIES=1`).
+    pub(crate) fn ported_queries(&self) -> &crate::query::OnList {
+        &self.ported_queries
     }
 
     /// The list as `ID3D12GraphicsCommandList7`, asked when it was made: the
@@ -14266,7 +14263,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
-        if crate::query::larp_enabled() {
+        if crate::query::ported_enabled() {
             crate::query::close(self);
         }
         self.left_open[0].store(0, Ordering::Release);
@@ -14597,7 +14594,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
-        if crate::query::larp_enabled() {
+        if crate::query::ported_enabled() {
             crate::query::reset(self);
         }
         self._alive.used();
@@ -14705,8 +14702,7 @@ impl HostList {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
             // (`DARNER_ALLOCATOR_TRIM=1`: an old allocator is taken anew
-            // here, where it holds nothing that runs; memory stack by
-            // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
+            // here, where it holds nothing that runs; the memory-stack patches.)
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let Some((allocator, made)) = allocator.as_mut() else {
                 fail(format_args!("a host command list has no allocator"));
@@ -14839,7 +14835,7 @@ impl HostList {
     }
 
     /// The legacy state this list last moved title texture host copy `copy`
-    /// to ([`HostList::transition`]), if it uses the copy (larp's
+    /// to ([`HostList::transition`]), if it uses the copy (the port source's
     /// `last_use`, for the pass recorder, `crate::passrec`).
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -15139,8 +15135,8 @@ impl HostList {
         self.settle(depth, DEPTH_WRITE);
         self.alias_use_now(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        // Our own draw: outside larp's open occlusion segment (as larp's
-        // `twin_out`); with `DARNER_LARP_QUERIES` off none is open.
+        // Our own draw: outside the port source's open occlusion segment (as the port source's
+        // `twin_out`); with `DARNER_PORTED_QUERIES` off none is open.
         crate::query::outside(self, || {
             record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
         });
@@ -15534,8 +15530,7 @@ impl HostList {
             fail(format_args!("no host list for a state prelude"));
         };
         // (`DARNER_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
-        // before the prelude records again; memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
+        // before the prelude records again; the memory-stack patches.)
         // (`DARNER_SHARED_ALLOCATORS=1`: its own allocator is not used; the
         // prelude records on this thread's shared one, `crate::allocators`.)
         let shared = crate::allocators::on();
@@ -16164,8 +16159,7 @@ impl HostList {
     /// The resource and host address of the list's indirect-work budget,
     /// zeroed at each submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<(&ID3D12Resource, u64)> {
-        // (`DARNER_BUDGET_PACK=1`: a slot of a shared buffer; memory stack by skornuta,
-        // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
+        // (`DARNER_BUDGET_PACK=1`: a slot of a shared buffer; the memory-stack patches.)
         let budget = self.budget.get_or_init(Budget::new).as_ref()?;
         let (buffer, offset) = budget.place();
         let data = budget.data();
@@ -16568,8 +16562,7 @@ impl HostList {
     /// At submission, after the list's steps: the textures whose upload its
     /// prelude records, each with whether it is the first upload into its
     /// host copy. Their staging buffers are refreshed first (those the
-    /// submission's steps left pending). Ported from
-    /// Belobug/VIctory-Belobug-AMD 5d6bd84.
+    /// submission's steps left pending). Ported from a contributor's fork.
     fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
         if !self.has_prelude_uploads.load(Ordering::Relaxed) {
             return Vec::new();
@@ -18785,8 +18778,8 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
-/// larp's [`read_into`] without its count of reads inside buffers the GPU
-/// owns; Darner keeps no such count, so the two are one. For larp's callers.
+/// The port source's [`read_into`] without its count of reads inside buffers the GPU
+/// owns; Darner keeps no such count, so the two are one. For the port source's callers.
 #[allow(dead_code)]
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     read_into(src, dst)
@@ -18989,7 +18982,7 @@ impl Host {
 
     /// Sends `list`, a closed list of a caller's own (`crate::dlssfg`), on
     /// our queue and signals the caller's `fence` with `value` behind it
-    /// (larp's `run_own` on Darner's one queue).
+    /// (the port source's `run_own` on Darner's one queue).
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
@@ -20202,10 +20195,10 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
 }
 
 /// Whether the swap chain last made allows tearing ([`tearing`]), for
-/// [`present_flags`] (from larp).
+/// [`present_flags`] (from the port source).
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The flags of a present at interval 0 ([`TEARING`]); from larp, for
+/// The flags of a present at interval 0 ([`TEARING`]); from the port source, for
 /// presents made outside the presenter (`crate::dlssfg`).
 #[allow(dead_code)]
 pub(crate) fn present_flags() -> DXGI_PRESENT {
@@ -20214,7 +20207,7 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
-/// why only there. From larp.
+/// why only there. From the port source.
 #[allow(dead_code)]
 pub(crate) fn presented(result: windows::core::HRESULT) {
     if result.0 == 0 {
@@ -21152,7 +21145,7 @@ impl Meter {
                     "the decal heap's defragment relocations (02384a60fda6f2d0) since start"
                 );
             }
-            // Other crates' lines (from larp: `on_every_report`, `on_report`).
+            // Other crates' lines (from the port source: `on_every_report`, `on_report`).
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -21991,7 +21984,7 @@ impl Host {
                 }
             } };
             no_alt_enter(&swap_chain, hwnd);
-            // (larp: the window the picture is shown in, for the overlay's
+            // (the port source: the window the picture is shown in, for the overlay's
             // size and the planes' client area.)
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
@@ -22442,23 +22435,23 @@ pub(crate) fn legal_state(texture: &ID3D12Resource, state: u32) -> u32 {
 /// The host states in which a texture is written (target, unordered
 /// access, depth write, stream out, copy and resolve destination, video
 /// writes, ray-tracing structure): a list whose uses of a texture have
-/// none of them only reads it. From larp.
+/// none of them only reads it. From the port source.
 const USE_WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000 | 0x2_0000 | 0x8_0000 | 0x40_0000 | 0x80_0000;
 
-/// The legacy states of a use that reads a texture, as larp's lists note it
+/// The legacy states of a use that reads a texture, as the port source's lists note it
 /// ([`use_class`]): by shaders through a view (both shader read states), by
 /// a depth view that writes no plane, as a copy's or resolve's source.
 #[allow(dead_code)]
 pub(crate) const TEXTURE_READ: u32 = 0x20 | 0x40 | 0x80;
 
-/// A use that needs legacy state `state` as larp's lists note it: the state
+/// A use that needs legacy state `state` as the port source's lists note it: the state
 /// for one that writes the texture, [`TEXTURE_READ`] for one that reads it.
 #[allow(dead_code)]
 pub(crate) fn use_class(state: u32) -> u32 {
     if state & USE_WRITE_STATES != 0 { state } else { TEXTURE_READ }
 }
 
-// From larp.
+// From the port source.
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -22613,7 +22606,7 @@ impl Host {
 
     /// The host adapter's dedicated video memory in bytes (its physical
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
-    /// budget this does not move with other processes. From larp.
+    /// budget this does not move with other processes. From the port source.
     #[allow(dead_code)]
     pub(crate) fn adapter_memory(&self) -> u64 {
         self.adapter
@@ -22624,7 +22617,7 @@ impl Host {
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
-    /// From larp.
+    /// From the port source.
     #[allow(dead_code)]
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
@@ -22635,7 +22628,7 @@ impl Host {
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU
-    /// (`VendorId == 0x10de`). From larp.
+    /// (`VendorId == 0x10de`). From the port source.
     #[allow(dead_code)]
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter
@@ -22646,7 +22639,7 @@ impl Host {
     }
 
     /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
-    /// (larp: scopes `#249`'s `ptxas` OOM workaround away from Ada/Ampere
+    /// (the port source: scopes `#249`'s `ptxas` OOM workaround away from Ada/Ampere
     /// `#1201`).
     #[allow(dead_code)]
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {
@@ -22673,7 +22666,7 @@ impl Host {
 
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
     /// Windows (`VendorId == 0x10de` and not Wine), via
-    /// `IDXGIAdapter::CheckInterfaceSupport`. From larp.
+    /// `IDXGIAdapter::CheckInterfaceSupport`. From the port source.
     #[allow(dead_code)]
     pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
         static VERSION: OnceLock<Option<u32>> = OnceLock::new();
@@ -23520,15 +23513,15 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-// From larp: Alt+Enter and the settings' borderless switch in the GPU side
+// From the port source: Alt+Enter and the settings' borderless switch in the GPU side
 // (`darner_gpu::alt_enter`, `darner_gpu::set_borderless`). Darner's own
 // Alt+Enter lives in `darner-hle`'s lifecycle module and stays the one in
 // use; these run only where a caller asks for them.
 
-/// larp: set where a swap chain larger than the monitor is made (Darner sets
+/// The port source: set where a swap chain larger than the monitor is made (Darner sets
 /// it nowhere, so it stays false); the borderless window then keeps one
 /// pixel off its height to stay in composed flip.
-static LARP_OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PORTED_OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
@@ -23685,7 +23678,7 @@ fn switch_borderless(hwnd: HWND) {
         };
         let exact = env_on("DARNER_BORDERLESS_EXACT");
         let avoid_direct_flip =
-            !exact && (LARP_OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("DARNER_NO_TEARING") || env_on("DARNER_BORDERLESS_COMPOSED"));
+            !exact && (PORTED_OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("DARNER_NO_TEARING") || env_on("DARNER_BORDERLESS_COMPOSED"));
         let borderless_h = if avoid_direct_flip { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
         // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
@@ -23922,8 +23915,7 @@ mod spare {
     }
 
     /// A trim frees only what stayed kept through the whole window since the
-    /// last one (memory stack by skornuta, skornuta/victory-memory-stack
-    /// 57fb136, GPL-3.0).
+    /// last one (the memory-stack patches).
     #[test]
     fn a_trim_frees_only_what_was_never_asked_for_since_the_last() {
         let mut spare: Spare<u32> = Spare::new();
@@ -26081,7 +26073,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     }
 }
 
-/// Whether we run under Wine (larp's `crate::host::on_wine`; Darner's lives
+/// Whether we run under Wine (the port source's `crate::host::on_wine`; Darner's lives
 /// in `crate::resource`).
 #[allow(dead_code)]
 pub(crate) fn on_wine() -> bool {
@@ -26089,7 +26081,7 @@ pub(crate) fn on_wine() -> bool {
 }
 
 /// Whether an adapter description names an NVIDIA Blackwell card (RTX 50,
-/// RTX PRO Blackwell), not an Ada or older workstation card. From larp.
+/// RTX PRO Blackwell), not an Ada or older workstation card. From the port source.
 pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
     let upper = description.to_ascii_uppercase();
     if upper.contains("BLACKWELL") {

@@ -314,13 +314,13 @@ pub const RTAS_VIEWS: u8 = 4;
 /// share its slot), the one whose table slot and dword the user-data dword of kind
 /// [`USER_RTAS`]` + k` names (the shader does not read the dword).
 /// `t242..=t245`: between Darner's hardware ray-tracing range (`t230..=t241`) and its own
-/// root views (`t250` and up). (larp used `t248`.)
+/// root views (`t250` and up). (the port source used `t248`.)
 pub const SLOT_RTAS: u8 = 242;
 /// The root UAV `u<SLOT_RT_COUNTS>`: four dwords per site at the site's ordinal in the table
 /// times 4 ([`counter_site`]), where a site with a candidate body (diagnostics builds)
 /// counts the lanes that traced, the candidates, the commits and the lanes that left with a
 /// hit ([`has_body`]). A site without one counts nothing.
-/// (larp used `u252`, which is Darner's `shader::SLOT_MEET`.)
+/// (the port source used `u252`, which is Darner's `shader::SLOT_MEET`.)
 pub const SLOT_RT_COUNTS: u8 = 249;
 /// Dwords of the [`SLOT_RT_COUNTS`] buffer.
 pub const RT_COUNTS: u32 = 4 * 64;
@@ -341,7 +341,7 @@ pub const SAMPLES_KEPT: u32 = 16;
 pub const SITE_SAMPLES: u32 = 1 + SAMPLES_KEPT * SAMPLE_DWORDS;
 /// Dwords of the samples.
 pub const SAMPLES: u32 = SAMPLE_SITES * SITE_SAMPLES;
-/// `RootType::Other` code: see [`SLOT_RTAS`]. Codes `0x112..=0x115`. (larp used
+/// `RootType::Other` code: see [`SLOT_RTAS`]. Codes `0x112..=0x115`. (the port source used
 /// `0x105..=0x108`, over Darner's `USER_ROOT_ADDRESS + 1`, `USER_DISPATCH_THREADS_X` and
 /// `USER_PIXEL_MASK`.)
 pub const USER_RTAS: u32 = 0x112;

@@ -1,9 +1,9 @@
 //! The `DARNER_*` on/off switches (`DARNER_D3D12_DEBUG=1` and its siblings).
 //!
 //! Each `toggled!` and `asked_for!` call site writes one INFO line the first time it reads its switch: the value
-//! found and whether that turns it on, as larp's `perf_flags.rs` does, so a log shows which switches a run reached.
+//! found and whether that turns it on, as the port source's `perf_flags.rs` does, so a log shows which switches a run reached.
 //! `DARNER_LOG=darner::switch=off,info` hides them. A switch `DARNER_AB` names is left to `crate::ab`'s own lines.
-//! `on()` writes nothing, since some callers read it every frame. Unlike larp, `off` is not an off value: the
+//! `on()` writes nothing, since some callers read it every frame. Unlike the port source, `off` is not an off value: the
 //! documented one is `0`.
 
 use std::ffi::OsStr;

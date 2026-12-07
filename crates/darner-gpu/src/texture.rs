@@ -15,7 +15,7 @@
 //! (directly indexed views are not known per draw); plane 0 is uploaded
 //! (every mip and array slice), depth and stencil planes are not.
 //!
-//! From larp: the detiling its title statements use ([`detile_into`],
+//! From the port source: the detiling its title statements use ([`detile_into`],
 //! [`Part`]; `crate::texevents`, `crate::mips`), and a diagnostics count of
 //! textures used before any statement of the title's or copy on the card
 //! reached them ([`used`]).
@@ -228,7 +228,7 @@ impl Last {
     /// immediately rather than skipping a list on stale bytes. Four consecutive
     /// changing checks enter a 30-frame video trust window.
     ///
-    /// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+    /// Ported from `a contributor's fork` commit `4349ab56` (GPL-3.0-or-later).
     fn plane_step(&mut self, frame: u64, sample: impl FnOnce() -> Digest) -> bool {
         const VIDEO: u32 = 4;
         const TRUST: u64 = 30;
@@ -260,10 +260,10 @@ impl Last {
 /// memory changed (`DARNER_PLANE_SAME=0`: by every list that uses it, every
 /// frame, as before).
 ///
-/// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+/// Ported from `a contributor's fork` commit `4349ab56` (GPL-3.0-or-later).
 /// Every single-level linear R8 texture counts as such a plane, and each list
 /// that used one filled an upload buffer with all of it when submitted,
-/// changed or not (`readmet3xt-lab/foxhound` opt3-prof2: `fill_plane` took
+/// changed or not (`a contributor's fork` opt3-prof2: `fill_plane` took
 /// ~20% of submitting-thread samples and 19 ms / 25 MB per frame in a world
 /// cutscene with no video).
 fn plane_same() -> bool {
@@ -686,11 +686,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
-    // (larp) Counted with the other format views' copies.
+    // (ported) Counted with the other format views' copies.
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    // The timing run's slowest programs: what this copy moves (larp).
+    // The timing run's slowest programs: what this copy moves (ported).
     #[cfg(feature = "diagnostics")]
     if crate::host::timing_run()
         && let Some(key) = crate::copystat::where_wanted("alias copy")
@@ -1545,13 +1545,13 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
-/// Diagnostics (larp), since the last line and since the start: uses of a
+/// Diagnostics (ported), since the last line and since the start: uses of a
 /// texture the title fills whose host copy no statement fed and no list
 /// wrote ([`used`]).
 #[cfg(feature = "diagnostics")]
 static UNFED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Diagnostics (larp): a use of title texture `resource`, one the title
+/// Diagnostics (ported): a use of title texture `resource`, one the title
 /// fills ([`title_written`]): a table's read, a copy's source, the
 /// upscaler's input (not the making of a slot). A host copy the title's
 /// events feed is counted by them (`crate::texevents::serves`, with its
@@ -1559,10 +1559,10 @@ static UNFED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::At
 /// once per description (the first 64): what it is, how it came to be and
 /// whether the title's events reach it (`crate::resource::describe_at`).
 /// In Darner such a host copy is still filled from title memory
-/// ([`upload`]); the count says where larp's statements would not reach.
+/// ([`upload`]); the count says where the port source's statements would not reach.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn used(resource: This) {
-    // (larp also skips one its texture events feed, `crate::texevents::serves`:
+    // (the port source also skips one its texture events feed, `crate::texevents::serves`:
     // cut in the merge, so none is.)
     if host_wrote(resource as usize) {
         return;
@@ -1590,13 +1590,13 @@ pub(crate) fn used(resource: This) {
     );
 }
 
-/// Diagnostics (larp): the line of [`used`], per frame since the last.
+/// Diagnostics (ported): the line of [`used`], per frame since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn unfed_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     tracing::debug!(
         "  textures used before any statement of the title's or copy on the card reached them (a table's read, a \
-         copy's source, the upscaler's input; larp's host copies hold zeros there) per frame: {:.2}, since the \
+         copy's source, the upscaler's input; the port source's host copies hold zeros there) per frame: {:.2}, since the \
          start {}",
         UNFED[0].swap(0, Relaxed) as f64 / frames,
         UNFED[1].load(Relaxed),
@@ -1605,7 +1605,7 @@ pub(crate) fn unfed_line(frames: f64) {
 
 /// One subresource to detile into upload memory: the title's level and
 /// array slice, and where its rows go (the footprint's offset is from
-/// `data`) with their count (larp: `crate::texevents`, `crate::mips`).
+/// `data`) with their count (the port source: `crate::texevents`, `crate::mips`).
 pub(crate) struct Part {
     pub(crate) mip: u32,
     pub(crate) slice: u32,
@@ -1616,7 +1616,7 @@ pub(crate) struct Part {
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
-/// (said once). (larp: the detiling the title's statements use.)
+/// (said once). (the port source: the detiling the title's statements use.)
 pub(crate) fn detile_into(layout: &darner_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
     let _zone = darner_tracy::zone!("texture: detile");
     for p in parts {
@@ -2111,7 +2111,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
 /// staging buffer was changed then, as before; bakes and movie planes keep
 /// that either way).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 5d6bd84 ("Upload title textures
+/// Ported from a contributor's fork ("Upload title textures
 /// in submission prelude to fix frame-order & flickering"), where it is the
 /// only way. Recorded when the list samples a texture, an upload is left out
 /// if the staging buffer held what the host copy holds at that moment; the
@@ -2131,7 +2131,7 @@ pub(crate) fn prelude_uploads() -> bool {
 /// a host texture ([`PreludeUpload::finish_refresh`]): `Some(first upload)`
 /// when it was never uploaded or its staging buffer was detiled since the
 /// last upload; `None` when the host texture holds what the staging buffer
-/// holds. (Ported from Belobug/VIctory-Belobug-AMD 5d6bd84.)
+/// holds. (Ported from a contributor's fork.)
 fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::atomic::AtomicBool) -> Option<bool> {
     use std::sync::atomic::Ordering::AcqRel;
     let was_uploaded = uploaded.swap(true, AcqRel);
@@ -2142,7 +2142,7 @@ fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::ato
 /// A title texture a list samples, its upload decided at the list's
 /// submission ([`prelude_uploads`]): its staging buffer, its host copy (both
 /// held by the list until it is reset), and its levels on demand. (Ported
-/// from Belobug/VIctory-Belobug-AMD 5d6bd84, without its texture store's
+/// from a contributor's fork, without its texture store's
 /// prefill, which this tree does not have.)
 #[derive(Clone)]
 pub(crate) struct PreludeUpload {
@@ -2436,7 +2436,7 @@ fn over_write(resource: usize, skipped: bool) {
 /// title memory (noise: the console GPU writes it, not the title) in
 /// another, recorded a moment earlier and submitted later. The upload then
 /// lay over the bake for the whole scene, on one face in about a quarter of
-/// the launches (ScarlettPort, 2026-11-27: 15-37 found per run, no noise
+/// the launches (a contributor's tree, 2026-11-27: 15-37 found per run, no noise
 /// face in 4 of 4 runs with the guard).
 fn upload_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2510,7 +2510,7 @@ fn fill_plane(
     // First without the runtime's lock on its mappings: a read that has every
     // page reads the plane's bytes safely, and one that misses a page fails and
     // retries below with the mapping lock held. Avoids submitting-thread waits
-    // behind XMemMapPhysicalPages (`readmet3xt-lab/foxhound` commit `4349ab56`,
+    // behind XMemMapPhysicalPages (`a contributor's fork` commit `4349ab56`,
     // GPL-3.0-or-later; opt8 tl.70: 19 waits, 4.9 ms/frame).
     // `DARNER_PLANE_PIN=1`: always take the lock first, as before.
     if !crate::asked_for!("DARNER_PLANE_PIN") {
@@ -3572,7 +3572,7 @@ impl Staging {
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             // The last row of the last subresource is not padded to its pitch
-            // (VIctory 4fc9d70): to the end of the buffer at most, where a
+            // (upstream): to the end of the buffer at most, where a
             // block of the pool goes on with another texture's.
             let len = (pitch * rows as usize * f.Depth as usize)
                 .min(self.bytes.saturating_sub(footprint.Offset) as usize);
@@ -3755,7 +3755,7 @@ pub(crate) fn is_staged(resource: This) -> bool {
 /// read through tables (a question per 256 pages: 18-111 us for 1-16 MB,
 /// milliseconds when the pages had left the working set, and each such page
 /// read back into it), for 66 found not all there in a whole run
-/// (coolfox-20261126-223059); the pass's unattributed time went with their
+/// (log-20261126-223059); the pass's unattributed time went with their
 /// count, 13 us each. Of one at a title address, the runtime's views of
 /// physical pages answer where they cover the memory ([`all_there`]: one
 /// look, under a microsecond), as they do for placed textures
@@ -4443,7 +4443,7 @@ mod title_memory_tests {
     }
 }
 
-/// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
+/// [`claim_upload`] (ported from a contributor's fork).
 #[cfg(test)]
 mod prelude_upload_tests {
     use super::claim_upload;

@@ -2,7 +2,7 @@
 //! build has (`DARNER_RECORD_THREADS`, the `subrender` module of the
 //! `darner` app): data tables moved out of the image with room behind them,
 //! functions run again for the added threads' slots, calls followed by our
-//! code, and small code patches. Ported from CNF's larp-loader
+//! code, and small code patches. Ported from the port source's *-loader
 //! (`relocate.rs`, `replay.rs`, `after.rs` and part of `detour.rs`).
 //! Nothing here runs unless the caller asks.
 

@@ -54,7 +54,7 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 /// The AMD PC upscaler DLL (FidelityFX SDK 2.x, used for FSR 4 / FSR 3.1).
 const FSR_UPSCALER_FILE: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
-/// `DARNER_EXACT64` without ray tracing: the two programs CodeFloe issue 267 found right with it off.
+/// `DARNER_EXACT64` without ray tracing: the two programs old tracker #267 found right with it off.
 const EXACT64_NO_RT: &str = "71883e40620a567a+7168dd781ca7efb9";
 /// `DARNER_EXACT64` with ray tracing (F1 RAY TRACING software or hardware): all three. Left out,
 /// 34992f2b65a789a5 (the temporal resolve of the see-through layer) takes the ray-traced
@@ -136,10 +136,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
+    // (the base, from its PR #13; its launcher sets 8 and 1)
     ("DARNER_TEXSPK_PASS_MS", "8"),
     ("DARNER_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
+    // The layer's threads a frame waits for, above normal priority (the base: cutscene worst second 74.8 -> 63.8 ms)
     ("DARNER_HELPER_PRIORITY", "1"),
     // The title's "highest" job threads held at normal, below the submitting thread and those
     // helpers; time critical (audio) kept: frame time in the heavy part of the Series S bench
@@ -191,7 +191,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
-    // Memory stack (skornuta): texture slots left unused are given back, old command allocators
+    // Memory-stack patches: texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("DARNER_SLOT_EVICT", "1"),
     // Off (2026-11-30): the marks are a read of their buffer, a branch and an atomic write
@@ -230,7 +230,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // to a point on every card, Series S and X, RT on and off (#4028 #4055
     // #4012 #4024 #4038 #4058; none on .29.05), the fault the UNIFIED_ALIAS
     // note in shadow.rs describes. Their gain was 1 fps.
-    // A contributor's performance settings (CREDITS.md, the "scarlett" branch): the graphics-heap
+    // A contributor's performance settings (CREDITS.md): the graphics-heap
     // twin, 256-byte constant buffers at level 1, the watched write sites and shared texture copies.
     // Native 1440p DLAA city flights, RTX 5070, 2026-12-02: 16.3 fps against 14.1 (+15 %), the
     // same flicker counts, no deaths in 8 runs. Level 2 of CBV_ALIGN stays off (two deaths: the
@@ -239,14 +239,14 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_CBV_ALIGN", "1"),
     ("DARNER_WRITE_SITES", "auto"),
     // DARNER_ALIAS_SHARE is not a default any more: it removed the device (0x887A0001) at load on
-    // Windows 11 23H2 and on a 4080 SUPER on Windows 11 (CodeFloe #226, #230, #242; =0 reached the
+    // Windows 11 23H2 and on a 4080 SUPER on Windows 11 (old tracker #226, #230, #242; =0 reached the
     // world every time) for about 2 ms of card time a frame. Set it to 1 to try it.
-    // The rest of the Scarlett tree's defaults, the build the player played (2026-12-02): split
+    // The rest of a contributor's tree's defaults, the build the player played (2026-12-02): split
     // sending (mode 1), the present queue, the title's threads left to Windows' scheduler (its
     // `fast` mapping measured 4.7 ms a frame slower on an i9-13900K), and GPU writes into
     // non-coherent graphics memory not copied back. Flights 2026-12-02 (city route, two each):
     // 15.39/15.32 fps against 13.40/14.66 without them, flicker 11/29 against 23/27, no deaths.
-    // A player's report (Codeberg, 2026-12-02): SUBMIT_SPLIT=1 alone took submit-thread prep from
+    // A player's report (2026-12-02): SUBMIT_SPLIT=1 alone took submit-thread prep from
     // 43.4 to 27.3 ms over 32 minutes in the world, frames over 50 ms from 8.5/s to 2.2/s.
     // Split sending and the present queue are off again (user's play of the 79548f7e test build,
     // 2026-12-02): with them, distant trees flickered out now and then; `--set
@@ -260,7 +260,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // smeared and ghosting (#74, #41). City flights 2026-12-02: 15.22/14.31 fps against 15.29, no
     // deaths, recordings clean (no garbage on glass or cars). Part of the shader cache key.
     // Without ray tracing 34992f2b65a789a5 is left out: folded, it washed out the phone's screen and
-    // glass (CodeFloe issue 267, ray tracing off; the reporter's per-hash runs: the other two alone look right, it
+    // glass (old tracker #267, ray tracing off; the reporter's per-hash runs: the other two alone look right, it
     // alone does not). With ray tracing it stays ([`EXACT64_RT`]). `--set DARNER_EXACT64=1` folds
     // all three again.
     ("DARNER_EXACT64", EXACT64_NO_RT),
@@ -300,7 +300,7 @@ fn pc_ram_gb() -> Option<u64> {
 }
 
 /// Linux (Proton/Wine): the CPU mirrors (`DARNER_CARD_CPU_FILE`) go to tmpfs, `/dev/shm`, when
-/// the PC has more than [`LOW_RAM_GB`] of RAM and tmpfs has [`TMPFS_ROOM_GB`] free. Codeberg #144
+/// the PC has more than [`LOW_RAM_GB`] of RAM and tmpfs has [`TMPFS_ROOM_GB`] free. old tracker #144
 /// (RTX 5070 Ti, 32 GB, btrfs with zstd): ~3,800 mapped-shared mirror files on btrfs put 28-31% of
 /// the game's CPU in the kernel (btrfs_page_mkwrite spin locks, TLB-flush interrupts); on
 /// /dev/shm 12-15%, prep median/p90 32/105 -> 20/31 ms, fps p10 9.8 -> 21.7. Pages of a shared
@@ -939,7 +939,7 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// One game per Darner folder (CodeFloe #263): a second start while one runs ran a whole second
+/// One game per Darner folder (old tracker #263): a second start while one runs ran a whole second
 /// game on the same saves, settings and shader cache, and rewrote the cache's pipeline lists
 /// under the first. The first start holds a named mutex for its folder; another is refused with
 /// a line saying so. A restart (F1's, or the title starting itself again) waits for the run
@@ -1226,7 +1226,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_WATER_LIGHT",
         "DARNER_SHADOW_LIFT",
         "DARNER_PROBE_NEUTRAL",
-        // (Saved by F1 rows too: the v2 question took them away, codeberg #80.)
+        // (Saved by F1 rows too: the v2 question took them away, old tracker #80.)
         "DARNER_TEARING",
         "DARNER_SHARPEN",
         "DARNER_REFLEX",
@@ -1367,7 +1367,7 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         // Quote marks around a value, or one left at its end, are not part of it: lines copied
         // from a chat came as `DARNER_X="1"`, and `DARNER_HEAP_TWIN=0'` turned the switch to
         // an unknown value with nothing said (linze07, 2026-12-03).
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().trim_matches(['"', '\'', '`']).trim().to_owned()))
+        .map(|(k, v)| (darner_core::renamed::new_name(k.trim()), v.trim().trim_matches(['"', '\'', '`']).trim().to_owned()))
         .filter(|(k, _)| {
             k.starts_with("DARNER_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         })
@@ -1545,7 +1545,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             _ => {}
         }
     }
-    // (`--set VICTORY_X=1`, the name from before the rename, sets `DARNER_X`: scripts keep working.)
+    // (`--set` with a name from before a rename sets the new name: scripts keep working.)
     let more: Vec<String> = o.more.iter().map(|m| darner_core::renamed::new_names(m)).collect();
     for (k, v) in more.iter().filter_map(|m| m.split_once('=')) {
         if k.trim() == "DARNER_TEXTURE_ROOM_PERCENT" {
@@ -1564,7 +1564,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         s.insert("DARNER_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
         // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
         // (A limit the player saved stays theirs: on a card of 32 GB ULTRA's 6 GB read as
-        // "VIDEO MEMORY FULL 6.0 OF 6.0" with nothing to change it, codeberg #10.)
+        // "VIDEO MEMORY FULL 6.0 OF 6.0" with nothing to change it, old tracker #10.)
         for (k, v) in ULTRA_MEMORY {
             // F1 writes AUTO as an empty value, distinct from an unsaved row.
             if *k == "DARNER_VRAM_BUDGET_MB" && saved(k) == Some("") {
@@ -1683,10 +1683,10 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 const LOG_PREFIX: &str = "darner-play-";
 
 /// The stamp of a log name of ours, or of one from before: `play-` until
-/// 2026-11-27, then `victory-nvidia-play-` until the name was Darner (the
-/// folder carried over keeps them). `None` for other files.
+/// 2026-11-27, then the old name's (`darner_core::renamed::old::LOG_PREFIX`) until the name was
+/// Darner (the folder carried over keeps them). `None` for other files.
 fn log_stamp(name: &str) -> Option<&str> {
-    [LOG_PREFIX, "victory-nvidia-play-", "play-"].iter().find_map(|prefix| name.strip_prefix(prefix))
+    [LOG_PREFIX, darner_core::renamed::old::LOG_PREFIX, "play-"].iter().find_map(|prefix| name.strip_prefix(prefix))
 }
 
 /// Preparation can fail before the tracing subscriber has a log file.
@@ -2383,7 +2383,7 @@ fn mod_dlls(here: &Path) -> Vec<String> {
 }
 
 /// RAM and page file together, in GB, that the game needs at least: while it runs
-/// foxhound's test PC commits about 48 GB in all (31 GB of RAM, the rest in its page
+/// the base's test PC commits about 48 GB in all (31 GB of RAM, the rest in its page
 /// file), and past Windows' limit allocations fail and the title stops ("Failed to
 /// allocate ...").
 const MEMORY_NEEDED_GB: u64 = 52;
@@ -2413,7 +2413,7 @@ fn page_files_most_mb(files: &[String]) -> Option<u64> {
 /// The warning before a start where Windows can give programs less memory than
 /// [`MEMORY_NEEDED_GB`] (`ram` bytes, the page files as [`page_files_most_mb`]
 /// reads them); `None` where there is enough or Windows manages the page file's size.
-/// (foxhound 0.2.0-pre.4's launcher asks before Play; this one says so and starts,
+/// (the base's launcher asks before Play; this one says so and starts,
 /// since its restarts open a console of their own where a question would wait.)
 fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
     let most_mb = page_files_most_mb(files)?;
@@ -2704,7 +2704,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     for line in auto_switches(&mut s, &menu, o) {
         println!("{line}");
     }
-    // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
+    // Mouse and keyboard (F1, MOUSE AND KEYBOARD; a contributor's fork, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // DARNER_MNK_BINDINGS already set (--set) names another file.
     if s.get("DARNER_MNK").is_some_and(|v| v == "1") && !s.contains_key("DARNER_MNK_BINDINGS") {
@@ -3125,7 +3125,8 @@ mod tests {
         assert!(off("DARNER_UPDATE_CHECK=1\r\nDARNER_UPDATE_CHECK=\r\n", &[], Some("0")));
         assert!(!off("DARNER_UPDATE_CHECK=1\r\n", &[], Some("0")));
         assert!(off("DARNER_UPDATE_CHECK=0\r\n", &[], Some("1")));
-        assert!(off("", &["VICTORY_UPDATE_CHECK=0"], None));
+        let old_name = format!("{}UPDATE_CHECK=0", darner_core::renamed::old::PREFIXES[0].0);
+        assert!(off("", &[old_name.as_str()], None));
         assert!(!off("DARNER_UPDATE_CHECK=0\r\n", &["DARNER_UPDATE_CHECK=1"], None));
         assert!(off("DARNER_UPDATE_CHECK=1\r\nDARNER_UPDATE_CHECK=0\r\n", &[], None));
     }
@@ -3140,7 +3141,7 @@ mod tests {
             names.push(format!("play-202611{day}-120000-1.log"));
         }
         for day in 27..30 {
-            names.push(format!("victory-nvidia-play-202611{day}-120000-1.log"));
+            names.push(format!("{}202611{day}-120000-1.log", darner_core::renamed::old::LOG_PREFIX));
         }
         for hour in 10..13 {
             names.push(format!("{LOG_PREFIX}20261202-{hour}0000-1.log"));
@@ -4037,7 +4038,8 @@ DARNER_MENU_ULTRA=1
             assert_eq!(settings["DARNER_FRAMEGEN_X"], expected);
         }
         let menu = parse_menu("DARNER_MENU_FRAMEGEN=2\nDARNER_FRAMEGEN_X=4\n");
-        for key in ["DARNER_FRAMEGEN_X", "VICTORY_FRAMEGEN_X"] {
+        let old_key = format!("{}FRAMEGEN_X", darner_core::renamed::old::PREFIXES[0].0);
+        for key in ["DARNER_FRAMEGEN_X", old_key.as_str()] {
             opts.more = vec![format!("{key}=5")];
             let (settings, _) = settings(&opts, &menu, sdk);
             assert_eq!(settings["DARNER_FRAMEGEN_X"], "5");
@@ -4214,7 +4216,7 @@ DARNER_MENU_S_RES=360
     #[test]
     fn an_explicit_texture_room_limit_is_not_marked_as_a_frame_generation_reserve() {
         let mut o = options();
-        o.more = vec!["VICTORY_TEXTURE_ROOM_PERCENT=92".to_owned()];
+        o.more = vec![format!("{}TEXTURE_ROOM_PERCENT=92", darner_core::renamed::old::PREFIXES[0].0)];
         let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")));
         assert_eq!(s.get("DARNER_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("92"));
         assert!(!s.contains_key("DARNER_FRAMEGEN_ROOM_RESERVE"));

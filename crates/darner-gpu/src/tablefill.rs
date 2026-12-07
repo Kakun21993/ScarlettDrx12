@@ -1,5 +1,5 @@
 //! Descriptor tables the title says it filled (`DARNER_TABLEFILL=1`; off
-//! unless set). Ported from CNF's `tablefill.rs` (larp-gpu), the transient
+//! unless set). Ported from the port source's `tablefill.rs` (*-gpu), the transient
 //! half only.
 //!
 //! The title fills a transient table whole in one call
@@ -223,8 +223,8 @@ fn period_line() {
 }
 
 // ---------------------------------------------------------------------------
-// Ported from larp (larp-gpu `tablefill.rs`): tables as the title describes
-// them. A fill's layout is noted ([`filled_layout`], larp's `filled`) and
+// Ported from the port source (*-gpu `tablefill.rs`): tables as the title describes
+// them. A fill's layout is noted ([`filled_layout`], the port source's `filled`) and
 // taken by the bind of that address ([`noted`]); the persistent tables of the
 // title's global blocks are read from the title's table objects
 // ([`persistent_tables`], [`unfilled`], [`entries`]) and their writes counted
@@ -232,7 +232,7 @@ fn period_line() {
 // ([`N`], [`add`]) report with the card's time ([`report`]) and in
 // diagnostics builds ([`line`]).
 //
-// larp's descriptor-table lists (`State::table_lists` in larp's draw.rs) are
+// The port source's descriptor-table lists (`State::table_lists` in the port source's draw.rs) are
 // the consumer; Darner's draw path keeps its own [`ListTables`] versions.
 // ---------------------------------------------------------------------------
 
@@ -263,7 +263,7 @@ pub(crate) const INDEX: u32 = 0xFFFF;
 
 thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
-    /// its layout (0: none). larp's note, beside Darner's [`NOTE`].
+    /// its layout (0: none). The port source's note, beside Darner's [`NOTE`].
     static LAYOUT_NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 

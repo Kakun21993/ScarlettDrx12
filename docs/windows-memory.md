@@ -131,7 +131,7 @@ way, "in use" ran about 500 MB above the DXGI budget (3,516 MB against
 3,015 MB, 143 MB free), and the frame took 272 ms on the GPU at 5,060 draws,
 about 2.3 frames a second. Late in the run, sunlit surfaces washed out to
 white, as in the 8 GB session on
-[report #609](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/609).
+report #609 (old tracker).
 The two runs saw different scenes, so their pictures are not an A/B of the
 reserve; the room lines are.
 
@@ -143,25 +143,25 @@ room draws the geometry untextured, and needs the reserve released.
 
 ## Related work
 
-- fxceless reports a similar allocation abort during a scene transition with
+- A contributor reports a similar allocation abort during a scene transition with
   32 GB RAM and a 16 GB GPU. An open proposal throttles pipeline workers and
   pauses speculative prewarming as commit headroom falls.
   Report #771,
   proposal #777
 - A Darner report on a 16 GB RAM machine found pressure on shared GPU
   memory. The author used CPU-mapped VRAM for some buffers. The launcher work
-  was later made opt-in and predates the current foxhound base.
-  [Report #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6),
-  [follow-up #8](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/8)
-- DexNom reports a repeatable game breakpoint after reaching the world on a
+  was later made opt-in and predates the current base.
+  Report #6 (old tracker),
+  follow-up #8 (old tracker)
+- A contributor reports a repeatable game breakpoint after reaching the world on a
   different 8 GB GPU. Matching the failure signature helps separate that
   issue from Windows commit exhaustion.
   Report #104
 - Two open proposals on Darner address the Series S upscaler and the
   VRAM kept for future render targets. Both can be evaluated separately from
   Windows paging.
-  [Upscaler #68](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/68),
-  [render target reserve #76](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/76)
+  Upscaler #68 (old tracker),
+  render target reserve #76 (old tracker)
 - Another tester saw missing character geometry that returned with `THIN`
   and `JOIN_PARTS` disabled on a different GPU.
-  [Recording mode #66](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/66)
+  Recording mode #66 (old tracker)

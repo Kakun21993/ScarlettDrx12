@@ -245,7 +245,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
-/// larp's form of [`use_shader_cache`]: the compiled pipelines go to
+/// The port source's form of [`use_shader_cache`]: the compiled pipelines go to
 /// `pipelines` (beside the shaders, `<cache>/pipelines`, unless the user
 /// names another folder: `DARNER_PIPELINE_CACHE_DIR`).
 pub fn use_shader_cache_in(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {

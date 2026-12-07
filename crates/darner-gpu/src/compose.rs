@@ -185,7 +185,7 @@ float4 plane(Texture2D<float4> t, float4 source, float4 place, float2 uv) {
     return t.SampleLevel(smooth_, sample_uv, 0);
 }
 [RootSignature(RS)]
-// Bit-level NaN/Inf-safe saturate (from aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
+// Bit-level NaN/Inf-safe saturate:
 // plain saturate(NaN) evaluates to 0.0 (black specks / black sun).
 float clean1(float x) {
 #if CLEAN

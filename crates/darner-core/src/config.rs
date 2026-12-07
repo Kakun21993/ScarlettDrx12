@@ -694,7 +694,7 @@ mod tests {
         assert!(resolve_dirs(&data.join("cache"), &data).is_ok());
     }
 
-    // larp's pipelines-folder override and `cache_dir_at`.
+    // The port source's pipelines-folder override and `cache_dir_at`.
 
     fn os(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
@@ -773,7 +773,7 @@ mod tests {
     }
 
     /// A folder of this test's own under the system's temporary folder.
-    fn larp_scratch(name: &str) -> PathBuf {
+    fn ported_scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("darner-core-config-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn a_cache_folder_elsewhere_is_created_and_absolute() {
-        let root = larp_scratch("made");
+        let root = ported_scratch("made");
         let made = cache_dir_at(&root.join("a").join("pipelines")).expect("a folder under the temporary folder");
         assert!(made.is_absolute());
         assert!(made.is_dir());
@@ -790,7 +790,7 @@ mod tests {
 
     #[test]
     fn a_cache_folder_that_cannot_be_made_is_refused() {
-        let root = larp_scratch("refused");
+        let root = ported_scratch("refused");
         std::fs::create_dir_all(&root).expect("the scratch folder");
         let file = root.join("a-file");
         std::fs::write(&file, b"").expect("the scratch file");

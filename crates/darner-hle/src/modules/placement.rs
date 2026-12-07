@@ -1,5 +1,5 @@
 //! Which of the host's processors the title's threads run on
-//! (`DARNER_CORES`); ported from CNF's `larp-hle/src/modules/placement.rs`.
+//! (`DARNER_CORES`); ported from the port source's `*-hle/src/modules/placement.rs`.
 //!
 //! The console is uniform: eight cores of one kind with two hardware threads
 //! each, seven of them the title's, which are the fourteen processors its
@@ -42,10 +42,10 @@
 //!   no placement (the masks are not passed on).
 //! - `free`: nothing is bound and the title's group masks are not passed on.
 //!
-//! From larp, each off by default:
-//! - `DARNER_LARP_CORES_DEFAULT=1`: larp's default, `fast` where
+//! From the port source, each off by default:
+//! - `DARNER_PORTED_CORES_DEFAULT=1`: the port source's default, `fast` where
 //!   `DARNER_CORES` is unset or not understood.
-//! - `DARNER_LARP_CORES_ONE_L3=1`: larp's choice among third-level caches of
+//! - `DARNER_PORTED_CORES_ONE_L3=1`: the port source's choice among third-level caches of
 //!   one size ([`largest_cache_mask`]): on a processor with several caches of
 //!   the same size (a symmetric multi-CCD one) the lowest-numbered one that
 //!   holds all fourteen console processors, where Darner takes all of them
@@ -91,14 +91,14 @@ fn parse(value: Option<&str>) -> Option<Mode> {
     }
 }
 
-/// [`parse`], or larp's default where it gives none and `larp_default`
-/// (`DARNER_LARP_CORES_DEFAULT=1`): `fast`.
-fn parse_with_default(value: Option<&str>, larp_default: bool) -> Option<Mode> {
-    parse(value).or(larp_default.then_some(Mode::Fast))
+/// [`parse`], or the port source's default where it gives none and `ported_default`
+/// (`DARNER_PORTED_CORES_DEFAULT=1`): `fast`.
+fn parse_with_default(value: Option<&str>, ported_default: bool) -> Option<Mode> {
+    parse(value).or(ported_default.then_some(Mode::Fast))
 }
 
-/// Whether a larp switch of this module is `1`.
-fn larp_switch(name: &str) -> bool {
+/// Whether a ported switch of this module is `1`.
+fn ported_switch(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
@@ -108,7 +108,7 @@ pub(crate) fn mode() -> Option<Mode> {
     *MODE.get_or_init(|| {
         let mode = parse_with_default(
             std::env::var("DARNER_CORES").ok().as_deref(),
-            larp_switch("DARNER_LARP_CORES_DEFAULT"),
+            ported_switch("DARNER_PORTED_CORES_DEFAULT"),
         );
         if let Some(mode) = mode {
             tracing::info!(?mode, "thread placement: DARNER_CORES (DARNER_TITLE_AFFINITY is not used)");
@@ -220,14 +220,14 @@ fn better_of(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<u64> {
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
-/// `DARNER_LARP_CORES_ONE_L3=1`, read once.
+/// `DARNER_PORTED_CORES_ONE_L3=1`, read once.
 fn one_l3() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_CORES_ONE_L3"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_CORES_ONE_L3"))
 }
 
-/// larp's processors under the largest L3 cache(s), restricted to the
-/// fastest core class (`DARNER_LARP_CORES_ONE_L3=1`).
+/// The port source's processors under the largest L3 cache(s), restricted to the
+/// fastest core class (`DARNER_PORTED_CORES_ONE_L3=1`).
 ///
 /// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
 /// unioned and disable `fast` placement. Pick the lowest-numbered domain only
@@ -314,7 +314,7 @@ fn chosen() -> Option<usize> {
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are bound
 /// to, and has our frame threads bound as they start. Called once, before
 /// any title code runs (when the modules are listed).
-/// Public (and once only) for larp's start, which calls it before the
+/// Public (and once only) for the port source's start, which calls it before the
 /// modules are listed.
 pub fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -685,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn larp_switch_default_is_fast_only_when_asked() {
+    fn ported_switch_default_is_fast_only_when_asked() {
         assert_eq!(parse_with_default(None, false), None);
         assert_eq!(parse_with_default(None, true), Some(Mode::Fast));
         assert_eq!(parse_with_default(Some(""), true), Some(Mode::Fast));
@@ -694,7 +694,7 @@ mod tests {
         assert_eq!(parse_with_default(Some("title"), false), Some(Mode::Title));
     }
 
-    // larp's tests of `largest_cache_mask` (DARNER_LARP_CORES_ONE_L3).
+    // The port source's tests of `largest_cache_mask` (DARNER_PORTED_CORES_ONE_L3).
     #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {
         let first = 0xffff;

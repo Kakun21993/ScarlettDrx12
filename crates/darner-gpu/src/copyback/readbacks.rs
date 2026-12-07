@@ -38,7 +38,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::Host;
 use crate::shadow::Shadow;
 
-// Merge note: larp's tests (`readbacks/tests.rs`, kept on disk) drive
+// Merge note: the port source's tests (`readbacks/tests.rs`, kept on disk) drive
 // `super::behind` and `crate::barriers`, both cut: not compiled.
 // #[cfg(test)]
 // mod tests;
@@ -356,7 +356,7 @@ pub(crate) struct Back {
     frame: u64,
 }
 
-// Merge note: larp's `copies` (the ranges `HostList::readback_writes` declared
+// Merge note: the port source's `copies` (the ranges `HostList::readback_writes` declared
 // written, behind a submission) is cut with `super::behind` (see there).
 
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
@@ -382,7 +382,7 @@ pub(super) fn not_recorded(copies: &[Copy]) {
     add(NO_LIST, copies.len() as u64);
 }
 
-// Merge note: larp's `recorded` (`HostList::defer_readback_backs`) is cut with
+// Merge note: the port source's `recorded` (`HostList::defer_readback_backs`) is cut with
 // `super::behind`.
 
 /// The hash of the object's title memory now; `None` if not readable.

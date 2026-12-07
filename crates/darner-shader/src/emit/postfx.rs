@@ -2,10 +2,9 @@
 //! (`darner-gpu`'s `shader_cache` reads them): the composite's vignette
 //! (`DARNER_NO_VIGNETTE=1`), its whole-screen overlay
 //! (`DARNER_NO_SCREEN_OVERLAY=1`) and the screen gradient behind the dark
-//! edges (`DARNER_NO_SCREEN_GRADIENT=1`). Ported from VIda
-//! (`victory-shader`'s `emit`; the vignette and overlay from the user's
-//! VIctory-MTrv0-Ultra build, 2026-11-29, the gradient after ZiZc3's
-//! VI-Patch "No Dark Edges"). Also depth of field (`DARNER_NO_DOF=1`): the
+//! edges (`DARNER_NO_SCREEN_GRADIENT=1`). The vignette and
+//! overlay from a player's custom build, 2026-11-29, the gradient after a
+//! contributor's PS5 patch ("No Dark Edges"). Also depth of field (`DARNER_NO_DOF=1`): the
 //! circle of confusion each depth of field program works out is made 0.
 //!
 //! The console code is patched before translation, and only where a program
@@ -120,7 +119,7 @@ fn find_postfx_overlay_branch(native: &NativeProgram) -> Option<(usize, u32)> {
 /// The PostFX composite's screen gradient (`DARNER_NO_SCREEN_GRADIENT=1`,
 /// the timecycle's `postfx_grad_*`: at night its top is multiplied by 0.1
 /// and its bottom by 0.3, with a part the card works out from the picture;
-/// the "dark edges" VI-Patch takes away on the PS5). In
+/// the "dark edges" a PS5 patch takes away). In
 /// the composites `97148495` a colour from top to bottom (constants from
 /// 0x290, sixteen dwords; lerps on the pixel's height, `v_fmac_f32 g, x,
 /// v5`) and one from left to right (from 0x2d0; lerps on its width, `...,

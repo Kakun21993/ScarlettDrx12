@@ -185,7 +185,7 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
-/// (From larp.)
+/// (From the port source.)
 ///
 /// # Safety
 /// `at` is mapped title code that no thread runs yet.

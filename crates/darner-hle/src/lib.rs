@@ -42,15 +42,15 @@ pub use darner_gpu::cpu_mirror_files;
 
 pub mod awake;
 pub mod firstperson;
-/// The map screen's mouse (larp, `gameinput::mouse`).
+/// The map screen's mouse (the port source, `gameinput::mouse`).
 pub mod mapmouse;
-/// The rain's height range for the view (larp).
+/// The rain's height range for the view (ported).
 pub mod rainrange;
-/// The layer's settings for the title (larp: settings file, F10 menu,
+/// The layer's settings for the title (the port source: settings file, F10 menu,
 /// first person) plus Darner's F1 rows (`darner_gpu::settings`, re-exported
 /// inside).
 pub mod settings;
-/// Vehicle camera auto-centre for larp's mouse and keyboard.
+/// Vehicle camera auto-centre for the port source's mouse and keyboard.
 pub mod vehicle;
 pub mod modules;
 #[cfg(windows)]
@@ -80,7 +80,7 @@ pub use darner_gpu::pipeline::running_calls_at_crash;
 #[cfg(windows)]
 pub use darner_gpu::rig;
 // The F1 menu's rows, presets and settings file, for a launcher
-// (`darner_gpu::settings`): re-exported inside `settings` (larp's module of
+// (`darner_gpu::settings`): re-exported inside `settings` (the port source's module of
 // that name), so `darner_hle::settings::{read, write, saved, ...}` still work.
 pub use darner_gpu::save_share;
 /// The logs for a report in one zip (`darner zip-logs`).
@@ -105,7 +105,7 @@ pub use darner_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use darner_gpu::heap_hooks;
 
-// Ported from larp: its re-exports of darner-gpu modules.
+// Ported from the port source: its re-exports of darner-gpu modules.
 pub use darner_gpu::bvh;
 pub use darner_gpu::cardmem;
 pub use darner_gpu::cardzones;
@@ -124,7 +124,7 @@ pub use darner_gpu::title_wc_heap;
 pub use darner_gpu::descriptor::view_slot_freed;
 pub use darner_gpu::descriptor::view_slot_freeing;
 pub use darner_gpu::heapfeed;
-// (larp's `darner_gpu::mips` and `texevents` were cut in the merge.)
+// (the port source's `darner_gpu::mips` and `texevents` were cut in the merge.)
 pub use darner_gpu::slotfree;
 #[cfg(feature = "diagnostics")]
 pub use darner_gpu::tableslots;
@@ -132,11 +132,11 @@ pub use darner_gpu::rootsize;
 pub use darner_gpu::pieces;
 pub use darner_gpu::streamed;
 pub use darner_gpu::wcheap;
-/// larp's darner-gpu versions of the modules Darner keeps here
+/// The port source's darner-gpu versions of the modules Darner keeps here
 /// (`crate::pager`, `crate::tablefill`, `crate::wcdemand`).
-pub use darner_gpu::pager as larp_pager;
-pub use darner_gpu::tablefill as larp_tablefill;
-pub use darner_gpu::wcdemand as larp_wcdemand;
+pub use darner_gpu::pager as ported_pager;
+pub use darner_gpu::tablefill as ported_tablefill;
+pub use darner_gpu::wcdemand as ported_wcdemand;
 
 use darner_loader::{ImportResolver, Provenance, Resolution};
 use darner_pe::ImportSymbol;

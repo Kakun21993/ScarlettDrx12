@@ -118,7 +118,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
-/// Merge note: larp sends the pieces' copies on a copy queue of its own
+/// Merge note: the port source sends the pieces' copies on a copy queue of its own
 /// ahead of each host submission (`Host::pieces_send`, [`take`]), with the
 /// copy queue behind the tile mappings (`Host::copies_behind_tiles`). That
 /// two-queue relay was not ported to Darner, so no piece's bytes would ever
@@ -128,7 +128,7 @@ use crate::shadow::Shadow;
 const SENT: bool = false;
 
 /// A copy of a piece's bytes from upload memory into its buffer, waiting
-/// for a submission ([`take`]); larp's `crate::host::CopyUp` of class
+/// for a submission ([`take`]); the port source's `crate::host::CopyUp` of class
 /// `Pieces`.
 pub(crate) struct CopyUp {
     pub(crate) to: ID3D12Resource,
@@ -172,7 +172,7 @@ pub fn open(base: usize, len: usize) {
     if !SENT {
         tracing::debug!(
             base = format_args!("{base:#x}"),
-            "pieces: not opened, their copies' sends (larp's copy-queue relay) are not in this build; streamed buffers are served from title memory"
+            "pieces: not opened, their copies' sends (the port source's copy-queue relay) are not in this build; streamed buffers are served from title memory"
         );
         return;
     }
@@ -401,7 +401,7 @@ impl State {
                                 *e = None;
                             }
                         }
-                        // (larp tells its staged views here,
+                        // (the port source tells its staged views here,
                         // `descriptor::stage::changed`: cut in the merge.)
                         // Lists not yet run that still hold the host copy
                         // keep the buffer; drop outside `STATE`.
@@ -479,7 +479,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
-            // (larp tells its staged views here, `descriptor::stage::changed`:
+            // (the port source tells its staged views here, `descriptor::stage::changed`:
             // cut in the merge.)
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -539,7 +539,7 @@ impl State {
     }
 
     /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished. (larp also ends the staged
+    /// submissions started now have finished. (the port source also ends the staged
     /// views' entries of it here, `descriptor::stage::left`: cut in the
     /// merge.)
     fn release(&mut self, address: u64) {

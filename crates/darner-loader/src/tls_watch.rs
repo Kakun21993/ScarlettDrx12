@@ -1,5 +1,5 @@
 //! A write watch on three words of the title's thread-local block (the
-//! diagnostics build only, and only with `DARNER_LARP_TLS_WATCH=1`). A title job frees a pointer it reads from one of
+//! diagnostics build only, and only with `DARNER_PORTED_TLS_WATCH=1`). A title job frees a pointer it reads from one of
 //! them and has found a small value there that is no pointer, although the
 //! title's own code only stores allocation results in them. The watch names
 //! the code that writes such a value. It is a diagnostic, to be deleted once
@@ -126,9 +126,9 @@ pub fn tls_watch_counts() -> TlsWatchCounts {
 /// Installs the exception handler, at the head of the vectored list; call
 /// before any thread arms. Without a free TLS slot nothing is watched.
 pub(crate) fn install() {
-    // Off unless `DARNER_LARP_TLS_WATCH=1` (ported from larp; Darner's
+    // Off unless `DARNER_PORTED_TLS_WATCH=1` (ported from the port source; Darner's
     // diagnostics builds do not arm debug registers by default).
-    if std::env::var_os("DARNER_LARP_TLS_WATCH").is_none_or(|v| v != "1") {
+    if std::env::var_os("DARNER_PORTED_TLS_WATCH").is_none_or(|v| v != "1") {
         return;
     }
     // SAFETY: allocates a TLS index of the process.

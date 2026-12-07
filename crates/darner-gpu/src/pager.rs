@@ -750,7 +750,7 @@ impl State {
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
-        // The title's pager unmaps it for both processors. (larp told
+        // The title's pager unmaps it for both processors. (the port source told
         // `crate::texevents` of the unmapped page here; cut by the merge.)
     }
 }
@@ -906,7 +906,7 @@ pub unsafe fn free_map(map: *mut u8) {
         }
         t.set_used(t.used().wrapping_sub(bytes));
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
-        // (larp told `crate::texevents` of a GPU chunk unmapped here; cut by
+        // (the port source told `crate::texevents` of a GPU chunk unmapped here; cut by
         // the merge.)
     }
 }
@@ -1024,7 +1024,7 @@ pub(crate) fn line(frames: f64) {
     let (used, budget) =
         unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
-    // (larp's figures of the textures placed in the arena and of the pages
+    // (the port source's figures of the textures placed in the arena and of the pages
     // given up, `crate::texevents` and `crate::mips`, are cut by the merge.)
     tracing::debug!(
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \

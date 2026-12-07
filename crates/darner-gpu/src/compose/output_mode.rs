@@ -1,18 +1,18 @@
-//! The output's size, apart from the sizes of the planes shown in it (larp v1.1.0's
-//! `reference/larp/crates/larp-gpu/src/output_mode.rs`, GPL-3.0-or-later).
+//! The output's size, apart from the sizes of the planes shown in it (the port source's
+//! `reference/port-source/crates/*-gpu/src/output_mode.rs`, GPL-3.0-or-later).
 //!
 //! On Darner `Main` the swap chain takes the scene plane's size, and a second plane (the
 //! interface, Series S) is drawn into it at that size. The title sizes its interface by
 //! the display mode it is told (`dxgi::display_size`, 3840x2160 unless
 //! `DARNER_DISPLAY_MODE` says otherwise), so an interface plane larger than the scene is
-//! drawn down to the scene's size (larp: "a 1080p scene can carry a 4K UI plane").
+//! drawn down to the scene's size (the port source: "a 1080p scene can carry a 4K UI plane").
 //!
 //! `DARNER_OUTPUT_MODE=1` (off by default): the swap chain takes the output's size, and
 //! the planes are drawn over all of it, each stretched as it has to be (the composer
 //! samples them by fractions of the screen already). The output's size is the one the
 //! title was given at launch: `DARNER_NATIVE_OUTPUT` when the runner set one (native
 //! 1440p), else the display mode the title was told, so a menu, a movie or a plane that
-//! comes and goes does not resize the swap chain. (larp's fallback, the largest of the
+//! comes and goes does not resize the swap chain. (the port source's fallback, the largest of the
 //! planes when no output is known, is kept in [`resolve`]; with the display mode there
 //! is always one.)
 //!

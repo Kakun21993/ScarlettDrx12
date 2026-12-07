@@ -1,5 +1,5 @@
-//! larp's version of `console_insn` (ported from larp-main), used only with
-//! `DARNER_LARP_CONSOLE_INSN=1`; Darner's own emulation is the default.
+//! The port source's version of `console_insn` (ported from the port source-main), used only with
+//! `DARNER_PORTED_CONSOLE_INSN=1`; Darner's own emulation is the default.
 //!
 //! Instructions of the console's processor that the host's may lack, done in
 //! software.

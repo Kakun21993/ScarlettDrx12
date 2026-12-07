@@ -11,7 +11,7 @@
 //! block we guard ourselves and lets the copy go on, and otherwise sends it
 //! to its failing exit. `DARNER_SAFE_COPY=0`: through the kernel, as before.
 //!
-//! Also (ported from larp, below): reads of title memory in place where it
+//! Also (ported from the port source, below): reads of title memory in place where it
 //! is known readable before the copy ([`read`], [`copy_known`]), with its
 //! own vectored backstop and the copy and fill steps' counts ([`step`]).
 
@@ -479,7 +479,7 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     (from..to).contains(&at).then_some(darner_safe_merge_failed as *const () as usize)
 }
 
-// ---- larp: reads of title memory in place ----
+// ---- the port source: reads of title memory in place ----
 //
 // Reads of title memory in place, without a call into the system (x86_64
 // builds), where we know the pages are readable before touching them.
@@ -686,8 +686,8 @@ pub(crate) fn step_read(how: u8) {
     });
 }
 
-// cut (merge): larp's diagnostics counts of copy and fill steps by producer
-// (`STEPS`, `count_step`, `steps_line`) need larp's `host::StepFrom`; their
+// cut (merge): the port source's diagnostics counts of copy and fill steps by producer
+// (`STEPS`, `count_step`, `steps_line`) need the port source's `host::StepFrom`; their
 // only writer, `crate::fillclose`, is cut too.
 
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's

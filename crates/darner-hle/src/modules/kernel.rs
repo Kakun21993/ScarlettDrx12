@@ -258,7 +258,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         return title_export(module, name, host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only. A miss
-    // fails as the host's does, with the last error set (from larp).
+    // fails as the host's does, with the last error set (from the port source).
     if (name as usize) < 0x1_0000 {
         tracing::warn!(
             module = m.name,
@@ -716,8 +716,8 @@ fn argv() -> &'static TitleArgv {
     static ARGV: std::sync::OnceLock<TitleArgv> = std::sync::OnceLock::new();
     ARGV.get_or_init(|| {
         // The program's name stays what the host says (as it was before);
-        // `DARNER_LARP_TITLE_ARGV0=1`: the title's executable, as larp gives it.
-        let program = larp_argv0()
+        // `DARNER_PORTED_TITLE_ARGV0=1`: the title's executable, as the port source gives it.
+        let program = ported_argv0()
             .unwrap_or_else(|| std::env::args_os().next().unwrap_or_default().to_string_lossy().into_owned());
         let args = runtime::title_args();
         tracing::info!(?args, "the title's arguments");
@@ -735,38 +735,38 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
     argv().list.get()
 }
 
-/// The title's executable, as larp's start passes it ([`set_title_args`]).
+/// The title's executable, as the port source's start passes it ([`set_title_args`]).
 static TITLE_EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// larp's way of giving the title its arguments: the executable and what
+/// the ported way of giving the title its arguments: the executable and what
 /// was given after `--`. Here the arguments go to [`runtime::set_title_args`]
 /// (the first set wins, so Darner's own start, which sets them first, is
 /// unchanged), and the executable is kept for `argv[0]`, used only with
-/// `DARNER_LARP_TITLE_ARGV0=1` (larp's `argv[0]`; Darner's default is the
+/// `DARNER_PORTED_TITLE_ARGV0=1` (the port source's `argv[0]`; Darner's default is the
 /// host program's name).
 pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
     let _ = TITLE_EXE.set(exe.to_string_lossy().into_owned());
     runtime::set_title_args(args.to_vec());
 }
 
-/// `argv[0]` as larp has it, when `DARNER_LARP_TITLE_ARGV0=1` asks for it.
-fn larp_argv0() -> Option<String> {
-    let on = std::env::var_os("DARNER_LARP_TITLE_ARGV0").is_some_and(|v| v == "1");
+/// `argv[0]` as the port source has it, when `DARNER_PORTED_TITLE_ARGV0=1` asks for it.
+fn ported_argv0() -> Option<String> {
+    let on = std::env::var_os("DARNER_PORTED_TITLE_ARGV0").is_some_and(|v| v == "1");
     on.then(|| TITLE_EXE.get().cloned()).flatten()
 }
 
 /// `_register_thread_local_exe_atexit_callback`, which the title's C runtime
 /// calls at its start with what runs the destructors of its executable's
 /// thread-local objects. By default it goes to the host's C runtime, as
-/// before. `DARNER_LARP_TLS_ATEXIT=1` (larp's way): taken here and dropped.
+/// before. `DARNER_PORTED_TLS_ATEXIT=1` (the ported way): taken here and dropped.
 /// The host's keeps a single callback for the process and ends the process
 /// at a second (`terminate`), and the host program's own start-up may have
-/// registered one first (larp's build with the Tracy client does). The
+/// registered one first (the port source's build with the Tracy client does). The
 /// title's is then not called: it would run at the title's return from
 /// `main`, where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(callback: usize) {
-    static LARP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *LARP.get_or_init(|| std::env::var_os("DARNER_LARP_TLS_ATEXIT").is_some_and(|v| v == "1")) {
+    static PORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PORTED.get_or_init(|| std::env::var_os("DARNER_PORTED_TLS_ATEXIT").is_some_and(|v| v == "1")) {
         return;
     }
     host!("ucrtbase.dll", "_register_thread_local_exe_atexit_callback": extern "C" fn(usize))(callback)

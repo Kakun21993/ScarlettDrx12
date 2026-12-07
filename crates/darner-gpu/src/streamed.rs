@@ -114,7 +114,7 @@ static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 /// `xmem_pager_writeback_ranges_if_unaliased_q`, on the thread whose place
 /// constructors ran.
 ///
-/// (cut (merge): larp also gave the content of the place's loaded
+/// (cut (merge): the port source also gave the content of the place's loaded
 /// textures' pages back to the system here, `crate::mips::placed_pages` and
 /// `give_up`; `crate::mips` is not ported, so the pages stay.)
 pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {

@@ -288,8 +288,8 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     // thread's id, which our logging asks for when title code calls us).
     // That state is put back as the thread started.
     let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save);
-    // Ahead of the title's notices, which may write the watched words (larp's
-    // TLS watch, `DARNER_LARP_TLS_WATCH=1`).
+    // Ahead of the title's notices, which may write the watched words (the port source's
+    // TLS watch, `DARNER_PORTED_TLS_WATCH=1`).
     #[cfg(feature = "diagnostics")]
     if reason == DLL_THREAD_ATTACH {
         crate::tls_watch::arm_this_thread();

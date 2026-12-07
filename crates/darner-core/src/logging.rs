@@ -19,7 +19,7 @@
 //! never waited for. `DARNER_LOG_SYNC=1`: written where they are logged,
 //! as before.
 //!
-//! `DARNER_LARP_LOG_DEFAULT=1` (larp's default, off by default): with no
+//! `DARNER_PORTED_LOG_DEFAULT=1` (the port source's default, off by default): with no
 //! `DARNER_LOG`/`RUST_LOG`, the filter is `info` and, in a diagnostics
 //! build, `info,darner=debug` (the layer's own debug lines), instead of the
 //! level the binary passes to [`init`].
@@ -74,10 +74,10 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 /// Lines waiting for the writing thread at most.
 const QUEUE: usize = 16_384;
 
-/// larp's filter without `DARNER_LOG` (`DARNER_LARP_LOG_DEFAULT=1`): info,
+/// The port source's filter without `DARNER_LOG` (`DARNER_PORTED_LOG_DEFAULT=1`): info,
 /// and in a diagnostics build the debug lines of the layer's own crates
 /// (every target starting `darner`).
-const LARP_DEFAULT: &str = if cfg!(feature = "diagnostics") {
+const PORTED_DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info,darner=debug"
 } else {
     "info"
@@ -230,8 +230,8 @@ fn sync_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 pub fn init(default_level: &str) {
     let darner_log = std::env::var("DARNER_LOG").ok();
     let rust_log = darner_log.is_none().then(|| std::env::var("RUST_LOG").ok()).flatten();
-    let default_level = if sync_enabled(std::env::var_os("DARNER_LARP_LOG_DEFAULT").as_deref()) {
-        LARP_DEFAULT
+    let default_level = if sync_enabled(std::env::var_os("DARNER_PORTED_LOG_DEFAULT").as_deref()) {
+        PORTED_DEFAULT
     } else {
         default_level
     };

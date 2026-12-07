@@ -96,7 +96,7 @@ fn register(this: This) {
         waiting.push((this as usize, line.clone()));
     }
     drop(waiting);
-    // (larp, `DARNER_LARP_VALUE_WATCH=1`) It may stand at a memory value now.
+    // (the port source, `DARNER_PORTED_VALUE_WATCH=1`) It may stand at a memory value now.
     value_watch_poke();
 }
 
@@ -372,8 +372,8 @@ pub(crate) fn release_held(all: bool) {
 }
 
 /// [`release_held`]`(false)` for a queue's own calls (a submission, a
-/// queue's wait): with `DARNER_RELEASE_HELD=1` (off by default; larp's
-/// `LARP_OPT_RELEASE_HELD`), a caller that finds another thread running
+/// queue's wait): with `DARNER_RELEASE_HELD=1` (off by default; the port source's
+/// `*_OPT_RELEASE_HELD`), a caller that finds another thread running
 /// what queues hold leaves it to that thread instead of waiting for it.
 /// Only on the path without [`behind`]'s line, which takes no lock here.
 /// Fences, presents, `SuspendX` and forced passes still wait.
@@ -382,7 +382,7 @@ fn release_held_or_leave() {
     release_where(&|_| false, crate::asked_for!("DARNER_RELEASE_HELD"));
 }
 
-/// (larp) Who waits to take [`RELEASING`] ([`RELEASE_WAITED`]'s places).
+/// (ported) Who waits to take [`RELEASING`] ([`RELEASE_WAITED`]'s places).
 /// A call of [`release_held`] or a queue's own call counts as
 /// [`Releaser::Queue`]; others say who they are with [`release_held_by`].
 #[cfg(windows)]
@@ -410,12 +410,12 @@ thread_local! {
     static RELEASER: std::cell::Cell<Releaser> = const { std::cell::Cell::new(Releaser::Queue) };
 }
 
-/// (larp) Since the last frame-rate line: microseconds spent waiting to take
+/// (ported) Since the last frame-rate line: microseconds spent waiting to take
 /// [`RELEASING`], by [`Releaser`].
 #[cfg(windows)]
 static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// (larp) For the frame-rate line: [`RELEASE_WAITED`] since the last one,
+/// (ported) For the frame-rate line: [`RELEASE_WAITED`] since the last one,
 /// and zeroed.
 #[cfg(windows)]
 #[allow(dead_code)]
@@ -423,8 +423,8 @@ pub(crate) fn release_waited() -> [u64; 5] {
     RELEASE_WAITED.each_ref().map(|w| w.swap(0, Ordering::Relaxed))
 }
 
-/// (larp) [`release_held`] with the wait to take [`RELEASING`] counted for
-/// `by` (larp's `release_held(all, by)`).
+/// (ported) [`release_held`] with the wait to take [`RELEASING`] counted for
+/// `by` (the port source's `release_held(all, by)`).
 #[cfg(windows)]
 #[allow(dead_code)]
 pub(crate) fn release_held_by(all: bool, by: Releaser) {
@@ -433,7 +433,7 @@ pub(crate) fn release_held_by(all: bool, by: Releaser) {
     RELEASER.set(before);
 }
 
-/// (larp) `DARNER_LARP_VALUE_WATCH=1` (off by default): a thread of ours
+/// (ported) `DARNER_PORTED_VALUE_WATCH=1` (off by default): a thread of ours
 /// reads the memory value a queue stands at every [`VALUE_WATCH`] while one
 /// does, and has the queues looked at once it is met.
 ///
@@ -442,13 +442,13 @@ pub(crate) fn release_held_by(all: bool, by: Releaser) {
 /// such value with its CPU, with no call of ours behind the store (its CPU
 /// gate word); its render thread, in a synchronous texture read-back,
 /// submits and then spins on its fence's memory, the signal of which the
-/// queue holds behind the gate's wait. In larp's runs, with the store after
+/// queue holds behind the gate's wait. In the port source's runs, with the store after
 /// the last look no frame followed. Without the switch what a present
 /// forces ([`release_at_present`]) moves such a queue on, as before.
 #[cfg(windows)]
 fn value_watch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_VALUE_WATCH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_VALUE_WATCH").is_some_and(|v| v == "1"))
 }
 
 /// How often the memory of a value wait a queue stands at is read.
@@ -462,7 +462,7 @@ static VALUE_POKED: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std:
 
 /// Tells the watcher ([`watch_values`]) a queue may stand at a memory value
 /// now, and starts it the first time. Nothing without
-/// `DARNER_LARP_VALUE_WATCH=1`.
+/// `DARNER_PORTED_VALUE_WATCH=1`.
 #[cfg(windows)]
 fn value_watch_poke() {
     if !value_watch() {
@@ -530,7 +530,7 @@ fn watch_values() {
     }
 }
 
-/// (larp) What each waiting queue holds, for the stall report
+/// (ported) What each waiting queue holds, for the stall report
 /// (`crate::stall`): what it stands at with the value there now, and what
 /// is behind that. A title thread that waits for a fence a queue holds a
 /// signal of, before the present that would run the queue on, waits for
@@ -652,7 +652,7 @@ static RECHECK: AtomicBool = AtomicBool::new(false);
 /// ([`RECHECK`]) instead of waiting. Whoever holds it looks again after
 /// letting go while [`RECHECK`] is set (whatever its own `try_only`), and
 /// that look forces nothing: what was left to it was not asked to be forced.
-/// (larp's recheck after a forced pass forces again.)
+/// (the port source's recheck after a forced pass forces again.)
 #[cfg(windows)]
 fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
     if behind::on() {
@@ -684,7 +684,7 @@ fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
         one
     } else {
         _looking = crate::timeline::span("looking at what queues hold");
-        // (larp) The wait to take it, counted by who waits ([`release_waited`]).
+        // (ported) The wait to take it, counted by who waits ([`release_waited`]).
         let waiting = std::time::Instant::now();
         let one = lock(&RELEASING);
         RELEASE_WAITED[RELEASER.get() as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1484,12 +1484,12 @@ pub(crate) enum Written {
     From(u64),
     /// The qword at this address of a mapped host buffer the list keeps,
     /// as the list's work left it (a host structure's compacted size). From
-    /// larp.
+    /// The port source.
     Mapped(usize),
-    /// The answer of a title query at this address (`crate::query`'s larp
-    /// path, `DARNER_LARP_QUERIES=1`), as the lists that counted it left it.
+    /// The answer of a title query at this address (`crate::query`'s the port source
+    /// path, `DARNER_PORTED_QUERIES=1`), as the lists that counted it left it.
     Answer(usize),
-    /// Into the layer's own memory, not the title's (`crate::query`'s larp
+    /// Into the layer's own memory, not the title's (`crate::query`'s the port source
     /// answers): this value.
     Own(u64),
     /// Into the layer's own memory: the qword there plus the one at this
@@ -1501,7 +1501,7 @@ impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at` (for
     /// [`Written::From`], `bytes` bytes from there).
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
-        // larp's own words: an aligned qword held while the list that writes
+        // The port source's own words: an aligned qword held while the list that writes
         // it is; not title memory, so no wake and no fence.
         // SAFETY: as above.
         let own = || unsafe { &*at.cast::<std::sync::atomic::AtomicU64>() };
@@ -1642,12 +1642,12 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// (larp) What runs after each present, on the presenting thread, once the
+/// (ported) What runs after each present, on the presenting thread, once the
 /// present has been handed on (`darner-hle` gameinput: the time from a
 /// change of pad state to the presents after it).
 static ON_PRESENT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
-/// (larp) Sets what runs after each present (the first call's hook stays).
+/// (ported) Sets what runs after each present (the first call's hook stays).
 pub fn on_present(hook: fn()) {
     let _ = ON_PRESENT.set(hook);
 }
@@ -2124,7 +2124,7 @@ fn remapped_spans(destination: u64, ranges: &[PageRange]) -> Vec<(u64, u64)> {
 /// just before such a copy may still stand in the line ([`behind`], with
 /// `DARNER_ASYNC_SUBMIT=1` or `DARNER_THIN=1`) when the pages are mapped.
 ///
-/// Ported from Steenax6/VIctory-NVID 9e7edae, df2c40c and b63c115, where it
+/// Ported from a contributor's fork, where it
 /// was a stop-gap for a day for the host device lost at the open world's
 /// entry, where the title maps pages by the thousand (removal reason: hung):
 /// 34 of 115 entries lost without it, 1 of about 65 with it. Why it helped is
@@ -2145,8 +2145,7 @@ fn remapped_spans(destination: u64, ranges: &[PageRange]) -> Vec<(u64, u64)> {
 ///
 /// That fork, after the line, also lands the flights in the air whose
 /// shaders may write the pages before it maps them, and every count above
-/// was taken with that. Here too ([`crate::host::land_before_remap`], from
-/// Steenax6/VIctory-NVID 20315a5), with or without this switch, unless
+/// was taken with that. Here too ([`crate::host::land_before_remap`], from a contributor's fork), with or without this switch, unless
 /// `DARNER_LAND_BEFORE_REMAP=0`: so what the line sends here lands before
 /// the remap if its shaders may write the pages. Neither is run in the game
 /// here; what the switch does here is not measured.
@@ -2167,7 +2166,7 @@ fn remap_sync() -> bool {
 /// first).
 /// shortcut: a submission a queue still holds behind a wait that is not
 /// met runs after the remap, where the console runs it before when it was
-/// sent first (fxceless/victory-fork #1131).
+/// sent first (a contributor's fork #1131).
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,

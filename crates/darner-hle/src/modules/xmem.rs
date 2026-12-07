@@ -372,7 +372,7 @@ fn modules_in_window(lowest: usize, highest: usize) -> Vec<String> {
 /// `MiFindEmptyAddressRange`) holding the process's address-space lock; the
 /// graphics kernel's memory manager (`dxgmms2`), waiting for that lock under
 /// its own, held up every program's GPU allocations behind it, and the PC
-/// needed its power button (a kernel dump, trustno1-coder/VIctory-NVIDIA#3765,
+/// needed its power button (a kernel dump, old tracker #3765,
 /// also #2737). A walk of the regions (`VirtualQueryEx`, a few hundred) holds
 /// no lock that long, and an address given to the system is not searched for:
 /// with it, the same saved library started twice on the reporter's PC.
@@ -606,7 +606,7 @@ pub extern "system" fn XMemVirtualAlloc(
             note_gpu_protection(base as usize, size, asked);
             // (The 32-bit heap's parts are given their protection here.)
             noncoherent_no_back(asked as u64, flags, base as usize, size);
-            // The part's own labels, beside the reservation's (larp's
+            // The part's own labels, beside the reservation's (the port source's
             // `darner_gpu::regions`).
             darner_gpu::regions::reserved(base as usize, size, asked_kind, flags, asked, true);
         }
@@ -682,7 +682,7 @@ pub extern "system" fn XMemVirtualAlloc(
         if spare {
             at = allocate(kind);
         }
-        // larp's low-4 GiB cushion (`DARNER_LARP_LOW4G_CUSHION=1`), given
+        // The port source's low-4 GiB cushion (`DARNER_PORTED_LOW4G_CUSHION=1`), given
         // back for a 32-bit request that still does not fit.
         if at.is_null() && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
             at = allocate(kind);
@@ -808,7 +808,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained {
         darner_gpu::alias_pool::reserved(at as usize, size, asked_kind, flags, asked);
     }
-    // The title's labels for the reservation, by address (larp's
+    // The title's labels for the reservation, by address (the port source's
     // `darner_gpu::regions`).
     if !at.is_null() {
         darner_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked, !base.is_null());
@@ -816,25 +816,25 @@ pub extern "system" fn XMemVirtualAlloc(
     at
 }
 
-/// larp's low-4 GiB cushion (`DARNER_LARP_LOW4G_CUSHION=1`; off by default:
+/// The port source's low-4 GiB cushion (`DARNER_PORTED_LOW4G_CUSHION=1`; off by default:
 /// [`LOW_SPARE`], reserved at the start, does the same job): address space
 /// reserved below 4 GiB before the host D3D12 device is created, so the
 /// driver cannot exhaust the low 4 GiB before the title's `ADDRESS_32BIT`
 /// `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
 static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
 
-fn larp_low4g_cushion() -> bool {
+fn ported_low4g_cushion() -> bool {
     static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("DARNER_LARP_LOW4G_CUSHION").is_some_and(|v| v == "1"));
+        LazyLock::new(|| std::env::var_os("DARNER_PORTED_LOW4G_CUSHION").is_some_and(|v| v == "1"));
     *ON
 }
 
 /// Reserves a 512 MiB (else 384, else 256) virtual-only (`MEM_RESERVE`, zero
 /// commit) cushion below 4 GiB ([`LOW4G_CUSHION`]); released if a 32-bit
 /// `XMemVirtualAlloc` needs the space. Does nothing without
-/// `DARNER_LARP_LOW4G_CUSHION=1`.
+/// `DARNER_PORTED_LOW4G_CUSHION=1`.
 pub fn reserve_low4g_cushion() {
-    if !larp_low4g_cushion() {
+    if !ported_low4g_cushion() {
         return;
     }
     let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
@@ -860,7 +860,7 @@ pub fn reserve_low4g_cushion() {
             tracing::info!(
                 at = format_args!("{at:p}"),
                 size_mb = mb,
-                "xmem: reserved low-4GiB cushion for 32-bit title allocations (DARNER_LARP_LOW4G_CUSHION)"
+                "xmem: reserved low-4GiB cushion for 32-bit title allocations (DARNER_PORTED_LOW4G_CUSHION)"
             );
             return;
         }
@@ -883,7 +883,7 @@ fn release_low4g_cushion() -> bool {
 }
 
 /// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
-/// when a 32-bit `XMemVirtualAlloc` fails (larp's).
+/// when a 32-bit `XMemVirtualAlloc` fails (the port source's).
 fn log_low4g_map() {
     const MEM_FREE: u32 = 0x1_0000;
     let mut addr: usize = 0;
@@ -932,7 +932,7 @@ fn log_low4g_map() {
     );
 }
 
-/// `DARNER_NONCOHERENT_NO_BACK=1` (ported from the Scarlett tree, where it is on by default;
+/// `DARNER_NONCOHERENT_NO_BACK=1` (ported from a contributor's tree, where it is on by default;
 /// `darner play` sets it): graphics memory (GPU read-only, or written by the GPU but not asked
 /// to be kept coherent with the CPU's caches: no `PAGE_GRAPHICS_COHERENT`, 0x20000, per the
 /// GDK's XMemVirtualAlloc) is treated as write-combined memory is (`DARNER_WC_NO_BACK`): what
@@ -1350,21 +1350,21 @@ static ALIAS_POOL_PAGES: AtomicUsize = AtomicUsize::new(0);
 /// Pages of the alias pool committed for an access of title memory there.
 static ALIAS_POOL_TOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// larp's alias pool (`DARNER_LARP_ALIAS_POOL=1`; off by default: Darner's
+/// The port source's alias pool (`DARNER_PORTED_ALIAS_POOL=1`; off by default: Darner's
 /// is `DARNER_ALIAS_ON_CARD`, `darner_gpu::alias_pool`, which finds the pool
 /// by its reservation): the pool is found by its allocation's page count
 /// ([`alias_pool_pages`]), and views of it are not committed when mapped.
-fn larp_alias_pool() -> bool {
+fn ported_alias_pool() -> bool {
     static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("DARNER_LARP_ALIAS_POOL").is_some_and(|v| v == "1"));
+        LazyLock::new(|| std::env::var_os("DARNER_PORTED_ALIAS_POOL").is_some_and(|v| v == "1"));
     *ON
 }
 
-/// Whether `section` is the alias pool's as larp finds it
-/// ([`larp_alias_pool`]): a reserved section of exactly the pool's count of
+/// Whether `section` is the alias pool's as the port source finds it
+/// ([`ported_alias_pool`]): a reserved section of exactly the pool's count of
 /// pages. Its views are left uncommitted.
-fn larp_pool(section: &Section) -> bool {
-    larp_alias_pool() && section.reserved && {
+fn ported_pool(section: &Section) -> bool {
+    ported_alias_pool() && section.reserved && {
         let n = ALIAS_POOL_PAGES.load(Ordering::Relaxed);
         n != 0 && section.pages == n
     }
@@ -1374,15 +1374,15 @@ fn larp_pool(section: &Section) -> bool {
 /// count the build's hooks gave the title in place of the console's). The
 /// pool's targets and buffers live on the card only and neither the title
 /// nor the layer reads or writes their bytes in title memory
-/// (`darner_gpu::regions`). With `DARNER_LARP_ALIAS_POOL=1` its pages are a
+/// (`darner_gpu::regions`). With `DARNER_PORTED_ALIAS_POOL=1` its pages are a
 /// reserved section whose views stay uncommitted: addresses for the title to
 /// place resources at, and no memory. An access there all the same commits
 /// its page, with a warning that counts them. Call before the title runs.
 /// Without the switch the count is only kept.
 pub fn alias_pool_pages(count: usize) {
     ALIAS_POOL_PAGES.store(count, Ordering::Relaxed);
-    if !larp_alias_pool() {
-        tracing::debug!(count, "alias pool page count known (DARNER_LARP_ALIAS_POOL=1 leaves its views uncommitted)");
+    if !ported_alias_pool() {
+        tracing::debug!(count, "alias pool page count known (DARNER_PORTED_ALIAS_POOL=1 leaves its views uncommitted)");
         return;
     }
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
@@ -1428,7 +1428,7 @@ pub fn alias_pool_pages(count: usize) {
                 at = format_args!("{at:#x}"),
                 code = format_args!("{:#x}", r.ExceptionAddress as usize),
                 write = r.ExceptionInformation[0] == 1,
-                "alias pool: the title accessed its memory, the page committed (DARNER_LARP_ALIAS_POOL)"
+                "alias pool: the title accessed its memory, the page committed (DARNER_PORTED_ALIAS_POOL)"
             );
         }
         EXCEPTION_CONTINUE_EXECUTION
@@ -1439,7 +1439,7 @@ pub fn alias_pool_pages(count: usize) {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(touched));
     });
-    tracing::info!(count, "alias pool: its views stay uncommitted (DARNER_LARP_ALIAS_POOL)");
+    tracing::info!(count, "alias pool: its views stay uncommitted (DARNER_PORTED_ALIAS_POOL)");
 }
 
 struct Section {
@@ -2815,7 +2815,7 @@ static REMAP_SAVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn remap_saved(pages: usize) {
     let calls = REMAP_SAVED[0].fetch_add(1, Ordering::Relaxed) + 1;
     let all = REMAP_SAVED[1].fetch_add(pages as u64, Ordering::Relaxed) + pages as u64;
-    // Diagnostics (larp's): pages mapped where they are shown already.
+    // Diagnostics (the port source's): pages mapped where they are shown already.
     darner_gpu::mapping_note(3, pages as u64);
     if calls == 1 || calls.is_multiple_of(4096) {
         tracing::info!(calls, pages = all, "page mappings that showed the same pages already were left alone (DARNER_REMAP_SAME=0 maps them again)");
@@ -2974,7 +2974,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
     }
     lift_thread();
-    // Diagnostics (larp's): the scattered mapping, its pages and its runs of
+    // Diagnostics (the port source's): the scattered mapping, its pages and its runs of
     // addresses that follow one another; the `XMemMapPhysicalPages` calls
     // below are counted as its own ([`count_change`]).
     #[cfg(feature = "diagnostics")]
@@ -3011,7 +3011,7 @@ thread_local! {
     static IN_SCATTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Diagnostics (larp's): an `XMemMapPhysicalPages` call of `n` pages,
+/// Diagnostics (the port source's): an `XMemMapPhysicalPages` call of `n` pages,
 /// mapping them (`map`) or clearing them, counted by who called: the
 /// scattered mapping, or the title from where it returns to (taken from the
 /// stack; first frame skipped is this function, the second
@@ -3035,7 +3035,7 @@ fn count_change(n: usize, map: bool) {
 }
 
 /// For the alias pool's layout on the host and its diagnostics line
-/// (larp's `darner_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page
+/// (the port source's `darner_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page
 /// of `[from, to)` a view shows now, as its address and the physical page it
 /// shows, named by its section and its place there. `false`, with nothing
 /// listed, while a mapping call holds the table: the askers hold locks of
@@ -4050,9 +4050,9 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
     }
     // A view of the alias pool stays uncommitted (`DARNER_ALIAS_ON_CARD`):
     // an access commits its page (`darner_gpu::alias_pool::fault`).
-    // So does larp's (`DARNER_LARP_ALIAS_POOL`, [`alias_pool_pages`]).
+    // So does the port source's (`DARNER_PORTED_ALIAS_POOL`, [`alias_pool_pages`]).
     if !darner_gpu::alias_pool::leave_uncommitted(base, len)
-        && !larp_pool(&slice.section)
+        && !ported_pool(&slice.section)
         && !slice.section.commit_shown(slice.index, base, len)
     {
         // SAFETY: the view just mapped, back to a placeholder.
@@ -4974,7 +4974,7 @@ fn title_memory_own() -> bool {
 /// title's limit of 13.8 GB within minutes, so the title was told nothing was
 /// available and a load of 100. Logs of v2026.12.01.02 and before end right
 /// after that answer with the title's own breakpoint and a minidump, on PCs
-/// with 96 GB of RAM as on ones with 32 (codeberg #11, #37, #38, #63, #100).
+/// with 96 GB of RAM as on ones with 32 (old tracker #11, #37, #38, #63, #100).
 /// What the title holds itself is not known without a walk of the process's
 /// memory, which is too slow to run while playing; a console never reports
 /// itself past its limit, so neither do we.
@@ -5351,7 +5351,7 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
 }
 
 pub(crate) fn module() -> HleModule {
-    // What physical pages are mapped where, for larp's alias-pool layout
+    // What physical pages are mapped where, for the port source's alias-pool layout
     // (`darner_gpu::regions::pool_pages`).
     darner_gpu::regions::mapped_pages_from(mapped_pages);
     // (Asked of the environment here, not of [`soft_views`], which says what

@@ -623,7 +623,7 @@ pub extern "system" fn CreateWindowExA(
 /// thread, so no move from outside can lose a race with it). It is not
 /// minimized or hidden: the title renders and presents as on screen. The
 /// scripted keys (`DARNER_KEYS`) work without focus. Fullscreen and mouse
-/// capture are skipped for it. (Port of ScarlettPort 5831360.)
+/// capture are skipped for it. (Port of a contributor's tree 5831360.)
 fn offscreen() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_WINDOW_OFFSCREEN").is_some_and(|v| v == "1"))
@@ -875,8 +875,8 @@ fn release_drag_capture(hwnd: HWND) {
     }
 }
 
-/// larp's IME handling (`DARNER_LARP_IME_DETACH=1`, off by default; larp has
-/// it on unless `LARP_IME_DETACH=0`): detaches the Windows IME from every
+/// The port source's IME handling (`DARNER_PORTED_IME_DETACH=1`, off by default; the port source has
+/// it on unless `*_IME_DETACH=0`): detaches the Windows IME from every
 /// hooked window, and again whenever one gets the focus, so CJK input methods
 /// (MS Pinyin, Sogou, etc.) never pop up candidate boxes or intercept
 /// WASD/Shift keys during gameplay. Darner's own `DARNER_IME_ENGLISH=1`
@@ -885,7 +885,7 @@ fn release_drag_capture(hwnd: HWND) {
 fn detach_ime(hwnd: HWND) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
-        std::env::var("DARNER_LARP_IME_DETACH").ok().as_deref().map(str::trim) == Some("1")
+        std::env::var("DARNER_PORTED_IME_DETACH").ok().as_deref().map(str::trim) == Some("1")
     });
     if !enabled || hwnd.is_null() {
         return;

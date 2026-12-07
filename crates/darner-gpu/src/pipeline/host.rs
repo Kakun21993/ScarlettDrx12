@@ -193,7 +193,7 @@ impl GraphicsState {
 
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
-    /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
+    /// are few. (After a contributor's fork.)
     pub(crate) fn screen_pass(&self) -> bool {
         self.inputs.is_empty()
             && (self.depth_format == DXGI_FORMAT_UNKNOWN
@@ -204,7 +204,7 @@ impl GraphicsState {
 
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it
-    /// (larp's; its list of creations records only those).
+    /// (the port source's; its list of creations records only those).
     ///
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
@@ -471,7 +471,7 @@ pub(crate) struct HostPipeline {
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`):
-    /// made at its first mark and kept for the run. From larp.
+    /// made at its first mark and kept for the run. From the port source.
     #[allow(dead_code)]
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }

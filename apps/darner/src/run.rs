@@ -40,7 +40,7 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 
 /// Pre-flight check of a known build's startup archive (`KnownBuild::startup_archive`):
 /// there, readable, and an RPF9 archive ("9FPR"), else an error that names the file.
-/// Ported from Marvisak/VIctory a3acc87 (Peter Bonanni).
+/// Ported from a contributor's fork.
 #[cfg(windows)]
 fn check_startup_archive(path: &Path) -> Result<()> {
     use std::io::Read;
@@ -67,8 +67,8 @@ const ARCHIVE_CHECK_ENV: &str = "DARNER_ARCHIVE_CHECK";
 
 /// The package's archives that do not start as RPF9 ones ("9FPR"): every `.rpf` beside the
 /// executable and under its `pack` folder. All 22 of Series 1.0.2.1's are RPF9 (counted by
-/// superboynick in Marvisak/VIctory#12), so one that is not is damaged. In
-/// Marvisak/VIctory#3492 a resumed download had left a file of the right size with its first
+/// a contributor in an upstream report), so one that is not is damaged. In
+/// an upstream report a resumed download had left a file of the right size with its first
 /// 16 MiB zeroed (`pack\story000_restofworld\story000_restofworld.rpf`), and the title
 /// trapped at +0x29defb1 one to four minutes into the start, which names nothing. Blocks
 /// zeroed further in are not seen here.
@@ -449,7 +449,7 @@ pub fn run(
         // Series X "no DLSS" refusal is not for it. Passing `available.dlss`
         // alone, as the combine did, left the title's FidelityFX path out
         // and no PC upscaler was ever made (DARNER_PC_FSR=1 run, 2026-11-29:
-        // "upscaler available", then no context created). As AwkGrep256's c2717306 had it.
+        // "upscaler available", then no context created). As a contributor's c2717306 had it.
         available.dlss || pc_fsr,
         asked.series_s,
         asked.mode,
@@ -510,7 +510,7 @@ pub fn run(
             println!("build          {} ({hash})", build.label);
             // The archive the title opens first: without it, or with another file in its
             // place, the title stops in its package mounts at a breakpoint (+0x2237178)
-            // before any window, which names nothing (Marvisak/VIctory#8 and #12).
+            // before any window, which names nothing (an upstream report and #12).
             if execute {
                 let title_dir = exe.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
                 // Every archive of the package first, by name (a look-alike named) and by its
@@ -701,24 +701,24 @@ pub fn run(
         },
         None => images,
     };
-    // larp's own pipeline folder (`DARNER_PIPELINE_CACHE_DIR`, or `pipeline_cache_dir` in the
+    // The port source's own pipeline folder (`DARNER_PIPELINE_CACHE_DIR`, or `pipeline_cache_dir` in the
     // title's settings file) where one is named; else Darner's (`<cache>\pipelines`).
-    match larp_pipelines_dir(&cfg, exe) {
+    match ported_pipelines_dir(&cfg, exe) {
         Some(pipelines) => darner_hle::modules::d3d12x::use_shader_cache_in(cfg.cache_subdir("shaders")?, pipelines),
         None => darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?),
     }
-    // larp's graphics pipelines kept made (`DARNER_KEEP_GRAPHICS_PIPELINES=1`, or
+    // The port source's graphics pipelines kept made (`DARNER_KEEP_GRAPHICS_PIPELINES=1`, or
     // `keep_graphics_pipelines = on` in the title's settings file): off by default.
-    if larp_keep_graphics_pipelines(&cfg, exe) {
+    if ported_keep_graphics_pipelines(&cfg, exe) {
         darner_hle::modules::d3d12x::configure_graphics_pipeline_residency(true);
     }
-    // larp's replacement shaders (`shaders/replace`, compiled by `build.rs` into
-    // `target\shader-replace`) with `DARNER_LARP_SHADER_REPLACE=1`, before the title starts.
+    // The port source's replacement shaders (`shaders/replace`, compiled by `build.rs` into
+    // `target\shader-replace`) with `DARNER_PORTED_SHADER_REPLACE=1`, before the title starts.
     // A folder that cannot be read is said, and the run goes on without them.
-    if std::env::var("DARNER_LARP_SHADER_REPLACE").is_ok_and(|v| v.trim() == "1")
+    if std::env::var("DARNER_PORTED_SHADER_REPLACE").is_ok_and(|v| v.trim() == "1")
         && let Err(e) = darner_hle::modules::d3d12x::shader_replace::open()
     {
-        println!("shaders        larp's replacements not used: {e}");
+        println!("shaders        the port source's replacements not used: {e}");
     }
     // DARNER_DSTORAGE_CACHE=1: decoded BCPack results kept in cache\dstorage.
     if darner_hle::modules::dstorage::cache_on() {
@@ -728,10 +728,10 @@ pub fn run(
         }
     }
     let image = darner_loader::load(&prepared, &images)?;
-    // larp: the title's watchdog is fed while a draw or dispatch waits for its pipeline
-    // (`DARNER_LARP_WATCHDOG_FEED=1`; Darner tells the watchdog to quit instead,
+    // The port source: the title's watchdog is fed while a draw or dispatch waits for its pipeline
+    // (`DARNER_PORTED_WATCHDOG_FEED=1`; Darner tells the watchdog to quit instead,
     // `quiet_title_watchdog`).
-    if std::env::var("DARNER_LARP_WATCHDOG_FEED").is_ok_and(|v| v.trim() == "1")
+    if std::env::var("DARNER_PORTED_WATCHDOG_FEED").is_ok_and(|v| v.trim() == "1")
         && let Some(heartbeat) = darner_loader::watchdog_heartbeat(image.base(), &prepared.original_hash)
     {
         darner_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
@@ -742,8 +742,8 @@ pub fn run(
     // physical memory: run 65's memory map).
     let image_name = prepared.file_name();
     drop(prepared);
-    // larp's virtual HUD reads the executable's bytes (`DARNER_LARP_HOOKS=1`); else they go.
-    let original = if execute && larp_hooks_wanted() {
+    // The port source's virtual HUD reads the executable's bytes (`DARNER_PORTED_HOOKS=1`); else they go.
+    let original = if execute && ported_hooks_wanted() {
         Some(original)
     } else {
         drop(original);
@@ -790,8 +790,8 @@ pub fn run(
         Console::SeriesS => darner_hle::console::Console::SeriesS,
     });
     println!("console        {}", darner_hle::console::current().name());
-    // larp's `--card-budget` (or its settings menu's): the card's memory the layer goes by.
-    if let Some(mb) = larp_budgets_asked().1 {
+    // The port source's `--card-budget` (or its settings menu's): the card's memory the layer goes by.
+    if let Some(mb) = ported_budgets_asked().1 {
         darner_hle::cardmem::ask(Some(mb << 20));
     }
     let dlls = darner_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
@@ -863,7 +863,7 @@ pub fn run(
     let interposed = darner_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     // `DARNER_RECORD_THREADS=6..8` (off by default): more render recording
-    // threads than the title's five (`subrender`, ported from CNF). First of
+    // threads than the title's five (`subrender`, ported from the port source). First of
     // every code change: it moves tables and re-aims the instructions that
     // address them, which a hook placed earlier would have displaced.
     #[cfg(windows)]
@@ -1149,15 +1149,15 @@ pub fn run(
             }
         }
     }
-    // larp's title hooks, replaced title functions, upscaler path and output size
-    // (`DARNER_LARP_HOOKS=1`, off by default: `larp_title_hooks`).
+    // The port source's title hooks, replaced title functions, upscaler path and output size
+    // (`DARNER_PORTED_HOOKS=1`, off by default: `ported_title_hooks`).
     #[cfg(windows)]
-    if execute && larp_hooks_wanted() {
-        larp_title_hooks(&image, &hash, original.as_deref(), console)?;
+    if execute && ported_hooks_wanted() {
+        ported_title_hooks(&image, &hash, original.as_deref(), console)?;
     }
     drop(original);
-    // larp's map mouse and vehicle hooks: each placed only when larp's mouse and keyboard
-    // (`DARNER_LARP_INPUT=1`) or its own settings ask for it, so nothing by default.
+    // The port source's map mouse and vehicle hooks: each placed only when the port source's mouse and keyboard
+    // (`DARNER_PORTED_INPUT=1`) or its own settings ask for it, so nothing by default.
     #[cfg(windows)]
     if execute {
         // SAFETY: the mapped title image; no title thread runs yet.
@@ -1173,7 +1173,7 @@ pub fn run(
     darner_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // A driver's compiler that faults while making a pipeline: the crash names the pipeline.
     darner_loader::note_at_crash(darner_hle::running_calls_at_crash);
-    // From larp: where the host C runtime's `abort` was called from (an exit with code 3), and
+    // From the port source: where the host C runtime's `abort` was called from (an exit with code 3), and
     // every thread's stack when the title stops for good (the stall observer).
     darner_hle::modules::kernel::report_host_aborts();
     #[cfg(feature = "diagnostics")]
@@ -1230,7 +1230,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    // A PlayStation pad's rumble stopped as the title ends (from larp).
+    // A PlayStation pad's rumble stopped as the title ends (from the port source).
     if darner_hle::modules::gameinput::stop_playstation_rumble() {
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
@@ -1376,7 +1376,7 @@ fn redraw_prompts(
             return;
         }
         // The keys `bindings.ini` binds, where it is in use: the prompts drew the stand-in
-        // pad's own keys whatever was bound (codeberg #76). Read once, here: a key bound
+        // pad's own keys whatever was bound (old tracker #76). Read once, here: a key bound
         // while playing shows after the next start.
         if let Some(keys) = darner_hle::modules::gameinput::prompt_keys() {
             darner_game::prompts::use_bound_keys(keys);
@@ -1502,7 +1502,7 @@ fn timers(base: usize, size: usize) {
 /// that reads as a crash). Here a stall that recovers (a long shader build or stream-in on a slow
 /// PC) is not a hang, and every run on an RTX 5060 Laptop that ended at `+0x23cf683` had stood 30 s
 /// with its frames stopped first. Bit 0 of the byte at `+0x71b6340` is the watchdog's quit flag:
-/// set, its thread leaves before it counts (found in trustno1-coder/VIctory-NVIDIA#1428). Set here
+/// set, its thread leaves before it counts (found in old tracker #1428). Set here
 /// only for the image this was read from: the trap must be where it was found. Set again every
 /// half second, as the title may clear it while it starts. `DARNER_TITLE_WATCHDOG=1`: the
 /// title's watchdog is left alone.
@@ -2457,7 +2457,7 @@ mod startup_archive_tests {
     }
 
     /// Every `.rpf` beside the executable and under `pack` must start as RPF9: a zeroed one
-    /// (as Marvisak/VIctory#3492's), a short one and a foreign one are named, in order and
+    /// (as an upstream report's), a short one and a foreign one are named, in order and
     /// relative to the folder; other files and folders are not looked at.
     #[test]
     fn damaged_archives_of_the_package_are_named() {
@@ -2557,51 +2557,51 @@ mod cpu_check_tests {
     }
 }
 
-// ---- From larp (`apps/larp/src/run.rs`) -------------------------------------------------
+// ---- From the port source (`apps/*/src/run.rs`) -------------------------------------------------
 
-/// `DARNER_LARP_HOOKS=1` (off by default): larp's start in `run`, on top of Darner's. Its
+/// `DARNER_PORTED_HOOKS=1` (off by default): the port source's start in `run`, on top of Darner's. Its
 /// title hooks (`hooks`, `pieces`, `mips`, `copyback`, `heap_events`), its structure builder
-/// and upscaler imports (`larp_bvh_builder`, `larp_dlss`), its output size and virtual HUD,
+/// and upscaler imports (`ported_bvh_builder`, `ported_dlss`), its output size and virtual HUD,
 /// its thread placement and settings file, and its settings menu's start options
 /// (`menu_choices`). Darner's own counterparts (`DARNER_STREAM_ARENA`, `DARNER_WC_ON_DEMAND`,
 /// `DARNER_HEAP_HOOKS`, `DARNER_TABLEFILL`, `DARNER_FIRST_PERSON`, the FidelityFX interposer,
 /// `native_1440p`) are best left off with it: both sides would hook the same title functions.
 #[cfg(windows)]
-pub(crate) fn larp_hooks_wanted() -> bool {
-    std::env::var("DARNER_LARP_HOOKS").is_ok_and(|v| v.trim() == "1")
+pub(crate) fn ported_hooks_wanted() -> bool {
+    std::env::var("DARNER_PORTED_HOOKS").is_ok_and(|v| v.trim() == "1")
 }
 
-/// larp's `--stream-budget` and `--card-budget`, in MB (`main`'s `Run`).
+/// The port source's `--stream-budget` and `--card-budget`, in MB (`main`'s `Run`).
 #[cfg(windows)]
-static LARP_BUDGETS: std::sync::OnceLock<(Option<u64>, Option<u64>)> = std::sync::OnceLock::new();
+static PORTED_BUDGETS: std::sync::OnceLock<(Option<u64>, Option<u64>)> = std::sync::OnceLock::new();
 
-/// Sets larp's two budgets for [`run`], once, before it.
+/// Sets the port source's two budgets for [`run`], once, before it.
 #[cfg(windows)]
-pub fn larp_budgets(stream: Option<u64>, card: Option<u64>) {
-    let _ = LARP_BUDGETS.set((stream, card));
+pub fn ported_budgets(stream: Option<u64>, card: Option<u64>) {
+    let _ = PORTED_BUDGETS.set((stream, card));
 }
 
 #[cfg(windows)]
-fn larp_budgets_asked() -> (Option<u64>, Option<u64>) {
-    LARP_BUDGETS.get().copied().unwrap_or((None, None))
+fn ported_budgets_asked() -> (Option<u64>, Option<u64>) {
+    PORTED_BUDGETS.get().copied().unwrap_or((None, None))
 }
 
-/// The title's settings file larp reads its layer values from (`<data>\<id>\settings.ini`).
+/// The title's settings file the port source reads its layer values from (`<data>\<id>\settings.ini`).
 #[cfg(windows)]
-fn larp_settings_file(cfg: &darner_core::Config, exe: &Path) -> std::path::PathBuf {
+fn ported_settings_file(cfg: &darner_core::Config, exe: &Path) -> std::path::PathBuf {
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = darner_hle::runtime::Title::from_manifest(&manifest);
     cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini")
 }
 
-/// larp's folder for compiled pipelines where one is named: `DARNER_PIPELINE_CACHE_DIR`, else
+/// The port source's folder for compiled pipelines where one is named: `DARNER_PIPELINE_CACHE_DIR`, else
 /// `pipeline_cache_dir` of the title's settings file. A folder asked for that is inside the
 /// source tree or cannot be made is said once, and `None` keeps Darner's.
 #[cfg(windows)]
-fn larp_pipelines_dir(cfg: &darner_core::Config, exe: &Path) -> Option<std::path::PathBuf> {
+fn ported_pipelines_dir(cfg: &darner_core::Config, exe: &Path) -> Option<std::path::PathBuf> {
     use darner_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
-    let settings = larp_settings_file(cfg, exe);
+    let settings = ported_settings_file(cfg, exe);
     let setting = darner_hle::settings::layer_value(&settings, "pipeline_cache_dir");
     let env = std::env::var_os("DARNER_PIPELINE_CACHE_DIR");
     let (dir, from) = pipelines_override(env.as_deref(), setting.as_deref())?;
@@ -2626,11 +2626,11 @@ fn larp_pipelines_dir(cfg: &darner_core::Config, exe: &Path) -> Option<std::path
     }
 }
 
-/// larp's graphics pipeline residency: `DARNER_KEEP_GRAPHICS_PIPELINES`, else the title's
+/// The port source's graphics pipeline residency: `DARNER_KEEP_GRAPHICS_PIPELINES`, else the title's
 /// settings file's `keep_graphics_pipelines`.
 #[cfg(windows)]
-fn larp_keep_graphics_pipelines(cfg: &darner_core::Config, exe: &Path) -> bool {
-    let settings = larp_settings_file(cfg, exe);
+fn ported_keep_graphics_pipelines(cfg: &darner_core::Config, exe: &Path) -> bool {
+    let settings = ported_settings_file(cfg, exe);
     let keep = darner_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     keep_graphics_pipelines(std::env::var_os("DARNER_KEEP_GRAPHICS_PIPELINES").as_deref(), keep.as_deref())
 }
@@ -2657,11 +2657,11 @@ mod pipeline_residency_tests {
     }
 }
 
-/// larp's start (`DARNER_LARP_HOOKS=1`), in larp's order, after Darner's own code changes and
+/// The port source's start (`DARNER_PORTED_HOOKS=1`), in the port source's order, after Darner's own code changes and
 /// before the title runs: thread placement, its settings file, its output size and virtual HUD,
 /// then its hooks in the title's code. `original` is the executable's bytes.
 #[cfg(windows)]
-fn larp_title_hooks(
+fn ported_title_hooks(
     image: &darner_loader::LoadedImage,
     hash: &str,
     original: Option<&[u8]>,
@@ -2696,14 +2696,14 @@ fn larp_title_hooks(
     }
     #[cfg(feature = "diagnostics")]
     darner_hle::modules::audio::timing_probe();
-    let stream_budget = larp_budgets_asked().0;
-    larp_bvh_builder(image, hash)?;
+    let stream_budget = ported_budgets_asked().0;
+    ported_bvh_builder(image, hash)?;
     crate::hooks::constant_uploads(hash, image.base());
     crate::hooks::audio_mix_unlock(hash, image.base());
     crate::hooks::capacities(hash, image.base());
     crate::pieces::install(hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
-    // (larp's `crate::mips::install` was cut in the merge.)
+    // (the port source's `crate::mips::install` was cut in the merge.)
     crate::hooks::streamed_final(hash, image.base());
     crate::hooks::render_phases(hash, image.base());
     crate::hooks::render_phases_create(hash, image.base());
@@ -2711,7 +2711,7 @@ fn larp_title_hooks(
     crate::hooks::global_tables(hash, image.base());
     crate::hooks::descriptor_tables(hash, image.base());
     crate::hooks::wcheap_final(hash, image.base());
-    larp_dlss(hash, image)?;
+    ported_dlss(hash, image)?;
     if darner_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = darner_game::hooks::hooks(hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = darner_core::NATIVE_OUTPUT.get()
@@ -2723,22 +2723,22 @@ fn larp_title_hooks(
     crate::hooks::stream_band_choice(hash, image.base());
     crate::hooks::settings(hash, image.base());
     // (Darner's own first-person view, `DARNER_FIRST_PERSON=1`, hooks the same camera
-    // selector: larp's is placed only without it.)
+    // selector: the port source's is placed only without it.)
     if !darner_hle::firstperson::wanted() {
         crate::hooks::first_person(hash, image.base());
     }
     crate::hooks::rain_height_range(hash, image.base());
     crate::copyback::install(hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
-    // (larp's `mip_counts` hook was cut in the merge.)
+    // (the port source's `mip_counts` hook was cut in the merge.)
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(hash, image.base());
-    // (larp's `video_planes` hook was cut in the merge.)
+    // (the port source's `video_planes` hook was cut in the merge.)
     crate::heap_events::heap_events(hash, image.base());
     Ok(())
 }
 
-/// (From larp, `DARNER_LARP_HOOKS=1`.) The title's calls into the console's ray-tracing structure builder
+/// (From the port source, `DARNER_PORTED_HOOKS=1`.) The title's calls into the console's ray-tracing structure builder
 /// (`XboxBvhBuilder.dll`) go to `darner_gpu::bvh`, which answers the prebuild with the host's
 /// sizes and the build, rehydrate and copy calls with host structures alone (the prebuild with
 /// the DLL's own when the host has no ray tracing), and the title's structure memory is the
@@ -2746,7 +2746,7 @@ fn larp_title_hooks(
 /// memory functions are detoured; else no import is touched (a detour placed runs the function
 /// as it was), and nothing builds the title's structures.
 #[cfg(windows)]
-fn larp_bvh_builder(image: &darner_loader::LoadedImage, hash: &str) -> Result<()> {
+fn ported_bvh_builder(image: &darner_loader::LoadedImage, hash: &str) -> Result<()> {
     use darner_hle::bvh;
     const DLL: &str = "xboxbvhbuilder";
     const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
@@ -2779,14 +2779,14 @@ fn larp_bvh_builder(image: &darner_loader::LoadedImage, hash: &str) -> Result<()
     Ok(())
 }
 
-/// (From larp, `DARNER_LARP_HOOKS=1`.) Unless `DARNER_UPSCALER=off`: the title's FidelityFX upscaler is answered
+/// (From the port source, `DARNER_PORTED_HOOKS=1`.) Unless `DARNER_UPSCALER=off`: the title's FidelityFX upscaler is answered
 /// by DLSS, FSR or DittoSR (`darner_gpu::dlss`, `darner_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
 /// each one missing is said, and with none the title is left as it is.
 #[cfg(windows)]
-fn larp_dlss(hash: &str, image: &darner_loader::LoadedImage) -> Result<()> {
+fn ported_dlss(hash: &str, image: &darner_loader::LoadedImage) -> Result<()> {
     use darner_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = darner_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
@@ -2861,15 +2861,15 @@ fn larp_dlss(hash: &str, image: &darner_loader::LoadedImage) -> Result<()> {
 }
 
 #[cfg(windows)]
-/// (From larp.) The start options chosen in the settings menu (its own file beside the
+/// (From the port source.) The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `darner_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Also reads NVIDIA's shader heap for the
 /// menu. Run before anything reads them (the advisor, the mods, the title).
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    // larp's settings menu only with larp's start (`DARNER_LARP_HOOKS=1`); Darner's F1 menu
+    // The port source's settings menu only with the port source's start (`DARNER_PORTED_HOOKS=1`); Darner's F1 menu
     // and `darner play` put their settings into the environment themselves.
-    if !larp_hooks_wanted() {
+    if !ported_hooks_wanted() {
         return (stream, card);
     }
     #[cfg(windows)]

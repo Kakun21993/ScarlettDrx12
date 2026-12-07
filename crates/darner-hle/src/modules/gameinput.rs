@@ -9,14 +9,14 @@
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
 //!
-//! Ported from larp (GPL-3.0, as ours), each off unless asked for:
-//! `DARNER_LARP_INPUT=1` routes input larp's way ([`mouse`]: its mouse and
+//! Ported from the port source (GPL-3.0, as ours), each off unless asked for:
+//! `DARNER_PORTED_INPUT=1` routes input the ported way ([`mouse`]: its mouse and
 //! keyboard from `controls.ini`, the keyboard pressing every connected pad,
 //! short taps kept for one read ([`taps`]), its F10 settings menu's keys,
 //! F9 for the performance panel, F7/F8 for the diagnostics recorders);
-//! `DARNER_LARP_SDL=1` reads the host pads through SDL3 when its DLL is
-//! there ([`sdl`]); `DARNER_LARP_RUMBLE=1` sets motor speeds from a thread
-//! of their own; `DARNER_LARP_INPUT_STATS=1` logs the input counts ([`stats`]);
+//! `DARNER_PORTED_SDL=1` reads the host pads through SDL3 when its DLL is
+//! there ([`sdl`]); `DARNER_PORTED_RUMBLE=1` sets motor speeds from a thread
+//! of their own; `DARNER_PORTED_INPUT_STATS=1` logs the input counts ([`stats`]);
 //! `DARNER_INPUT_SCRIPT` plays a script of presses on host slot 0 (`script`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
@@ -38,21 +38,21 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-// PS5 pads (DualSense, DualSense Edge) read straight from HID, USB or Bluetooth (from AnyXboxX's Darner copy);
-// PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
+// PS5 pads (DualSense, DualSense Edge) read straight from HID, USB or Bluetooth (from a contributor's Darner copy);
+// PS4 pads (DualShock 4) and rumble from a contributor's fork (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
 #[cfg(any(windows, test))]
 mod ps5_trigger;
-// The PS5 build's haptics on a DualSense's actuators (DARNER_DS_HAPTICS=1), from lobomfz/VIctory-xmem#273.
+// The PS5 build's haptics on a DualSense's actuators (DARNER_DS_HAPTICS=1), from an upstream report.
 #[cfg(any(windows, test))]
 mod haptics;
-// Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
+// Any other HID pad (no-name USB pads and the like), after the same fork (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
-// From larp: its mouse and keyboard (`DARNER_LARP_INPUT=1`), short key taps,
-// scripted pad input (`DARNER_INPUT_SCRIPT`), SDL3 pads (`DARNER_LARP_SDL=1`)
-// and the input counts (`DARNER_LARP_INPUT_STATS=1`).
+// From the port source: its mouse and keyboard (`DARNER_PORTED_INPUT=1`), short key taps,
+// scripted pad input (`DARNER_INPUT_SCRIPT`), SDL3 pads (`DARNER_PORTED_SDL=1`)
+// and the input counts (`DARNER_PORTED_INPUT_STATS=1`).
 pub mod mouse;
 mod taps;
 mod script;
@@ -116,7 +116,7 @@ pub(crate) fn stop_rumble() {
 }
 
 /// Stops rumble and releases DualSense adaptive trigger resistance on all open
-/// PlayStation pads before process exit (larp, #875); true when a pad had
+/// PlayStation pads before process exit (the port source, #875); true when a pad had
 /// something to stop. The caller waits for the readers' next report.
 pub fn stop_playstation_rumble() -> bool {
     #[cfg(windows)]
@@ -131,7 +131,7 @@ pub fn stop_playstation_rumble() -> bool {
 
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
-/// an empty slot can take up to ~67 ms to answer (larp).
+/// an empty slot can take up to ~67 ms to answer (ported).
 #[cfg(windows)]
 pub fn xinput_pad_present() -> bool {
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
@@ -147,42 +147,42 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook (larp's runner calls it once
+/// Installs the DualSense adaptive-trigger hook (the port source's runner calls it once
 /// the image is mapped; [`module`] asks first, and a second call does nothing).
 pub fn install_dualsense_triggers() {
     #[cfg(windows)]
     playstation::install_hook();
 }
 
-/// `DARNER_LARP_INPUT=1` (off by default): input is routed larp's way, see
-/// the module's notes. Also asked by [`crate::mousehook`] (larp's direct
+/// `DARNER_PORTED_INPUT=1` (off by default): input is routed the ported way, see
+/// the module's notes. Also asked by [`crate::mousehook`] (the port source's direct
 /// camera) and meant for the window procedure's choice of mouse handler.
-pub fn larp_input() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_LARP_INPUT").is_some_and(|v| v == "1"));
+pub fn ported_input() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_PORTED_INPUT").is_some_and(|v| v == "1"));
     *ON
 }
 
-/// `DARNER_LARP_SDL=1` (off by default): host pads through SDL3 ([`sdl`])
+/// `DARNER_PORTED_SDL=1` (off by default): host pads through SDL3 ([`sdl`])
 /// when `SDL3.dll` is there and starts; else the host as without it.
 #[cfg(windows)]
-fn larp_sdl() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_LARP_SDL").is_some_and(|v| v == "1"));
+fn ported_sdl() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_PORTED_SDL").is_some_and(|v| v == "1"));
     *ON
 }
 
-/// `DARNER_LARP_RUMBLE=1` (off by default): `SetRumble` returns at once and
-/// a thread of its own sets the newest levels on the host (larp), instead of
+/// `DARNER_PORTED_RUMBLE=1` (off by default): `SetRumble` returns at once and
+/// a thread of its own sets the newest levels on the host (ported), instead of
 /// the host's call on the title's thread.
-fn larp_rumble() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_LARP_RUMBLE").is_some_and(|v| v == "1"));
+fn ported_rumble() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_PORTED_RUMBLE").is_some_and(|v| v == "1"));
     *ON
 }
 
-/// `DARNER_LARP_INPUT_STATS=1` (off by default): larp's input counts
+/// `DARNER_PORTED_INPUT_STATS=1` (off by default): the port source's input counts
 /// ([`stats`]), two debug lines per report.
-fn larp_stats() -> bool {
+fn ported_stats() -> bool {
     static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("DARNER_LARP_INPUT_STATS").is_some_and(|v| v == "1"));
+        LazyLock::new(|| std::env::var_os("DARNER_PORTED_INPUT_STATS").is_some_and(|v| v == "1"));
     *ON
 }
 
@@ -299,15 +299,15 @@ impl PadState {
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
-/// something since the start (larp).
+/// something since the start (ported).
 static HOST_PAD_USED: AtomicBool = AtomicBool::new(false);
 
-/// larp (`DARNER_LARP_INPUT=1`): per host slot, until when the pad there
+/// The port source (`DARNER_PORTED_INPUT=1`): per host slot, until when the pad there
 /// has the input, after it last pressed something. While none has, the
 /// mapped keys and mouse drive the pads ([`maps_keys`]).
-struct LarpActivity([AtomicU64; PADS]);
+struct PortedActivity([AtomicU64; PADS]);
 
-impl LarpActivity {
+impl PortedActivity {
     const fn new() -> Self {
         Self([const { AtomicU64::new(0) }; PADS])
     }
@@ -332,9 +332,9 @@ impl LarpActivity {
     }
 }
 
-static ACTIVITY: LarpActivity = LarpActivity::new();
+static ACTIVITY: PortedActivity = PortedActivity::new();
 
-/// Whether the keyboard and mouse drive the pads now (larp's routing).
+/// Whether the keyboard and mouse drive the pads now (the port source's routing).
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
@@ -343,7 +343,7 @@ fn maps_keys() -> bool {
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
     use mouse::ControlsMode::{Auto, Mnk, Pad};
-    let activity = LarpActivity::new();
+    let activity = PortedActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
     activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
     assert!(activity.maps_keys(Auto, false, 10));
@@ -363,7 +363,7 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
 }
 
 /// Per host slot: the times the host's state for it changed (its packet
-/// number), since the last report (larp's [`stats`]).
+/// number), since the last report (the port source's [`stats`]).
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 /// Per host slot: by how much its packet number rose, since the last
 /// report (above [`HOST_PACKETS`]: the host's state changed more than once
@@ -371,9 +371,9 @@ static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 
 /// What a read of a host slot with a pad feeds besides its state, for
-/// either host source (larp): the counts of its packet number
+/// either host source (ported): the counts of its packet number
 /// ([`HOST_PACKETS`], [`HOST_PACKET_STEPS`]), a debug line per press and
-/// release, larp's pad activity, and [`HOST_PAD_USED`].
+/// release, the port source's pad activity, and [`HOST_PAD_USED`].
 #[derive(Default)]
 struct Packets {
     /// The packet number last seen per slot.
@@ -719,11 +719,11 @@ trait Source: Send {
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right). Our hosts
-    /// set them here; larp's (`sdl`, `script`) through [`Source::rumbler`].
+    /// set them here; the port source's (`sdl`, `script`) through [`Source::rumbler`].
     fn rumble(&mut self, slot: usize, low: u16, high: u16) {
         (self.rumbler())(slot, low, high);
     }
-    /// larp's form: what sets a pad's motor speeds on the host (slot; low
+    /// The port source's form: what sets a pad's motor speeds on the host (slot; low
     /// frequency, left; high frequency, right), apart from the source. None
     /// here: our hosts override [`Source::rumble`] instead.
     fn rumbler(&self) -> Rumbler {
@@ -731,12 +731,12 @@ trait Source: Send {
     }
 }
 
-/// larp's motor setter ([`Source::rumbler`]).
+/// The port source's motor setter ([`Source::rumbler`]).
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
-/// larp's stand-in pad (`DARNER_LARP_INPUT=1`): its mouse and keyboard when
+/// The port source's stand-in pad (`DARNER_PORTED_INPUT=1`): its mouse and keyboard when
 /// that is on ([`mouse::mnk_pad`]), else the keys' stand-in pad.
-fn larp_typed(keys: &[KeyState]) -> PadState {
+fn ported_typed(keys: &[KeyState]) -> PadState {
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
@@ -744,7 +744,7 @@ fn larp_typed(keys: &[KeyState]) -> PadState {
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
-/// a trigger or stick the keys drive taking the keys' value while held (larp).
+/// a trigger or stick the keys drive taking the keys' value while held (ported).
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     let or = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
     PadState {
@@ -758,7 +758,7 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// larp (`DARNER_LARP_INPUT=1`): the performance panel's key, F9
+/// The port source (`DARNER_PORTED_INPUT=1`): the performance panel's key, F9
 /// (`darner_gpu::overlay::perf`): each press shows the next size or hides
 /// the panel. The title is not given the key.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
@@ -769,7 +769,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// larp (`DARNER_LARP_INPUT=1`), diagnostics: F7 captures the next frame
+/// The port source (`DARNER_PORTED_INPUT=1`), diagnostics: F7 captures the next frame
 /// with its targets (`darner_gpu::capture::key`); F8, while the pass
 /// recorder is on (`darner_gpu::passrec`), starts or stops its continuous
 /// recording. The title is not given a key taken here.
@@ -795,7 +795,7 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// larp (`DARNER_LARP_INPUT=1`): the F10 settings menu's share of a poll
+/// The port source (`DARNER_PORTED_INPUT=1`): the F10 settings menu's share of a poll
 /// (`crate::settings`): the actions held on the host's pads and keyboard.
 /// While the menu takes the input the title gets pads at rest and no keys.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
@@ -837,7 +837,7 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (larp issue #32):
+        // Controller toggle for the F10 settings menu (the port source issue #32):
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
@@ -900,7 +900,7 @@ fn scale_key_sticks_live(pad: PadState, scale_right: bool) -> PadState {
 /// left or right one of a binding to plain Shift, Ctrl or Alt. The keyboard is read by its
 /// left and right keys only, so `A = Shift` in `bindings.ini` matched nothing, and the
 /// table's own button for Left Ctrl (the right stick's click, look behind) fired with it
-/// (codeberg #57).
+/// (old tracker #57).
 fn same_key(bound: u8, held: u8) -> bool {
     bound == held || matches!((bound, held), (0x10, 0xA0 | 0xA1) | (0x11, 0xA2 | 0xA3) | (0x12, 0xA4 | 0xA5))
 }
@@ -966,7 +966,7 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat, bound: Option<&[(u8, u32)]
     let driving = seat == VehicleSeat::Driver;
     // `DARNER_BINDINGS_ONLY=1`: the file's keys replace the table's, buttons, triggers and the
     // left stick alike, and the table's look keys (I/J/K/L) are off (the mouse looks); a key the
-    // file does not list does nothing (codeberg #312: View = M still fired on Tab).
+    // file does not list does nothing (old tracker #312: View = M still fired on Tab).
     #[cfg(windows)]
     if bindings_only() && let (Some(bound), Some(axes)) = (bound, mnk::bound_axes()) {
         return scale_key_sticks_live(bound_only_pad(keys, bound, &axes, driving), true);
@@ -1357,10 +1357,10 @@ struct State {
     /// not a device the title can use, and counting it as one would take the
     /// keyboard's stand-in pad away.
     shown_input: [bool; PADS],
-    /// larp's routing (`DARNER_LARP_INPUT=1`): the keys and mouse drove the
+    /// The port source's routing (`DARNER_PORTED_INPUT=1`): the keys and mouse drove the
     /// pads at the last poll ([`maps_keys`]).
     mapped: bool,
-    /// larp's routing: per pad device, key taps kept for one read.
+    /// The port source's routing: per pad device, key taps kept for one read.
     taps: [taps::Taps; FALLBACK + 1],
 }
 
@@ -1372,7 +1372,7 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
-    /// `DARNER_LARP_RUMBLE=1`: the motor levels the title asked for last on
+    /// `DARNER_PORTED_RUMBLE=1`: the motor levels the title asked for last on
     /// each pad device and the rumble thread has not set yet: [`RUMBLE_SET`],
     /// the low motor's level << 16, the high's.
     rumble: [AtomicU64; PADS + 1],
@@ -1439,7 +1439,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
-        if larp_stats() {
+        if ported_stats() {
             darner_gpu::on_every_report(stats::report);
             darner_gpu::queue::on_present(stats::presented);
         }
@@ -1453,7 +1453,7 @@ impl Hub {
                 hub.poll();
             }
         });
-        if larp_rumble() {
+        if ported_rumble() {
             std::thread::spawn(move || {
                 darner_tracy::thread_name("gameinput: rumble");
                 loop {
@@ -1465,7 +1465,7 @@ impl Hub {
         hub
     }
 
-    /// `DARNER_LARP_RUMBLE=1`: sets on the host the motor levels the title
+    /// `DARNER_PORTED_RUMBLE=1`: sets on the host the motor levels the title
     /// asked for since the last time, the newest per pad device.
     fn rumble(&self) {
         for (index, wanted) in self.rumble.iter().enumerate() {
@@ -1490,7 +1490,7 @@ impl Hub {
         } else if index < PADS {
             source.rumble(index, low, high);
         }
-        if larp_stats() {
+        if ported_stats() {
             stats::set_state(asked.elapsed());
         }
     }
@@ -1501,11 +1501,11 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        if larp_input() {
-            self.poll_larp();
+        if ported_input() {
+            self.poll_ported();
             return;
         }
-        let counted = larp_stats();
+        let counted = ported_stats();
         if counted {
             stats::poll_begins();
         }
@@ -1558,11 +1558,11 @@ impl Hub {
         self.deliver(events);
     }
 
-    /// [`Hub::poll`] larp's way (`DARNER_LARP_INPUT=1`): no mouse device and
-    /// no overlay of ours; larp's mouse and keyboard ([`larp_typed`]) presses
+    /// [`Hub::poll`] the ported way (`DARNER_PORTED_INPUT=1`): no mouse device and
+    /// no overlay of ours; the port source's mouse and keyboard ([`ported_typed`]) presses
     /// every pad, and its F10 settings menu takes the input while open.
-    fn poll_larp(&self) {
-        let counted = larp_stats();
+    fn poll_ported(&self) {
+        let counted = ported_stats();
         if counted {
             stats::poll_begins();
         }
@@ -1574,7 +1574,7 @@ impl Hub {
             padtape::apply(&mut pads);
             #[cfg(windows)]
             let _ = remote_pads(&mut pads);
-            // `DARNER_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
+            // `DARNER_TRAINER=1`: publish host pad buttons to the trainer's shared page and hold menu buttons while open.
             let held = menu_share::exchange(pads.iter().flatten().fold(0, |all, p| all | p.buttons));
             for pad in pads.iter_mut().flatten() {
                 pad.buttons &= !held;
@@ -1607,7 +1607,7 @@ impl Hub {
         // a settings menu or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || menu_open || darner_gpu::pipeline::holding_input();
         let start = start_press::now(menu_open);
-        let events = self.state().poll_larp(&self.devices, pads, keys, blocked, start);
+        let events = self.state().poll_ported(&self.devices, pads, keys, blocked, start);
         if counted {
             stats::polled();
         }
@@ -1734,11 +1734,11 @@ impl State {
         events
     }
 
-    /// [`State::poll`] larp's way (`DARNER_LARP_INPUT=1`): the keys and mouse
+    /// [`State::poll`] the ported way (`DARNER_PORTED_INPUT=1`): the keys and mouse
     /// press every connected pad and, with none, the stand-in pad; short taps
     /// stay down until a read ([`taps`]). `start`: A for the start screen
     /// (`DARNER_SKIP_START=1`).
-    fn poll_larp(
+    fn poll_ported(
         &mut self,
         devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
@@ -1759,7 +1759,7 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let mut typed = if mapped { larp_typed(&keys) } else { PadState::default() };
+        let mut typed = if mapped { ported_typed(&keys) } else { PadState::default() };
         if start {
             typed.buttons |= A;
         }
@@ -1775,7 +1775,7 @@ impl State {
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        // larp has no mouse device: its mouse drives the pads.
+        // The port source has no mouse device: its mouse drives the pads.
         self.update(devices, MOUSE, None, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1799,7 +1799,7 @@ impl State {
         {
             slot.sequence += 1;
             if let Value::Pad(pad) = &value
-                && larp_stats()
+                && ported_stats()
             {
                 stats::changed(index, slot.sequence, now, pad);
             }
@@ -1933,11 +1933,11 @@ pub fn printed_letters() -> [u8; 26] {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    // `DARNER_LARP_SDL=1`: pads from SDL3 when it starts (larp), else ours.
-    if larp_sdl() {
+    // `DARNER_PORTED_SDL=1`: pads from SDL3 when it starts (ported), else ours.
+    if ported_sdl() {
         match sdl::start() {
             Ok(sdl) => return sdl,
-            Err(why) => tracing::warn!("host pads: SDL3 did not start (DARNER_LARP_SDL=1), ours instead: {why}"),
+            Err(why) => tracing::warn!("host pads: SDL3 did not start (DARNER_PORTED_SDL=1), ours instead: {why}"),
         }
     }
     Box::new(host::Host::default())
@@ -1958,7 +1958,7 @@ fn host() -> Box<dyn Source> {
     Box::new(Nothing)
 }
 
-// `DARNER_INPUT_SCRIPT` (larp): a script of presses on host slot 0.
+// `DARNER_INPUT_SCRIPT` (ported): a script of presses on host slot 0.
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
 
 type This = *const Object;
@@ -2012,7 +2012,7 @@ extern "system" fn add_ref(_: *const c_void) -> u32 {
 }
 
 extern "system" fn timestamp(_: This) -> u64 {
-    if larp_stats() {
+    if ported_stats() {
         stats::timestamp();
     }
     now()
@@ -2025,7 +2025,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    if larp_stats() {
+    if ported_stats() {
         stats::call(stats::Call::Current, hub.index(device));
     }
     let mut state = hub.state();
@@ -2053,11 +2053,11 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    if larp_stats() {
+    if ported_stats() {
         counted(&state, hub.index(device), found, true);
     }
-    // larp's routing: a pad's read takes the key taps it shows ([`taps`]).
-    let seen = found.filter(|_| larp_input()).and_then(|r| match r.value {
+    // The port source's routing: a pad's read takes the key taps it shows ([`taps`]).
+    let seen = found.filter(|_| ported_input()).and_then(|r| match r.value {
         Value::Pad(p) => Some((hub.index(r.device)?, p)),
         _ => None,
     });
@@ -2071,7 +2071,7 @@ extern "system" fn current_reading(
     result
 }
 
-/// Counts what a reading call on `device` answers (larp's [`stats`]).
+/// Counts what a reading call on `device` answers (the port source's [`stats`]).
 fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: bool) {
     match found {
         Some(r) if matches!(r.value, Value::Pad(_)) => {
@@ -2100,7 +2100,7 @@ fn relative(
     let hub = hub(this);
     // SAFETY: a reading we handed out and the title still holds.
     let reference = unsafe { &*reference };
-    let counting = larp_stats();
+    let counting = ported_stats();
     if counting {
         stats::call(if forward { stats::Call::Next } else { stats::Call::Previous }, hub.index(reference.device));
     }
@@ -2168,7 +2168,7 @@ extern "system" fn temporal_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let counting = larp_stats();
+    let counting = ported_stats();
     if counting {
         stats::call(stats::Call::Temporal, hub.index(device));
     }
@@ -2482,15 +2482,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     #[cfg(not(windows))]
     let _ = (left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    if larp_rumble() {
-        // larp: the call returns at once, as the API's does: the levels are
+    if ported_rumble() {
+        // The port source: the call returns at once, as the API's does: the levels are
         // left for the rumble thread, which sets the newest on the host. The
         // host's call can block, and under the source's lock it held up the
         // readings as well.
         let asked = Instant::now();
         let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
         device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
-        if larp_stats() {
+        if ported_stats() {
             stats::rumble(asked.elapsed());
         }
         return;
@@ -4519,29 +4519,29 @@ mod host {
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
         pad_activity: PadActivity,
-        /// larp's packet counts and edge lines for the XInput slots (with
-        /// `DARNER_LARP_INPUT=1` or `DARNER_LARP_INPUT_STATS=1`).
+        /// The port source's packet counts and edge lines for the XInput slots (with
+        /// `DARNER_PORTED_INPUT=1` or `DARNER_PORTED_INPUT_STATS=1`).
         packets: Packets,
     }
 
-    /// `DARNER_LARP_XINPUT_SLOTS=1` (off by default): larp's way with empty
+    /// `DARNER_PORTED_XINPUT_SLOTS=1` (off by default): the ported way with empty
     /// XInput slots. Asking about one is slow (up to 67 ms), so a thread of
     /// its own asks about them once a second ([`empty_slots`]) and the poll
     /// thread only about slots with a pad, instead of the poll thread asking
     /// again once a second ([`EMPTY_SLOT_RECHECK`]).
-    fn larp_xinput_slots() -> bool {
+    fn ported_xinput_slots() -> bool {
         static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("DARNER_LARP_XINPUT_SLOTS").is_some_and(|v| v == "1"));
+            LazyLock::new(|| std::env::var_os("DARNER_PORTED_XINPUT_SLOTS").is_some_and(|v| v == "1"));
         *ON
     }
 
     /// Per host slot: a pad was there when it was last asked about
-    /// (`DARNER_LARP_XINPUT_SLOTS=1`).
+    /// (`DARNER_PORTED_XINPUT_SLOTS=1`).
     static SLOT_HAS_PAD: [std::sync::atomic::AtomicBool; PADS] =
         [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
 
     /// Asks XInput (and GameInput's, with `DARNER_GAMEPAD_SHIM=1`) about every
-    /// slot that had no pad when last asked (larp).
+    /// slot that had no pad when last asked (ported).
     fn empty_slots() {
         use std::sync::atomic::Ordering;
         for (slot, has_pad) in SLOT_HAS_PAD.iter().enumerate() {
@@ -4553,7 +4553,7 @@ mod host {
             // SAFETY: room for the state.
             let found = gameinput_shim().is_some_and(|(get, _)| unsafe { get(slot as u32, &mut state) } == 0)
                 || unsafe { XInputGetState(slot as u32, &mut state) } == 0;
-            if larp_stats() {
+            if ported_stats() {
                 stats::get_state(asked.elapsed(), false);
             }
             has_pad.store(found, Ordering::Relaxed);
@@ -4562,7 +4562,7 @@ mod host {
 
     impl Host {
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
-            if larp_xinput_slots() {
+            if ported_xinput_slots() {
                 use std::sync::atomic::Ordering;
                 // The slots are asked about once here, so that the first poll
                 // sees the pads there are, then by a thread of their own.
@@ -4620,7 +4620,7 @@ mod host {
             let asked = Instant::now();
             // SAFETY: room for the state.
             let failed = !self.shim_slots[slot] && unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-            if larp_stats() && !self.shim_slots[slot] {
+            if ported_stats() && !self.shim_slots[slot] {
                 stats::get_state(asked.elapsed(), !failed);
             }
             if failed {
@@ -4631,7 +4631,7 @@ mod host {
             }
             self.empty_until[slot] = None;
             let pad = convert(&state.Gamepad);
-            if larp_stats() || larp_input() {
+            if ported_stats() || ported_input() {
                 // A trigger pressed past half way counts as down in the edge lines.
                 const TRIGGER_DOWN: u8 = 128;
                 let down = u32::from(state.Gamepad.wButtons)
@@ -4965,7 +4965,7 @@ mod host {
     }
 
     /// Keys held down while our process has focus, none without it, nor
-    /// while the F1 settings menu is shown ([`Host`]'s, and larp's `sdl`).
+    /// while the F1 settings menu is shown ([`Host`]'s, and the port source's `sdl`).
     pub(super) fn keys() -> Vec<KeyState> {
         // The F1 settings menu takes the keyboard while it is shown.
         if matches!(controls(), Controls::Gamepad | Controls::DualSense)
@@ -5002,7 +5002,7 @@ mod host {
             .collect()
     }
 
-    /// Our button bits as XInput's (larp's `sdl`).
+    /// Our button bits as XInput's (the port source's `sdl`).
     pub(super) fn xinput_buttons(buttons: u32) -> u16 {
         BUTTONS.iter().filter(|(_, bit)| buttons & bit != 0).fold(0, |all, (host, _)| all | host)
     }
@@ -6487,7 +6487,7 @@ mod tests {
             (RIGHT_STICK, 1.0, 1.0)
         );
 
-        // AircraftPilot keeps stock VIctory flight mapping: W/S -> left_y pitch, Z/C -> LT/RT, Shift/Ctrl -> L3/R3.
+        // AircraftPilot keeps the original flight mapping: W/S -> left_y pitch, Z/C -> LT/RT, Shift/Ctrl -> L3/R3.
         let pilot = fallback_for_seat(&keys, VehicleSeat::AircraftPilot);
         assert_eq!(pilot, on_foot);
         let pilot_pitch_down = fallback_for_seat(
@@ -6842,12 +6842,12 @@ mod raw {
 }
 
 /// `DARNER_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
-/// (the Z-ROX trainer). We publish the host pads' buttons there, and while the menu says it is
+/// (a trainer). We publish the host pads' buttons there, and while the menu says it is
 /// open, the buttons that drive it (D-pad, A, B, LB, RB) are held back from the title, so they
 /// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
 /// ends the hold within a second. Without the switch no page is mapped and nothing changes.
 ///
-/// From Zettrox's `cgbj-controller-hold.patch` (Z-ROX), GPL-3.0, ported to this fork.
+/// From a contributor's patch (GPL-3.0), ported to this tree.
 mod menu_share {
     use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
     use std::sync::atomic::{AtomicU32, Ordering};

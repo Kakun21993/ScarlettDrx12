@@ -18,14 +18,13 @@
 //! and every post-loop BVH memory load accounted for) is left untouched so it
 //! safely falls back to the software `intersect.rs` lowering.
 //!
-//! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c (hwrt branch 7fdb87fa);
-//! original by dakisback2/VIctory-Nvidia-Linux 85b0b11b (GPL-3.0). Adapted to
+//! Ported from a contributor's fork (GPL-3.0). Adapted to
 //! this tree's lowering; their tests (which read the title's shader cache) are
 //! left out, ours are synthetic (`rayquery_tests.rs`).
 //!
-//! # Listed sites (ported from larp)
+//! # Listed sites (ported from the port source)
 //!
-//! A second, separate path (`DARNER_LARP_SITES=1`, off by default; see `emit::sites`):
+//! A second, separate path (`DARNER_PORTED_SITES=1`, off by default; see `emit::sites`):
 //! The synthetic instructions of [`super::super::sites`](crate::emit::sites) as inline DXIL ray queries
 //! (`AllocateRayQuery`, `TraceRayInline`, `Proceed`, `CommittedStatus`), and the counting
 //! of the sites with a candidate body (diagnostics builds).
@@ -64,7 +63,7 @@ use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
 
-// Listed-site ray queries (ported from larp; reached only through `emit::sites`).
+// Listed-site ray queries (ported from the port source; reached only through `emit::sites`).
 use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
 use super::{Attr, Cast};
 
@@ -7776,7 +7775,7 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// `DARNER_HWRT_MIN_T=1` (off by default, under test, CodeFloe #214): [`Accumulator::min_t`]
+/// `DARNER_HWRT_MIN_T=1` (off by default, under test, old tracker #214): [`Accumulator::min_t`]
 /// live-outs are clamped to the committed hit. In the shader cache key.
 fn min_t_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -7784,7 +7783,7 @@ fn min_t_clamp() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Listed-site ray queries (ported from larp: `emit::sites` synthetic instructions).
+// Listed-site ray queries (ported from the port source: `emit::sites` synthetic instructions).
 // ---------------------------------------------------------------------------
 
 /// What [`Lower::ray_query`] gives.

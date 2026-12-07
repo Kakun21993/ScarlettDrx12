@@ -1,8 +1,8 @@
 //! Host command allocators shared by the lists a thread records one after
 //! another in a frame (`DARNER_SHARED_ALLOCATORS=1`; off: every host list
 //! and every prelude keeps an allocator of its own and resets it with
-//! itself, as before). Ported from CNF's `larp-gpu/src/allocators.rs`
-//! (larp itself always records this way).
+//! itself, as before). Ported from the port source's `*-gpu/src/allocators.rs`
+//! (the port source itself always records this way).
 //!
 //! D3D12's rules: an allocator backs any number of lists, but only one of
 //! them may be recording at a time; it may be reset only once the card
@@ -52,7 +52,7 @@ pub(crate) fn on() -> bool {
 }
 
 /// The kinds of allocator: for direct lists and for copy lists.
-/// (larp: both host queues run direct lists, `crate::queues::COMPUTE_TYPE`;
+/// (the port source: both host queues run direct lists, `crate::queues::COMPUTE_TYPE`;
 /// copy lists are the copy queue's.)
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
@@ -244,7 +244,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
             };
-            // larp: host objects made are counted by what they are.
+            // The port source: host objects made are counted by what they are.
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
@@ -300,11 +300,11 @@ const ALIVE: usize = 4;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`], from larp); and allocators alive.
+/// ([`skipped`], from the port source); and allocators alive.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// A submission did not send a host list: it was given back with nothing
-/// recorded since (a title list submitted again with no reset). From larp.
+/// recorded since (a title list submitted again with no reset). From the port source.
 pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
@@ -312,7 +312,7 @@ pub(crate) fn skipped() {
 /// Since the last report (diagnostics): host lists sent that hold no work
 /// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
 /// texture state or bottom-of-pipe write; barriers on no texture and state
-/// alone do not count). From larp.
+/// alone do not count). From the port source.
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -323,7 +323,7 @@ pub(crate) fn sent_untouched() {
 }
 
 /// The frame line: the shared allocators' counts with the switch on, and
-/// larp's counts of host lists not sent / sent with no work (debug level).
+/// The port source's counts of host lists not sent / sent with no work (debug level).
 pub(crate) fn line(frames: f64) {
     let skipped = COUNTS[SKIPPED].swap(0, Relaxed);
     #[cfg(feature = "diagnostics")]
@@ -364,7 +364,7 @@ unsafe impl Send for Landed {}
 static LANDED_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 /// With the switch: landed flights' host lists go to a thread of their own
-/// (`darner-land-lists`, CNF's `larp-land`) that resets them and gives them
+/// (`darner-land-lists`, the port source's `*-land`) that resets them and gives them
 /// to the idle pool, off the submitting, relay and helper threads. Gives
 /// them back if there is no such thread (the caller resets them itself).
 pub(crate) fn hand_landed(

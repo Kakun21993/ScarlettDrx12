@@ -228,8 +228,8 @@ fn switched_off() -> bool {
 }
 
 /// The usable files, read by [`open`] at the start. None when [`open`] was
-/// not called (Darner's default: larp's replacements only with
-/// `DARNER_LARP_SHADER_REPLACE=1`) or failed: every shader is then the
+/// not called (Darner's default: the port source's replacements only with
+/// `DARNER_PORTED_SHADER_REPLACE=1`) or failed: every shader is then the
 /// translation's.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     static NONE: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();

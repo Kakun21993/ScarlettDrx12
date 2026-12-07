@@ -484,8 +484,7 @@ title reads). Steam starts `darner.exe` itself:
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 
-Darner began as a fork of VIctory and is tuned for
-**NVIDIA RTX** cards.
+Darner is tuned for **NVIDIA RTX** cards.
 
 ## The F1 menu: every setting explained
 
@@ -702,13 +701,13 @@ only to test a problem, and change it back if nothing improves.
 ## Turning screen effects off
 
 **F1 > EFFECTS** (the SCREEN EFFECTS page) has a row for each: set it to OFF, then SAVE AND RESTART NOW.
-Behind the rows are these switches, all off by default (ported from VIda):
+Behind the rows are these switches, all off by default:
 
 | Switch | What it removes |
 | --- | --- |
 | `DARNER_NO_VIGNETTE=1` | The picture's own vignette |
 | `DARNER_NO_SCREEN_GRADIENT=1` | The dark edges: the top, bottom and sides darkened, most at night |
-| `DARNER_NO_SCREEN_OVERLAY=1` | The whole-screen texture blended over the picture (an experiment in VIda against a dark band at the top) |
+| `DARNER_NO_SCREEN_OVERLAY=1` | The whole-screen texture blended over the picture (an experiment against a dark band at the top) |
 | `DARNER_NO_AIM_VIGNETTE=1` | The darker vignette when aiming or moving fast. The exposure metering then stays as it is in those moments |
 | `DARNER_NO_LENS_FLARE=1` | Lens flare |
 | `DARNER_NO_DOF=1` | Depth of field |
@@ -1439,7 +1438,7 @@ For logs and tests:
 | `DARNER_SEND_BESIDE` | 1 = on | off (not set) | *Advanced.* Large pieces of a submission are copied on helper threads while the main thread records the list that sends them. | Not measured. |
 | `DARNER_SEND_CHANGED` | 1 = on | off (not set) | *Advanced.* Only the exact words the game changed are sent to the card's copy of a buffer, instead of whole 64 KB pages. Off since a test run lost a room's indirect light and showed exploded geometry with it. | Less data sent; broke the picture in a test. |
 | `DARNER_SEND_KEEP_SECONDS` | a number of seconds (0 to 600) | 10 | *Advanced.* How long the program remembers how much send memory was in use, so that under memory pressure it keeps enough for the busiest recent frames. 0 trims it down further. | Higher keeps more memory; lower may cause reallocations. |
-| `DARNER_SEND_MOST_MB` | a number of MB (at least 8); 0 = off | off (not set) | *Advanced.* A submission whose data for the card needs more send memory than this goes in pieces through one buffer of at most this size, each piece sent to the card and waited for before the next is written, instead of in one buffer of its whole size. At world load one submission took 1.2 to 2.2 GB of such memory at once while the PC had about 0.1 GB of RAM free. The size is rounded down so the buffer is never bigger (100 gives 64). Not used with DARNER_UPCOPY_CHECK, DARNER_SPLIT_CHECK or DARNER_PAGE_BUFFERS. | Less RAM at world load: at 256, 3.4 GB went in 14 pieces with 272 ms of waiting in all, and free RAM stayed above 538 MB (one PC, the same change in a VIctory build). One wait for the card per piece, only on submissions that big. |
+| `DARNER_SEND_MOST_MB` | a number of MB (at least 8); 0 = off | off (not set) | *Advanced.* A submission whose data for the card needs more send memory than this goes in pieces through one buffer of at most this size, each piece sent to the card and waited for before the next is written, instead of in one buffer of its whole size. At world load one submission took 1.2 to 2.2 GB of such memory at once while the PC had about 0.1 GB of RAM free. The size is rounded down so the buffer is never bigger (100 gives 64). Not used with DARNER_UPCOPY_CHECK, DARNER_SPLIT_CHECK or DARNER_PAGE_BUFFERS. | Less RAM at world load: at 256, 3.4 GB went in 14 pieces with 272 ms of waiting in all, and free RAM stayed above 538 MB (one PC, the same change in an earlier build). One wait for the card per piece, only on submissions that big. |
 | `DARNER_SEND_OWN` | 0 = off | on (not set) | *Advanced.* Each submission's data for the card is taken as it was when the submission was prepared, so a later frame's data cannot leak into it. 0 goes back to the older way. | Not measured; 0 can show wrong values. |
 | `DARNER_SEND_WB` | 1 = on | off (not set) | *Advanced.* Send buffers use CPU-cached memory instead of write-combined upload memory. Off because big cached buffers can push other data out of the CPU cache. | Not measured. |
 | `DARNER_SMALL_COPY` | a number of bytes (0 = all by one method) | 1024 bytes | *Advanced.* Copies smaller than this use a method that is faster for small pieces. | Faster (less CPU). |
@@ -1526,15 +1525,15 @@ For logs and tests:
 | --- | --- | --- | --- | --- |
 | `DARNER_CONTROLS` | keyboard, gamepad, dualsense, empty = auto | auto (not set) | Which input the game reads. Auto shows controller prompts (keyboard ones when mouse and keyboard is on); keyboard makes the game always see keyboard and mouse with keyboard prompts; gamepad and dualsense are controllers only, dualsense reading a PS5 controller directly. Also in F1: CONTROLS > CONTROLS. | None. |
 | `DARNER_DUALSENSE` | 0 = off, 1 = always, unset = auto | auto (not set) | Reading PlayStation controllers (DualSense and DualShock 4) directly. Auto reads them only while no Xbox-style controller is connected; 1 reads them alongside; 0 never. | None. |
-| `DARNER_DS_TRIGGERS` | 0 = off, 1, 2, 3 | on with a PlayStation controller (not set) | On (unset or `1`): a DualSense read directly (`DARNER_DUALSENSE`) gets the title's adaptive-trigger effects, read as the PS5 build's handler reads them (feedback, per-zone feedback, weapon, vibration, per-zone vibration and slope on L2 and R2; each kept until the title changes or releases it, as in lobomfz/VIctory-xmem#273), the PS5 R2 vehicle throttle notch and PS5 rumble motor split (`lobomfz/VIctory-xmem#367`), and trigger rumble as trigger vibration. Both triggers are released when the pad connects. `0`: off. `2`: a fixed full-strength effect, to check that the pad takes it. `3`: two of the title's PlayStation presets (brake curve on the left, rifle break on the right), to feel them. Only for the known build; any other leaves the triggers alone. | None. |
+| `DARNER_DS_TRIGGERS` | 0 = off, 1, 2, 3 | on with a PlayStation controller (not set) | On (unset or `1`): a DualSense read directly (`DARNER_DUALSENSE`) gets the title's adaptive-trigger effects, read as the PS5 build's handler reads them (feedback, per-zone feedback, weapon, vibration, per-zone vibration and slope on L2 and R2; each kept until the title changes or releases it, as the PS5 build keeps them), the PS5 R2 vehicle throttle notch and PS5 rumble motor split, and trigger rumble as trigger vibration. Both triggers are released when the pad connects. `0`: off. `2`: a fixed full-strength effect, to check that the pad takes it. `3`: two of the title's PlayStation presets (brake curve on the left, rifle break on the right), to feel them. Only for the known build; any other leaves the triggers alone. | None. |
 | `DARNER_DS_TRIGGER_RUMBLE` | wall | vibration (not set) | With DARNER_DS_TRIGGERS active: trigger rumble as a firm wall instead of a vibration. | None. |
-| `DARNER_DS_HAPTICS` | 0 = off, 1 = on | on with a PlayStation controller (not set) | The PS5 build's haptics on a DualSense's actuators: the title's `PadHaptics` submix (sounds meant for the pad) is played on channels 3 and 4 of the controller's USB audio endpoint through WASAPI, as the PS5 build does. Wired (USB) only. Only for the known build; any other leaves the mixer alone. From lobomfz/VIctory-xmem#273. | Next to none (one copy of 256 samples a mixer frame). |
+| `DARNER_DS_HAPTICS` | 0 = off, 1 = on | on with a PlayStation controller (not set) | The PS5 build's haptics on a DualSense's actuators: the title's `PadHaptics` submix (sounds meant for the pad) is played on channels 3 and 4 of the controller's USB audio endpoint through WASAPI, as the PS5 build does. Wired (USB) only. Only for the known build; any other leaves the mixer alone. | Next to none (one copy of 256 samples a mixer frame). |
 | `DARNER_HAPTICS_GAIN_DB` | a number of dB | 8 | With DARNER_DS_HAPTICS active: the haptics' gain. The title asks +14 dB on PC with a PS5 controller, which clips the loudest events. | None. |
 | `DARNER_HAPTICS_LOG` | 1 = on | off (not set) | With DARNER_DS_HAPTICS active: logs the haptics' levels and frame counts every 5 s. | None. |
-| `DARNER_DS_LIGHTBAR` | #RRGGBB, red, amber, magenta, white | the title's (not set) | The light bar colour of a DualSense read directly. Unset, with DARNER_DS_TRIGGERS active the light bar shows the colours the title's PS5 effects ask for (police lights and the like), as in lobomfz/VIctory-xmem#273. | None. |
+| `DARNER_DS_LIGHTBAR` | #RRGGBB, red, amber, magenta, white | the title's (not set) | The light bar colour of a DualSense read directly. Unset, with DARNER_DS_TRIGGERS active the light bar shows the colours the title's PS5 effects ask for (police lights and the like). | None. |
 | `DARNER_GENERIC_PADS` | 0 = off | on (not set) | Reads generic USB and Bluetooth controllers that are neither Xbox nor PlayStation pads (no-name "USB Gamepad" pads, Logitech in DirectInput mode, Switch Pro Controller). 0 ignores them. | None. |
 | `DARNER_HID_PADS` | 0 = off | on (not set) | Reads a Stadia controller (USB or Bluetooth), which Windows does not show as an Xbox pad. 0 does not look for one. | None. |
-| `DARNER_TRAINER` | 1 = on | off (not set) | For a mod menu that runs inside the game (the Z-ROX trainer): it gets the controller's buttons through a shared page, so RB + D-pad left opens it, and while it is open the D-pad, A, B, LB and RB drive the menu, not the game. The page is Zettrox's (`cgbj-controller-hold.patch`, GPL-3.0). | None. |
+| `DARNER_TRAINER` | 1 = on | off (not set) | For a mod menu that runs inside the game (a trainer): it gets the controller's buttons through a shared page, so RB + D-pad left opens it, and while it is open the D-pad, A, B, LB and RB drive the menu, not the game. | None. |
 | `DARNER_IME_ENGLISH` | 0, 1 (1 = on) | off (not set) | Uses an English keyboard layout in the game window, so another language's input method does not take the keys. Also in F1: CONTROLS > ENGLISH KEYBOARD. | None. |
 | `DARNER_MAP_DRAG_INVERT` | 1 = on | off (not set) | Reverses the direction the map moves when you drag it with the mouse. | None. |
 | `DARNER_MAP_DRAG_SENS` | a number from 0.05 to 50 | 2.5 | How fast the map moves when you drag it with the mouse (with MOUSE AND KEYBOARD on). | None. |
@@ -1931,23 +1930,14 @@ For logs and tests:
 
 </details>
 
-## Built from many projects, and from running every one of them
+## Built from measured runs
 
-This repository did not come from one place, and the base it stands on today
-is the end of a long comparison, not the start of the work.
-We built, ran and measured many projects on the same NVIDIA PC: Leonida,
-Marvisak's VIctory,
-fxceless's fork,
-the 7900 XTX fork,
-Belobug's,
-DexNom's,
-CGBJ's cool_fox, Kelvaroq's, Neptune,
-xcl (another layer for the same title) and then
-[foxhound](https://github.com/readmet3xt-lab/foxhound). On each we found what
-stopped it on an RTX card, fixed or worked around it, measured the result, and
-carried what we learned to the next. Every pull request sent here was built
-and run on the same card before it was merged. No single project got here
-alone, and choosing the base that runs best was only one result of that work.
+The base Darner stands on today is the end of a long comparison, not the start
+of the work. Every candidate base was built, run and measured on the same
+NVIDIA PC: on each we found what stopped it on an RTX card, fixed or worked
+around it, measured the result, and carried what we learned to the next. Every
+pull request sent here was built and run on the same card before it was
+merged, and choosing the base that runs best was only one result of that work.
 
 ### What this fork brings
 
@@ -2330,17 +2320,15 @@ need it.
 801 pull requests from 261 contributors merged so far (as of 2026-11-30):
 [the full list](https://git.gtahub.st/TrustNo1/Darner/pulls?q=is%3Apr+is%3Amerged).
 
-### The base since 2026-11-26: foxhound
+### The base since 2026-11-26
 
-On 2026-11-26 this fork moved onto
-[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)
-(`02fc18a`, GPL-3.0-or-later). On the same PC it ran the same rooms at close to
-twice the frame rate of what this fork had, at a higher resolution, so its
-tree is now this one's, with its history kept, and this fork's own additions
-are on top. Its measurements are in
+On 2026-11-26 Darner moved onto a new GPL-3.0-or-later base. On the same PC it
+ran the same rooms at close to twice the frame rate of what Darner had, at a
+higher resolution, so its tree is now this one's, with its history kept, and
+Darner's own additions are on top. Its measurements are in
 [docs/findings.md](docs/findings.md).
 
-What foxhound brings:
+What the base brings:
 
 - the Series X profile at a native 2560x1440;
 - DLSS Super Resolution and DLSS Frame Generation through NVIDIA Streamline,
@@ -2365,8 +2353,6 @@ rooms.
 | Device losses, crashes | none in the measured runs |
 | Before this base (Series S, 720p to 1080p by DLSS) | 15-17 frames a second in the same rooms |
 
-foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
-
 What is known to be wrong:
 
 - **No ray tracing.** The title's own is off (`DARNER_BVH_BUILDER=1`, or the
@@ -2381,11 +2367,10 @@ What is known to be wrong:
 - **Frames are only generated while the game's window has the focus**, and
   about a second passes after a change before they come.
 - **The first run of every new build stutters** while the driver compiles
-  pipelines (foxhound's README, *Warming up*, says how to make them ahead).
+  pipelines.
 - "SAVE AND RESTART NOW" can leave the old game's process behind without a
   window; it goes when the PC restarts.
-- What foxhound lists as wrong (the heat-haze pass left out, hitches in
-  cutscenes) applies here too.
+- The heat-haze pass is left out, and cutscenes can hitch.
 
 ## How to run it
 
@@ -2489,36 +2474,18 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
-- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
-  readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
-- **VIctory** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **fxceless/victory-fork**,
-  **avatarmanz/VIctory-7900XTX**,
-  **codec-d/cool_fox**,
-  **DexNom/VIctory**,
-  **Belobug/VIctory-Belobug-AMD**
-  and the others foxhound's README names.
+- The upstream GPL-3.0-or-later work this tree grew from, and its
+  contributors: the loader, the runtime services, the Direct3D 12 back end
+  and the shader recompiler.
 - Everyone who sent pull requests to this project: they are named in
   [CREDITS.md](CREDITS.md).
 - Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves:
-  [DueTonight](https://github.com/DueTonight) and
-  [mikan123pro](https://github.com/mikan123pro).
-- Third-party work inside the source, each credited in the file that uses it:
-  - **FFmpeg** (LGPL-2.1-or-later): the XMA frame decoder follows `wmaprodec.c`, and its
-    tables are converted from `wmaprodata.h` (`crates/darner-formats/src/xma.rs`,
-    `xma/tables.rs`).
-  - **Mesa** (MIT; opcode names Copyright (c) 2018 Valve Corporation) and **AMD addrlib**
-    (MIT): GFX10 opcode names and texture address layouts
-    (`crates/darner-shader/src/gfx10/opcodes.rs`, `crates/darner-formats/src/texture.rs`).
-  - **Xbox2Windows** (MIT): BC2 format constants
-    (`crates/darner-formats/src/bcpack_bc2_tables.rs`).
-  - **XCL** (github.com/ivall/xcl, GPL-2.0-only), credited in the files that use it. The
-    decoder and emulation of console-only CPU instructions
-    (`crates/darner-loader/src/console_insn.rs`, `console_insn_decode.rs`) no longer come
-    from XCL: they are written from the CPU makers' manuals (AMD64 Architecture
-    Programmer's Manual vol. 3 and 4, Intel SDM vol. 2).
+  DueTonight and mikan123pro.
+- Third-party work inside the source, with the notices its licences ask for:
+  [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The decoder and emulation
+  of console-only CPU instructions (`crates/darner-loader/src/console_insn.rs`,
+  `console_insn_decode.rs`) are written from the CPU makers' manuals (AMD64
+  Architecture Programmer's Manual vol. 3 and 4, Intel SDM vol. 2).
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
   from a folder you supply.
 - Much of this fork's code was written with
@@ -2526,5 +2493,6 @@ A tree of other people's work with a little on top; the history is kept.
 
 ## License
 
-GPL-3.0-or-later, as Darner and foxhound. See [LICENSE](LICENSE); the one file
+GPL-3.0-or-later. See [LICENSE](LICENSE) and
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md); the one file
 that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).

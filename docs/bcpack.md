@@ -34,16 +34,16 @@ strips may already have written destination bytes, as before.
 
 ## Provenance
 
-The scheduler and BC2 reconstruction are adapted from the standalone Rust fix
-in [Mandy #2567](https://github.com/ProjectLeonida/mandy/pull/2567), revision
+The scheduler and BC2 reconstruction are adapted from a standalone Rust fix
+in an upstream fork, revision
 `cb947eac0d1b46ac8a5938d06a17fe7bd95cfe12`. The source is GPL-3.0-or-later,
 as is this repository. Implementation and review were AI-assisted with Codex.
 
-The public MIT BC2 format constants and reconstruction originate in
-[Xbox2Windows #3293](https://github.com/R0Y00/Xbox2Windows/pull/3293), revision
+The public MIT BC2 format constants and reconstruction originate in a
+third-party project, revision
 `d049001ab9a906588f47868277b77e9a00e27053`. Only the BC2 companion constants
 are added as Rust text; the existing `bcpack-tables.bin` is unchanged.
-[Third-party notices](bcpack-third-party.md) accompany the port.
+Their notices are in [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md).
 
 Research included developer implementation inspection and synthetic API queries;
 this is not described as a strict clean-room implementation. No SDK binary,
@@ -53,7 +53,7 @@ not need it.
 
 ## Independent synthetic regressions
 
-The 1,076 cases imported from Mandy's synthetic fixture consist of 950 streams
+The 1,076 cases imported from an upstream fork's synthetic fixture consist of 950 streams
 from an independent symbol encoder, with expected bytes from GDK
 `BCPackDecompress`, and 126 GDK compressor/decompressor roundtrips of synthetic
 BC blocks. They cover all fourteen BC6H modes, 285 valid BC7 controls,
@@ -93,7 +93,7 @@ cargo clippy -p darner-formats --all-targets --locked -- -D warnings
 ```
 
 To reproduce the generated cases, obtain `tests/fixtures/bcpack-standalone.txt`
-from the Mandy revision above into a directory outside this repository, then:
+from the upstream fork revision above into a directory outside this repository, then:
 
 ```powershell
 python tools/gen_bcpack_goldens.py --fixture <outside-repo-fixture> --check
@@ -104,7 +104,7 @@ outputs must not be replaced with output from this decoder.
 
 ## Scope and overlap
 
-Open [#623](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/623) also changes
+Open #623 (old tracker) also changes
 BCPack scheduling for performance. This is a correctness fix against current
 main; any alternate C scheduler should satisfy these independent cases before
 being selected. The changes in #614 and #1633 concern other CPU/memory paths.

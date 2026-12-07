@@ -487,7 +487,7 @@ function Get-RigSettings($rig) {
     elseif ($rig.Gpu.Refresh -ge 100) { $why.Add("no frame cap: a $($rig.Gpu.Refresh) Hz monitor is above anything the layer renders") }
 
     # Commit room: fewer pipelines made at a time while it is short (docs/windows-memory.md: the 32 GB reports that
-    # ran out did so while pipelines were being made; fxceless #777 throttles the same workers). The layer's own
+    # ran out did so while pipelines were being made; an upstream report throttles the same workers). The layer's own
     # choice on a 32 GB PC is 8. A preload makes most of them before the game, so few are left to make in play.
     if ($rig.CommitFreeGB -lt $CommitTightGB) {
         $switchSet.DARNER_PIPELINE_WORKERS = '2'

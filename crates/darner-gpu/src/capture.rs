@@ -4,7 +4,7 @@
 //! size. Only in builds with diagnostics. The target dumps, the operations,
 //! cells and bytes: for the frames `DARNER_CAPTURE_FRAMES` lists with
 //! `DARNER_DUMP_TARGETS` set, and for a frame asked for on demand ([`key`],
-//! F7; F9 ([`poll_f9`]); with `DARNER_LARP_CAPTURE_NOW=1` a file named `now`
+//! F7; F9 ([`poll_f9`]); with `DARNER_PORTED_CAPTURE_NOW=1` a file named `now`
 //! in the folder).
 
 use std::collections::BTreeSet;
@@ -133,12 +133,12 @@ fn recorded(window: u64) -> Option<u64> {
     }
 }
 
-/// `DARNER_LARP_CAPTURE_NOW=1`: a file named `now` in the capture folder
+/// `DARNER_PORTED_CAPTURE_NOW=1`: a file named `now` in the capture folder
 /// captures a frame whole, as at the capture key ([`key`]), instead of only
 /// its picture ([`asked`], the default, which `scripts\bench.ps1` uses).
-fn larp_now() -> bool {
+fn ported_now() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_LARP_CAPTURE_NOW"))
+    *ON.get_or_init(|| crate::switch::on("DARNER_PORTED_CAPTURE_NOW"))
 }
 
 /// Frames listed in `DARNER_CAPTURE_FRAMES` (comma-separated): saved
@@ -147,9 +147,9 @@ pub(crate) fn listed(n: u64) -> bool {
     if REQUESTS.contains(n) {
         return true;
     }
-    // `DARNER_LARP_CAPTURE_NOW`: a file named `now` in the capture folder: a
+    // `DARNER_PORTED_CAPTURE_NOW`: a file named `now` in the capture folder: a
     // frame is captured (and the file removed), as at the capture key.
-    if larp_now() {
+    if ported_now() {
         static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
         use std::sync::atomic::Ordering::Relaxed;
         if CHECKED.swap(n, Relaxed) != n
@@ -460,11 +460,11 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
         }
     };
-    // `DARNER_LARP_CAPTURE_THREAD=1`: the picture is compressed and written
+    // `DARNER_PORTED_CAPTURE_THREAD=1`: the picture is compressed and written
     // by a thread of its own (on the submitting thread that was 18% of its
     // time with every 8th frame saved: a run's profile). Unset: here.
     static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *THREAD.get_or_init(|| crate::switch::on("DARNER_LARP_CAPTURE_THREAD")) {
+    if *THREAD.get_or_init(|| crate::switch::on("DARNER_PORTED_CAPTURE_THREAD")) {
         if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
             tracing::warn!(error = %e, "frame not saved: no thread for it");
         }

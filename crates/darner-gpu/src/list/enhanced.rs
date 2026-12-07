@@ -1,6 +1,6 @@
 //! The title's barrier groups passed to the host as enhanced barriers
-//! (`DARNER_ENHANCED_BARRIERS`, off by default). Ported from CNF's
-//! `larp-gpu/src/barriers.rs` and adapted to the layer's texture states.
+//! (`DARNER_ENHANCED_BARRIERS`, off by default). Ported from the port source's
+//! `*-gpu/src/barriers.rs` and adapted to the layer's texture states.
 //!
 //! Without the switch a `Barrier` call of the title's (its barrier groups)
 //! becomes one unordered access barrier on every resource, or with
@@ -18,7 +18,7 @@
 //!   resource: a title buffer's bytes are served by whichever host buffer
 //!   holds them (`crate::shadow`), so its sync and access are a global
 //!   barrier's. Pairs D3D12 refuses in a global barrier get any access
-//!   (CNF's `global_takes`); with `DARNER_ENHANCED_BARRIERS=2` every global
+//!   (the port source's `global_takes`); with `DARNER_ENHANCED_BARRIERS=2` every global
 //!   gets any access (the syncs only), a safer step between the two.
 //! - its texture entries move the texture's host copy there and then, at
 //!   the title's barrier, to the state of the entry's layout after, through
@@ -33,7 +33,7 @@
 //!
 //! # Why textures keep legacy states (the layout model)
 //!
-//! CNF makes every title texture in the title's initial layout
+//! the port source makes every title texture in the title's initial layout
 //! (`CreateCommittedResource3`) and passes its texture entries as enhanced
 //! texture barriers, so the layer never moves a title texture for a use of
 //! its own. D3D12 lets one texture take both legacy and enhanced barriers
@@ -42,7 +42,7 @@
 //! list's prelude at submission, the copies of uploads and the copy back,
 //! twins, the upscalers and frame generation, the capture, the present,
 //! the alias pool's activations). Moving all of those to layouts is the
-//! whole of CNF's texture model. So here textures stay in legacy states,
+//! whole of the port source's texture model. So here textures stay in legacy states,
 //! which also is the layout model D3D12 gives a texture that only legacy
 //! barriers name, and the title's texture layouts drive the same tracking
 //! at the title's barrier points; only global ordering goes through
@@ -52,7 +52,7 @@
 //! a texture whose host copy is not made yet is left to the uses, as
 //! before, and only its ordering is passed (as a global barrier).
 //!
-//! What is not ported from CNF: textures in enhanced layouts (made in the
+//! What is not ported from the port source: textures in enhanced layouts (made in the
 //! title's initial layout, texture barriers passed 1:1, the layer's own
 //! uses bracketed from and back to the layout each subresource has), the
 //! display layout (31) handling, and per-subresource layouts.
@@ -116,7 +116,7 @@ const ACCESS_KNOWN: u32 = 0x1_FFFF;
 /// The accesses each texture layout allows, for the layouts no other
 /// contains (the specification's "Layout Access Compatibility", a direct
 /// queue's): COMMON, GENERIC_READ, RENDER_TARGET, DEPTH_STENCIL_WRITE,
-/// RESOLVE_DEST. (CNF's `LAYOUTS`.)
+/// RESOLVE_DEST. (the port source's `LAYOUTS`.)
 const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x10000, 0x8, 0x20 | 0x40, 0x1000];
 
 /// A texture barrier's first mip level when it names every subresource.
@@ -303,7 +303,7 @@ fn layout_state(layout: u32) -> Option<u32> {
 /// Whether D3D12 takes the access pair in a global barrier: the accesses
 /// before and after together must be ones a single texture layout allows,
 /// any access before (COMMON) goes with any after alone, NO_ACCESS is no
-/// global barrier's. (CNF's `Global::global_takes`.)
+/// global barrier's. (the port source's `Global::global_takes`.)
 fn global_takes(access: [u32; 2]) -> bool {
     let [before, after] = access;
     if before == ACCESS_COMMON || after == ACCESS_COMMON {
@@ -319,7 +319,7 @@ fn global_takes(access: [u32; 2]) -> bool {
 /// A global barrier for the host of an entry's sync and access: what
 /// follows an indirect execution also orders the clamp's compute read of
 /// its record (`crate::indirect`), and a pair the host refuses, or any
-/// pair in `syncs_only` mode, gets any access. (CNF's `widen` and
+/// pair in `syncs_only` mode, gets any access. (the port source's `widen` and
 /// `host_access`.)
 fn host_global(sync: [u32; 2], access: [u32; 2], syncs_only: bool) -> [u32; 4] {
     let mut sync = sync;

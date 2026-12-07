@@ -115,7 +115,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 }
 
 /// [`shader`] with `full` already computed from these bytes (not from a
-/// pipeline's short recorded name). From larp.
+/// pipeline's short recorded name). From the port source.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
@@ -179,13 +179,13 @@ impl Shader {
                 let began = std::time::Instant::now();
                 let mut done = translate(&self.container, self.masked);
                 let ms = began.elapsed().as_millis() as u64;
-                // `DARNER_LARP_SHADER_REPLACE=1` (larp's replacements, `crate::shader_replace`,
+                // `DARNER_PORTED_SHADER_REPLACE=1` (the port source's replacements, `crate::shader_replace`,
                 // in place of `replace`): a program that does not translate, with a replacement
                 // whose interface is made from the console layout
                 // (`shader_replace::without_translation`), runs that replacement.
                 let mut without = false;
                 if !self.masked
-                    && larp_shader_replace()
+                    && ported_shader_replace()
                     && let Err(e) = &done
                     && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
                 {
@@ -213,7 +213,7 @@ impl Shader {
                 // translation's, with the translation's bindings (`replace`). After the save, so
                 // the save keeps the translator's output. A masked twin keeps its translation: a
                 // replacement does not read the sample mask the twin is translated for.
-                if !self.masked && larp_shader_replace() {
+                if !self.masked && ported_shader_replace() {
                     match &mut done {
                         Ok(t) => {
                             let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
@@ -307,19 +307,19 @@ impl Shader {
     }
 }
 
-/// `DARNER_LARP_SHADER_REPLACE=1`: replacements come from larp's
+/// `DARNER_PORTED_SHADER_REPLACE=1`: replacements come from the port source's
 /// `crate::shader_replace` (with its replacements for programs that do not
 /// translate) instead of Darner's `replace`. Off by default.
 #[cfg(windows)]
-fn larp_shader_replace() -> bool {
+fn ported_shader_replace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_SHADER_REPLACE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SHADER_REPLACE").is_some_and(|v| v == "1"))
 }
 
 /// The time taken to have a shader's translation, in ns since the start: by
 /// the thread that made it (with the cache's read and the console program's
 /// parse), and by threads that waited for another's to be made. Said in the
-/// "host pipelines all made" line (`make::drained`). From larp.
+/// "host pipelines all made" line (`make::drained`). From the port source.
 #[cfg(windows)]
 pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -343,7 +343,7 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
 }
 
 /// For a program that does not translate, what its replacement binds when
-/// larp's replacement folder has one with an interface
+/// The port source's replacement folder has one with an interface
 /// (`shader_replace::without_translation`), and the console resources its
 /// code reads, as [`translate`] gives them.
 #[cfg(windows)]
@@ -778,7 +778,7 @@ pub(crate) fn making() -> u64 {
 
 /// Host pipelines created or loaded from the library since the start: each
 /// is the display driver at its cache of compiled programs (for
-/// `crate::ramtrim`'s pipeline gate; from KyleS98/VIctory-Neo 18231b9).
+/// `crate::ramtrim`'s pipeline gate; from a contributor's fork).
 #[cfg(windows)]
 pub(crate) fn made_so_far() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
@@ -803,7 +803,7 @@ pub(crate) fn library_counts() -> [u64; 4] {
         .map(|c| c.load(Relaxed))
 }
 
-/// Host pipelines, for the performance panel (larp's): made (compiled by the
+/// Host pipelines, for the performance panel (the port source's): made (compiled by the
 /// driver) and loaded from the library since the start; being made now, and
 /// queued and not made yet.
 #[cfg(windows)]
@@ -812,8 +812,8 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
-/// larp's name for [`host_pipeline_masked`]: the host pipeline for a draw
-/// under the console's sample mask. larp makes a quad mask variant
+/// The port source's name for [`host_pipeline_masked`]: the host pipeline for a draw
+/// under the console's sample mask. The port source makes a quad mask variant
 /// (`translate_quad_masked`, depth-tested after the program, with a pixel
 /// stage of its own where the pipeline has none); Darner's masked twin
 /// (`with_pixel_mask`) does that job here, and a pipeline without a pixel
@@ -902,7 +902,7 @@ pub(crate) fn note_why(why: String) {
 
 /// [`note_why`] for a draw or dispatch of `this`: its listing line names
 /// the pipeline's programs (and whether they are the structure builder's).
-/// From larp.
+/// From the port source.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why_of(this: This, why: String) {
     crate::capture::op(0, || {
@@ -1306,7 +1306,7 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
 /// Bytes of a subobject the reader uses, excluding its trailing alignment.
 /// Blend and sample-description subobjects are padded to 8 bytes for the next
 /// subobject, but the final subobject need not include that padding. From
-/// larp.
+/// The port source.
 fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
     let data_size = match kind {
         // `D3D12_BLEND_DESC`: two BOOLs and eight 40-byte target blends.
@@ -1320,7 +1320,7 @@ fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
 
 /// The exclusive end of a subobject. A missing alignment tail is allowed
 /// only when the subobject's data ends exactly at the end of the stream.
-/// From larp.
+/// From the port source.
 fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) -> Option<usize> {
     let data_end = at.checked_add(data_size)?;
     let padded_end = at.checked_add(padded_size)?;
@@ -1331,11 +1331,11 @@ fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) 
     }
 }
 
-/// `DARNER_LARP_STREAM_REJECT=1`: a stream with a truncated subobject fails
-/// as a bad argument, as larp does, instead of keeping what came before it.
+/// `DARNER_PORTED_STREAM_REJECT=1`: a stream with a truncated subobject fails
+/// as a bad argument, as the port source does, instead of keeping what came before it.
 fn reject_truncated_streams() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_STREAM_REJECT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_STREAM_REJECT").is_some_and(|v| v == "1"))
 }
 
 /// Device method: a pipeline from a stream; the shaders are kept, and the
@@ -1374,7 +1374,7 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
-        // The final subobject may leave out its alignment tail (larp's bounds).
+        // The final subobject may leave out its alignment tail (the port source's bounds).
         let data_size = subobject_data_size(kind, size);
         let Some(end) = subobject_end(at, size, data_size, desc.size) else {
             if reject_truncated_streams() {
@@ -1384,7 +1384,7 @@ pub(crate) extern "system" fn create_stream(
                     size,
                     data_size,
                     stream = desc.size,
-                    "truncated pipeline subobject; the description is rejected (DARNER_LARP_STREAM_REJECT=1)"
+                    "truncated pipeline subobject; the description is rejected (DARNER_PORTED_STREAM_REJECT=1)"
                 );
                 return E_INVALIDARG;
             }
@@ -1567,41 +1567,41 @@ pub fn save_pipeline_cache() {
 
 /// `dump` prints every thread's stack (`darner_loader::dump_stacks`); the
 /// stall observer calls it once a run, at its second report of a stall
-/// (`crate::stall`). From larp.
+/// (`crate::stall`). From the port source.
 #[cfg(windows)]
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
 /// Whether graphics pipelines made ahead are kept for the run
-/// (`make::configure_graphics_pipeline_residency`). From larp.
+/// (`make::configure_graphics_pipeline_residency`). From the port source.
 #[cfg(windows)]
 pub use make::configure_graphics_pipeline_residency;
 
 /// The title's watchdog heartbeat is at `at` (`darner_loader::watchdog_heartbeat`):
-/// with `DARNER_LARP_WATCHDOG_FEED=1` it is fed while pipelines are queued
-/// (`make::feed_watchdog_at`). From larp.
+/// with `DARNER_PORTED_WATCHDOG_FEED=1` it is fed while pipelines are queued
+/// (`make::feed_watchdog_at`). From the port source.
 #[cfg(windows)]
 pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
 /// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`; `DARNER_LARP_HOLD=1`, else never). From larp.
+/// (`make::holding_input`; `DARNER_PORTED_HOLD=1`, else never). From the port source.
 #[cfg(windows)]
 pub fn holding_input() -> bool {
     make::holding_input()
 }
 
 /// Holds the calling title thread until every queued pipeline is made
-/// (`make::wait_until_all_made`; `DARNER_LARP_WAIT_ALL_MADE=1`, else it
-/// returns at once). From larp.
+/// (`make::wait_until_all_made`; `DARNER_PORTED_WAIT_ALL_MADE=1`, else it
+/// returns at once). From the port source.
 #[cfg(windows)]
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
-/// The diagnostics report's line of the pipeline library (larp's line of
+/// The diagnostics report's line of the pipeline library (the port source's line of
 /// its pipeline blobs; Darner keeps one library, `library`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn blobs_report() {
@@ -1620,13 +1620,13 @@ pub(crate) fn blobs_report() {
 }
 
 /// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
-/// quad, and their kills (`darner_shader::emit::live_quad_kills`). From larp.
+/// quad, and their kills (`darner_shader::emit::live_quad_kills`). From the port source.
 #[cfg(all(windows, feature = "diagnostics"))]
 static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Compute programs translated (or taken from the cache), not replaced, whose console waves run
 /// as two host waves that meet around their LDS accesses, with their meetings made and left out
-/// (`darner_shader::emit::HostShader::lds_meetings`). From larp.
+/// (`darner_shader::emit::HostShader::lds_meetings`). From the port source.
 #[cfg(all(windows, feature = "diagnostics"))]
 static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -1646,7 +1646,7 @@ pub(crate) fn lds_meetings_report() {
 
 /// Programs translated (or taken from the cache) that read other lanes as the console's lanes, and
 /// those instructions, by kind (`darner_shader::emit::lane_reads`): pixel reads within a quad,
-/// compute samples with implicit derivatives, `ds_bpermute_b32` in a compute wave of 64. From larp.
+/// compute samples with implicit derivatives, `ds_bpermute_b32` in a compute wave of 64. From the port source.
 #[cfg(all(windows, feature = "diagnostics"))]
 static LANE_READS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 

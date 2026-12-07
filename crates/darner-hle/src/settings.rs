@@ -35,7 +35,7 @@ pub use menu::{
     input_with_keys, is_open,
 };
 /// Darner's F1 menu rows, presets and settings file (`darner_gpu::settings`),
-/// under the same path as before the larp merge (`darner_hle::settings::read`,
+/// under the same path as before the port-source merge (`darner_hle::settings::read`,
 /// `write`, `saved`, `file_in`, `rows`, `PRESET` ...). The layer's own private
 /// helpers were renamed (`parse_pick`, `read_field`, `write_field`) so they do
 /// not hide these.

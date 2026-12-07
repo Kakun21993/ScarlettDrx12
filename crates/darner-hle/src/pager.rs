@@ -1,5 +1,5 @@
 //! The title's streaming pager replaced by an arena of ours
-//! (`DARNER_STREAM_ARENA=1`; ported from the CNF layer's `pager.rs`,
+//! (`DARNER_STREAM_ARENA=1`; ported from the port source's `pager.rs`,
 //! GPL-3.0 as ours).
 //!
 //! **What it replaces.** The title's pager hands streamed resources address
@@ -936,7 +936,7 @@ const CATEGORIES: usize = 10;
 /// pool's size; the pool, physical pages committed whole, is that size.
 /// Here the pool's budget and size are lowered to `asked`, and the
 /// categories' budgets in the same ratio, so the title's own fit thins the
-/// lowest-priority owners of a category over its budget (as CNF's
+/// lowest-priority owners of a category over its budget (as the port source's
 /// `--stream-budget`). Only lower: one at or above the title's leaves it.
 ///
 /// # Safety

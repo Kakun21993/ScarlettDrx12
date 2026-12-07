@@ -1524,7 +1524,7 @@ static PARK_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// budget the system gives the memory shared with the card (`used + BLOCK`), and the PC not
 /// about to run out of memory (`critical`). The park had no ceiling: it filled that memory
 /// to its end (15.4 of 15.4 GB on PCs with 32 GB, 7.7 GB on one with 16 GB), and then a
-/// command list failed to close with 0x8007000E or the driver stopped (codeberg #19, #32,
+/// command list failed to close with 0x8007000E or the driver stopped (old tracker #19, #32,
 /// #35). A texture refused here waits for room like one the card has none for.
 pub(crate) fn pc_shared_has_room(shared_budget: u64, shared_used: u64, critical: bool) -> bool {
     !critical && (shared_budget == 0 || shared_used.saturating_add(BLOCK) <= shared_budget / 100 * 85)
@@ -2124,7 +2124,7 @@ fn small_wanted(set: &str, discrete_nvidia: bool) -> bool {
 /// multiples until tested. `1`: on any card; `0`: at multiples of 64 KiB, as
 /// every other texture.
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
+/// Ported from a contributor's fork, where 64 KiB multiples
 /// are the default: the two device losses of the night of 2026-11-25 with
 /// the pool in that fork's report (runs steps-ab2 and start-3) faulted in
 /// the same kind of texture: 256x256, block-compressed, 7 levels, placed at
@@ -2172,7 +2172,7 @@ fn small_placement() -> bool {
 /// descriptor bases less their pieces' starts (a texture's first level may
 /// lie past its piece's start, never before it); a texture whose first level
 /// the card would read from past its piece's end is said loudly. (Ported
-/// from Belobug/VIctory-Belobug-AMD c278f0d.)
+/// from a contributor's fork.)
 #[cfg(feature = "diagnostics")]
 fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piece) {
     static BLOCKS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
@@ -2285,8 +2285,7 @@ fn made_now(texture: &ID3D12Resource) {
 
 /// Pooled textures made while submissions begun before them may still run:
 /// the submissions begun when each was made (with
-/// `crate::descriptor::host::show_new_later` only). Ported from
-/// Belobug/VIctory-Belobug-AMD 4cd2d13.
+/// `crate::descriptor::host::show_new_later` only). Ported from a contributor's fork.
 static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
 /// The newest of those numbers (nothing to look up once it has finished).
 static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
@@ -2300,8 +2299,7 @@ fn any_unseen() -> bool {
 /// The submissions begun when `texture` was made in a block, if one of
 /// those may still be on the card: lists already sent then must not find it
 /// in a slot they read by index (`crate::descriptor::host::show_new_later`).
-/// Every device loss with the pool in the report of
-/// Belobug/VIctory-Belobug-AMD (runs n08, n11, n15, steps-ab2, start-3 and a
+/// Every device loss with the pool in the report of a contributor's fork (runs n08, n11, n15, steps-ab2, start-3 and a
 /// user's play-1125-2107) was a page fault at the first byte of a texture
 /// made that very millisecond, its title slot changed "at once" while lists
 /// sent before it read that slot by index.

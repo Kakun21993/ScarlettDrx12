@@ -1580,7 +1580,7 @@ fn first_start_of_build() -> bool {
     if std::env::var_os("DARNER_ADVISOR_FIRST").is_some_and(|v| v == "0") {
         return false;
     }
-    // Under DARNER_HOME when it is set, as the settings file is (codeberg #171).
+    // Under DARNER_HOME when it is set, as the settings file is (old tracker #171).
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let Some(home) = set("DARNER_HOME").or_else(|| set("LOCALAPPDATA").map(|base| base.join("darner"))) else { return false };
     let build: String = env!("DARNER_BUILD").chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
@@ -1630,7 +1630,7 @@ struct Sample {
 const SHARED_FULL: f64 = 0.9;
 
 /// Under this much RAM + page file left (GB), the advisor says so first: allocations start to
-/// fail there and the run ends (codeberg logs of 2026-12-02: 0.2 to 0.3 GB left with 5.7 GB of
+/// fail there and the run ends (logs of 2026-12-02: 0.2 to 0.3 GB left with 5.7 GB of
 /// RAM free, a fixed page file, then 0x8007000E and a lost copy of title memory).
 const COMMIT_LEFT_LOW_GB: f64 = 2.0;
 

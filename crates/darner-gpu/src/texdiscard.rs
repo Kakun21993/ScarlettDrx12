@@ -2,9 +2,9 @@
 //! the bytes of a streamed texture whose host copy is on the card and has
 //! not changed for a while is given back to Windows, and the texture is
 //! neither read nor uploaded again until something says its memory changed.
-//! Ported from CNF's `streamed.rs` (`give_up`, the loaded textures' pages
+//! Ported from the port source's `streamed.rs` (`give_up`, the loaded textures' pages
 //! handed back with their range left committed), adapted to Darner's
-//! texture path: CNF keeps such textures out of title memory from the start
+//! texture path: the port source keeps such textures out of title memory from the start
 //! (handles, its own pager and texture registry); here they are made from
 //! title memory as always, and only given up once they are final.
 //!
@@ -32,7 +32,7 @@
 //! again, into the pages ([`Runtime::restore`]).
 //!
 //! What is not covered (said in the port's report): pages the title's own
-//! code reads after the texture is placed (CNF found none), a given-up page
+//! code reads after the texture is placed (the port source found none), a given-up page
 //! the title writes with its CPU while a texture over it is alive (the
 //! restore would put the file's bytes back over it), a given-up page mapped
 //! at a new title address later (the GPU side does not learn of that

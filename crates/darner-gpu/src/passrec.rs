@@ -720,7 +720,7 @@ pub(crate) fn before(
 }
 
 /// The key of `list`'s recorded executions until its submission: its
-/// command list's address (larp keyed them by its host list's number,
+/// command list's address (the port source keyed them by its host list's number,
 /// which Darner's host lists have not).
 fn list_key(list: &HostList) -> u64 {
     windows::core::Interface::as_raw(&list.list) as u64

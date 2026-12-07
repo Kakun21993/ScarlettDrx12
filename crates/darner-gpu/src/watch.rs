@@ -688,7 +688,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
 
 // The waits for the journal's lock and the guards' are noted for
 // `crate::stall` (what each thread waits for, and who took the lock last),
-// as larp's `locked` does.
+// as the port source's `locked` does.
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
@@ -1517,7 +1517,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = merged(asked);
-    // By the range asked (`calls`): the copies' spans each holds (larp's).
+    // By the range asked (`calls`): the copies' spans each holds (the port source's).
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
     bump_ahead_gen();
@@ -1848,7 +1848,7 @@ fn ask_once_body(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
-    // By the range asked (`calls`): the copies' spans each holds (larp's).
+    // By the range asked (`calls`): the copies' spans each holds (the port source's).
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
     bump_ahead_gen();
@@ -2943,11 +2943,11 @@ static OPENING: Bits = Bits::new();
 /// For the other faults on the same block: they waited for it by asking
 /// Windows whether the address was writable (`VirtualQuery`), which in a
 /// cutscene took 0.3 to 0.4 ms a call on the title's threads, 35 to 46 calls
-/// a frame, 11 to 15 ms a frame (`readmet3xt-lab/foxhound` timelines opt8
+/// a frame, 11 to 15 ms a frame (`a contributor's fork` timelines opt8
 /// tl.55 and tl.70: the query waits for the address space lock behind the
 /// opening fault's change of protection). The bit answers it.
 ///
-/// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+/// Ported from `a contributor's fork` commit `4349ab56` (GPL-3.0-or-later).
 static OPEN_DONE: Bits = Bits::new();
 
 /// Whether a write fault that waits for another's opening of its block, or
@@ -3054,7 +3054,7 @@ thread_local! {
 /// see each other's. A view one test maps beside another's guarded block
 /// makes that block be told as written again (a range a test expects clean
 /// came back with its page), and one test's asking can take a write another
-/// waits for. (After TaynanGT/Vice-Tay#246.) A test that runs others as part
+/// waits for. (After an upstream report.) A test that runs others as part
 /// of it (`faults_that_take_no_lock_tell_the_same`) holds it for them: on the
 /// thread that holds it, it is not taken again.
 #[cfg(test)]
@@ -4076,7 +4076,7 @@ thread_local! {
 ///
 /// Nearly every block a frame makes read-only is written again and faults:
 /// 321 to 1,017 blocks made read-only and 323 to 331 guard faults a frame
-/// in play (logs coolfox-20261126-155824 and -172435), each fault a change
+/// in play (logs log-20261126-155824 and -172435), each fault a change
 /// of protection on a title thread and each guarding one on ours, with the
 /// guards' lock held. A block that rests counts as written at every asking,
 /// as for [`rest`], so nothing is missed: it is copied at each refresh that
@@ -4096,12 +4096,12 @@ fn hot() -> Option<std::time::Duration> {
             let bit = crate::ab::bit("DARNER_GUARD_HOT");
             #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
             let bit = None;
-            // `DARNER_LARP_GUARD_HOT_WINE=1` (larp's default): 20 ms under
+            // `DARNER_PORTED_GUARD_HOT_WINE=1` (the port source's default): 20 ms under
             // Wine when `DARNER_GUARD_HOT` is not given (a fault is a signal
             // there, and each protection change waits for Wine's one lock over
-            // the address space; measured in larp, RTX 5070 Ti, Proton: frames
+            // the address space; measured in the port source, RTX 5070 Ti, Proton: frames
             // over 70 ms 331 -> 286, the frame rate unchanged).
-            let wine = (crate::switch::on("DARNER_LARP_GUARD_HOT_WINE") && crate::host::on_wine()).then_some(20.0);
+            let wine = (crate::switch::on("DARNER_PORTED_GUARD_HOT_WINE") && crate::host::on_wine()).then_some(20.0);
             let ms = ms.or(bit.map(|_| 50.0)).or(wine).unwrap_or(0.0);
             (std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0), bit)
         });
@@ -4457,7 +4457,7 @@ pub(crate) fn landing_open_guards(at: usize, len: usize) {
     }
 }
 
-/// Before our writes into title memory at `ranges` (address, length; larp's
+/// Before our writes into title memory at `ranges` (address, length; the port source's
 /// copy-back, `crate::shadow`): what is final there stops being so
 /// (`crate::finals`), and all their guarded blocks are opened under one hold
 /// of the guards' lock; the writes that follow then find nothing to open.
@@ -5434,7 +5434,7 @@ impl Drop for KernelWrite {
             return;
         }
         // The bytes are in: textures of the title's events there
-        // (`crate::texevents`) are counted and uploaded again (larp's
+        // (`crate::texevents`) are counted and uploaded again (the port source's
         // `kernel_wrote`).
         #[cfg(feature = "diagnostics")]
         unobserve(self.2, self.2.saturating_add(self.3));
@@ -5457,7 +5457,7 @@ impl Drop for KernelWrite {
 /// mapping under way. While the caller holds a reading over the range
 /// ([`title_memory_reading_of_now`]) no change of mapping takes such a
 /// block away, so its bytes can be read in place with no fault and no side
-/// effect (`crate::safecopy`, larp's in-place read).
+/// effect (`crate::safecopy`, the port source's in-place read).
 ///
 /// What it assumes, as the guards do: the title changes the protection of
 /// view memory only through the runtime.
@@ -5491,7 +5491,7 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
 }
 
 /// Our own write `write` into title memory `[at, at + len)` (what shaders
-/// wrote, put back by larp's ways: `crate::shadow`'s merge of what the card
+/// wrote, put back by the ported ways: `crate::shadow`'s merge of what the card
 /// changed, `crate::copyback`), with the guards' lock held from the opening
 /// of its guarded blocks until the bytes are in. `write` may store only runs
 /// of the range: the range is what is told and opened, once.
@@ -5525,7 +5525,7 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     r
 }
 
-/// Before the runtime writes title memory `[at, at + len)` (larp's runtime:
+/// Before the runtime writes title memory `[at, at + len)` (the port source's runtime:
 /// a file read into it, a storage read and its decode into the
 /// destination): the guarded blocks are opened ([`writing`]) and nothing is
 /// told yet. [`kernel_wrote`] follows when the bytes are in. (Darner's
@@ -5544,7 +5544,7 @@ pub fn kernel_wrote(at: usize, len: usize) {
 /// Since the last report: views of title memory mapped and the pages they
 /// show, views taken away and their pages, of those the views taken away for
 /// a part of them only (the rest mapped again) and the pages mapped again;
-/// then two slots larp counts gap faults in (Darner's are [`MET`]); then the
+/// then two slots the port source counts gap faults in (Darner's are [`MET`]); then the
 /// views that ended where the next page was of another section, where it
 /// was not at the next place of the same section, the pages mapped one by
 /// one for lying over placeholders that could not be joined, and the views
@@ -5601,7 +5601,7 @@ pub fn title_memory_view_cut(again: usize) {
 
 /// The runtime takes the view over title memory `[at, at + len)` away and
 /// maps the same pages again at the same addresses, as a part of another
-/// view (larp's runtime; Darner's tells [`title_memory_splitting`] and
+/// view (the port source's runtime; Darner's tells [`title_memory_splitting`] and
 /// [`title_memory_unmapping`]). What the bytes show does not change: only
 /// the protection is the new view's, read-write. The guards there are given
 /// up, and the views told of there (`crate::titleviews`) are forgotten until
@@ -5613,7 +5613,7 @@ pub fn title_memory_view_again(at: usize, len: usize) {
 }
 
 /// The runtime mapped a view at `[at, at + len)` of bytes that other views
-/// show, as told to `crate::titleviews::title_memory_view` (larp's books of
+/// show, as told to `crate::titleviews::title_memory_view` (the port source's books of
 /// views; Darner's are `crate::inplace`'s, [`views_mapped`]): it is
 /// writable, so a guarded block at another address of the same bytes can be
 /// written through it unseen. Such blocks are opened: noted written, and
@@ -5894,7 +5894,7 @@ pub(crate) mod rangelock;
 /// that meet it. While a place streams in the runtime remaps title memory
 /// most of the time, and with [`MAPPING`] every texture refresh waited
 /// behind every remap and every remap behind the longest refresh (measured
-/// in ScarlettPort, `docs/perf-transitions.md` there: up to 550 ms a frame
+/// in a contributor's tree, `docs/perf-transitions.md` there: up to 550 ms a frame
 /// summed over threads at scene changes). Changes still come one at a time.
 ///
 /// A change takes both [`MAPPING`] and this, so a read of either kind is
@@ -6437,7 +6437,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     // written.
     crate::descriptor::host::remapped(at, len);
     // The views the runtime told us of there are no longer what it shows
-    // (Darner's books, and larp's `crate::titleviews`).
+    // (Darner's books, and the port source's `crate::titleviews`).
     crate::inplace::views_gone(at, len);
     crate::titleviews::views_gone(at, len);
     // Other bytes now, with their own protection.

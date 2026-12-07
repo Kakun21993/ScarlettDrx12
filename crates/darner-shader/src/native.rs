@@ -184,7 +184,7 @@ impl NativeProgram {
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format). A program
     /// with a rule of its own that replaces code gets that code here too,
-    /// on the hosts the rule is for ([`crate::emit::by_hash`]; larp).
+    /// on the hosts the rule is for ([`crate::emit::by_hash`]; the port source).
     pub fn patched_code(&self) -> Vec<u8> {
         self.code_for_ir().into_owned()
     }
@@ -220,7 +220,7 @@ impl NativeProgram {
     }
 }
 
-/// (larp) Whether a rule of [`crate::emit::by_hash`] replaces some of `code`
+/// (ported) Whether a rule of [`crate::emit::by_hash`] replaces some of `code`
 /// (a program's GFX10 code as stored) on this host: the length is checked
 /// first, so the hash is only taken for a program a rule may be for.
 fn replaced_by_rule(code: &[u8]) -> bool {

@@ -338,14 +338,14 @@ extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_ALLOC.load(Ordering::Acquire)) };
     let at = original(allocator, size, align);
-    darner_hle::larp_wcdemand::allocated(allocator as usize, at as usize, size as usize);
+    darner_hle::ported_wcdemand::allocated(allocator as usize, at as usize, size as usize);
     at
 }
 
 /// In place of `xmem_extheap_free_vfn(allocator, address)`: the pages only
 /// this allocation holds are given back, then the function as it was.
 extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
-    darner_hle::larp_wcdemand::freeing(allocator as usize, at as usize);
+    darner_hle::ported_wcdemand::freeing(allocator as usize, at as usize);
     // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
@@ -400,7 +400,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 }
             });
             if placed {
-                darner_hle::larp_wcdemand::arm(base + c.wc_heap_allocator);
+                darner_hle::ported_wcdemand::arm(base + c.wc_heap_allocator);
                 tracing::debug!("hook: write-combined heap reserved, committed as the title allocates from it");
             }
         }
@@ -734,10 +734,10 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     let arena =
         darner_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
     if arena.is_null() {
-        darner_hle::larp_pager::not_reserved(size);
+        darner_hle::ported_pager::not_reserved(size);
         return 0;
     }
-    darner_hle::larp_pager::open(arena as usize, size);
+    darner_hle::ported_pager::open(arena as usize, size);
     let pieces =
         darner_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
     if pieces.is_null() {
@@ -758,13 +758,13 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`.
 extern "system" fn pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
     // SAFETY: the title's resource map, alive for the call.
-    u64::from(unsafe { darner_hle::larp_pager::alloc_map(map) })
+    u64::from(unsafe { darner_hle::ported_pager::alloc_map(map) })
 }
 
 /// In place of `xmem_pager_free_resource_map(cmds, map)`.
 extern "system" fn pager_free_map(_cmds: usize, map: *mut u8) {
     // SAFETY: as above.
-    unsafe { darner_hle::larp_pager::free_map(map) }
+    unsafe { darner_hle::ported_pager::free_map(map) }
 }
 
 /// In place of `xmem_pager_span_encode(address, size)`: no span of pool
@@ -932,8 +932,8 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         readback: p.readback_calls,
         base,
     });
-    darner_hle::larp_pager::install(
-        darner_hle::larp_pager::Title {
+    darner_hle::ported_pager::install(
+        darner_hle::ported_pager::Title {
             lock: base + p.lock,
             lock_fn: base + p.lock_fn,
             unlock_fn: base + p.unlock_fn,
@@ -1229,7 +1229,7 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
     let result = original(block, layout, table);
-    darner_hle::larp_tablefill::filled_layout(table, layout);
+    darner_hle::ported_tablefill::filled_layout(table, layout);
     result
 }
 
@@ -1253,7 +1253,7 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
         tracing::error!("hook: none for this build (descriptor table fills): {WITHOUT}");
         return;
     };
-    darner_hle::larp_tablefill::persistent_tables(
+    darner_hle::ported_tablefill::persistent_tables(
         base + tables.objects,
         tables.count,
         base + tables.made,
@@ -2266,7 +2266,7 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
-// cut (merge): larp's mip-count hooks (`mip_counts`, diagnostics) and video-plane
+// cut (merge): the port source's mip-count hooks (`mip_counts`, diagnostics) and video-plane
 // write-back hook (`video_planes`): both report to `darner_gpu::texevents`, which was cut.
 
 /// TEMPORARY (phone audio): `aud_speech_line_play_q` and the two speech

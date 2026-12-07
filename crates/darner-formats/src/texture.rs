@@ -14,21 +14,7 @@
 //! `GetMipTailDim`, `GetMaxNumMipsInTail`, `HwlComputeSurfaceInfoLinear`,
 //! `ComputeSurfaceAddrFromCoordMacroTiled`), and the 256-byte micro tile
 //! patterns in `MICRO` from `gfx10SwizzlePattern.h` (the RB+ tables, as on
-//! RDNA2). addrlib carries this notice:
-//!
-//! Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
-//! SPDX-License-Identifier: MIT
-//!
-//! Permission is hereby granted, free of charge, to any person obtaining a
-//! copy of this software and associated documentation files (the
-//! "Software"), to deal in the Software without restriction, including
-//! without limitation the rights to use, copy, modify, merge, publish,
-//! distribute, sublicense, and/or sell copies of the Software, and to permit
-//! persons to whom the Software is furnished to do so, subject to the
-//! following conditions: the above copyright notice and this permission
-//! notice shall be included in all copies or substantial portions of the
-//! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-//! EXPRESS OR IMPLIED.
+//! RDNA2). addrlib's MIT notice is in `THIRD-PARTY-NOTICES.md`.
 
 use std::sync::OnceLock;
 
@@ -1773,8 +1759,8 @@ mod tests {
 
     #[test]
     fn render_xor_water_matches_both_consoles_with_padded_rows() {
-        // Golden FNV-1a digests of every tiled byte from XCL 85e3826's
-        // independent GFX10 tiler. Each texel stores its own linear index.
+        // Golden FNV-1a digests of every tiled byte from an independent
+        // GFX10 tiler. Each texel stores its own linear index.
         let desc = Desc { dimension: Dimension::Tex2d, width: 256, height: 256,
             depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1,
             swizzle: Swizzle::SW_64KB_R_X };

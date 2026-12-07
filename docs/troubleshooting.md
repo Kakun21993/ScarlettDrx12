@@ -75,14 +75,14 @@ first minutes after the loading screen. NVIDIA's driver keeps the compiled
 code of every pipeline in a shader heap of 512 MiB by default, and with ray
 tracing the game fills it once about 2,100 to 2,700 pipelines are made. The
 device is then lost with no page fault and empty breadcrumbs (issues #4 and
-#100). larp's troubleshooting guide names the same cause.
+#100). The port source's troubleshooting guide names the same cause.
 
 - Open PowerShell **as administrator**, in the folder with `darner.exe`, and run
   `darner.exe nv-profile --mb 2048`. Use `--mb 1024` on an 8 GB card.
 - `darner.exe nv-profile --status` shows what the driver applies now (no
   administrator needed). `darner.exe nv-profile --remove` deletes the profile
   again. If the exe is renamed, add `--exe <name>`.
-- larp's guide also asks for Resizable BAR in the BIOS and Windows
+- The port source's guide also asks for Resizable BAR in the BIOS and Windows
   **Hardware-accelerated GPU scheduling** on. Neither is something Darner
   has measured against this error.
 - If it still happens with the heap set, say so in the issue and attach the
@@ -93,7 +93,7 @@ device is then lost with no page fault and empty breadcrumbs (issues #4 and
 
 On a laptop, or a PC with both an integrated and a dedicated card, Windows may
 run the game on the integrated one, which has too little memory and fails in
-odd places (larp's guide saw `WaterTarget: no host copy of the texture` from
+odd places (the port source's guide saw `WaterTarget: no host copy of the texture` from
 it; Darner has no such message). Darner chooses the card your monitor is plugged into; to choose
 another, set `DARNER_ADAPTER` (see the README). The `adapter` field on the
 `host device on the card` line of the play log says which card it chose. In

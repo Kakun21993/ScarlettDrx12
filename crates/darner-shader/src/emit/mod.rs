@@ -19,7 +19,7 @@
 //!   the host heaps keep the title's descriptor order. The root signature
 //!   needs `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` and
 //!   `SAMPLER_HEAP_DIRECTLY_INDEXED`.
-//!   - (From larp, where the lowering reads views through the view
+//!   - (From the port source, where the lowering reads views through the view
 //!     tables.) The view table scheme:
 //!      - A view descriptor loaded through a root parameter of type `Table` is
 //!        the view at the heap slot the host wrote in dword (address / 32) of
@@ -155,7 +155,7 @@ mod waterfall_tests;
 mod wave64_tests;
 #[cfg(all(test, windows))]
 mod folded_tests;
-// (from larp)
+// (from the port source)
 mod alike;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -181,7 +181,7 @@ pub use shader::{
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
-// (from larp: the view tables, the quad mask, group bases, loop reports)
+// (from the port source: the view tables, the quad mask, group bases, loop reports)
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, SLOT_SHIFTS, SLOT_TABLES, USER_GROUP_BASE, USER_QUAD_MASK, heap_view_slot, set_view_title_limit, view_title_limit,
 };
@@ -356,9 +356,7 @@ thread_local! {
 /// title's `XboxBvhBuilder` calls (`darner-gpu` `hwrt.rs`) and reads this
 /// same variable (`darner_gpu::hwrt::requested`). Not with
 /// `DARNER_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
-/// the translation: the shader cache keys on it. (Ported from
-/// Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c/61e389e0; original by dakisback2
-/// 85b0b11b, ecc49d5b and 72f8316a.)
+/// the translation: the shader cache keys on it. (Ported from a contributor's fork.)
 pub fn hw_rt() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HW_RT.get() {
@@ -505,60 +503,60 @@ pub fn loop_report() -> bool {
     })
 }
 
-/// (larp) `DARNER_LARP_SITES=1` (off by default): the programs [`sites`] lists by hash have
+/// (ported) `DARNER_PORTED_SITES=1` (off by default): the programs [`sites`] lists by hash have
 /// their inlined structure walks replaced by host ray queries before they are translated
-/// (larp's form of hardware ray tracing; Darner's own is [`hw_rt`], `DARNER_HW_RT`). As
+/// (the port source's form of hardware ray tracing; Darner's own is [`hw_rt`], `DARNER_HW_RT`). As
 /// before if that form does not translate. Part of the translation: the shader cache keys
 /// on it ([`SWITCHES`]).
-pub fn larp_sites() -> bool {
+pub fn ported_sites() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_SITES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SITES").is_some_and(|v| v == "1"))
 }
 
-/// (larp) `DARNER_LARP_LIVE_QUADS=1` (off by default): a pixel program's killed lanes go on
+/// (ported) `DARNER_PORTED_LIVE_QUADS=1` (off by default): a pixel program's killed lanes go on
 /// with their quad where the console's whole-quad mode keeps them
 /// ([`structure::live_quad_sources`]); a program that does not translate so is translated
 /// with them leaving at the kill, as without the switch ([`live_quads_fell_back`]). Off,
 /// every program is translated with them leaving at the kill
 /// ([`structure::without_live_quads`]), as Darner always has.
-pub fn larp_live_quads() -> bool {
+pub fn ported_live_quads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_LIVE_QUADS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_LIVE_QUADS").is_some_and(|v| v == "1"))
 }
 
-/// (larp) `DARNER_LARP_BY_HASH=1` (off by default): larp's rules for programs named by hash
+/// (ported) `DARNER_PORTED_BY_HASH=1` (off by default): the port source's rules for programs named by hash
 /// ([`by_hash`]: forms tried first, lowering details, stripped-gone waves, idle LDS reads)
 /// apply to the programs they name. Off, those programs translate as every other.
-pub fn larp_by_hash() -> bool {
+pub fn ported_by_hash() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_BY_HASH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_BY_HASH").is_some_and(|v| v == "1"))
 }
 
-/// (larp) `DARNER_LARP_LOCAL_AS_IS=1` (off by default): in [`emit`]'s wave64 forms, each
+/// (ported) `DARNER_PORTED_LOCAL_AS_IS=1` (off by default): in [`emit`]'s wave64 forms, each
 /// host wave as a wave of its own (`lower::with_local_waves`) is tried on the program as it
-/// is before its forms without early-outs and skips, as larp does: a host wave on its own
+/// is before its forms without early-outs and skips, as the port source does: a host wave on its own
 /// may leave at an early-out as the console's wave does.
-fn larp_local_as_is() -> bool {
+fn ported_local_as_is() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_LOCAL_AS_IS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_LOCAL_AS_IS").is_some_and(|v| v == "1"))
 }
 
-/// (larp) `DARNER_LARP_STALL_GUARD=1` (off by default): a wave64 compute program every
+/// (ported) `DARNER_PORTED_STALL_GUARD=1` (off by default): a wave64 compute program every
 /// form left at 64 lanes on a host of 32-lane waves (refused, so it never runs) is tried
 /// once more without the cautious half of `ir::without_skips`' stall guard
 /// ([`ir::without_stall_guard`]).
-fn larp_stall_guard() -> bool {
+fn ported_stall_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_STALL_GUARD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_STALL_GUARD").is_some_and(|v| v == "1"))
 }
 
-/// (larp) `DARNER_LARP_PSV_INTERP=1` (off by default): signature interpolation modes are
+/// (ported) `DARNER_PORTED_PSV_INTERP=1` (off by default): signature interpolation modes are
 /// taken from the console container's PSV0 for every element first ([`psv_interps`]),
-/// DXC's defaults only where it gives none, as larp does; Darner's own PSV0 passes
+/// DXC's defaults only where it gives none, as the port source does; Darner's own PSV0 passes
 /// ([`vertex_output_interpolation`], [`signature_interpolation`]) are left out then.
-fn larp_psv_interp() -> bool {
+fn ported_psv_interp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_PSV_INTERP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_PSV_INTERP").is_some_and(|v| v == "1"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -575,7 +573,7 @@ fn larp_psv_interp() -> bool {
 ///   waves without the round that asks which half has a lane (where every lane
 ///   has one), 64 the dwords of one console load read by one call for every
 ///   four, 128 pure loop-invariant code motion, 256 adjacent and
-///   read-after-read redundant barrier elimination, 512 (from larp, its bit
+///   read-after-read redundant barrier elimination, 512 (from the port source, its bit
 ///   64) one read for one place of a buffer the program cannot change, over
 ///   the blocks above it (not on unless asked: `1023` is every pass).
 ///
@@ -893,8 +891,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     })
 }
 
-/// Runs `f`, which translates the program in `container` (stage by stage, as `victory
-/// translate` does, or with [`translate`]), with the loop limit of its own
+/// Runs `f`, which translates the program in `container` (stage by stage, as an earlier
+/// `translate` command did, or with [`translate`]), with the loop limit of its own
 /// `DARNER_SHADER_LOOP_LIMIT_OF` names for it.
 pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
     let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
@@ -903,7 +901,7 @@ pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R 
     r
 }
 
-/// (larp) [`translate`] of a pixel program's container, as the variant that takes the
+/// (ported) [`translate`] of a pixel program's container, as the variant that takes the
 /// quad sample mask: the program begins by killing every pixel whose bit of the
 /// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
@@ -911,7 +909,7 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
-/// (larp) The pixel stage of the quad mask variant of a pipeline that has none (depth or
+/// (ported) The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
 /// whose bit of the [`USER_QUAD_MASK`] dword is clear and writes no target.
@@ -986,9 +984,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
-    // (larp, `DARNER_LARP_SITES=1`) Host ray queries in place of listed structure walks
+    // (the port source, `DARNER_PORTED_SITES=1`) Host ray queries in place of listed structure walks
     // ([`sites`]); as before if that form does not translate.
-    if larp_sites()
+    if ported_sites()
         && let Some(q) = sites::substituted(&c, &native, &p)
     {
         match translate_built(&c, &native, &q) {
@@ -999,7 +997,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_built(&c, &native, &p)
 }
 
-/// (larp) The program of `c` that [`translate`] translates: its vertex, pixel, compute or
+/// (ported) The program of `c` that [`translate`] translates: its vertex, pixel, compute or
 /// mesh program (as `translate_plain` finds it, before Darner's rewrites of it).
 fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
@@ -1020,24 +1018,24 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         })
 }
 
-/// (larp) Whether [`translate`] of `container` can differ between builds with and without
-/// the `diagnostics` feature: in a diagnostics build, with [`larp_sites`], for a program with
+/// (ported) Whether [`translate`] of `container` can differ between builds with and without
+/// the `diagnostics` feature: in a diagnostics build, with [`ported_sites`], for a program with
 /// a site with a candidate body in [`sites`]' table, which such a build counts
 /// ([`sites::counted`], for no other program). The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
-    larp_sites()
+    ported_sites()
         && sites::counted()
         && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
-/// [`translate`] of the program built. Without [`larp_live_quads`] (Darner's default) every
+/// [`translate`] of the program built. Without [`ported_live_quads`] (Darner's default) every
 /// program is translated with a pixel program's killed lanes leaving at the kill
-/// ([`structure::without_live_quads`]). (larp, with it) A pixel program whose killed lanes go
+/// ([`structure::without_live_quads`]). (the port source, with it) A pixel program whose killed lanes go
 /// on with their quad ([`structure::live_quad_sources`]) and does not translate so is
 /// translated with them leaving at the kill, as before they went on.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
-    if native.stage != HwStage::Ps || !larp_live_quads() {
+    if native.stage != HwStage::Ps || !ported_live_quads() {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
@@ -1056,13 +1054,13 @@ thread_local! {
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
 }
 
-/// (larp) Whether the last translation on this thread fell back to killed lanes leaving at
+/// (ported) Whether the last translation on this thread fell back to killed lanes leaving at
 /// the kill, with the error of the attempt that had them go on; taken once.
 pub fn live_quads_fell_back() -> Option<ShaderError> {
     FELL_BACK.take()
 }
 
-/// (larp) The kills of the last emission on this thread ([`emit`]) whose branch a lane takes
+/// (ported) The kills of the last emission on this thread ([`emit`]) whose branch a lane takes
 /// by its quad ([`structure::live_quad_sources`]): those where a quad with no live lane
 /// leaves, and those where every lane goes on (the kill sits where a quad's lanes may be
 /// apart).
@@ -1070,7 +1068,7 @@ pub fn live_quads_lowered() -> [u32; 2] {
     lower::take_live_quads()
 }
 
-/// (larp) The kills of `container`'s pixel program whose killed lanes go on with their quad
+/// (ported) The kills of `container`'s pixel program whose killed lanes go on with their quad
 /// ([`structure::live_quad_sources`]): mask operations whose result an `s_wqm` reads and whose
 /// SCC a branch reads. Zero for any other program, and for one that does not build.
 pub fn live_quad_kills(container: &[u8]) -> usize {
@@ -1096,7 +1094,7 @@ pub fn live_quad_kills(container: &[u8]) -> usize {
         .count()
 }
 
-/// (larp) The instructions of `container`'s program that read other lanes as the console's
+/// (ported) The instructions of `container`'s program that read other lanes as the console's
 /// lanes: [pixel reads within a quad, compute samples with implicit derivatives,
 /// `ds_bpermute_b32` in a compute wave of 64] ([`lower::lane_reads`]). Zeros for a program
 /// that does not build.
@@ -1142,11 +1140,11 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = darner_tracy::zone!("shader: emit");
-    // (larp, with [`larp_by_hash`]) waves whose lanes all left are gone in the programs
+    // (the port source, with [`ported_by_hash`]) waves whose lanes all left are gone in the programs
     // `by_hash` names ([`ir::with_gone`]).
-    let gone = larp_by_hash() && by_hash::stripped_gone(c);
+    let gone = ported_by_hash() && by_hash::stripped_gone(c);
     ir::with_gone(gone, || match emit_tries(c, native, p, st, io, res) {
-        // (larp) A descriptor only measured: once more with eight-dword loads taken for 2D
+        // (ported) A descriptor only measured: once more with eight-dword loads taken for 2D
         // images ([`lower::with_measured_descriptors`]).
         Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
             lower::with_measured_descriptors(|| emit_tries(c, native, p, st, io, res))
@@ -1298,13 +1296,13 @@ fn emit_strict(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
-    // (larp, with [`larp_by_hash`]) the rules of this one program, for every form of it
+    // (the port source, with [`ported_by_hash`]) the rules of this one program, for every form of it
     // tried below, and its lowering details by its own hash ([`by_hash::Lowering`])
-    let by_hash_on = larp_by_hash();
+    let by_hash_on = ported_by_hash();
     let _rules = by_hash_on.then(|| by_hash::enter(by_hash::rules(c)));
     let _hash = by_hash_on.then(|| by_hash::enter_hash(by_hash::hash(c)));
     let _lowering = by_hash_on.then(|| by_hash::enter_lowering(by_hash::lowering(c)));
-    // (larp) A program named in [`by_hash`]: each host wave as a wave of its own, where its
+    // (ported) A program named in [`by_hash`]: each host wave as a wave of its own, where its
     // wave-wide values are the allocation idiom's ([`lower::wave_local`]), before the form
     // that has the two host waves exchange them.
     if by_hash_on
@@ -1348,29 +1346,29 @@ fn emit_strict(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
-        // (larp, with [`larp_by_hash`]) A program named in [`by_hash`]: as the console runs
+        // (the port source, with [`ported_by_hash`]) A program named in [`by_hash`]: as the console runs
         // it, two console lanes to a host thread ([`lane_pairs`]).
-        if larp_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
+        if ported_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             report("lane pairs (by hash)", &paired);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
             }
         }
-        // (larp, with [`larp_by_hash`]) A program named in [`by_hash`]: as the console runs
+        // (the port source, with [`ported_by_hash`]) A program named in [`by_hash`]: as the console runs
         // it. No skip is left out (a lane the console keeps out of a region stays out of it),
         // the per-lane branches around its cross-lane code are the whole wave's ([`widen`]),
         // and the two host waves exchange there.
-        if larp_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
+        if ported_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, why, WidenMode::All, false, false);
             report("wave-wide branches (by hash)", &again);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
         }
-        // (larp, with [`larp_by_hash`]) Likewise, and first-lane reads of values made of
+        // (the port source, with [`ported_by_hash`]) Likewise, and first-lane reads of values made of
         // scalars need no exchange ([`lower::with_made`]).
-        if larp_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
+        if ported_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, why, WidenMode::All, false, false));
             report("wave-wide branches, made (by hash)", &again);
             if done(&again) {
@@ -1606,12 +1604,12 @@ fn emit_strict(
                         return again.map(|(shader, _)| shader);
                     }
                 }
-                // (larp, with [`larp_by_hash`]) A program named in [`by_hash`]: as the console
+                // (the port source, with [`ported_by_hash`]) A program named in [`by_hash`]: as the console
                 // runs it. The branches around its wave-wide values are taken by the whole
                 // console wave ([`widen`], on the program as it is: no skip is left out, so a
                 // wave with no lane left for a region stays out of it as on the console), and
                 // the two host waves exchange those values there.
-                if larp_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
+                if ported_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, why, WidenMode::All, false, true));
                     report("console branches (by hash)", &again);
                     if done(&again) {
@@ -1665,13 +1663,13 @@ fn emit_strict(
             if !local_on || exact_only {
                 continue;
             }
-            // (larp, `DARNER_LARP_LOCAL_AS_IS=1`) The program as it is before its other forms:
+            // (the port source, `DARNER_PORTED_LOCAL_AS_IS=1`) The program as it is before its other forms:
             // a host wave on its own may leave at an early-out as the console's wave does, so
             // nothing is gained by leaving the early-outs out, and without them the lanes and
             // groups the console drops after a few loads walk every loop on whatever their
             // records hold (CS_Prop_BatchCull and CS_Tree_BatchCull: counts and offsets read
             // from the heap, in loops nested three deep).
-            if larp_local_as_is() && idiom(p, st) == exact {
+            if ported_local_as_is() && idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom), as it is" } else { "local waves (APPROXIMATE), as it is" }, &local);
                 if done(&local) {
@@ -1748,7 +1746,7 @@ fn emit_strict(
         {
             return Ok(shader);
         }
-        // (larp, `DARNER_LARP_STALL_GUARD=1`) Still at 64 lanes: the host refuses the pipeline
+        // (the port source, `DARNER_PORTED_STALL_GUARD=1`) Still at 64 lanes: the host refuses the pipeline
         // (E_INVALIDARG) and the program never runs. Once more without the cautious half of
         // the stall guard of `ir::without_skips` (a skip kept in front of any region that reads
         // lanes and has a loop; one in front of a loop that provably never ends for an empty
@@ -1756,7 +1754,7 @@ fn emit_strict(
         // two variants (67353810417f6c19, 4e9b58cc637d9272) keep the skip in front of the
         // thread-0 prefix sum over the group's waves, whose two loops are bounded by scalar
         // counters and end on any wave, and an RTX 4070 refused all three.
-        if larp_stall_guard() && matches!(&original, Ok((_, Some(64)))) {
+        if ported_stall_guard() && matches!(&original, Ok((_, Some(64)))) {
             if ir::stall_guard_off() {
                 ir::note_still_wide();
             } else {
@@ -2350,7 +2348,7 @@ fn widen(
         idx
     });
     let mut wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    // (larp) `per_lane_resources`: tracked once, on the per-lane form.
+    // (ported) `per_lane_resources`: tracked once, on the per-lane form.
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
@@ -2399,7 +2397,7 @@ fn widen(
                     .collect();
                 eprintln!("WAVE64-WIDE {} branches taken wave-wide: [{}]", wide.len(), desc.join(", "));
             }
-            // (larp) The console-wave form ([`lower::with_made`]) gives every thread the console
+            // (ported) The console-wave form ([`lower::with_made`]) gives every thread the console
             // wave's scalars only if none written where some lanes run is read where the
             // others run too (a thread that skipped the writer would hold another value):
             // refused otherwise.
@@ -2609,10 +2607,10 @@ fn emit_program_plain(
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as DXC declares it by default; pixel inputs that are
-    // read get the mode their barycentrics say. (larp, `DARNER_LARP_PSV_INTERP=1`:
+    // read get the mode their barycentrics say. (the port source, `DARNER_PORTED_PSV_INTERP=1`:
     // as the console container's PSV0 declares it first, DXC's defaults only where
     // it gives none.)
-    let psv_modes = if larp_psv_interp() {
+    let psv_modes = if ported_psv_interp() {
         c.part(FourCC::PSV0).and_then(|p| psv_interps(p.data, pixel))
     } else {
         None
@@ -2638,10 +2636,10 @@ fn emit_program_plain(
             _ => 0,
         });
     }
-    // (DexNom/VIctory 5f4c3df4.) Mesh outputs too: the title's mesh
+    // (a contributor's fork.) Mesh outputs too: the title's mesh
     // programs pack a constant float beside an integer as its vertex ones do.
-    // (Left out with `DARNER_LARP_PSV_INTERP=1`, which took PSV0's modes above.)
-    if !larp_psv_interp()
+    // (Left out with `DARNER_PORTED_PSV_INTERP=1`, which took PSV0's modes above.)
+    if !ported_psv_interp()
         && matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
@@ -2651,7 +2649,7 @@ fn emit_program_plain(
     // its barycentrics say (`lower`), so this decides only the inputs the
     // program never reads, which DXC packs beside constant ones (a float
     // beside an integer or the front face).
-    if !larp_psv_interp() && pixel && let Some(psv) = c.part(FourCC::PSV0) {
+    if !ported_psv_interp() && pixel && let Some(psv) = c.part(FourCC::PSV0) {
         signature_interpolation(psv.data, &mut inputs, true)?;
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
@@ -2693,8 +2691,8 @@ fn emit_program_plain(
         prims,
         mesh_stride,
     };
-    // (larp, with [`larp_by_hash`]) LDS reads left idle in the programs `by_hash` names.
-    let idle = larp_by_hash() && by_hash::idle_lds_reads(c);
+    // (the port source, with [`ported_by_hash`]) LDS reads left idle in the programs `by_hash` names.
+    let idle = ported_by_hash() && by_hash::idle_lds_reads(c);
     let l = lower::with_idle_lds_reads(idle, || lower::lower_container(&parts, c.digest))?;
     let counted = match early {
         EarlyDepth::NotAsked => None,

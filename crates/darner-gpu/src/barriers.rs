@@ -80,10 +80,10 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 //!
-//! Merge note: larp's title barrier path (`title_groups`,
+//! Merge note: the port source's title barrier path (`title_groups`,
 //! `title_transition`, `bracket`, the per-list marks) is cut, its
 //! enhanced-barrier layouts not ported; what is left serves the layer's own
-//! waits and copies in larp paths behind off-by-default `DARNER_LARP_*`
+//! waits and copies in port-source paths behind off-by-default `DARNER_PORTED_*`
 //! switches and diagnostics, so much of it is unused in a default build.
 #![allow(dead_code)]
 
@@ -300,8 +300,8 @@ fn holds(layout: u32, access: u32) -> bool {
     }
 }
 
-// cut (merge): larp's `bracket` (a title texture taken from the layout its
-// subresources have after the lists submitted, and back) needs larp's
+// cut (merge): the port source's `bracket` (a title texture taken from the layout its
+// subresources have after the lists submitted, and back) needs the port source's
 // enhanced-barrier layouts (`HostTexture::layouts`, kept per submission by
 // `HostList::layouts_submitted`), not ported.
 
@@ -733,7 +733,7 @@ impl Read {
             self.refused += 1;
             return;
         };
-        // (larp skipped a texture of the layer's own here, an object at a
+        // (the port source skipped a texture of the layer's own here, an object at a
         // loaded handle, `HostTexture::rest`: cut (merge) with `crate::mips`,
         // which made them; none exist.)
         let depth_unordered = crate::resource::depth_and_unordered(resource);
@@ -995,9 +995,9 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
-// cut (merge): larp's `title_groups` and `title_transition` (the title's
+// cut (merge): the port source's `title_groups` and `title_transition` (the title's
 // barrier groups and legacy transitions recorded as enhanced barriers on
-// the host textures, `DARNER_LARP_BARRIERS`) need larp's enhanced-barrier
+// the host textures, `DARNER_PORTED_BARRIERS`) need the port source's enhanced-barrier
 // layouts on the host list (`HostList::stated`, `twin_out`, `twin_in`:
 // the layouts kept per submission and the depth twins' copies at layout
 // changes), not ported. [`read`] and [`describe`] are kept, unused, for
@@ -1024,14 +1024,14 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result
     Ok(())
 }
 
-// cut (merge): larp's per-list barrier marks (`Marks`, `stated`, `used`,
+// cut (merge): the port source's per-list barrier marks (`Marks`, `stated`, `used`,
 // `submitted`, `count_move`, `other_barrier`, `title_ordered_indirect`,
 // `epochs`, `drawn`) need `HostList::barrier_marks` and `HostList::id`,
-// and their callers larp's draw-state core and title barrier path, not
+// and their callers the port source's draw-state core and title barrier path, not
 // ported. `layout_holds` went with them.
 
 /// A host barrier call of site `site` was recorded into `list` (counted;
-/// larp also kept it in the list's marks, cut above).
+/// The port source also kept it in the list's marks, cut above).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn recorded(list: &HostList, site: usize) {
     let _ = list;

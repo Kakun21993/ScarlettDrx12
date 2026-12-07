@@ -191,7 +191,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
                             if disasm {
                                 listing.push(format!("    {:?} stage I/O: {:?}", n.stage, n.io));
-                                // What a rule that replaces code is keyed by (from larp).
+                                // What a rule that replaces code is keyed by (from the port source).
                                 listing.push(format!(
                                     "    code {} B, FNV-1a {:#018x}",
                                     n.code.len(),

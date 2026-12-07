@@ -29,13 +29,12 @@ mod descriptor_data;
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 /// Hardware ray tracing (`DARNER_HW_RT=1`): the console's traversal loops
-/// lifted to DXR 1.1 `RayQuery` (ported from Leslie-d-a/VIctory-NVIDIA-HWRT
-/// 570a7f7c; original by dakisback2 85b0b11b).
+/// lifted to DXR 1.1 `RayQuery` (ported from a contributor's fork).
 #[path = "rayquery.rs"]
 pub(super) mod rayquery;
 mod round16;
 
-/// DexNom PR 62's size handle (AMD compiler crash on RDNA 4).
+/// an upstream report's size handle (AMD compiler crash on RDNA 4).
 #[path = "lower/amd.rs"]
 pub(super) mod amd;
 mod memory;
@@ -164,7 +163,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 }
 
 /// `DARNER_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. Ported
-/// from rorodev6's victory-nvidia-megafork.
+/// from a contributor's fork.
 pub(crate) fn nan_scrub() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_NAN_SCRUB").is_some_and(|v| v == "1"))
@@ -241,7 +240,7 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Resu
 fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
     let _zone = darner_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
-    // larp: branches left out with a meeting behind them, redone asked ([`Stop::Ask`]).
+    // The port source: branches left out with a meeting behind them, redone asked ([`Stop::Ask`]).
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     let lift = plan.is_active();
     let mut plan = Some(plan);
@@ -286,99 +285,99 @@ fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::P
 
 const TWO_PI: f32 = std::f32::consts::TAU;
 
-/// A larp way of doing what Darner does its own way, off by default: `DARNER_LARP_<WHAT>=1`.
-fn larp_switch(name: &str) -> bool {
+/// A ported way of doing what Darner does its own way, off by default: `DARNER_PORTED_<WHAT>=1`.
+fn ported_switch(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
-/// `DARNER_LARP_COUNTED_LOOPS=1` (larp): loops that count to a literal (`super::counted`) get
+/// `DARNER_PORTED_COUNTED_LOOPS=1` (ported): loops that count to a literal (`super::counted`) get
 /// no iteration counter ([`LOOP_LIMIT`]); Darner raises their cap instead ([`trips`]).
-fn larp_counted_loops() -> bool {
+fn ported_counted_loops() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_COUNTED_LOOPS"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_COUNTED_LOOPS"))
 }
 
-/// `DARNER_LARP_SPLIT=1` (larp, as `darner-gpu` reads it): a one-dimensional compute program
+/// `DARNER_PORTED_SPLIT=1` (the port source, as `darner-gpu` reads it): a one-dimensional compute program
 /// adds the part's first group (`USER_GROUP_BASE`) to its group id, for a dispatch in parts.
-fn larp_split() -> bool {
+fn ported_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_SPLIT"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_SPLIT"))
 }
 
-/// `DARNER_LARP_REORDERED_BOOLS=1` (larp): lane booleans lowered from their reordered form
+/// `DARNER_PORTED_REORDERED_BOOLS=1` (ported): lane booleans lowered from their reordered form
 /// ([`Reordered`], a nested guard as its parent's and one atom more) where it has one.
-fn larp_reordered_bools() -> bool {
+fn ported_reordered_bools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_REORDERED_BOOLS"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_REORDERED_BOOLS"))
 }
 
-/// `DARNER_LARP_VIEW_SHIFTS=1` (larp): a raw view of a table or heap descriptor is read at
+/// `DARNER_PORTED_VIEW_SHIFTS=1` (ported): a raw view of a table or heap descriptor is read at
 /// its byte plus the dword of the host's `SLOT_SHIFTS` table for its slot
 /// ([`Lower::view_shift`]). Off: Darner's view-start bounds ([`viewstart`]) alone, as before.
 /// Needs a host that binds `t<SLOT_SHIFTS>`.
-fn larp_view_shifts() -> bool {
+fn ported_view_shifts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_VIEW_SHIFTS"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_VIEW_SHIFTS"))
 }
 
-/// `DARNER_LARP_UNREAD_DESCRIPTORS=1` (larp): a descriptor load whose dwords nothing reads
+/// `DARNER_PORTED_UNREAD_DESCRIPTORS=1` (ported): a descriptor load whose dwords nothing reads
 /// as numbers makes no size handle or measure ([`Lower::descriptor_data`]). Off: Darner
 /// measures every descriptor load that comes through, as before.
-fn larp_unread_descriptors() -> bool {
+fn ported_unread_descriptors() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_UNREAD_DESCRIPTORS"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_UNREAD_DESCRIPTORS"))
 }
 
-/// `DARNER_LARP_SLOT_TABLES=1` (larp): a view table's descriptors are read through the
+/// `DARNER_PORTED_SLOT_TABLES=1` (ported): a view table's descriptors are read through the
 /// stage's lists of host view slots (`t<SLOT_TABLES>`), and a table's constant view through
 /// its list's dword ([`Lower::table_constants`]). Off: Darner's descriptor model, as before.
 /// Needs a host that binds the lists.
-fn larp_slot_tables() -> bool {
+fn ported_slot_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_SLOT_TABLES"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_SLOT_TABLES"))
 }
 
-/// `DARNER_LARP_MASK_HIGH=1` (larp): a wave64 lane mask held as a number takes its high
+/// `DARNER_PORTED_MASK_HIGH=1` (ported): a wave64 lane mask held as a number takes its high
 /// dword from the register read beside the low one at the use (the structure's
 /// `Atom::Opaque(lo, hi)`), and refuses the program where that dword has no number. Off:
 /// Darner's [`Lower::pair_high`], the high dword written with the low one, or none.
-fn larp_mask_high() -> bool {
+fn ported_mask_high() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_MASK_HIGH"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_MASK_HIGH"))
 }
 
-/// `DARNER_LARP_HALF_VIEWS=1` (larp): typed accesses that move 16-bit halves through a
+/// `DARNER_PORTED_HALF_VIEWS=1` (ported): typed accesses that move 16-bit halves through a
 /// table's fixed place go as unsigned integers, and the host is told the place
 /// (`super::HostShader::half_views`, `halves.rs`). Off: Darner's typed accesses by format.
-pub(super) fn larp_half_views() -> bool {
+pub(super) fn ported_half_views() -> bool {
     #[cfg(test)]
-    if let Some(on) = TEST_LARP_HALF_VIEWS.get() {
+    if let Some(on) = TEST_PORTED_HALF_VIEWS.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_HALF_VIEWS"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_HALF_VIEWS"))
 }
 
 #[cfg(test)]
 thread_local! {
-    /// A test's [`larp_half_views`], for its thread only.
-    pub(super) static TEST_LARP_HALF_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's [`ported_half_views`], for its thread only.
+    pub(super) static TEST_PORTED_HALF_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DARNER_LARP_CORNER_BITS=1` (larp): a mesh primitive's corner index is all ten bits of
+/// `DARNER_PORTED_CORNER_BITS=1` (ported): a mesh primitive's corner index is all ten bits of
 /// its field unless `DARNER_MESH_EDGE_FLAGS=1` ([`super::corner_index_mask`]). Off: nine
 /// bits, the tenth the edge flag, as Darner always read it.
-fn larp_corner_bits() -> bool {
+fn ported_corner_bits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_CORNER_BITS"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_CORNER_BITS"))
 }
 
-/// `DARNER_LARP_LIVE_EDGES=1` (larp): a join's edges are read only where a lane can come
+/// `DARNER_PORTED_LIVE_EDGES=1` (ported): a join's edges are read only where a lane can come
 /// by them to a read ([`Lower::live_edges`]); the others bring zero. Off: every edge of a
 /// join in `read_phis` is read, as Darner did (with `DARNER_STRICT_JOINS`).
-fn larp_live_edges() -> bool {
+fn ported_live_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_switch("DARNER_LARP_LIVE_EDGES"))
+    *ON.get_or_init(|| ported_switch("DARNER_PORTED_LIVE_EDGES"))
 }
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 /// The size of a page of title memory: each has its own copy (`shader.rs` `SLOT_MEMORY`).
@@ -430,8 +429,7 @@ const POPS_PACKER: u16 = 25;
 const POPS_EXITING: u8 = 239;
 
 /// Whether pixel float colour outputs are held to the console's HDR range
-/// `[-65024, 65024]` (`DARNER_HDR_CLAMP=0`: off). From aki-runtime
-/// 01f6f31 via ProjectLeonida/mandy 1411b6c.
+/// `[-65024, 65024]` (`DARNER_HDR_CLAMP=0`: off). From a contributor's fork.
 fn hdr_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_HDR_CLAMP").is_none_or(|v| v != "0"))
@@ -616,8 +614,8 @@ struct Lower<'a> {
     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
     /// or of the structurisation's table ([`Self::lowered`]).
     bools: HashMap<(usize, bool, Bool), V>,
-    /// larp: the lane booleans as they are lowered ([`Self::boolean`]), with
-    /// `DARNER_LARP_REORDERED_BOOLS=1` ([`larp_reordered_bools`]).
+    /// The port source: the lane booleans as they are lowered ([`Self::boolean`]), with
+    /// `DARNER_PORTED_REORDERED_BOOLS=1` ([`ported_reordered_bools`]).
     reordered: Reordered,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
@@ -802,7 +800,7 @@ struct Lower<'a> {
     /// A program with console lanes in a group of several host waves (not `halves`): the LDS
     /// dword of `wave_base`'s counter. A host need not give a host wave a wave-aligned run of
     /// flat thread ids (NVIDIA fills 2-D groups from 16 x 2 tiles), so the waves take their
-    /// console threads from a counter as with `halves` (fxceless issue #1243, Vice-Tay c125c0c).
+    /// console threads from a counter as with `halves` (an upstream report, a contributor's fork).
     ticket: Option<u32>,
     wave_base: Option<V>,
     /// With `wave_base`: this thread's place among the active lanes of its host wave.
@@ -944,7 +942,7 @@ struct Lower<'a> {
     tlas_srvs: Vec<(u8, u8, u32)>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
-    /// larp: IR blocks in which the lowering put a group barrier (larp's `meets`).
+    /// The port source: IR blocks in which the lowering put a group barrier (the port source's `meets`).
     meet_blocks: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
     /// wave leaves (or skips a region) when it has no lane left, and every lane goes on
@@ -2017,7 +2015,7 @@ thread_local! {
 }
 
 /// Runs `f` with eight-dword descriptor loads no instruction uses taken for 2D images
-/// whose size the program reads (Trexies/VIwork c62ce6f6, 5b18c7ed: the title's
+/// whose size the program reads (a contributor's fork, c62ce6f6, 5b18c7ed: the title's
 /// PS_PuddleDetect programs). Only for programs refused otherwise: a refused load is
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
@@ -2322,7 +2320,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
 /// program's constants follow its instructions, and a load at a computed
 /// offset reads them, not instruction bytes. A table from offset 0 holds
 /// those bytes as constants, and the driver reserves video memory for it in
-/// every thread (desplmfao's change, Marvisak/VIctory#2143).
+/// every thread (a contributor's change, an upstream report).
 pub(super) fn code_table_start(p: &Program, addresses: &[&Address], lowest: u32) -> u32 {
     let code_end = p
         .blocks
@@ -2407,7 +2405,7 @@ pub(super) fn may_return_at_loop_limit(p: &Program, st: &Structured) -> bool {
 impl<'a> Lower<'a> {
     #[cfg(test)]
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
-        // (no branch asked: larp's [`Stop::Ask`] sets, empty)
+        // (no branch asked: the port source's [`Stop::Ask`] sets, empty)
         let none: &'a HashSet<usize> = Box::leak(Box::default());
         Self::new_with(x, bad, none, none, none, rayquery::Plan::default())
     }
@@ -2416,7 +2414,7 @@ impl<'a> Lower<'a> {
     /// the analyses below leave out what the lifted loops were (their LDS
     /// stack, their lane reads), which the program no longer runs.
     ///
-    /// `ask`, `together`, `wavewise`: larp's branches a stripped form left out that are
+    /// `ask`, `together`, `wavewise`: the port source's branches a stripped form left out that are
     /// asked ([`Stop::Ask`], [`Self::gone`]).
     fn new_with(
         x: &'a Parts<'a>,
@@ -2436,7 +2434,7 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
-        // larp: the quad mask variant ([`with_quad_mask`]) reads `SV_Position`.
+        // The port source: the quad mask variant ([`with_quad_mask`]) reads `SV_Position`.
         let quad_mask = s.pixel && QUAD_MASK.get();
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
@@ -2551,7 +2549,7 @@ impl<'a> Lower<'a> {
             // within one wave, where the console compiler leaves out barriers.
             console_lanes = insts().any(|i| {
                 let n = i.name();
-                // (larp's compute samples with derivatives kept the console's lanes too, for
+                // (the port source's compute samples with derivatives kept the console's lanes too, for
                 // its `quad_lanes`, which Darner does not use: they would declare `WaveSize`
                 // where Darner declares none, refused by WARP and other 4-lane devices)
                 n.starts_with("ds_swizzle")
@@ -2696,7 +2694,7 @@ impl<'a> Lower<'a> {
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            // larp: a stripped form: one dword per host wave of a group, for the waves to say
+            // The port source: a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
             if group > 32 && crate::ir::gone_on() && !crate::ir::left(p).is_empty() {
                 gone_slot = Some(s.lds_dwords);
@@ -2909,7 +2907,7 @@ impl<'a> Lower<'a> {
             }
             _ => Default::default(),
         };
-        // larp ([`with_console_branches`]): the values made of scalars
+        // The port source ([`with_console_branches`]): the values made of scalars
         let made_of = match &exchange {
             Some((_, false, all)) if CONSOLE_BRANCHES.get() && !LOCAL_WAVES.get() => {
                 let mut per_lane = x.res.waterfall.reads.clone();
@@ -2918,7 +2916,7 @@ impl<'a> Lower<'a> {
             }
             _ => Made::default(),
         };
-        // larp: a console wave in two host waves that exchange: the first-lane reads that need no
+        // The port source: a console wave in two host waves that exchange: the first-lane reads that need no
         // exchange ([`with_made`])
         let scalars = match &exchange {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
@@ -3744,7 +3742,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let round_modes = round16::block_entries(p);
         self.pair_safe = !counted;
-        if larp_half_views() {
+        if ported_half_views() {
             self.halves_only = self.places_read_as_halves();
         }
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
@@ -3832,7 +3830,7 @@ impl<'a> Lower<'a> {
         // Loop headers count iterations (`LOOP_LIMIT`). Not those of lifted
         // ray queries (no longer loops) nor blocks inside them (a callback's
         // own loops get their counters in `emit_ray_query`). With
-        // `DARNER_LARP_COUNTED_LOOPS=1` (larp), not those of loops that count to a
+        // `DARNER_PORTED_COUNTED_LOOPS=1` (ported), not those of loops that count to a
         // literal either (`super::counted`): they end by what the code states.
         let mut counted_loops = None;
         for &b in &order {
@@ -3841,7 +3839,7 @@ impl<'a> Lower<'a> {
             }
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
             let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && !(larp_counted_loops()
+                && !(ported_counted_loops()
                     && counted_loops
                         .get_or_insert_with(|| super::counted::Counted::new(p))
                         .passes(b, back)
@@ -4074,7 +4072,7 @@ impl<'a> Lower<'a> {
             loop_caps: self.loop_caps,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
-            // (larp's count of LDS meetings made and left out; Darner places its own)
+            // (the port source's count of LDS meetings made and left out; Darner places its own)
             lds_meetings: [0; 2],
             constant_reads: self
                 .constant_reads
@@ -4204,8 +4202,8 @@ impl<'a> Lower<'a> {
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => {
                 let id = self.compute_id("groupId.i32", 94, c);
-                // larp's dispatch in parts (`DARNER_LARP_SPLIT=1`): the part's first group
-                if !(larp_split() && self.one_dimensional()) {
+                // The port source's dispatch in parts (`DARNER_PORTED_SPLIT=1`): the part's first group
+                if !(ported_split() && self.one_dimensional()) {
                     return id;
                 }
                 let Val::I32(id) = id else { unreachable!() };
@@ -4330,7 +4328,7 @@ impl<'a> Lower<'a> {
 
     /// Whether the program is a compute program that reads its group's
     /// number in x alone, with room for a dword of the host's among its user data
-    /// (the host's root signature holds 64 dwords, views included). (larp)
+    /// (the host's root signature holds 64 dwords, views included). (ported)
     fn one_dimensional(&self) -> bool {
         const MOST: u32 = 20;
         let reads = |c| self.x.io.inputs.iter().any(|i| i.1 == Input::GroupId(c));
@@ -5024,7 +5022,7 @@ impl<'a> Lower<'a> {
     /// only that path looks up a second page. `access` gets a view, the
     /// byte in it and the dwords of the group (by number) it is to reach,
     /// and gives back what it read. Ends in a block of its own; `page_there`
-    /// is the first page's. After larp v1.1.0 (`reference/larp/`,
+    /// is the first page's. After the port source (`reference/port-source/`,
     /// `memory_group`).
     fn memory_group(
         &mut self,
@@ -5623,7 +5621,7 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
             }
-            // src_scc: SCC as 0 or 1 (VIctory upstream 0b35b7f, as the dot
+            // src_scc: SCC as 0 or 1 (upstream, as the dot
             // products and packed multiply-adds below).
             Operand::Const(253) => {
                 let bit = self.scc_in(inst)?;
@@ -6078,12 +6076,12 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
-    /// The code of lane boolean `b` in DXIL block `at`; with [`larp_reordered_bools`], made from its form in
+    /// The code of lane boolean `b` in DXIL block `at`; with [`ported_reordered_bools`], made from its form in
     /// [`Reordered`] (where a nested guard is its parent's and one atom more), or as
     /// the structurisation has it once that table is full.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
-        // larp's reordered form only with `DARNER_LARP_REORDERED_BOOLS=1`
-        if !larp_reordered_bools() {
+        // The port source's reordered form only with `DARNER_PORTED_REORDERED_BOOLS=1`
+        if !ported_reordered_bools() {
             return self.lowered(b, false, at);
         }
         let st = self.x.st;
@@ -6190,9 +6188,9 @@ impl<'a> Lower<'a> {
                     Val::I32(x) => Ok(x),
                     _ => Err("an opaque lane mask"),
                 };
-                // (Darner: the high dword written with the low one; larp: the one read
-                // beside it, `DARNER_LARP_MASK_HIGH`)
-                let hi = if larp_mask_high() {
+                // (Darner: the high dword written with the low one; the port source: the one read
+                // beside it, `DARNER_PORTED_MASK_HIGH`)
+                let hi = if ported_mask_high() {
                     self.x.native.wave64.then_some(hi)
                 } else {
                     self.pair_high(lo)
@@ -6487,7 +6485,7 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
-        // (larp: the IR blocks where the lowering put a group barrier, [`Self::gone`])
+        // (the port source: the IR blocks where the lowering put a group barrier, [`Self::gone`])
         self.meet_blocks.push(self.ir_block(block));
         #[cfg(test)]
         {
@@ -7390,7 +7388,7 @@ impl<'a> Lower<'a> {
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
         let Some(new) = inst.write(reg) else { return };
-        // (larp: the register's old value is the register's, not what the scalars made)
+        // (the port source: the register's old value is the register's, not what the scalars made)
         let free = std::mem::replace(&mut self.free_on, false);
         if free && matches!(reg, Reg::V(_)) {
             self.free.insert(new, x);
@@ -7564,7 +7562,7 @@ impl<'a> Lower<'a> {
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
         if !self.console_lanes {
-            // (larp, `DARNER_LARP_FLAT_GROUP=1`) The group is declared as one row
+            // (the port source, `DARNER_PORTED_FLAT_GROUP=1`) The group is declared as one row
             // (`Shader::host_threads`): the thread's place in the console's group is its
             // flat index's.
             let i32t = self.s.t.i32;
@@ -8517,7 +8515,7 @@ impl<'a> Lower<'a> {
             }
             // The source sits in the address field.
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
-            // larp (by hash, `Rules::swizzle_exec`): a source lane outside EXEC gives 0. The
+            // The port source (by hash, `Rules::swizzle_exec`): a source lane outside EXEC gives 0. The
             // guard is each lane's own EXEC bit, so this is right where every lane of the wave
             // is at this instruction; a lane that left through a branch is read as the host
             // gives it, as before.
@@ -8621,7 +8619,7 @@ impl<'a> Lower<'a> {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        // larp (`with_idle_lds_reads`): a read is a load every lane that gets here makes, whose
+        // The port source (`with_idle_lds_reads`): a read is a load every lane that gets here makes, whose
         // result a lane outside EXEC drops; such a lane's address register holds whatever it
         // last got, and the load would follow it out of the group's memory. For the programs
         // named ([`with_idle_lds_reads`]) such lanes read dword 0 instead.
@@ -9064,10 +9062,10 @@ impl<'a> Lower<'a> {
             self.exchange_first(inst);
         }
         let effect = has_memory_or_export_side_effect(inst) || name == "s_barrier";
-        // (larp) Memory loads behind a branch a stripped form left out: skipped by a wave with
+        // (ported) Memory loads behind a branch a stripped form left out: skipped by a wave with
         // no lane left (`gone`), runs of them together. Stores and atomics are held off by
         // their guard; lane shuffles through the LDS instructions touch no memory. Only where
-        // the program has such branches (`left`, larp's stripped forms).
+        // the program has such branches (`left`, the port source's stripped forms).
         let load = !self.left.is_empty()
             && !effect
             && match &inst.fields {
@@ -9159,7 +9157,7 @@ impl<'a> Lower<'a> {
         // built from its leaves up): what one wrote before its atomic is
         // seen by the thread that comes after it. The console's program
         // waits for its writes there, and those waits are not in the code
-        // here (after beloooo's 72e748ea, VIctory-Belobug-AMD).
+        // here (after a contributor's change, a contributor's fork).
         let ordered = (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
             && crate::spill::is_spilled(self.x.native)
             && super::builder_fences();
@@ -9190,7 +9188,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        // (larp) host ray queries in place of listed structure walks ([`super::sites`])
+        // (ported) host ray queries in place of listed structure walks ([`super::sites`])
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
@@ -9201,7 +9199,7 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 self.flush_block_marks();
-                // (larp: where the group meets, for `steady`)
+                // (the port source: where the group meets, for `steady`)
                 self.meet_blocks.push(b);
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
@@ -10326,7 +10324,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             let bounds = self.view_bounds(h, src);
-            // (larp, `DARNER_LARP_VIEW_SHIFTS`) the bytes the host's raw view begins early by
+            // (the port source, `DARNER_PORTED_VIEW_SHIFTS`) the bytes the host's raw view begins early by
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
             let wide = Self::wide_loads() && shift.is_none();
@@ -10409,7 +10407,7 @@ impl<'a> Lower<'a> {
                 None => self.handle(site, src, false, (11, 0))?,
             };
             let bounds = self.view_bounds(h, src);
-            // (larp, `DARNER_LARP_VIEW_SHIFTS`) the bytes the host's raw view begins early by
+            // (the port source, `DARNER_PORTED_VIEW_SHIFTS`) the bytes the host's raw view begins early by
             let shift = if root { None } else { self.view_shift(src)? };
             if count > 1 && Self::wide_loads() && shift.is_none() {
                 for (k, x) in self.view_dwords(h, addr, count, bounds).into_iter().enumerate() {
@@ -11308,7 +11306,7 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                // (larp) the word through a table's list (`DARNER_LARP_SLOT_TABLES`), noted
+                // (ported) the word through a table's list (`DARNER_PORTED_SLOT_TABLES`), noted
                 let index = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -11510,10 +11508,10 @@ impl<'a> Lower<'a> {
 
     /// Whether a descriptor `src` picks from is loaded through a root
     /// parameter of type `Table` (`all`: every one of them). Always false without
-    /// `DARNER_LARP_SLOT_TABLES` (larp's table lists, which the host must bind): Darner's
+    /// `DARNER_PORTED_SLOT_TABLES` (the port source's table lists, which the host must bind): Darner's
     /// descriptors are read as before.
     fn through_tables(&self, src: &Source, all: bool) -> bool {
-        if !larp_slot_tables() {
+        if !ported_slot_tables() {
             return false;
         }
         let mut leaves = Vec::new();
@@ -11913,9 +11911,9 @@ impl<'a> Lower<'a> {
     /// descriptor from a table or the view heap: read from the host's table
     /// by the heap slot the handle is made from, in the current block. None
     /// for root views (their bias is [`Self::root_bias`]) and constant
-    /// descriptors, and None without `DARNER_LARP_VIEW_SHIFTS`.
+    /// descriptors, and None without `DARNER_PORTED_VIEW_SHIFTS`.
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        if !larp_view_shifts() {
+        if !ported_view_shifts() {
             return Ok(None);
         }
         let index = match src {
@@ -12141,13 +12139,13 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::SLOT_TABLES`]), and an index the program computes
     /// into the view heap stops at the end of the title's slots
     /// ([`super::shader::view_title_limit`], a null slot). Both with
-    /// `DARNER_LARP_SLOT_TABLES` only.
+    /// `DARNER_PORTED_SLOT_TABLES` only.
     fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
-        // (Darner, without `DARNER_LARP_SLOT_TABLES`: `addr` over the size alone, as before)
-        if sampler || !larp_slot_tables() {
+        // (Darner, without `DARNER_PORTED_SLOT_TABLES`: `addr` over the size alone, as before)
+        if sampler || !ported_slot_tables() {
             return index;
         }
         let i32t = self.s.t.i32;
@@ -12980,7 +12978,7 @@ impl<'a> Lower<'a> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
-                    // Floor the exact x + 0.5 (Marvisak/VIctory#605, gfx1036).
+                    // Floor the exact x + 0.5 (an upstream report, gfx1036).
                     // An f32 addition first rounds values just below 0.5 up
                     // to 1, and changes odd integers from 2^23 to 2^24.
                     let down = self.unary(27, a);
@@ -13183,7 +13181,7 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
                 const UNTRACKED: Why = "a select on an untracked mask";
-                // (larp) a select among values made of scalars: on the compare's answer, which
+                // (ported) a select among values made of scalars: on the compare's answer, which
                 // every thread has, not on the lane's bit of the mask (clear outside EXEC)
                 let answer = match mask {
                     Some(m) if self.free_on && self.free_bits.contains(&m) => self.lane_bits.get(&m).copied(),
@@ -13488,7 +13486,7 @@ impl<'a> Lower<'a> {
                     _ => true,
                 };
                 if alike && self.alike.is_some() {
-                    // (larp, by hash: `alike`) Every lane of the console wave holds the same
+                    // (the port source, by hash: `alike`) Every lane of the console wave holds the same
                     // there, inside EXEC or not: the first lane's value is this lane's own. No
                     // other lane is asked, so it does not matter which lanes the host runs
                     // together.
@@ -15208,7 +15206,7 @@ impl<'a> Lower<'a> {
                     let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     if let Fields::Valu(v) = &inst.fields {
                         // omod, then clamp, before the one rounding to 16 bits; op_sel[3]
-                        // picks the destination half (VIctory e29391f: the low half was
+                        // picks the destination half (upstream: the low half was
                         // always written, the high one's value never arrived).
                         let (omod, clamp) = (v.omod, v.clamp);
                         if omod != 0 {
@@ -16145,7 +16143,7 @@ impl<'a> Lower<'a> {
                     let texels = self.s.m.bin(c, Bin::Mul, longer, width);
                     // DXIL's logarithm is the one to base 2 (it was taken for
                     // the natural one: every level came out 1.44 times too
-                    // high; DexNom/VIctory 921d8d3b). A length of 0 gives
+                    // high; a contributor's fork). A length of 0 gives
                     // minus infinity, which the sampler clamps to level 0.
                     // SampleLevel takes no clamp: the instruction's least
                     // level is applied here.
@@ -16641,7 +16639,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            // (larp, `DARNER_LARP_SLOT_TABLES`) a table's constant view: its bytes where they
+            // (the port source, `DARNER_PORTED_SLOT_TABLES`) a table's constant view: its bytes where they
             // lie ([`Self::table_constants`]).
             if raw.is_none()
                 && let Some((th, at)) = self.table_constants(src)?
@@ -16708,7 +16706,7 @@ impl<'a> Lower<'a> {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
-        // (larp, `DARNER_LARP_VIEW_SHIFTS`) every access through a raw handle (all but typed
+        // (the port source, `DARNER_PORTED_VIEW_SHIFTS`) every access through a raw handle (all but typed
         // ones through a format view) reads and writes at its byte plus the bytes the host's
         // raw view begins before the console's view (`shader.rs` `SLOT_SHIFTS`). Not for a
         // root view by address (its byte is the host copy's already).
@@ -16876,14 +16874,14 @@ impl<'a> Lower<'a> {
             if d16 {
                 // d16 data is taken as f16, widened for the 32-bit float
                 // store; through a view of an integer format it is a 16-bit
-                // integer, zero- or sign-extended (VIctory 4243a96a: the face
+                // integer, zero- or sign-extended (upstream: the face
                 // network keeps its halves in UINT views; its output was
                 // noise). Both `ResourceHeap` (`SLOT_STRIDES`) and `Table`
                 // (`SLOT_TABLE_STRIDES`, dynamic table snapshots included)
                 // populate the view-kind bits, while the handle stays a float
                 // one (`0x409`), whose raw bits RTX and WARP pass bit-exact
                 // without extra CFG blocks or touching non-d16 shaders.
-                // (larp) Moving halves (`halves`), each 16 bits as they are; see
+                // (ported) Moving halves (`halves`), each 16 bits as they are; see
                 // [`Self::half_place`].
                 let integer = if typed && !halves { self.integer_view(src)? } else { None };
                 let mut wide = Vec::new();
@@ -16923,7 +16921,7 @@ impl<'a> Lower<'a> {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
                 if let Some(place) = half {
-                    // (larp) Four unsigned integers.
+                    // (ported) Four unsigned integers.
                     self.half_views.insert(place);
                     self.half_accesses += 1;
                     args.push(self.handle(site, src, false, (10 | u, 0x405))?);
@@ -17074,7 +17072,7 @@ impl<'a> Lower<'a> {
         if d16 {
             // Two f16 channels per VGPR (an odd last high half 0); the low
             // 16 bits of an integer view's (see the stores above).
-            // (larp) moving halves (`halves`): the 16 bits of each as they are
+            // (ported) moving halves (`halves`): the 16 bits of each as they are
             let integer = if typed && !halves { self.integer_view(src)? } else { None };
             let k16 = self.s.m.i32(16);
             let i32t = self.s.t.i32;
@@ -17083,7 +17081,7 @@ impl<'a> Lower<'a> {
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
                     let h = if halves {
-                        // (larp) moving halves: the 16 bits as they are
+                        // (ported) moving halves: the 16 bits as they are
                         let low = self.s.m.i32(0xffff);
                         self.s.m.bin(c, Bin::And, f, low)
                     } else {
@@ -17190,9 +17188,9 @@ impl<'a> Lower<'a> {
             // lanes outside that EXEC are discarded, which the last one does as well (killed
             // lanes that went on with their quad, [`crate::structure::live_quad_sources`],
             // get to them).
-            // (larp, with `DARNER_LARP_LIVE_QUADS` only)
+            // (the port source, with `DARNER_PORTED_LIVE_QUADS` only)
             let before_done = || {
-                super::larp_live_quads() &&
+                super::ported_live_quads() &&
                 (i + 1..self.x.p.blocks[b].insts.len()).any(|k| {
                     self.exports.get(&(b, k)).is_some_and(|d| d.done)
                         && self.x.st.guards[b][k] == self.x.st.guards[b][i]
@@ -17493,9 +17491,9 @@ impl<'a> Lower<'a> {
         });
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
-            // (Darner: nine bits of index; `DARNER_LARP_CORNER_BITS=1`: larp's rule, all ten
+            // (Darner: nine bits of index; `DARNER_PORTED_CORNER_BITS=1`: the port source's rule, all ten
             // unless `DARNER_MESH_EDGE_FLAGS=1`, [`super::corner_index_mask`])
-            let bits = if larp_corner_bits() { super::corner_index_mask() } else { 0x1FF };
+            let bits = if ported_corner_bits() { super::corner_index_mask() } else { 0x1FF };
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(bits));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
@@ -17825,7 +17823,7 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         if super::loop_report() {
-            // (larp) The loop report: the lanes the limit stops here say which program and
+            // (ported) The loop report: the lanes the limit stops here say which program and
             // loop, in a block only they run. The back edge then leaves from the block after
             // it (`self.cur`), and the count comes in from there.
             let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
@@ -17967,7 +17965,7 @@ impl<'a> Lower<'a> {
     /// of a loop holding the first join, whose value dominates that edge, so a condition
     /// names the same values on both edges; the control flow is reducible.) An edge the
     /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
-    /// (larp; used with `DARNER_LARP_LIVE_EDGES=1` only, in place of `read_phis`.)
+    /// (the port source; used with `DARNER_PORTED_LIVE_EDGES=1` only, in place of `read_phis`.)
     fn live_edges(&self) -> HashSet<(Value, usize)> {
         const MAX_KNOWN: usize = 4;
         let (p, st) = (self.x.p, self.x.st);
@@ -18054,7 +18052,7 @@ impl<'a> Lower<'a> {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let mut x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
-                // (larp) EXEC as a region hands it on behind a branch a stripped form left out:
+                // (ported) EXEC as a region hands it on behind a branch a stripped form left out:
                 // without the lanes that were out of EXEC at the branch (it holds none of them
                 // on the console, `settle_left`; here such a lane may have come by a way the
                 // mask's path conditions do not describe).
@@ -18109,7 +18107,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        // (larp) joins of values made of scalars ([`super::made`]): the numbers they were made as
+        // (ported) joins of values made of scalars ([`super::made`]): the numbers they were made as
         for (m, b, i) in std::mem::take(&mut self.made_phis) {
             let phi = &p.blocks[b].phis[i];
             let mut incoming = Vec::new();
@@ -18123,10 +18121,10 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(m, incoming);
         }
-        // (larp, `DARNER_LARP_LIVE_EDGES=1`) the edges over which a join is read
+        // (the port source, `DARNER_PORTED_LIVE_EDGES=1`) the edges over which a join is read
         // ([`Self::live_edges`]); what the others bring is never read. Off: every edge of a
         // join in `read_phis`, as before.
-        let live = if larp_live_edges() { Some(self.live_edges()) } else { None };
+        let live = if ported_live_edges() { Some(self.live_edges()) } else { None };
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -18226,7 +18224,7 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
-        // (larp) joins of values made of scalars alone ([`super::made`])
+        // (ported) joins of values made of scalars alone ([`super::made`])
         for (v, b, i) in std::mem::take(&mut self.free_phis) {
             let phi = &p.blocks[b].phis[i];
             let mut incoming = Vec::new();

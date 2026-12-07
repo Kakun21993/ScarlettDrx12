@@ -1,5 +1,5 @@
 //! Our own compiled shaders in place of the translator's code, chosen by the
-//! title program's hash (after larp's `shader_replace.rs`, v1.1.0).
+//! title program's hash (after the port source's `shader_replace.rs`, v1.1.0).
 //!
 //! `DARNER_SHADER_REPLACE=<folder>` names a folder of `<hash>.<stage>.dxil`
 //! files: the 16 lower-case hex digits the log prints for a program (`hash=`
@@ -16,7 +16,7 @@
 //! The folder is read once, at the first translation. A file that is not a
 //! usable container is refused with one line. So is one with a `.views` or
 //! `.interface` file beside it: those say what a replacement binds beyond
-//! the translation (larp's structure views, and the interface of a program
+//! the translation (the port source's structure views, and the interface of a program
 //! that does not translate), which this loader does not read yet; without
 //! them such a replacement would read what the host never bound.
 
@@ -197,7 +197,7 @@ fn check(bytes: &[u8], stage: &str, kind: ShaderKind) -> Result<Vec<Binding>, St
     if size != bytes.len() {
         return Err(format!("{} bytes, its container {size}", bytes.len()));
     }
-    // D3D12 refuses a container without its hash (outside developer mode). larp writes a
+    // D3D12 refuses a container without its hash (outside developer mode). The port source writes a
     // missing one itself; here the function that computes it (`darner_shader`'s
     // `emit::container::hash`) is private to that crate, so such a file is refused instead.
     if c.digest == [0; 16] {

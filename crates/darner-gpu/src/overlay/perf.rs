@@ -177,8 +177,8 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
-// (larp called this from its host's present; Darner's present does not call
-// larp's performance panel, so nothing does yet.)
+// (the port source called this from its host's present; Darner's present does not call
+// The port source's performance panel, so nothing does yet.)
 #[allow(unused_imports)]
 pub(crate) use sampler::frame;
 

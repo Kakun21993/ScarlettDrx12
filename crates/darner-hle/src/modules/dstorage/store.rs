@@ -2,7 +2,7 @@
 //! the bytes a BCPack request (with or without zlib before it) from a file
 //! decoded to, kept across runs, so that the same request again is a read
 //! of the store and a copy, with no inflate and no BCPack decode. Ported
-//! from CNF's `dstorage/store.rs`.
+//! from the port source's `dstorage/store.rs`.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -73,20 +73,20 @@ const FREE_RESERVE: u64 = 4 << 30;
 const FREE_CHECK_EVERY: u64 = 256 << 20;
 /// A line of counts at most this often (seconds), when there are any.
 const REPORT_EVERY: u64 = 30;
-/// Largest thread-local read scratch buffer kept between hits (larp I/O).
+/// Largest thread-local read scratch buffer kept between hits (the port source I/O).
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are written with their record head in one
-/// write (larp I/O).
+/// write (the port source I/O).
 const WRITE_MERGE_MAX: usize = 16 << 10;
 
-/// `DARNER_LARP_STORE_IO=1`: larp's store I/O. The writer reuses one buffer
+/// `DARNER_PORTED_STORE_IO=1`: the port source's store I/O. The writer reuses one buffer
 /// and writes a small payload together with its record head in one write;
 /// a hit reads into a per-thread scratch buffer that is kept between hits
 /// (up to 8 MiB) instead of a new one. The bytes on disk and served are the
 /// same either way.
-fn larp_io() -> bool {
+fn ported_io() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DARNER_LARP_STORE_IO").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("DARNER_PORTED_STORE_IO").is_ok_and(|v| v.trim() == "1"))
 }
 
 const FILE_SHARE_READ: u32 = 1;
@@ -168,7 +168,7 @@ fn cap_from_env() -> u64 {
     parse_cap_bytes(std::env::var("DARNER_DSTORAGE_CACHE_GB").ok().as_deref())
 }
 
-/// The cap in bytes from a `DARNER_DSTORAGE_CACHE_GB` value (from larp).
+/// The cap in bytes from a `DARNER_DSTORAGE_CACHE_GB` value (from the port source).
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_CAP_GB)
@@ -190,7 +190,7 @@ pub(crate) fn global() -> Option<&'static Store> {
     STORE.get().copied()
 }
 
-/// The store's line of the diagnostics report (larp's `stats`, every five
+/// The store's line of the diagnostics report (the port source's `stats`, every five
 /// seconds): its counts since the last line, which the writer's own
 /// 30-second line then does not repeat.
 #[cfg(feature = "diagnostics")]
@@ -252,7 +252,7 @@ fn identity() -> [u8; 32] {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
-    // From larp: the old-BC7 A/B switch changes what the decoder writes for
+    // From the port source: the old-BC7 A/B switch changes what the decoder writes for
     // BC7, so a store made with it on is another store. Hashed only when on,
     // so that a store made with it off keeps its identity.
     if darner_formats::bcpack::old_bc7_reading() {
@@ -306,8 +306,8 @@ fn crc32(bytes: &[u8]) -> u32 {
     zlib_rs::crc32::crc32(0, bytes)
 }
 
-/// Writes an entry's data record at `loc.offset` the larp way
-/// (`DARNER_LARP_STORE_IO=1`): the head built in `write_buf` (reused across
+/// Writes an entry's data record at `loc.offset` the ported way
+/// (`DARNER_PORTED_STORE_IO=1`): the head built in `write_buf` (reused across
 /// entries), with the payload in the same write when it is at most
 /// [`WRITE_MERGE_MAX`] bytes. A buffer grown past [`SCRATCH_RETAIN_CAP`] is
 /// let go afterwards.
@@ -480,7 +480,7 @@ impl Store {
     fn write(&self, mut files: Files) {
         let mut since_free_check = FREE_CHECK_EVERY;
         let mut reported = std::time::Instant::now();
-        // Reused for every record with `DARNER_LARP_STORE_IO=1`.
+        // Reused for every record with `DARNER_PORTED_STORE_IO=1`.
         let mut write_buf = Vec::new();
         loop {
             let entry = {
@@ -515,7 +515,7 @@ impl Store {
                 continue;
             }
             let bytes = &entry.bytes.0;
-            // From larp: a path or result too long for the record's u32
+            // From the port source: a path or result too long for the record's u32
             // lengths is not stored.
             let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
                 self.counts.dropped.fetch_add(1, Relaxed);
@@ -552,7 +552,7 @@ impl Store {
                 continue;
             }
             let record = index_record(&entry.key, &loc);
-            let written = (if larp_io() {
+            let written = (if ported_io() {
                 write_record_merged(&files, &entry, bytes, &loc, &mut write_buf)
             } else {
                 let mut head = Vec::with_capacity(RECORD_HEAD + entry.path.len());
@@ -739,7 +739,7 @@ impl Store {
 }
 
 /// A stored result read back: the data record, the decoded bytes at
-/// `start..end` of it (with `DARNER_LARP_STORE_IO=1` the record is this
+/// `start..end` of it (with `DARNER_PORTED_STORE_IO=1` the record is this
 /// thread's scratch buffer, which may be longer, and goes back on drop).
 pub(crate) struct Stored {
     record: Vec<u8>,
@@ -754,7 +754,7 @@ impl Stored {
 }
 
 thread_local! {
-    /// This thread's read buffer kept between hits (larp I/O).
+    /// This thread's read buffer kept between hits (the port source I/O).
     static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -775,7 +775,7 @@ fn return_scratch(buf: Vec<u8>) {
 
 impl Drop for Stored {
     fn drop(&mut self) {
-        if larp_io() {
+        if ported_io() {
             return_scratch(std::mem::take(&mut self.record));
         }
     }
@@ -856,9 +856,9 @@ impl Wanted<'_> {
         let Ok(len) = usize::try_from(loc.record_len()) else {
             return Err(Unread::Bad);
         };
-        let larp = larp_io();
-        let mut record = if larp {
-            // larp's way: this thread's kept buffer, grown when short.
+        let ported = ported_io();
+        let mut record = if ported {
+            // the ported way: this thread's kept buffer, grown when short.
             let mut scratch = SCRATCH.with_borrow_mut(std::mem::take);
             if scratch.len() < len {
                 scratch.resize(len, 0);
@@ -884,7 +884,7 @@ impl Wanted<'_> {
             readers[i].1.as_ref().map(|f| read_all_at(f, &mut record[..len], loc.offset).is_ok())
         });
         let Some(read) = read else {
-            if larp {
+            if ported {
                 return_scratch(record);
             }
             return Err(Unread::NoReader);
@@ -901,7 +901,7 @@ impl Wanted<'_> {
         if ok {
             Ok(Stored { record, start, end: len })
         } else {
-            if larp {
+            if ported {
                 return_scratch(record);
             }
             Err(Unread::Bad)
@@ -939,7 +939,7 @@ impl Wanted<'_> {
             bytes,
         };
         let mut queue = self.store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        // From larp: after a failed write nothing is queued (the writer
+        // From the port source: after a failed write nothing is queued (the writer
         // cleared its queue and would only drop it).
         if !self.store.writing.load(Relaxed) {
             return;
@@ -1207,7 +1207,7 @@ mod tests {
 
     #[test]
     fn cap_parsing_saturates_without_overflow() {
-        // From larp.
+        // From the port source.
         assert_eq!(parse_cap_bytes(None), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("0")), 0);
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
@@ -1216,8 +1216,8 @@ mod tests {
     }
 
     #[test]
-    fn larp_merged_records_are_the_same_bytes_small_and_large() {
-        // `DARNER_LARP_STORE_IO=1` writes a small payload with its head in
+    fn ported_merged_records_are_the_same_bytes_small_and_large() {
+        // `DARNER_PORTED_STORE_IO=1` writes a small payload with its head in
         // one write and a large one in two: the data file is the same.
         let dir = tempfile::tempdir().unwrap();
         let id = file_id(dir.path());
@@ -1263,7 +1263,7 @@ mod tests {
 
     #[test]
     fn an_outsized_scratch_buffer_is_not_kept() {
-        // From larp: the per-thread read buffer keeps at most 8 MiB.
+        // From the port source: the per-thread read buffer keeps at most 8 MiB.
         SCRATCH.with_borrow_mut(|s| *s = Vec::new());
         return_scratch(Vec::with_capacity(SCRATCH_RETAIN_CAP + 4096));
         assert_eq!(SCRATCH.with_borrow(Vec::capacity), 0);

@@ -98,10 +98,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.extend(placement::module());
     // The title's `Sleep`, with its caller noted for the frame's waits
-    // (`DARNER_CARD_TIMES`; a plain `Sleep` otherwise). From larp, behind
-    // `DARNER_LARP_FRAMEWAITS=1`: Darner passes the title's `Sleep` to the host.
+    // (`DARNER_CARD_TIMES`; a plain `Sleep` otherwise). From the port source, behind
+    // `DARNER_PORTED_FRAMEWAITS=1`: Darner passes the title's `Sleep` to the host.
     #[cfg(windows)]
-    if std::env::var_os("DARNER_LARP_FRAMEWAITS").is_some_and(|v| v == "1") {
+    if std::env::var_os("DARNER_PORTED_FRAMEWAITS").is_some_and(|v| v == "1") {
         all.push(waits::module());
     }
     // Hardware ray tracing (`DARNER_HW_RT=1`): the title's `XboxBvhBuilder.dll` is ours.
@@ -112,7 +112,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     all
 }
 
-/// `DARNER_TRAINER=1` (off by default): a trainer runs inside the title (the Z-ROX mod menu).
+/// `DARNER_TRAINER=1` (off by default): a trainer runs inside the title (a mod menu).
 /// Its controller page is mapped (`gameinput::menu_share`), so its menu opens from the pad.
 pub(crate) fn trainer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -150,18 +150,18 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
-/// Whether larp's NVAPI Reflex runs at all (`DARNER_LARP_REFLEX=1`, read
+/// Whether the port source's NVAPI Reflex runs at all (`DARNER_PORTED_REFLEX=1`, read
 /// once). Off by default: Darner's own Reflex is Streamline's
 /// (`DARNER_REFLEX`, `crate::streamline`), and with this off NVAPI is never
 /// loaded here and no mode is given to the driver.
-fn larp_reflex() -> bool {
+fn ported_reflex() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DARNER_LARP_REFLEX"))
+    *ON.get_or_init(|| crate::switch::on("DARNER_PORTED_REFLEX"))
 }
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    if !larp_reflex() {
+    if !ported_reflex() {
         return String::new();
     }
     let wanted = wanted_now();
@@ -187,7 +187,7 @@ fn wanted_now() -> u8 {
 }
 
 fn api() -> Option<&'static Api> {
-    if !larp_reflex() {
+    if !ported_reflex() {
         return None;
     }
     let wanted = wanted_now();

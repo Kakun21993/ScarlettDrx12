@@ -1,6 +1,6 @@
 //! The hooks of the title's two descriptor table fills
-//! (`DARNER_TABLEFILL=1`, `darner_gpu::tablefill`). Ported from CNF's
-//! `apps/larp/src/hooks.rs` (`descriptor_tables`), as entry hooks: the table
+//! (`DARNER_TABLEFILL=1`, `darner_gpu::tablefill`). Ported from the port source's
+//! `apps/*/src/hooks.rs` (`descriptor_tables`), as entry hooks: the table
 //! is noted at the fill's entry, and the bind that takes the note comes
 //! after the fill returns, on the same thread.
 

@@ -190,9 +190,9 @@ pub(crate) fn load() {
     }
 }
 
-// ---- From larp (`apps/larp/src/mods.rs`): MFG Unlocker's loader with the built-in unlocker
-// and the Streamline pick (`DARNER_LARP_MFG=1`), the `winmm.dll` proxy and larp's `mods\`
-// folders (`DARNER_LARP_MODS=1`), all under `DARNER_HOST_NAME` (`host_name`). Off by default:
+// ---- From the port source (`apps/*/src/mods.rs`): MFG Unlocker's loader with the built-in unlocker
+// and the Streamline pick (`DARNER_PORTED_MFG=1`), the `winmm.dll` proxy and the port source's `mods\`
+// folders (`DARNER_PORTED_MODS=1`), all under `DARNER_HOST_NAME` (`host_name`). Off by default:
 // Darner's `load` above and `play::load_mfg` are the defaults.
 
 use std::collections::HashSet;
@@ -457,7 +457,7 @@ fn warn_ampere_external_unlocker_dlss() {
 }
 
 /// Loads `.dll` and `.asi` mods from `<darner-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\darner\mods`
-/// (larp's loader: only with `DARNER_LARP_MODS=1`, through [`load_all`]). With Darner's own
+/// (the port source's loader: only with `DARNER_PORTED_MODS=1`, through [`load_all`]). With Darner's own
 /// `DARNER_MODS=1` too, the folder [`load`] loads is left to it.
 pub fn load_mods() {
     if std::env::var("DARNER_NO_MODS").is_ok_and(|v| v.trim() == "1") {
@@ -527,29 +527,29 @@ pub fn load_mods() {
     }
 }
 
-/// `DARNER_LARP_MODS=1` (off by default): larp's mod loading ([`load_all`]) beside Darner's
+/// `DARNER_PORTED_MODS=1` (off by default): the port source's mod loading ([`load_all`]) beside Darner's
 /// own ([`load`], `DARNER_MODS=1`).
-pub(crate) fn larp_mods_wanted() -> bool {
-    std::env::var("DARNER_LARP_MODS").is_ok_and(|v| v.trim() == "1")
+pub(crate) fn ported_mods_wanted() -> bool {
+    std::env::var("DARNER_PORTED_MODS").is_ok_and(|v| v.trim() == "1")
 }
 
-/// `DARNER_LARP_MFG=1` (off by default): larp's MFG Unlocker loading ([`load_mfg`]: the
+/// `DARNER_PORTED_MFG=1` (off by default): the port source's MFG Unlocker loading ([`load_mfg`]: the
 /// built-in unlocker on RTX 40/50, the `mfg` folders, the Streamline pick) in place of
 /// Darner's (`play::load_mfg`, `play::load_mfg_from_menu`).
-pub(crate) fn larp_mfg_wanted() -> bool {
-    std::env::var("DARNER_LARP_MFG").is_ok_and(|v| v.trim() == "1")
+pub(crate) fn ported_mfg_wanted() -> bool {
+    std::env::var("DARNER_PORTED_MFG").is_ok_and(|v| v.trim() == "1")
 }
 
-/// larp's order: MFG Unlocker (`DARNER_LARP_MFG=1`), `winmm.dll` (a proxy beside
-/// `darner.exe`, else Windows' own), and larp's `mods\` folders. Only with
-/// `DARNER_LARP_MODS=1` for the last two. `host` (from `host_name::apply`, called before
+/// The port source's order: MFG Unlocker (`DARNER_PORTED_MFG=1`), `winmm.dll` (a proxy beside
+/// `darner.exe`, else Windows' own), and the port source's `mods\` folders. Only with
+/// `DARNER_PORTED_MODS=1` for the last two. `host` (from `host_name::apply`, called before
 /// anything else that can load a mod) is dropped, and the main module's real name back,
 /// when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
-    if larp_mfg_wanted() {
+    if ported_mfg_wanted() {
         load_mfg();
     }
-    if larp_mods_wanted() {
+    if ported_mods_wanted() {
         load_winmm(host.shown_as());
         load_mods();
     }
