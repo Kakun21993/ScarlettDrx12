@@ -435,7 +435,10 @@ thread_local! {
     pub(crate) static TEST_HW_RT_POSITIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DARNER_HW_RT_POSITIONS=1` (off unless 1): with [`hw_rt`], a lifted query
+/// `DARNER_HW_RT_POSITIONS` (on by default with the in-place host side,
+/// [`hw_rt_ported_host`], as Larp has its pool on by default; `=0` turns it
+/// off; off with the legacy side, which has no pool, unless `=1`): with
+/// [`hw_rt`], a lifted query
 /// whose program reads the hit triangle's vertices from the structure (to
 /// make its normal) reads them from the host's pool of hit-triangle
 /// positions ([`SLOT_HIT_POOL`]), where the host has a copy of that
@@ -443,15 +446,26 @@ thread_local! {
 /// it got before (one facing the ray). Only for queries of a structure bound
 /// as a root view (`lower/rayquery.rs`, `pool_vertex`). The host makes the
 /// pool when it is on (`darner-gpu`'s `hwrt::larp`, with
-/// `DARNER_HW_RT_HOST=inplace`). Part of the translation: the shader cache keys
-/// on it.
+/// `DARNER_HW_RT_HOST=inplace`): the one place the default is decided for
+/// the translator and the host. Part of the translation: the shader cache
+/// keys on it (on its value, and on it being on where unset).
 pub fn hw_rt_positions() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HW_RT_POSITIONS.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_POSITIONS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| positions_on(std::env::var_os("DARNER_HW_RT_POSITIONS").as_deref(), hw_rt_ported_host()))
+}
+
+/// [`hw_rt_positions`] of the switch's value (`None`: unset) and whether the
+/// in-place host side is asked for: `1` on, any other value off, unset the
+/// in-place side's default (on). Pure, for testing.
+fn positions_on(value: Option<&std::ffi::OsStr>, in_place: bool) -> bool {
+    match value {
+        Some(v) => v == "1",
+        None => in_place,
+    }
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].
@@ -2662,6 +2676,21 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    /// `DARNER_HW_RT_POSITIONS`: on unset with the in-place host side, off
+    /// unset with the legacy one; `1` on and any other value off with either.
+    #[test]
+    fn hit_positions_default_on_with_the_in_place_host_alone() {
+        use super::positions_on;
+        use std::ffi::OsStr;
+        assert!(positions_on(None, true));
+        assert!(!positions_on(None, false));
+        for in_place in [true, false] {
+            assert!(positions_on(Some(OsStr::new("1")), in_place));
+            assert!(!positions_on(Some(OsStr::new("0")), in_place));
+            assert!(!positions_on(Some(OsStr::new("")), in_place));
+        }
+    }
 
     /// `DARNER_EXACT64`'s form of the three programs refused today (`lower::with_exact_lds`):
     /// folded, with barriers around their LDS that the plain fold has not. From

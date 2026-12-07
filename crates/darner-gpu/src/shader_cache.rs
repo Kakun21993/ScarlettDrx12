@@ -230,6 +230,15 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"DARNER_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // And hit-triangle positions read from the pool when they are on by
+        // default (`DARNER_HW_RT_POSITIONS` unset with the in-place host side,
+        // `darner_shader::emit::hw_rt_positions`): only then, so that the
+        // keys of runs that set the switch (in [`KEYED`] by its value) or run
+        // the legacy side are what they were.
+        if std::env::var_os("DARNER_HW_RT_POSITIONS").is_none() && darner_shader::emit::hw_rt_positions() {
+            bytes.extend_from_slice(b"DARNER_HW_RT_POSITIONS on by default");
+            bytes.push(0);
+        }
         // And the NaN scrub (`DARNER_NAN_SCRUB=1`), only while it is on, as above.
         if std::env::var_os("DARNER_NAN_SCRUB").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"DARNER_NAN_SCRUB=1");

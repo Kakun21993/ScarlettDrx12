@@ -47,7 +47,8 @@ extern "system" fn bvh_freed(memory: u64) -> u64 {
 
 /// Detours `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` in the image at
 /// `base`, both or neither (both entries compared first), and gives the
-/// layer the structure arena's global and the allocation-failure counts.
+/// layer the structure arena's global, the allocation-failure counts and the
+/// pager's window globals.
 /// Only when both are in place does the layer answer the builder's calls
 /// (`rt_host::memory_hooked`); otherwise hardware ray tracing is off for the
 /// run (`rt_host::refused`: the translated ray queries skip procedural
@@ -73,6 +74,18 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
     rt_host::arena_at(base + arena, hooks.and_then(|h| h.bvh_alloc_fail).map(|rva| base + rva));
+    // The pager's windows: the title moves a structure's name from A to B in
+    // its views and instances (`rt_host::windows_at`).
+    let windows = hooks.and_then(|h| {
+        h.stream_pager
+            .map(|p| (p.window_a, p.window_size, p.window_b))
+            .or(h.streamed.map(|s| (s.window_a, s.window_size, s.window_b)))
+            .or(h.pieces.map(|p| (p.globals.window_a, p.globals.window_size, p.globals.window_b)))
+    });
+    match windows {
+        Some((a, size, b)) => rt_host::windows_at(base + a, base + size, base + b),
+        None => log::say(true, format_args!("hook: the pager's windows are not known for this build: structure views that name window B miss")),
+    }
     let placed = [
         ("xmem_alloc_wc_256_or_break", alloc, bvh_alloc as *const () as usize, &BVH_ALLOC),
         ("xmem_free_bvh", free, bvh_freed as *const () as usize, &BVH_FREE),

@@ -50,8 +50,8 @@
 //! [`POSITIONS`]), into 16-bit indices and R32G32B32_FLOAT positions, the
 //! formats the prebuild is told.
 //!
-//! With `DARNER_HW_RT_POSITIONS_MB` or `DARNER_HW_RT_POSITIONS=1` (ours:
-//! both unset, none; [`pool_bytes`]), each host bottom
+//! With `DARNER_HW_RT_POSITIONS_MB` or `DARNER_HW_RT_POSITIONS` (on unless
+//! `=0` on this side, as Larp's pool is; [`pool_bytes`]), each host bottom
 //! level also has a copy of its triangles' positions in one pool buffer
 //! ([`Range`]), written by a pass of ours ([`TRIANGLES`]) from the inputs its
 //! build reads, and each host top level an array of one dword an instance:
@@ -157,10 +157,17 @@ unsafe impl<T> Send for Carried<T> {}
 unsafe impl<T> Sync for Carried<T> {}
 
 /// Heap slots that view the top level at `dest` show it from when `l` is
-/// submitted (its first build or copy there is recorded on it).
+/// submitted (its first build or copy there is recorded on it): those that
+/// name it at `dest`, and those that name it at window B where `dest` lies in
+/// window A ([`windows`]).
 fn show_from(l: &HostList, dest: u64, resource: ID3D12Resource) {
     let kept = Carried(resource);
-    l.at_submit(move || crate::descriptor::refresh_tlas_views(dest, dest, &kept.0));
+    let moved = a_to_b(dest, windows());
+    l.at_submit(move || {
+        for name in std::iter::once(dest).chain(moved) {
+            crate::descriptor::refresh_tlas_views(name, dest, &kept.0);
+        }
+    });
 }
 
 /// Reads a `T` of title memory at `at`; None if it is not readable.
@@ -231,6 +238,96 @@ fn alloc_failures() -> Option<u64> {
         return None;
     }
     Some(read::<u64>(at)?.max(read::<u64>(at + 8)?))
+}
+
+// ---- the title's stream windows ----
+//
+// The title's pager hands streamed resources addresses in window A (the
+// CPU's) and gives the card the same bytes at window B (the GPU's): where it
+// makes a buffer object or sets a root view it moves an address that lies in
+// A to B (`apps/darner` `pieces`, `a_to_b`). Larp replaces the pager with one
+// arena published as both windows, so the move is none there, and keeps the
+// structure buffers out of it (`meets_window`). With the title's own pager
+// (`DARNER_STREAM_ARENA` off) the windows are two reservations of 24 GiB each
+// that cover the card addresses the driver hands out, so a structure buffer
+// cannot be kept out of them: a structure named by a card address in A is
+// built and copied at that name, but the title's views of it and its
+// instances name it at B. Those names are moved back here ([`named`], the
+// instance table's [`moved`] entries).
+
+/// The title's globals that hold its stream windows (A's base, their size,
+/// B's base), in the image; 0: not known for this build.
+static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// The addresses of the title's `g_mem_pager_window_A`, its size and
+/// `g_mem_pager_window_B`.
+pub fn windows_at(a: usize, size: usize, b: usize) {
+    for (at, v) in WINDOWS.iter().zip([a, size, b]) {
+        at.store(v, Ordering::Release);
+    }
+}
+
+/// The title's stream windows now (A's base, their size, B's base); `None`
+/// where not known, before the pager's init, or with one window for both.
+fn windows() -> Option<(u64, u64, u64)> {
+    let [a, size, b] = [0, 1, 2].map(|i| WINDOWS[i].load(Ordering::Acquire) as u64);
+    if a == 0 || size == 0 || b == 0 {
+        return None;
+    }
+    let w = (read::<u64>(a)?, read::<u64>(size)?, read::<u64>(b)?);
+    (w.0 != 0 && w.1 != 0 && w.2 != 0 && w.0 != w.2).then_some(w)
+}
+
+/// `x` moved from window B to window A where it lies in B (`w`: A's base,
+/// the size, B's base), as the title's name for an address of A it moved.
+fn b_to_a(x: u64, w: Option<(u64, u64, u64)>) -> Option<u64> {
+    let (a, size, b) = w?;
+    (x >= b && x - b < size).then(|| x - b + a)
+}
+
+/// `x` moved from window A to window B where it lies in A: the name the
+/// title gives the card for it.
+fn a_to_b(x: u64, w: Option<(u64, u64, u64)>) -> Option<u64> {
+    let (a, size, b) = w?;
+    (x >= a && x - a < size).then(|| x - a + b)
+}
+
+/// The entry of `m` that the title's name `title` names, by `ok`: the one
+/// mapped at `title`, else, where `title` lies in window B, the one at the
+/// address of A the title moved there (`w`), with the key it is mapped at
+/// and whether it was found moved. Pure, for testing.
+fn named<'a, S>(
+    m: &'a BTreeMap<u64, S>,
+    title: u64,
+    w: Option<(u64, u64, u64)>,
+    ok: impl Fn(&S) -> bool,
+) -> Option<(u64, &'a S, bool)> {
+    if let Some(s) = m.get(&title).filter(|s| ok(s)) {
+        return Some((title, s, false));
+    }
+    let at = b_to_a(title, w)?;
+    m.get(&at).filter(|s| ok(s)).map(|s| (at, s, true))
+}
+
+/// The instance table `table` (name, card address pairs in the order of the
+/// names) and its `offsets` (one an entry) with an entry more for each name
+/// in window A: its name in window B, which the title's instances give it
+/// (`w`), where no entry has that name already; in the order of the names
+/// again. Pure, for testing.
+fn moved(table: &mut Vec<u64>, offsets: &mut Vec<u32>, w: Option<(u64, u64, u64)>) {
+    let n = offsets.len().min(table.len() / 2);
+    let names: BTreeSet<u64> = (0..n).map(|i| table[2 * i]).collect();
+    let more: Vec<(u64, u64, u32)> = (0..n)
+        .filter_map(|i| a_to_b(table[2 * i], w).map(|b| (b, table[2 * i + 1], offsets[i])))
+        .filter(|(b, ..)| !names.contains(b))
+        .collect();
+    if more.is_empty() {
+        return;
+    }
+    let mut all: Vec<(u64, u64, u32)> = (0..n).map(|i| (table[2 * i], table[2 * i + 1], offsets[i])).chain(more).collect();
+    all.sort_unstable_by_key(|e| e.0);
+    *table = all.iter().flat_map(|e| [e.0, e.1]).collect();
+    *offsets = all.iter().map(|e| e.2).collect();
 }
 
 // ---- counts ----
@@ -314,7 +411,19 @@ const C_DECODED: usize = 52;
 const C_POSITIONS: usize = 53;
 const C_POSITION_VERTICES: usize = 54;
 /// Builds refused, by [`Refusal`]; then prebuilds answered 0, by the same.
-const C_REFUSED: usize = 55;
+/// Structure views: bound through the window move ([`named`]; also counted
+/// as bound to a host top level); bound empty by why: no name, a name that
+/// is mapped to no top level, a heap slot's top level whose first build is
+/// not submitted yet. Copies refused as larger than the range the title gave
+/// (of [`C_LARGER`]). Compacted sizes the title copied out of an answered
+/// slot, answered after the list ran ([`size_copied`]).
+const C_BOUND_MOVED: usize = 55;
+const C_BOUND_NONE: usize = 56;
+const C_BOUND_UNMAPPED: usize = 57;
+const C_BOUND_UNSHOWN: usize = 58;
+const C_LARGER_COPY: usize = 59;
+const C_POST_COPIED: usize = 60;
+const C_REFUSED: usize = 61;
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 const C_COUNT: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
 static C: [AtomicU64; C_COUNT] = [const { AtomicU64::new(0) }; C_COUNT];
@@ -604,6 +713,9 @@ fn live() -> Arc<Live> {
         let (table, offsets, buffers, leases, ranges) = live_parts(items, count);
         (at, table, offsets, buffers, leases, ranges)
     };
+    // (the names the title's instances give bottom levels in window A)
+    let (mut table, mut offsets) = (table, offsets);
+    moved(&mut table, &mut offsets, windows());
     // (in the order of the title addresses: the map's)
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
@@ -689,16 +801,15 @@ fn shown() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
 /// holds until `list` is reset.
 pub(crate) fn bind(list: &HostList, title: u64) -> u64 {
     let Some(mgr) = super::manager() else { return 0 };
+    let w = windows();
     let top = (title != 0)
         .then(|| {
-            map_read()
-                .as_ref()
-                .and_then(|m| m.get(&title))
-                .filter(|s| s.top)
-                .map(|s| (s.gpu, s.resource.clone(), s.holds.clone(), s.ranges.clone()))
+            map_read().as_ref().and_then(|m| named(m, title, w, |s| s.top)).map(|(_, s, moved)| {
+                (s.gpu, s.resource.clone(), s.holds.clone(), s.ranges.clone(), moved)
+            })
         })
         .flatten();
-    if let Some((gpu, resource, holds, ranges)) = top {
+    if let Some((gpu, resource, holds, ranges, moved)) = top {
         list.keep(&resource);
         if let Some(holds) = holds {
             list.hold(Box::new(holds));
@@ -707,10 +818,13 @@ pub(crate) fn bind(list: &HostList, title: u64) -> u64 {
             list.hold(Box::new(ranges));
         }
         add(C_BOUND_HOST, 1);
+        if moved {
+            add(C_BOUND_MOVED, 1);
+        }
         return gpu;
     }
+    missed(title, if title == 0 { C_BOUND_NONE } else { C_BOUND_UNMAPPED }, w);
     list.keep(&mgr.empty_tlas.buffer);
-    add(C_BOUND_EMPTY, 1);
     mgr.empty_tlas.gpu_va
 }
 
@@ -719,24 +833,68 @@ pub(crate) fn bind(list: &HostList, title: u64) -> u64 {
 /// buffer the slot keeps.
 pub(crate) fn view(title: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = super::manager()?;
-    let first_run = title != 0 && shown().contains(&title);
-    let top = first_run
-        .then(|| map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).map(|s| (s.gpu, s.resource.clone())))
+    let w = windows();
+    let top = (title != 0)
+        .then(|| {
+            map_read()
+                .as_ref()
+                .and_then(|m| named(m, title, w, |s| s.top))
+                .map(|(at, s, moved)| (at, s.gpu, s.resource.clone(), moved))
+        })
         .flatten();
-    if let Some(top) = top {
-        add(C_BOUND_HOST, 1);
-        return Some(top);
+    match top {
+        Some((at, gpu, resource, moved)) if shown().contains(&at) => {
+            add(C_BOUND_HOST, 1);
+            if moved {
+                add(C_BOUND_MOVED, 1);
+            }
+            Some((gpu, resource))
+        }
+        _ => {
+            let why = match (title, top) {
+                (0, _) => C_BOUND_NONE,
+                (_, None) => C_BOUND_UNMAPPED,
+                (_, Some(_)) => C_BOUND_UNSHOWN,
+            };
+            missed(title, why, w);
+            Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
+        }
     }
+}
+
+/// A structure view bound to the empty top level, counted by `why`; the
+/// first 8 named ones said with what lies at their name.
+fn missed(title: u64, why: usize, w: Option<(u64, u64, u64)>) {
     add(C_BOUND_EMPTY, 1);
-    Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
+    add(why, 1);
+    if title == 0 || why != C_BOUND_UNMAPPED {
+        return;
+    }
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        let (mapped, moved) = {
+            let m = map_read();
+            let at = |a: u64| m.as_ref().and_then(|m| m.get(&a)).map(|s| if s.top { "a top level" } else { "a bottom level" });
+            (at(title), b_to_a(title, w).and_then(at))
+        };
+        tracing::warn!(
+            title = format_args!("{title:#x}"),
+            mapped = mapped.unwrap_or("nothing"),
+            in_window_b = b_to_a(title, w).is_some(),
+            moved_back = moved.unwrap_or("nothing"),
+            windows = ?w.map(|(a, size, b)| format!("A {a:#x} B {b:#x} size {size:#x}")),
+            "host ray tracing: a structure view names no host top level; bound to the empty one (the first 8 are said)"
+        );
+    }
 }
 
 // ---- the positions' pool ----
 
 /// The pool's size, `DARNER_HW_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool
 /// offset is a dword; Larp's `LARP_RT_POSITIONS_MB`, default 512 there).
-/// Unset: [`POOL_MB`] with `DARNER_HW_RT_POSITIONS=1` (the translated
-/// programs read the pool, `darner_shader::emit::hw_rt_positions`), else no
+/// Unset: [`POOL_MB`] with `DARNER_HW_RT_POSITIONS` on (the translated
+/// programs read the pool; on by default with this side,
+/// `darner_shader::emit::hw_rt_positions` decides), else no
 /// pool, no copies and no instance arrays (the pool here is a whole buffer,
 /// not Larp's reserved one).
 fn pool_bytes() -> Option<u64> {
@@ -751,7 +909,7 @@ fn pool_bytes() -> Option<u64> {
     })
 }
 
-/// [`pool_bytes`] with `DARNER_HW_RT_POSITIONS=1` and no size given: Larp's
+/// [`pool_bytes`] with `DARNER_HW_RT_POSITIONS` on and no size given: Larp's
 /// default. Not measured here (a copy is 36 bytes a triangle: 512 MiB hold
 /// 14.9 million); the pool is card memory for the process's life.
 const POOL_MB: u64 = 512;
@@ -993,7 +1151,7 @@ pub(crate) fn bind_with_array(list: &HostList, title: u64) -> Option<(u64, u64)>
     let pool = pool()?;
     let gpu = bind(list, title);
     let array = (title != 0)
-        .then(|| map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).and_then(|s| s.range.clone()))
+        .then(|| map_read().as_ref().and_then(|m| named(m, title, windows(), |s| s.top)).and_then(|(_, s, _)| s.range.clone()))
         .flatten();
     let at = match array {
         Some(r) => {
@@ -1219,8 +1377,11 @@ const ASIDE_MOST: usize = 16;
 /// is made, then released, so that the next is not the same range again. A
 /// structure in such a buffer is named by its card address, a prebuilt one
 /// by its address in streamed memory: so no name is both, and the title's
-/// window test on a top level's view address is never true. `None` when no
-/// buffer could be made, or every one tried met the range.
+/// window test on a top level's view address is never true. (That range is
+/// known only with `DARNER_STREAM_ARENA=1`; the title's own windows are not
+/// avoided, and the names the title moves out of them are moved back where
+/// they are looked up: [`windows`].) `None` when no buffer could be made, or
+/// every one tried met the range.
 fn structure_buffer(size: u64, what: &'static str) -> Option<ID3D12Resource> {
     let device = &super::manager()?.device;
     let mut aside = Vec::new();
@@ -1406,6 +1567,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<ID3D12Resource> {
                     "hardware ray tracing, in place:a structure's host size is larger than the range the title gave it; refused \
                      (the first 8 are said)"
                 );
+            }
+            if what.ends_with("copy") {
+                add(C_LARGER_COPY, 1);
             }
             refuse(C_LARGER)
         }
@@ -2744,13 +2908,45 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
     Some(Arc::new(PostBuild { resource, data }))
 }
 
+/// The last answer of each post-build slot of the title's (its address): the
+/// buffer holding the compacted size and the address of its qword in the
+/// buffer's mapping. The title numbers the slots from 0 in every build call,
+/// so at most its per-call limit of them exist. (Larp's `SLOTS`.)
+static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, u64)>> = Mutex::new(BTreeMap::new());
+
+fn slots() -> std::sync::MutexGuard<'static, BTreeMap<u64, (Arc<PostBuild>, u64)>> {
+    SLOTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The title copies `len` bytes from `from` to `to` on `l` (its
+/// `CopyBufferRegion`, title addresses). True if `from` is a post-build slot
+/// answered here ([`give_sizes`]): the title's copy of a compacted size into
+/// the readback buffer its CPU reads. The host's size is stored at `to` when
+/// `l` has run, in place of the copy: the slot's bytes in title memory are
+/// not the answer when the copy is done at submission (they come back only
+/// with the slot's landing, after the readback's copy has read them), and the
+/// title sizes the compaction copy's destination by what it reads there.
+/// (Ported from Larp's `size_copied`.)
+pub(crate) fn size_copied(l: &HostList, to: u64, from: u64, len: u64) -> bool {
+    if len != 8 || !made() {
+        return false;
+    }
+    let Some((post, at)) = slots().get(&from).cloned() else { return false };
+    l.defer_write(to as *mut u8, crate::queue::Written::From(at), 8);
+    l.hold(Box::new(post));
+    add(C_POST_COPIED, 1);
+    true
+}
+
 /// After the builds of [`record_jobs`] on `l` (their post-build information
 /// written into `post`, in unordered access), each title ask for a compacted
 /// size of a structure built here (`built`: the job and its qword, if any) is
 /// answered: the qword copied from `post` into the host copy of the title's
-/// destination, declared written, so that the title reads it where it reads
-/// it (the title's own copy into its readback buffer reads the host copy). A
-/// destination that has no copy is not answered (counted).
+/// destination, declared written, so that a reader on the card has it there;
+/// a destination with no copy has it stored in title memory when the list
+/// has run. The title's own copy of the slot into its readback buffer, which
+/// its CPU reads, is answered from the slot's record ([`SLOTS`],
+/// [`size_copied`]).
 fn give_sizes(l: &HostList, post: Option<&Arc<PostBuild>>, jobs: &[Job], built: &[(usize, Option<u32>)]) {
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
@@ -2776,7 +2972,14 @@ fn give_sizes(l: &HostList, post: Option<&Arc<PostBuild>>, jobs: &[Job], built: 
             continue;
         };
         for &dest in &job.posts {
+            // The slot remembers its answer for the title's own copy of it
+            // into the readback buffer its CPU reads ([`size_copied`]).
+            let from = post.data as u64 + 8 * u64::from(slot);
+            slots().insert(dest, (post.clone(), from));
             let Some(copy) = crate::shadow::find(dest, 8).filter(|c| c.left(dest) >= 8) else {
+                // No host copy: the size is stored in title memory when the
+                // list has run.
+                l.defer_write(dest as *mut u8, crate::queue::Written::From(from), 8);
                 add(C_POST_NO_COPY, 1);
                 continue;
             };
@@ -3328,7 +3531,8 @@ pub(crate) fn report_line() {
     tracing::info!(
         "hardware ray tracing, in place:calls build {} rehydrate {} copy {}; built {} updated {} rehydrated {} top levels {} \
          copies {}; live {} bottom {} top; updates without a structure {}; rehydrates over a structure {}; prebuilds \
-         bottom {} top {} (with a stream {}); bound host {} empty {}; instances naming no host structure {}; tables {}",
+         bottom {} top {} (with a stream {}); bound host {} (through window B {}) empty {} (no name {}, naming no top \
+         level {}, first build not submitted {}); instances naming no host structure {}; tables {}",
         got(C_CALL_BUILDS),
         got(C_CALL_REHYDRATES),
         got(C_CALL_COPIES),
@@ -3345,16 +3549,21 @@ pub(crate) fn report_line() {
         got(C_PREBUILD_TOP),
         got(C_PREBUILD_STREAM),
         got(C_BOUND_HOST),
+        got(C_BOUND_MOVED),
         got(C_BOUND_EMPTY),
+        got(C_BOUND_NONE),
+        got(C_BOUND_UNMAPPED),
+        got(C_BOUND_UNSHOWN),
         instance_misses(),
         TABLES.load(Ordering::Relaxed),
     );
     tracing::info!(
         "hardware ray tracing, in place,memory: blocks made {} released {} (title's own {}), arena {arena_n} ({} MB), others \
          {other_n} ({} MB); slabs {slab_n} ({} MB) made {} released {}, {leases} ranges ({} MB); set aside {}; the \
-         title's failed allocations {}; refused larger {} unplaced {}; frees: ended {} none there {} neither {}; ended \
-         with streamed memory {} (unleased {}); scratch none {} ours {} short {} unaligned {}, ours most {} MB; \
-         compacted sizes asked {} given {} no copy {} other type {}; no memory {}, no list {}; clamped {} sanitised {}",
+         title's failed allocations {}; refused larger {} (copies {}) unplaced {}; frees: ended {} none there {} neither \
+         {}; ended with streamed memory {} (unleased {}); scratch none {} ours {} short {} unaligned {}, ours most {} \
+         MB; compacted sizes asked {} given {} no copy {} other type {}, copied to the title's readback {}; no memory \
+         {}, no list {}; clamped {} sanitised {}",
         got(C_BLOCKS_MADE),
         got(C_BLOCKS_RELEASED),
         got(C_BLOCKS_TITLE),
@@ -3367,6 +3576,7 @@ pub(crate) fn report_line() {
         got(C_ASIDE),
         alloc_failures().map_or_else(|| "not known".to_owned(), |n| n.to_string()),
         got(C_LARGER),
+        got(C_LARGER_COPY),
         got(C_UNPLACED),
         got(C_FREED),
         got(C_FREED_OTHER),
@@ -3382,6 +3592,7 @@ pub(crate) fn report_line() {
         got(C_POST_GIVEN),
         got(C_POST_NO_COPY),
         got(C_POST_OTHER_TYPE),
+        got(C_POST_COPIED),
         got(C_NO_MEMORY),
         got(C_NO_LIST),
         got(C_CLAMPED),
@@ -3445,7 +3656,66 @@ pub(crate) fn report_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{TRIANGLES, live_parts};
+    use super::{TRIANGLES, a_to_b, b_to_a, live_parts, moved, named};
+    use std::collections::BTreeMap;
+
+    /// The title's windows of a run with its own pager (A, size, B).
+    const W: Option<(u64, u64, u64)> = Some((0x1_8027_0000, 0x6_0000_0000, 0x7_8027_0000));
+
+    /// An address of window A moves to B by the windows' distance and back;
+    /// one outside a window, or without windows, does not move.
+    #[test]
+    fn names_move_between_the_windows() {
+        assert_eq!(a_to_b(0x4_a193_0000, W), Some(0xa_a193_0000));
+        assert_eq!(b_to_a(0xa_a193_0000, W), Some(0x4_a193_0000));
+        // window A's last byte, B's first
+        assert_eq!(a_to_b(0x7_8026_ffff, W), Some(0xd_8026_ffff));
+        assert_eq!(a_to_b(0x7_8027_0000, W), None);
+        assert_eq!(b_to_a(0x7_8027_0000, W), Some(0x1_8027_0000));
+        assert_eq!(b_to_a(0xd_8027_0000, W), None);
+        // the title's write-combined heap, outside both
+        assert_eq!(b_to_a(0xd_9428_e800, W), None);
+        assert_eq!(a_to_b(0x4_a193_0000, None), None);
+    }
+
+    /// A view's name finds the top level mapped at it, else the one at the
+    /// address of A the title moved to B; never a bottom level, never a
+    /// name outside window B moved.
+    #[test]
+    fn a_view_finds_its_top_level_at_its_name_or_moved_back_from_window_b() {
+        let m: BTreeMap<u64, bool> = [(0x4_a193_0000, true), (0x4_a193_0900, false), (0xd_9428_e800, true)].into();
+        let top = |s: &bool| *s;
+        assert_eq!(named(&m, 0xd_9428_e800, W, top).map(|(k, _, moved)| (k, moved)), Some((0xd_9428_e800, false)));
+        assert_eq!(named(&m, 0xa_a193_0000, W, top).map(|(k, _, moved)| (k, moved)), Some((0x4_a193_0000, true)));
+        assert_eq!(named(&m, 0x4_a193_0000, W, top).map(|(k, _, moved)| (k, moved)), Some((0x4_a193_0000, false)));
+        // a bottom level, moved or not; no windows; an unmapped name
+        assert!(named(&m, 0xa_a193_0900, W, top).is_none());
+        assert!(named(&m, 0x4_a193_0900, W, top).is_none());
+        assert!(named(&m, 0xa_a193_0000, None, top).is_none());
+        assert!(named(&m, 0xa_a193_1000, W, top).is_none());
+    }
+
+    /// The instance table gains an entry at window B for each name in
+    /// window A, keeps its order by name with the offsets beside their
+    /// entries, and never a second entry of a name it has.
+    #[test]
+    fn the_instance_table_also_names_window_a_bottom_levels_at_window_b() {
+        let mut table = vec![0x4_0000_0000, 0x10, 0x7_a1fc_0100, 0x20, 0xa_0000_0000, 0x30];
+        let mut offsets = vec![1, 2, 3];
+        moved(&mut table, &mut offsets, W);
+        // 0x4_0000_0000 moves to 0xa_0000_0000, which is mapped already
+        assert_eq!(table, [0x4_0000_0000, 0x10, 0x7_a1fc_0100, 0x20, 0xa_0000_0000, 0x30]);
+        assert_eq!(offsets, [1, 2, 3]);
+        let mut table = vec![0x2_0000_0000, 0x10, 0x7_a1fc_0100, 0x20, 0xd_9428_e800, 0x30];
+        let mut offsets = vec![1, 2, 3];
+        moved(&mut table, &mut offsets, W);
+        assert_eq!(table, [0x2_0000_0000, 0x10, 0x7_a1fc_0100, 0x20, 0x8_0000_0000, 0x10, 0xd_9428_e800, 0x30]);
+        assert_eq!(offsets, [1, 2, 1, 3]);
+        let mut same = table.clone();
+        let mut same_offsets = offsets.clone();
+        moved(&mut same, &mut same_offsets, None);
+        assert_eq!((same, same_offsets), (table, offsets));
+    }
 
     /// The triangles pass reads its transform once, before its loop, and
     /// still compiles (ported from larp (larpcity), commit 8a84753).
