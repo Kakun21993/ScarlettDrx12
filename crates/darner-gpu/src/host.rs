@@ -20543,8 +20543,10 @@ struct Meter {
     frame_log: Option<frame_log::FrameLog>,
     since: std::time::Instant,
     frames: u32,
-    #[cfg(feature = "diagnostics")]
-    copy_stats_frames: u64,
+    /// The frames presented since the last logged (5-second) line: what the
+    /// counters only that line takes are divided by. `frames` is the last
+    /// second's. Ported from larp (larpcity), commit 646ff2e.
+    line_frames: u64,
     /// Every presented frame's length since the last long `frame times` line (diagnostics: for
     /// the percentiles of `scripts\bench.ps1`), taken from [`Meter::intervals`].
     #[cfg(feature = "diagnostics")]
@@ -20642,8 +20644,7 @@ impl Meter {
             frame_log: frame_log::FrameLog::open(now),
             since: now,
             frames: 0,
-            #[cfg(feature = "diagnostics")]
-            copy_stats_frames: 0,
+            line_frames: 0,
             #[cfg(feature = "diagnostics")]
             each: FrameTimes::default(),
             drawn: crate::draw::drawn(),
@@ -20734,10 +20735,7 @@ impl Meter {
             crate::cardledger::report(crate::frame::current(), host().and_then(|h| h.video_memory()));
         }
         self.table_slot_frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
-        }
+        self.line_frames += 1;
         let now = std::time::Instant::now();
         // Before the swaps below, which the row's totals do not need
         // (`take`) but which would otherwise run first.
@@ -20958,11 +20956,14 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // Counts taken only here span the frames since the last logged
+            // line, not the last second's `frames`.
+            let line_frames = std::mem::take(&mut self.line_frames).max(1) as f64;
             #[cfg(feature = "diagnostics")]
             self.each.line();
             crate::procmem::line();
             crate::cardledger::summary_line();
-            crate::hwrt::report_line(frames);
+            crate::hwrt::report_line(line_frames);
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
@@ -21299,7 +21300,7 @@ impl Meter {
                 // (`crate::shadow::range_memo`): the proof of its saving is
                 // this line's MB beside the frame line's "copies ... MB".
                 let [looks, look_bytes, kept] =
-                    [0, 1, 2].map(|i| crate::shadow::MEMO_SAVED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    [0, 1, 2].map(|i| crate::shadow::MEMO_SAVED[i].swap(0, Ordering::Relaxed) as f64 / line_frames);
                 if looks != 0.0 || kept != 0.0 {
                     tracing::info!(
                         "ranges of copies known as taken whole by the memo alone, per frame (DARNER_RANGE_MEMO=0: \
@@ -21359,7 +21360,7 @@ impl Meter {
             }
             #[cfg(feature = "diagnostics")]
             {
-                let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / line_frames);
                 tracing::info!(
                     "what shaders wrote put into title memory per frame (DARNER_EXACT_BACK): {:.0} pieces in {:.0} writes, {:.1} MB; {:.0} pieces joined over gaps",
                     put[0],
@@ -21367,8 +21368,8 @@ impl Meter {
                     put[2] / 1e6,
                     put[3]
                 );
-                traffic::line(self.copy_stats_frames as f64);
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                traffic::line(line_frames);
+                crate::copystat::log(line_frames);
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",
