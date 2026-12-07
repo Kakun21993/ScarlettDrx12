@@ -135,9 +135,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),
-    // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
-    ("DARNER_TEXSPK_PASS_MS", "8"),
+    // A frame's texture passes within a budget together; helpers woken at each submission's start
+    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1). Since 2026-12-07 the
+    // budget is `auto`: it follows the frame's slack between 8 and 16 ms, the flat cap
+    // (DARNER_TEXSPK_AUTO_FLAT) on. Route at 2560x1440: frame mean 2.2 ms lower, frames over
+    // 40 ms 12 per 1000 against 31 under the doubled and tripled cap. `=8` restores the old one.
+    ("DARNER_TEXSPK_PASS_MS", "auto"),
     ("DARNER_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("DARNER_HELPER_PRIORITY", "1"),
