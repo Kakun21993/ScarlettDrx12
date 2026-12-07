@@ -749,6 +749,12 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Whether the host refused `p` for good (or a shader of it does not translate): it was made
+/// and has no host pipeline. (After CNF-Larp 2026-12-06e.)
+pub(crate) fn refused(p: &Pending) -> bool {
+    matches!(p.made.get(), Some(None))
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {

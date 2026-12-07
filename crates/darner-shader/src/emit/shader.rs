@@ -1301,7 +1301,12 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        // (Left out in the retry after a host refusal where the host's waves are all of
+        // that size: `super::translate_conservative`, after CNF-Larp.)
+        let pinned = self
+            .wave_size
+            .filter(|&n| !(super::lower::unpinned_on() && super::lower::pin_droppable(n)));
+        if let Some(n) = pinned {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1405,7 +1410,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: pinned,
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

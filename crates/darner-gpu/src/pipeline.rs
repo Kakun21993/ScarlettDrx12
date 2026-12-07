@@ -161,6 +161,9 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Its code is a replacement's (`DARNER_SHADER_REPLACE`, [`replace`]): it has no
+    /// conservative translation for the retry after a refusal (`host::retry_conservative`).
+    pub(crate) replaced: bool,
 }
 
 #[cfg(windows)]
@@ -193,7 +196,7 @@ impl Shader {
                 if !self.masked
                     && let Ok(t) = &mut done
                 {
-                    replace::apply(&self.hash, self.stage, &mut t.host);
+                    t.replaced = replace::apply(&self.hash, self.stage, &mut t.host);
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -306,6 +309,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         stores_by_address: write_kind == ShaderWrites::RawAddress,
         writes: write_kind != ShaderWrites::None,
         picks: Default::default(),
+        replaced: false,
     })
 }
 
@@ -590,6 +594,25 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
+/// its shaders, by stage, hash and the title's name (`crate::indirect::direct::guard`; after
+/// CNF-Larp 2026-12-06e).
+#[cfg(windows)]
+pub(crate) fn refused(this: This) -> Option<String> {
+    if this.is_null() || !make::refused(&pipeline(this).host) {
+        return None;
+    }
+    let named: Vec<String> = pipeline(this)
+        .shaders
+        .iter()
+        .map(|s| {
+            let name = crate::cardmeter::program_name(&s.container).unwrap_or_else(|| "?".to_owned());
+            format!("{} {} {name}", s.stage, s.hash)
+        })
+        .collect();
+    Some(named.join(", "))
 }
 
 /// The host pipeline of a title pipeline for a draw under the console's

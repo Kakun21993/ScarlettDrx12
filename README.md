@@ -1801,6 +1801,7 @@ For logs and tests:
 | `DARNER_MENU_NO_DLSS_NOTE` | none | not a setting | Internal: the message darner.exe shows when something was turned off because DLSS is off (frame generation, or a Series S size that needs DLSS). Never saved or read as a setting. |
 | `DARNER_PAD_LOG` | 1 = on | off (not set) | Logs every button change of a Stadia controller with its raw codes, to check the button layout. |
 | `DARNER_PIPELINE_DROP_LOG` | 0, 1 (0 = off) | 1 (on) | Logs which shaders a frame's skipped draws were waiting for (at most 4 lines a second). |
+| `DARNER_PIPELINE_RETRY` | 0, 1 (0 = off) | 1 (on) | A compute pipeline the driver refuses is made once more from a translation without the wave-size pin, where every wave of the card has that size anyway; a line in the log for each, and a count on the "pipelines:" line. Pipelines the driver accepts are not changed. |
 | `DARNER_POKE` | &lt;rva>:&lt;byte>,... in hex | off (not set) | Debugging aid: writes those bytes into the game's memory twice a second. Only in builds with diagnostics. |
 | `DARNER_POOL_STATS` | 0, 1 (1 = on) | off (not set) | Logs every five seconds how full the texture memory blocks are and how textures are spread across them. |
 | `DARNER_POP_ALL` | 0, 1 (1 = on) | off (not set) | With DARNER_POP_WATCH and DARNER_POP_FOLDER, saves a small picture of every frame watched, not only those around a texture pop. |
@@ -1813,6 +1814,7 @@ For logs and tests:
 | `DARNER_QUEUE_CENSUS` | 0, 1 (1 = on) | off (not set) | Counts in the log how much work the game sends to each of its GPU queues (compute, copy), which all run on one queue here. |
 | `DARNER_QUEUE_GAPS` | 0, 1 (1 = on) | off (not set) | Logs why the GPU queue sat empty between frames (nothing sent, still recording, waiting on a fence or a value). |
 | `DARNER_REFRESH_CHECK` | 0, 1 (1 = on) | off (not set) | After each refresh of a copy, samples game memory and logs blocks that changed without any notice (where the card would read old bytes). |
+| `DARNER_REFUSE_PIPELINES` | shader hashes (16 hex digits), comma-separated, each optionally with `:all` | off (not set) | A test of `DARNER_PIPELINE_RETRY`: the compute pipelines of those programs are taken as refused by the driver; with `:all` the retry is refused too. |
 | `DARNER_RELAY_TIMING` | 1 = on | off (not set) | Writes log lines with how long the relay thread waited for the card and for its locks when those waits are slow. For finding where a frame's time goes. |
 | `DARNER_REMAP_TIMING` | 1 = on | off (not set) | Logs slow page-mapping operations of the game: how long they waited for locks and how long the mapping took. |
 | `DARNER_SHADER_CAPS` | 1 = on | off (not set) | A pipeline the driver refuses, although the card supports everything it asks for, is tried once more straight from the driver and the result logged. For bug reports from cards we do not have. |

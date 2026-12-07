@@ -2408,6 +2408,9 @@ fn create() -> anyhow::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             darner_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // (and the narrowest: whether a wave-size pin may be left out in the retry after a
+            // refused pipeline, `darner_shader::emit::pin_droppable`; changes no plain translation)
+            darner_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             // `DARNER_HOST_RDNA=1` takes any card for one, to time `DARNER_RDNA_FLOAT`'s
             // host-neutral bits (2, the legacy products) elsewhere.

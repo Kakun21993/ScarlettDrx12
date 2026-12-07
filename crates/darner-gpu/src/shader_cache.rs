@@ -422,11 +422,37 @@ pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<Host
 /// apart from its plain one.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
-    shader_variant_as(container, None, true)
+    shader_variant_as(container, None, true, false)
+}
+
+/// The conservative translation (`darner_shader::emit::translate_conservative`), for the
+/// retry after the host refused a compute program's pipeline (`pipeline::host`): an entry of
+/// its own ([`conservative_key`]), as in CNF-Larp 2026-12-06e (`host_shader_conservative`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_conservative(container: &[u8]) -> Result<HostShader, String> {
+    shader_variant_as(container, None, false, true)
 }
 
 fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
-    shader_variant_as(container, link, false)
+    shader_variant_as(container, link, false, false)
+}
+
+/// The key of the conservative translation: apart from the plain one, which stays as it was,
+/// and with whether the host's waves are all of one size, which decides what it leaves out
+/// (`darner_shader::emit::pin_droppable`; CNF-Larp has those two bits in every key, here they
+/// are in this variant's alone, so no other shader's key changes).
+fn conservative_key(key: [u8; 32], conservative: bool) -> [u8; 32] {
+    if !conservative {
+        return key;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&key);
+    hasher.update(b"conservative: no wave-size pin");
+    hasher.update(&[
+        u8::from(darner_shader::emit::pin_droppable(32)),
+        u8::from(darner_shader::emit::pin_droppable(64)),
+    ]);
+    *hasher.finalize().as_bytes()
 }
 
 fn variant_masked(link: Option<&MeshLink<'_>>, masked: bool) -> bool {
@@ -502,7 +528,12 @@ fn postfx_key(key: [u8; 32], strips: darner_shader::emit::Strips) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
+fn shader_variant_as(
+    container: &[u8],
+    link: Option<MeshLink<'_>>,
+    masked: bool,
+    conservative: bool,
+) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
     let strips = emit::postfx_strips_for(container, postfx_asked());
@@ -519,7 +550,8 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
         emit::with_program(&hash[..16], || {
-            let out = emit::with_postfx_strips(strips, || if masked { emit::with_pixel_mask(run) } else { run() });
+            let variant = || if masked { emit::with_pixel_mask(run) } else { run() };
+            let out = emit::with_postfx_strips(strips, || if conservative { emit::conservatively(variant) } else { variant() });
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -535,7 +567,7 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         })
         .map_err(|e| e.to_string())
     };
-    let key = postfx_key(variant_key(build(), link.as_ref(), masked), strips);
+    let key = conservative_key(postfx_key(variant_key(build(), link.as_ref(), masked), strips), conservative);
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -1089,6 +1121,15 @@ mod tests {
         }
         assert_eq!(outputs, [1, 0, 2, 0, 1]);
         assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
+
+    /// The retry's conservative translation has an entry of its own; the plain key is as it was.
+    #[test]
+    fn conservative_translations_are_keyed_apart() {
+        let base = [9u8; 32];
+        assert_eq!(conservative_key(base, false), base);
+        assert_ne!(conservative_key(base, true), base);
+        assert_ne!(conservative_key(base, true), variant_key(base, None, true));
     }
 
     #[test]

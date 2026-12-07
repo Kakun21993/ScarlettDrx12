@@ -157,6 +157,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{TableBufferSites, host_settings, last_table_buffer_sites, table_buffer_totals, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{pin_droppable, set_host_min_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
@@ -1015,6 +1016,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     })
+}
+
+/// [`translate`] as the retry after the host refused the program's pipeline: the same
+/// translation, bindings and all, without the `WaveSize` pin where every host wave has that
+/// size anyway ([`pin_droppable`]), so the pin cannot be what a driver refuses. The same
+/// bytes as [`translate`]'s where nothing is left out. (Ported from CNF-Larp 2026-12-06e.)
+pub fn translate_conservative(container: &[u8]) -> Result<HostShader, ShaderError> {
+    conservatively(|| translate(container))
+}
+
+/// Runs `f` (translations on this thread) as [`translate_conservative`] translates.
+pub fn conservatively<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_unpinned(f)
 }
 
 /// Runs `f`, which translates the program in `container` (stage by stage, as `victory

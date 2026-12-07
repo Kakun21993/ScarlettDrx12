@@ -20,6 +20,10 @@ static FREED: AtomicU64 = AtomicU64::new(0);
 static AGAIN: AtomicU64 = AtomicU64::new(0);
 static AGAIN_MS: [AtomicU64; BOUNDS_MS.len()] = [const { AtomicU64::new(0) }; BOUNDS_MS.len()];
 static AGAIN_LONGEST_MS: AtomicU64 = AtomicU64::new(0);
+/// Compute pipelines the host refused that were made again from the conservative translation
+/// (`DARNER_PIPELINE_RETRY`, `super::host::retry_conservative`): tried, and made.
+static RETRIED: AtomicU64 = AtomicU64::new(0);
+static RETRY_MADE: AtomicU64 = AtomicU64::new(0);
 /// When the line was last logged ([`tick`]).
 static SAID_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -71,6 +75,13 @@ pub(crate) fn made_again(ms: u64) {
     AGAIN_LONGEST_MS.fetch_max(ms, Relaxed);
 }
 
+/// A refused compute pipeline was tried again from its conservative translation; `made`:
+/// the host took it.
+pub(crate) fn retried(made: bool) {
+    RETRIED.fetch_add(1, Relaxed);
+    RETRY_MADE.fetch_add(u64::from(made), Relaxed);
+}
+
 fn bucket(ms: u64) -> usize {
     BOUNDS_MS.iter().position(|&b| ms < b).unwrap_or(BOUNDS_MS.len() - 1)
 }
@@ -115,7 +126,7 @@ fn say(when: &str) {
     let counts: Vec<u64> = AGAIN_MS.iter().map(|b| b.load(Relaxed)).collect();
     let median = median_under(&counts);
     tracing::info!(
-        "pipelines{when}: live objects {} (graphics {g}, compute {c}, mesh {m}), made ahead and released {} (objects really freed {}: the last reference went), asked for again after a release {} (remade from the library in ms: median under {}, longest {}), kept for a rebuild {}",
+        "pipelines{when}: live objects {} (graphics {g}, compute {c}, mesh {m}), made ahead and released {} (objects really freed {}: the last reference went), asked for again after a release {} (remade from the library in ms: median under {}, longest {}), kept for a rebuild {}, refused and retried without the wave-size pin {} (made {})",
         g + c + m,
         super::make::released(),
         FREED.load(Relaxed),
@@ -123,5 +134,7 @@ fn say(when: &str) {
         if median == u64::MAX { "2048 or over".to_owned() } else { median.to_string() },
         AGAIN_LONGEST_MS.load(Relaxed),
         super::library::kept_objects(),
+        RETRIED.load(Relaxed),
+        RETRY_MADE.load(Relaxed),
     );
 }

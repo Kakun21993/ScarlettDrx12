@@ -6951,6 +6951,9 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             not_run(self.pipeline as This);
+            if let Some(shaders) = crate::pipeline::refused(self.pipeline as This) {
+                crate::indirect::direct::guard(&shaders);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -9721,6 +9724,11 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            if kind == DISPATCH
+                && let Some(shaders) = crate::pipeline::refused(self.pipeline as This)
+            {
+                crate::indirect::direct::guard(&shaders);
+            }
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
@@ -9792,7 +9800,8 @@ impl State {
         }
         // `DARNER_INDIRECT_DIRECT` (`crate::indirect::direct`): the record
         // is executed where it is, in its host copy, with no clamp pass.
-        let direct_mode = crate::indirect::direct::mode();
+        // (Never after a refused program's dispatch was dropped: `crate::indirect::direct::guard`.)
+        let direct_mode = if crate::indirect::direct::guarded() { 0 } else { crate::indirect::direct::mode() };
         let direct = crate::indirect::direct::runs_direct(
             direct_mode,
             kind,
