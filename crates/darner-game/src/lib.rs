@@ -631,10 +631,78 @@ mod tests {
             ];
             changed.extend(hooked.iter().map(|f| ("stream pager hook".to_owned(), f.rva, f.entry.len())));
         }
+        changed.extend(record_guard_places(hooks));
         changed.push(("key prompts' hook".to_owned(), build.key_prompts.string_assign.0 as usize, ENTRY));
         changed.extend(darner_loader::frame_rate::SITES.iter().map(|x| ("frame rate site".to_owned(), x.at, x.len)));
         changed.extend(darner_loader::heap_sites::sites().iter().map(|x| (format!("heap hook site {}", x.name), x.window, x.len as usize)));
         changed
+    }
+
+    /// The record guard's hooked entry and the places it relies on unchanged
+    /// (it calls the kill and the compaction): (name, offset, bytes).
+    #[cfg(windows)]
+    fn record_guard_places(hooks: &hooks::Hooks) -> Vec<(String, usize, usize)> {
+        let Some(r) = hooks.record_set_guard else { return Vec::new() };
+        let mut ours = vec![
+            ("record guard's pusher hook".to_owned(), r.pusher.rva, r.pusher.entry.len()),
+            ("record guard's pusher call".to_owned(), r.pusher_call.rva, r.pusher_call.bytes.len()),
+        ];
+        for (name, c) in [
+            ("pusher body", &r.pusher_body),
+            ("kill", &r.kill),
+            ("kill clear", &r.kill_clear),
+            ("kill release", &r.kill_release),
+            ("compaction", &r.compact),
+            ("grow's store", &r.grow_cap_store),
+            ("dedup's keep", &r.dedup_keep),
+        ] {
+            ours.push((format!("record guard's {name}"), c.rva, c.bytes.len()));
+        }
+        ours
+    }
+
+    /// The record guard (`apps/darner` `record_guard.rs`, on by default):
+    /// its hooked entry and every place it relies on, apart from every other
+    /// change to title code the tables know (`subrender`'s, the range
+    /// allocator's, the audio lock's and the console instructions' too), and
+    /// from one another.
+    #[cfg(windows)]
+    #[test]
+    fn record_guard_touches_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let ours = record_guard_places(hooks);
+            if ours.is_empty() {
+                continue;
+            }
+            let mut changed: Vec<(String, usize, usize)> =
+                other_code_changes(build, hooks).into_iter().filter(|(name, _, _)| !name.starts_with("record guard's")).collect();
+            if let Some(s) = hooks.subrender {
+                changed.extend(subrender_sites(s));
+            }
+            if let Some(r) = hooks.range_allocator {
+                changed.push(("range allocator's slot ensure".to_owned(), r.slot_ensure.rva, r.slot_ensure.entry.len()));
+                changed.push(("range allocator's free-node check".to_owned(), r.is_free_node_head.rva, r.is_free_node_head.old.len()));
+            }
+            if let Some(a) = hooks.audio_mix_unlock {
+                changed.push(("audio mix's return".to_owned(), a.rva, a.bytes.len()));
+                changed.push(("audio mix's no-output hook".to_owned(), a.no_output.rva, a.no_output.entry.len()));
+            }
+            changed.extend(hooks.console_places.iter().map(|p| ("console instruction".to_owned(), p.rva, p.bytes.len())));
+            for (i, (name, rva, len)) in ours.iter().enumerate() {
+                for (other, o_rva, o_len) in &changed {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+                for (other, o_rva, o_len) in &ours[i + 1..] {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has the record guard");
     }
 
     /// More recording threads (`DARNER_RECORDING_THREADS`, apps/darner

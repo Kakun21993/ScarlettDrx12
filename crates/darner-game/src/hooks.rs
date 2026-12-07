@@ -1218,6 +1218,61 @@ impl AudioMixUnlock {
     }
 }
 
+/// A place in the title's code a hook relies on without changing it, with
+/// its bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct Code {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// The title's record sets, whose 16-bit capacity overflows (`apps/darner`
+/// `record_guard.rs`). Ported from Gimzzy-Larp 3.0.0 (GPL-3.0-or-later,
+/// `crates/larp-hle/src/recguard.rs` `CHECKS`): same sites.
+///
+/// A set is 0x30 bytes; its records lie at the top of its buffer, the
+/// newest first, each with its size and type in its bytes +0xE and +0xF
+/// (type 0 is a dead record). The set grows with a capacity computed in 32
+/// bits but stored in 16 ([`Self::grow_cap_store`]), so a set whose records
+/// pass 0xFFE0 bytes gets a capacity of a few bytes and the next pushes write
+/// about 64 KiB below its buffer. Type-0x1A records are never dropped by the
+/// compaction's dedup ([`Self::dedup_keep`]), so a set of them holds every
+/// one pushed since its last clear.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSetGuard {
+    /// The type-0x1A pusher `(set, a2, a3, a4) -> record` (rcx the set),
+    /// whose entry is hooked: `push r14, rsi, rdi, rbx; sub rsp, 28h`.
+    pub pusher: Function,
+    /// The rest of its start: `mov r14, r9; mov rbx, r8; mov r8b, 1Ah; mov
+    /// r9b, 20h; mov rsi, rcx; call` (the generic push).
+    pub pusher_body: Code,
+    /// Its only call site (`call` the pusher).
+    pub pusher_call: CallSite,
+    /// The title's record kill `(record)`: marks it dead (type 0), or
+    /// releases it when its flag 0x1000 says so; its start in two pieces,
+    /// then the release branch's `mov rsi, rcx; call`.
+    pub kill: Code,
+    pub kill_clear: Code,
+    pub kill_release: Code,
+    /// The title's compaction `(set)`: drops the dead records and moves the
+    /// live ones together; its prologue.
+    pub compact: Code,
+    /// The grow's `mov [r14+8], rbx; mov [r14+28h], di`: the 16-bit store
+    /// of the new capacity (the bug).
+    pub grow_cap_store: Code,
+    /// The dedup's `cmp bl, 1Ah; je` (keep): type-0x1A records stay.
+    pub dedup_keep: Code,
+    /// In the set: the buffer (pointer), the record count, the bytes used
+    /// and the capacity (u16 each).
+    pub base_at: usize,
+    pub count_at: usize,
+    pub used_at: usize,
+    pub cap_at: usize,
+    /// In a record: its size and its type (u8 each).
+    pub record_size_at: usize,
+    pub record_type_at: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1303,6 +1358,9 @@ pub struct Hooks {
     /// The audio mix's early return without an output stream sent to the
     /// exit that unlocks (`apps/darner` `audio_lock.rs`).
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    /// The record sets' 16-bit capacity overflow, kept from happening
+    /// (`apps/darner` `record_guard.rs`).
+    pub record_set_guard: Option<RecordSetGuard>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2056,6 +2114,44 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    record_set_guard: Some(RecordSetGuard {
+        // push r14, rsi, rdi, rbx; sub rsp, 28h.
+        pusher: Function { rva: 0x4E4_E010, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        pusher_body: Code {
+            rva: 0x4E4_E019,
+            bytes: &[
+                0x4D, 0x89, 0xCE, 0x4C, 0x89, 0xC3, 0x41, 0xB0, 0x1A, 0x41, 0xB1, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x63, 0x4D, 0xF5, 0xFF,
+            ],
+        },
+        pusher_call: CallSite { rva: 0x4E4_DF49, bytes: [0xE8, 0xC2, 0x00, 0x00, 0x00] },
+        // push rsi; sub rsp, 20h; movzx eax, word [rcx+0Ch]; test eax, 1000h;
+        // jne (release); and eax, 0EFFFh.
+        kill: Code {
+            rva: 0x4E4_E790,
+            bytes: &[
+                0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0x41, 0x0C, 0xA9, 0x00, 0x10, 0x00, 0x00, 0x75, 0x1A, 0x25, 0xFF, 0xEF, 0x00, 0x00,
+            ],
+        },
+        // mov dword [rcx+8], 0; mov byte [rcx+0Fh], 0; mov [rcx+0Ch], ax.
+        kill_clear: Code {
+            rva: 0x4E4_E7A5,
+            bytes: &[0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0xC6, 0x41, 0x0F, 0x00, 0x66, 0x89, 0x41, 0x0C],
+        },
+        kill_release: Code { rva: 0x4E4_E7BA, bytes: &[0x48, 0x89, 0xCE, 0xE8, 0xDE, 0x34, 0xF8, 0xFF] },
+        // push rbp, r15, r14, r13, r12, rsi, rdi, rbx; sub rsp, 18h.
+        compact: Code {
+            rva: 0x529_6600,
+            bytes: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x18],
+        },
+        grow_cap_store: Code { rva: 0x4DA_2EAC, bytes: &[0x49, 0x89, 0x5E, 0x08, 0x66, 0x41, 0x89, 0x7E, 0x28] },
+        dedup_keep: Code { rva: 0x4E4_E59E, bytes: &[0x80, 0xFB, 0x1A, 0x74, 0xB8] },
+        base_at: 8,
+        count_at: 0x24,
+        used_at: 0x26,
+        cap_at: 0x28,
+        record_size_at: 0xE,
+        record_type_at: 0xF,
+    }),
 }];
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2270,6 +2366,21 @@ impl Hooks {
             c.function("range_allocator.slot_ensure", &r.slot_ensure);
             c.at("range_allocator.is_free_node_head", r.is_free_node_head.rva, r.is_free_node_head.old);
         }
+        if let Some(r) = &self.record_set_guard {
+            c.function("record_set_guard.pusher", &r.pusher);
+            c.call("record_set_guard.pusher_call", &r.pusher_call);
+            for (name, code) in [
+                ("pusher_body", &r.pusher_body),
+                ("kill", &r.kill),
+                ("kill_clear", &r.kill_clear),
+                ("kill_release", &r.kill_release),
+                ("compact", &r.compact),
+                ("grow_cap_store", &r.grow_cap_store),
+                ("dedup_keep", &r.dedup_keep),
+            ] {
+                c.at(&format!("record_set_guard.{name}"), code.rva, code.bytes);
+            }
+        }
         if let Some(s) = self.subrender {
             c.site("subrender.count", &s.count);
             c.site("subrender.index_store", &s.index_store);
@@ -2466,6 +2577,23 @@ mod tests {
         }
         let p = hooks(LARP_HASH).and_then(|h| h.audio_mix_unlock).expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// The record guard's places hang together: the one call site calls the
+    /// hooked pusher, the pusher's body follows its entry, the kill's two
+    /// pieces are one run of bytes, and its `jne` leads to the release.
+    #[test]
+    fn the_record_guard_places_hang_together() {
+        let r = hooks(LARP_HASH).and_then(|h| h.record_set_guard).expect("the build's entry");
+        let rel = i32::from_le_bytes(r.pusher_call.bytes[1..].try_into().unwrap()) as i64;
+        assert_eq!(r.pusher_call.bytes[0], 0xE8);
+        assert_eq!((r.pusher_call.rva + 5) as i64 + rel, r.pusher.rva as i64);
+        assert_eq!(r.pusher_body.rva, r.pusher.rva + r.pusher.entry.len());
+        assert_eq!(r.kill_clear.rva, r.kill.rva + r.kill.bytes.len());
+        // `jne short` at kill+0xE.
+        assert_eq!(r.kill.bytes[0xE], 0x75);
+        assert_eq!(r.kill.rva + 0x10 + r.kill.bytes[0xF] as usize, r.kill_release.rva);
+        assert!(r.pusher.rip_relative.is_empty() && (5..=19).contains(&r.pusher.entry.len()));
     }
 
     /// The unlocking exit's last instruction is a `jmp rel32` to the title's

@@ -918,6 +918,10 @@ pub fn run(
         // without an output stream gives its lock back (`audio_lock`, from
         // CNF-Larp via Gimzzy-Larp).
         crate::audio_lock::install(hash.as_str(), image.base());
+        // `DARNER_RECORD_GUARD=0` (on by default): the title's record sets
+        // kept from passing their 16-bit capacity, which writes below their
+        // buffer (`record_guard`, from Gimzzy-Larp 3.0.0).
+        crate::record_guard::install(hash.as_str(), image.base());
         // Upstream's port (`DARNER_RECORD_THREADS`, off by default): nothing
         // while ours above is asked for.
         crate::subrender_up::recording_threads(hash.as_str(), image.base());
