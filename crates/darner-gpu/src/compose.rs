@@ -653,7 +653,7 @@ impl Composer {
             }
             let rtv = host.rtv(Some(back), None);
             if let Some((target, pso)) = &ui {
-                list.ResourceBarrier(&[crate::host::transition(
+                crate::barstat::rb(&list, &[crate::host::transition(
                     target, UI_COLOR_STATE, D3D12_RESOURCE_STATE_RENDER_TARGET,
                 )]);
                 let rtvs = [rtv, host.rtv(Some(target), None)];
@@ -684,7 +684,7 @@ impl Composer {
             }]);
             list.DrawInstanced(3, 1, 0, 0);
             if let Some((target, _)) = &ui {
-                list.ResourceBarrier(&[crate::host::transition(
+                crate::barstat::rb(&list, &[crate::host::transition(
                     target, D3D12_RESOURCE_STATE_RENDER_TARGET, UI_COLOR_STATE,
                 )]);
             }

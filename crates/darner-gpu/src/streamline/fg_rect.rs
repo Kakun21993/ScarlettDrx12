@@ -499,7 +499,7 @@ impl Bars {
         // SAFETY: an open list, live resources borrowed for the copies.
         unsafe {
             if !pre.is_empty() {
-                list.ResourceBarrier(&pre);
+                crate::barstat::rb(&list, &pre);
             }
             for (texture, foot, sub) in [(depth.0, dfoot, dsub), (motion.0, mfoot, msub)] {
                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -516,7 +516,7 @@ impl Bars {
                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             }
             if !post.is_empty() {
-                list.ResourceBarrier(&post);
+                crate::barstat::rb(&list, &post);
             }
         }
         let entry = |desc: &D3D12_RESOURCE_DESC, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, texel, bpp| {
@@ -585,7 +585,7 @@ impl Bars {
                 // SAFETY: an open list; locations of live resources.
                 unsafe {
                     if !pre.is_empty() {
-                        list.ResourceBarrier(&pre);
+                        crate::barstat::rb(&list, &pre);
                     }
                     for (y, n) in [(0, t), (b, h - b.min(h))] {
                         if n > 0 {
@@ -596,7 +596,7 @@ impl Bars {
                         }
                     }
                     if !pre.is_empty() {
-                        list.ResourceBarrier(&[transition_sub(motion.0, 0, wanted, state(motion.1))]);
+                        crate::barstat::rb(&list, &[transition_sub(motion.0, 0, wanted, state(motion.1))]);
                     }
                 }
             }
@@ -629,13 +629,13 @@ impl Bars {
                 // SAFETY: an open list; a live depth texture and a view just made.
                 unsafe {
                     if state(depth.1) != wanted {
-                        list.ResourceBarrier(&[transition_sub(depth.0, 0, state(depth.1), wanted)]);
+                        crate::barstat::rb(&list, &[transition_sub(depth.0, 0, state(depth.1), wanted)]);
                     }
                     if !rects.is_empty() {
                         list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, if inverted { 0.0 } else { 1.0 }, 0, Some(&rects));
                     }
                     if state(depth.1) != wanted {
-                        list.ResourceBarrier(&[transition_sub(depth.0, 0, wanted, state(depth.1))]);
+                        crate::barstat::rb(&list, &[transition_sub(depth.0, 0, wanted, state(depth.1))]);
                     }
                 }
             }

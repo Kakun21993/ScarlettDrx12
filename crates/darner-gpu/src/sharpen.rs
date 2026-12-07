@@ -730,7 +730,7 @@ fn record(
     );
     // SAFETY: an open list; live textures; a views slot no frame in flight reads.
     unsafe {
-        l.ResourceBarrier(&[
+        crate::barstat::rb(&l, &[
             transition(output, uav, source),
             transition(copy, read, dest),
         ]);
@@ -756,13 +756,13 @@ fn record(
             },
             None,
         );
-        l.ResourceBarrier(&[
+        crate::barstat::rb(&l, &[
             transition(output, source, uav),
             transition(copy, dest, read),
         ]);
         dispatch(host, l, p, copy, output, plan, pipe);
         // What reads the output next (the title's post-processing) sees all of it.
-        l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+        crate::barstat::rb(&l, &[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -1006,9 +1006,9 @@ fn sharpen_plane(
             before.push(transition(base, state, read));
             after.push(transition(base, read, state));
         }
-        l.ResourceBarrier(&before);
+        crate::barstat::rb(&l, &before);
         dispatch(host, l, p, base, &shown, &plan, &pipe);
-        l.ResourceBarrier(&after);
+        crate::barstat::rb(&l, &after);
     }
     Some((shown, shown_state))
 }

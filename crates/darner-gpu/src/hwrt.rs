@@ -4329,7 +4329,7 @@ impl HwRtManager {
         }
         // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
         // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        unsafe { crate::barstat::rb(&list4,&[uav_barrier]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
@@ -4387,13 +4387,13 @@ impl HwRtManager {
         // barrier, the lease (unordered access) and the readback kept on it.
         unsafe {
             list4.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, &vas);
-            list4.ResourceBarrier(&[crate::host::transition(
+            crate::barstat::rb(&list4,&[crate::host::transition(
                 &sizes,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             list4.CopyBufferRegion(&readback, 0, &sizes, 0, bytes);
-            list4.ResourceBarrier(&[crate::host::transition(
+            crate::barstat::rb(&list4,&[crate::host::transition(
                 &sizes,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -4511,7 +4511,7 @@ impl HwRtManager {
         // top level built from them) reads them.
         // SAFETY: open list.
         unsafe {
-            list4.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+            crate::barstat::rb(&list4,&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         }
         self.as_map_version.fetch_add(1, Ordering::Release);
         self.show(list, shown);
@@ -4550,7 +4550,7 @@ impl HwRtManager {
             .collect();
         if !to_read.is_empty() {
             // SAFETY: open list, pieces the list holds.
-            unsafe { list4.ResourceBarrier(&to_read) };
+            unsafe { crate::barstat::rb(&list4,&to_read) };
         }
         self.flush_blas_waves(list, list4, stage, prepared);
         let to_uav: Vec<D3D12_RESOURCE_BARRIER> = touched
@@ -4565,7 +4565,7 @@ impl HwRtManager {
             .collect();
         if !to_uav.is_empty() {
             // SAFETY: as above.
-            unsafe { list4.ResourceBarrier(&to_uav) };
+            unsafe { crate::barstat::rb(&list4,&to_uav) };
         }
     }
 
@@ -4602,7 +4602,7 @@ impl HwRtManager {
         // Ensure prior skinning/compute writes to VBs/IBs and prior BLAS builds
         // are visible to this batch.
         // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        unsafe { crate::barstat::rb(&list4,&[uav_barrier]) };
 
         const ALLOW_UPDATE: i32 =
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
@@ -5592,7 +5592,7 @@ impl HwRtManager {
                 };
                 // SAFETY: open list, live buffers kept on list, the title's binding is set again after it (`bound`).
                 unsafe {
-                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                    crate::barstat::rb(&list4,std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
@@ -5602,7 +5602,7 @@ impl HwRtManager {
                     list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(5, used_va);
                     list4.Dispatch(n.div_ceil(64), 1, 1);
-                    list4.ResourceBarrier(&[
+                    crate::barstat::rb(&list4,&[
                         inst_to_read,
                         crate::host::transition(
                             &used_buf,
@@ -5611,7 +5611,7 @@ impl HwRtManager {
                         ),
                     ]);
                     list4.CopyBufferRegion(&readback, 0, &used_buf, 0, u64::from(cap) * 4);
-                    list4.ResourceBarrier(&[crate::host::transition(
+                    crate::barstat::rb(&list4,&[crate::host::transition(
                         &used_buf,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -5678,9 +5678,9 @@ impl HwRtManager {
                             ),
                         },
                     };
-                    list4.ResourceBarrier(&[uav_barrier, inst_to_uav]);
+                    crate::barstat::rb(&list4,&[uav_barrier, inst_to_uav]);
                 } else {
-                    list4.ResourceBarrier(&[uav_barrier]);
+                    crate::barstat::rb(&list4,&[uav_barrier]);
                 }
             }
             self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
@@ -5732,9 +5732,9 @@ impl HwRtManager {
                         };
                         // SAFETY: open list, buffers kept on list.
                         unsafe {
-                            list4.ResourceBarrier(&[to_src]);
+                            crate::barstat::rb(&list4,&[to_src]);
                             list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 32);
-                            list4.ResourceBarrier(&[to_uav]);
+                            crate::barstat::rb(&list4,&[to_uav]);
                         }
                         (matched, missed, miss_va)
                     } else {
@@ -5816,7 +5816,7 @@ impl HwRtManager {
                     // copies here as below (common state, promoted).
                     unsafe {
                         list4.WriteBufferImmediate(2, words.as_ptr(), None);
-                        list4.ResourceBarrier(&[copy_dest_to_common(&sh.buffer)]);
+                        crate::barstat::rb(&list4,&[copy_dest_to_common(&sh.buffer)]);
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::dxr::note_answer("hardware", if info_type == 0 { "compacted" } else { "current" }, None, [size, 0, 0]);
@@ -5862,9 +5862,9 @@ impl HwRtManager {
             // SAFETY: open list, live buffers kept on list.
             unsafe {
                 list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
-                list4.ResourceBarrier(&[to_src]);
+                crate::barstat::rb(&list4,&[to_src]);
                 list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, bytes);
-                list4.ResourceBarrier(&[to_uav, copy_dest_to_common(&sh.buffer)]);
+                crate::barstat::rb(&list4,&[to_uav, copy_dest_to_common(&sh.buffer)]);
             }
         }
     }

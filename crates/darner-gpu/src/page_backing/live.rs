@@ -257,7 +257,7 @@ impl Probe {
             list.Reset(&self.allocator, None)?;
             if upload {
                 std::ptr::copy_nonoverlapping(sample.bytes.as_ptr(), self.upload_ptr, PAGE);
-                list.ResourceBarrier(&[
+                crate::barstat::rb(&list,&[
                     crate::alias_rt::aliasing_barrier(first),
                     transition(
                         first,
@@ -266,13 +266,13 @@ impl Probe {
                     ),
                 ]);
                 list.CopyBufferRegion(first, offsets[0], &self.upload, 0, PAGE as u64);
-                list.ResourceBarrier(&[transition(
+                crate::barstat::rb(&list,&[transition(
                     first,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COMMON,
                 )]);
             }
-            list.ResourceBarrier(&[
+            crate::barstat::rb(&list,&[
                 crate::alias_rt::aliasing_barrier(second),
                 transition(
                     second,
@@ -281,7 +281,7 @@ impl Probe {
                 ),
             ]);
             list.CopyBufferRegion(&self.readback, 0, second, offsets[1], PAGE as u64);
-            list.ResourceBarrier(&[transition(
+            crate::barstat::rb(&list,&[transition(
                 second,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,

@@ -12538,13 +12538,13 @@ impl Host {
                 if !read.is_empty() {
                     let to_read: Vec<_> =
                         read.iter().map(|w| transition(w, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)).collect();
-                    list.ResourceBarrier(&to_read);
+                    crate::barstat::rb(&list, &to_read);
                     for p in &batch.probes {
                         list.CopyBufferRegion(&p.back, 0, &p.window, p.at, p.len);
                     }
                     let back: Vec<_> =
                         read.iter().map(|w| transition(w, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)).collect();
-                    list.ResourceBarrier(&back);
+                    crate::barstat::rb(&list, &back);
                 }
                 list.Close()?;
                 before_send(&self.queue);
@@ -14817,7 +14817,7 @@ impl HostList {
                 } else {
                     let barrier = crate::alias_rt::aliasing_barrier(texture);
                     // SAFETY: open command list and live aliased reserved texture.
-                    unsafe { self.list.ResourceBarrier(&[barrier]) };
+                    unsafe { crate::barstat::rb(&self.list, &[barrier]) };
                 }
             }
         }
@@ -16325,7 +16325,7 @@ impl HostList {
         let _m = crate::marks::event_n(&self.list, "close: between buffers to common", barriers.len() as u64);
         // SAFETY: an open list and live buffers this recording left in
         // `COPY_SOURCE`.
-        unsafe { self.list.ResourceBarrier(&barriers) };
+        unsafe { crate::barstat::rb(&self.list, &barriers) };
         self.deferred().retired_uavs.extend(between);
     }
 
@@ -19864,13 +19864,13 @@ mod present_aside {
             c.list.Reset(&c.allocator, None)?;
             let whole = crate::marks::list(&c.list, crate::marks::ListKind::Present);
             let back: ID3D12Resource = chain.GetBuffer(chain.GetCurrentBackBufferIndex())?;
-            c.list.ResourceBarrier(&[
+            crate::barstat::rb(&c.list, &[
                 super::transition(&c.from, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 super::transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
             crate::texcopy::resource(crate::texcopy::Cause::Present, &back, &c.from);
             { let _m = crate::marks::copy(&*c.list, "ours: present copy in"); c.list.CopyResource(&back, &c.from); }
-            c.list.ResourceBarrier(&[
+            crate::barstat::rb(&c.list, &[
                 super::transition(&c.from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
                 super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
             ]);
@@ -21794,7 +21794,7 @@ impl Host {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                 }
                 pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
-                list.ResourceBarrier(&pre);
+                crate::barstat::rb(&list, &pre);
                 if let Err(err) = composer.record(
                     self,
                     slot.map_or(0, |i| i + 1),
@@ -21816,7 +21816,7 @@ impl Host {
                     post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                 }
                 post.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
-                list.ResourceBarrier(&post);
+                crate::barstat::rb(&list, &post);
                 true
             } else {
                 false
@@ -21862,13 +21862,13 @@ impl Host {
             // copied into it whole.
             let shot = shot.and_then(|path| {
                 let read = if composed {
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(&list, &[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
                     let read = crate::screenshot::read_back(&self.device, list, &back, 0);
-                    list.ResourceBarrier(&[transition(
+                    crate::barstat::rb(&list, &[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -22395,7 +22395,7 @@ mod present_seen {
                 .ok()
                 .and(buffer)
                 .map(|buffer| {
-                    list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    crate::barstat::rb(&list, &[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     list.CopyTextureRegion(
                         &D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&buffer),
@@ -22412,7 +22412,7 @@ mod present_seen {
                         },
                         None,
                     );
-                    list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    crate::barstat::rb(&list, &[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
                     (buffer, footprint)
                 })
         };

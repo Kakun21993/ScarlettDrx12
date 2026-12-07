@@ -1751,14 +1751,14 @@ pub(super) fn defrag_on_present(
         // one's description).
         unsafe {
             if !before.is_empty() {
-                list.ResourceBarrier(&before);
+                crate::barstat::rb(&list,&before);
             }
             crate::texcopy::resource(crate::texcopy::Cause::Defrag, &m.new, &m.old);
             list.CopyResource(&m.new, &m.old);
             if state != copy_dest {
-                list.ResourceBarrier(&after[..]);
+                crate::barstat::rb(&list,&after[..]);
             } else if after.len() > 1 {
-                list.ResourceBarrier(&after[1..]);
+                crate::barstat::rb(&list,&after[1..]);
             }
         }
         bytes += m.bytes;

@@ -1876,7 +1876,7 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             // than all of the list's writes (ported from larp (larpcity),
             // commit 5b29228).
             unsafe {
-                l4.ResourceBarrier(&[crate::host::uav_barrier(&from_resource)]);
+                crate::barstat::rb(&l4,&[crate::host::uav_barrier(&from_resource)]);
                 l4.CopyRaytracingAccelerationStructure(dest, from_gpu, how);
             }
             let mut pass = false;
@@ -1901,11 +1901,11 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             // its positions were copied) live while the list holds them.
             unsafe {
                 match pool.filter(|_| pass) {
-                    Some(copies) => l4.ResourceBarrier(&[
+                    Some(copies) => crate::barstat::rb(&l4,&[
                         crate::host::uav_barrier(block),
                         crate::host::uav_barrier(&copies._pool),
                     ]),
-                    None => l4.ResourceBarrier(&[crate::host::uav_barrier(block)]),
+                    None => crate::barstat::rb(&l4,&[crate::host::uav_barrier(block)]),
                 }
             }
             l.keep(&from_resource);
@@ -2618,8 +2618,8 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             // on the counts buffer its view is without one; ported from larp
             // (larpcity), commit 5b29228).
             match copies {
-                Some(c) => l.list.ResourceBarrier(&[crate::host::uav_barrier(&c._pool)]),
-                None => l.list.ResourceBarrier(&[crate::host::uav_barrier(&ready.counts)]),
+                Some(c) => crate::barstat::rb(&l.list,&[crate::host::uav_barrier(&c._pool)]),
+                None => crate::barstat::rb(&l.list,&[crate::host::uav_barrier(&ready.counts)]),
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
@@ -2817,7 +2817,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     if descs.is_empty() {
         if !written.is_empty() {
             // SAFETY: an open list, live buffers in unordered access.
-            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            unsafe { crate::barstat::rb(&l.list,&[uav_barrier()]) };
         }
         return passes;
     }
@@ -2836,7 +2836,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             }
             if !written.is_empty() {
                 // SAFETY: an open list, live buffers in unordered access.
-                unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+                unsafe { crate::barstat::rb(&l.list,&[uav_barrier()]) };
             }
             return passes;
         };
@@ -2851,7 +2851,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     }
     // SAFETY: an open list; our leases are in unordered access, the
     // post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    unsafe { crate::barstat::rb(&l4,&before) };
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if let Some(c) = copies
@@ -2878,7 +2878,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         }
         let mut after = vec![uav_barrier()];
         after.extend(readable(false));
-        l4.ResourceBarrier(&after);
+        crate::barstat::rb(&l4,&after);
     }
     for (dest, resource) in firsts {
         show_from(l, dest, resource);
@@ -2951,7 +2951,7 @@ fn give_sizes(l: &HostList, post: Option<&Arc<PostBuild>>, jobs: &[Job], built: 
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
         unsafe {
-            l.list.ResourceBarrier(&[
+            crate::barstat::rb(&l.list,&[
                 transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 uav_barrier(),
             ]);
@@ -2991,7 +2991,7 @@ fn give_sizes(l: &HostList, post: Option<&Arc<PostBuild>>, jobs: &[Job], built: 
             // answers leave it).
             unsafe {
                 l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(slot), 8);
-                l.list.ResourceBarrier(&[transition(
+                crate::barstat::rb(&l.list,&[transition(
                     &copy.buffer,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COMMON,
@@ -3001,7 +3001,7 @@ fn give_sizes(l: &HostList, post: Option<&Arc<PostBuild>>, jobs: &[Job], built: 
         }
     }
     // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    unsafe { crate::barstat::rb(&l.list,&[uav_barrier()]) };
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by
