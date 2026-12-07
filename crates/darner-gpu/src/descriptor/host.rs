@@ -4270,6 +4270,7 @@ impl HostHeap {
             drop(slots);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            crate::transient_census::dynamic_refused();
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add, add_since};
@@ -6672,6 +6673,12 @@ impl HostHeap {
             self.free.store(slots.free(), std::sync::atomic::Ordering::Relaxed);
         }
         crate::host::retire_resources(retired);
+    }
+
+    /// Dynamic slots taken now and the heap's count of them
+    /// (`DARNER_TRANSIENT_CENSUS`).
+    pub(crate) fn dynamic_taken(&self) -> (u32, u32) {
+        (self.dynamic.saturating_sub(self.free.load(std::sync::atomic::Ordering::Relaxed)), self.dynamic)
     }
 
     /// Number of currently free dynamic slots (for tests).

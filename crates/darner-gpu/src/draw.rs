@@ -3440,13 +3440,16 @@ impl State {
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
         // (`DARNER_TABLEFILL`: the slot may carry the tag of a fill.)
-        let slot = if crate::tablefill::active() {
+        let (slot, filled) = if crate::tablefill::active() {
             let (slot, filled) = crate::tablefill::untag(slot, handle);
             self.tablefill.bound(compute, slot, handle, filled);
-            slot
+            (slot, filled)
         } else {
-            slot
+            (slot, false)
         };
+        if crate::transient_census::on() {
+            crate::transient_census::table_bound(handle, filled);
+        }
         let changed = set(self.roots(compute), slot, Root::Table(handle));
         self.rebound(OTHERS, changed);
     }
@@ -7975,6 +7978,79 @@ impl State {
         }
     }
 
+    /// `DARNER_TRANSIENT_CENSUS`: the tables of `plan` in the title's
+    /// transient pool, their entries, and the slots shaders pick by index
+    /// anywhere in the view heap (`crate::transient_census`). Only counts:
+    /// reads the title's slots.
+    fn note_transient(&self, plan: &TablePlan, compute: bool) {
+        use crate::transient_census::{self as census, Kind};
+        let pool = census::pool_range();
+        for group in &plan.groups {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                continue;
+            };
+            let Some(heap) = self.heap_of(table).filter(|heap| !heap.samplers()) else {
+                continue;
+            };
+            let first = heap.index(table);
+            let (mut pick, mut most) = (None, group.max_dword / 8);
+            if let Some(first) = first {
+                for index in &group.indexed {
+                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                    let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                    if let Some(slot) = first.checked_add(k).filter(|&slot| heap.handle(slot).is_some()) {
+                        pick = pick.max(Some(slot));
+                        most = most.max(k);
+                    }
+                }
+            }
+            let in_pool = pool.is_some_and(|(start, end)| (start..end).contains(&table));
+            if !in_pool && pick.is_none() {
+                continue;
+            }
+            let mut entries = Vec::new();
+            let mut records = 0xcbf2_9ce4_8422_2325u64;
+            if in_pool {
+                for u in &group.entries {
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    // SAFETY: a descriptor slot in title memory, as `note_table_refs` reads.
+                    let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+                    for word in std::iter::once(u64::from(u.table_offset_dwords)).chain(record) {
+                        records = (records ^ word).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(17);
+                    }
+                    let mut constant = None;
+                    let kind = match crate::descriptor::view(handle) {
+                        None => Kind::Null,
+                        Some(View::Constant(address, _)) => {
+                            constant = Some(address);
+                            Kind::Constant
+                        }
+                        Some(View::Unordered(..) | View::Placed(true, ..)) => Kind::Unordered,
+                        Some(view @ View::Placed(false, ..)) => {
+                            if crate::descriptor::host::placed_buffer_bytes(&view).is_some() { Kind::Buffer } else { Kind::Texture }
+                        }
+                        Some(View::Shader(r, _)) => {
+                            if crate::resource::buffer_bytes(r as This).is_some() { Kind::Buffer } else { Kind::Texture }
+                        }
+                        Some(View::Sampler(_) | View::ConsoleSampler(_)) => continue,
+                    };
+                    entries.push((handle, kind, constant));
+                }
+            }
+            let pool_slots = pool.and_then(|(start, end)| Some((heap.index(start)?, heap.index(end - 1)?)));
+            census::table_used(census::Use {
+                table,
+                in_pool,
+                slots: most + 1,
+                records,
+                entries,
+                pick,
+                dynamic: heap.host().map(|host| host.dynamic_taken()),
+                pool_slots,
+            });
+        }
+    }
+
     /// The direct table entries of `plan` ([`Self::tables`]), with
     /// `DARNER_TABLEFILL` and `DARNER_TABLE_SAME` on: a group whose table the
     /// title filled, at the same version, for the same plan, brought up to
@@ -8148,6 +8224,9 @@ impl State {
         }
         if ref_stats() {
             self.note_table_refs(plan, compute, &fresh, &cbv_own);
+        }
+        if crate::transient_census::on() {
+            self.note_transient(plan, compute);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);

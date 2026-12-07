@@ -385,6 +385,9 @@ pub mod streamline;
 /// Descriptor tables the title says it filled (`DARNER_TABLEFILL=1`).
 #[cfg(windows)]
 pub mod tablefill;
+/// A census of the title's transient pool (`DARNER_TRANSIENT_CENSUS=1`, logging only).
+#[cfg(windows)]
+pub mod transient_census;
 /// The PC's card, memory and monitor, and the F1 settings picked from them.
 #[cfg(windows)]
 pub mod rig;

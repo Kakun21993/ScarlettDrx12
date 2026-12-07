@@ -941,6 +941,20 @@ pub fn run(
             None => darner_hle::heap_announce::say(true, format_args!("hook: no hook table for this build (view finish guard); nothing is placed")),
         }
     }
+    // `DARNER_TRANSIENT_CENSUS=1` (off by default, logging only): the census of
+    // the title's transient pool reads the pool's globals (no hook is placed;
+    // the heap events below, when asked for, also tell it the pages enqueued).
+    #[cfg(windows)]
+    if execute && darner_hle::transient_census::on() {
+        match build.and_then(|b| b.hooks()).and_then(|h| h.heap_events) {
+            Some(events) => {
+                let (tp, base) = (&events.transient, image.base());
+                darner_hle::transient_census::globals(base + tp.pool_base, base + tp.pool_size, base + tp.page_count, base + tp.page_size);
+                println!("transient pool census on (DARNER_TRANSIENT_CENSUS=1): a line every 5 s");
+            }
+            None => println!("transient pool census: no hook table for this build (DARNER_TRANSIENT_CENSUS)"),
+        }
+    }
     // `DARNER_HEAP_ANNOUNCE=check|replace` with `DARNER_HEAP_TWIN=1` (both off by
     // default): the detours that hear the title's statements of graphics heap
     // writes (`heap_events`, from CNF-Larp), placed before the title runs.

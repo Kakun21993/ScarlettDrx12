@@ -91,6 +91,10 @@ pub use darner_gpu::heap_twin_layout;
 /// `heap_events` detours tell it).
 #[cfg(windows)]
 pub use darner_gpu::heap_announce;
+/// The census of the title's transient pool (`DARNER_TRANSIENT_CENSUS`; `apps/darner`
+/// gives the pool's globals, and its `heap_events` detours the pages enqueued).
+#[cfg(windows)]
+pub use darner_gpu::transient_census;
 /// Streamed chunks' final ranges (`DARNER_STREAMED_FINAL`; `apps/darner`'s
 /// `stream_pager` detours tell it).
 #[cfg(windows)]

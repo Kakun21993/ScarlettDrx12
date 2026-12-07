@@ -28,6 +28,7 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use darner_game::hooks::{Function, HeapEvents, ViewItems};
 use darner_hle::heap_announce::{self as heapfeed, Event};
+use darner_hle::transient_census as census;
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -227,6 +228,7 @@ extern "system" fn flipping() -> u64 {
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
         unsafe { flip_ranges(t, *image) };
+        census::flipped();
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips.is_multiple_of(FLIPS_PER_LINE) {
             print_seen();
@@ -389,6 +391,23 @@ unsafe fn walk_pages(
             }
             entry = load(entry + tp.entry_next_at);
         }
+    }
+}
+
+/// `DARNER_TRANSIENT_CENSUS`: the pages a batch names as taken, then those
+/// it releases (`darner_gpu::transient_census`). Reads only.
+///
+/// # Safety
+/// As [`walk_freed`].
+unsafe fn census_batch(t: &HeapEvents, image: usize, batch: usize) {
+    if !census::on() {
+        return;
+    }
+    let tp = &t.transient;
+    // SAFETY: by the contract.
+    unsafe {
+        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, _| census::page_taken(memory));
+        walk_freed(t, image, batch, |_, memory, _| census::page_released(memory));
     }
 }
 
@@ -651,7 +670,10 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
         // on this thread.
         let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe { kept_at_enqueue(t, *image, keeping) });
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { enqueue_pages(t, *image, batch, held) };
+        unsafe {
+            census_batch(t, *image, batch);
+            enqueue_pages(t, *image, batch, held);
+        }
     }
     original(batch, b, c)
 }
@@ -666,7 +688,10 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { release_freed(t, *image, batch) };
+        unsafe {
+            census_batch(t, *image, batch);
+            release_freed(t, *image, batch);
+        }
     }
     original(queue, batch, c)
 }
@@ -684,6 +709,7 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe {
+            census_batch(t, *image, batch);
             walk_freed(t, *image, batch, |pool, memory, _| {
                 if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
                     mark.store(0, Ordering::Release);
