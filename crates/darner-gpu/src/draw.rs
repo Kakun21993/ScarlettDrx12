@@ -3120,7 +3120,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Per host copy, the span its picked views cover.
     let mut views = 0u32;
     let measured = crate::winreads::on();
-    let (copies, bytes, found);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    // The log line at the end: the first pass and every growth of the set by half. The bytes
+    // are summed only for it (larpcity 56af558): `None` when it is not written.
+    let grown = |views: u32| {
+        let seen = LOGGED.load(Ordering::Relaxed);
+        u64::from(views) > seen + seen / 2
+    };
+    let (copies, bytes, found): (usize, Option<u64>, _);
     // `crate::winused`: each kept view's own range is named here, before the pass's refreshes
     // are queued; the spans below (lowest to highest per copy) are refreshed but not named, so
     // other data between two buffers of a window is not taken for read.
@@ -3140,7 +3147,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let spans = ranges.spans();
         spans.iter().for_each(|(shadow, ..)| crate::shadow::heap_used(shadow));
         copies = spans.len();
-        bytes = spans.iter().map(|s| s.2 - s.1).sum::<u64>();
+        bytes = grown(views).then(|| spans.iter().map(|s| s.2 - s.1).sum::<u64>());
         *last_spans = copies;
         found = heap_listing(spans.into_iter(), unwatched, frame, every);
     } else {
@@ -3162,7 +3169,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         copies = spans.len();
         *last_spans = copies;
-        bytes = spans.values().map(|s| s.2 - s.1).sum::<u64>();
+        bytes = grown(views).then(|| spans.values().map(|s| s.2 - s.1).sum::<u64>());
         found = heap_listing(spans.into_values(), unwatched, frame, every);
     }
     let listed = detail.then(std::time::Instant::now);
@@ -3181,10 +3188,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
         sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
     }
-    static LOGGED: AtomicU64 = AtomicU64::new(0);
-    // The first pass and every growth of the set by half.
-    let seen = LOGGED.load(Ordering::Relaxed);
-    if u64::from(views) > seen + seen / 2 {
+    if let Some(bytes) = bytes {
         LOGGED.store(u64::from(views), Ordering::Relaxed);
         tracing::info!(
             slots = slots.len(),
