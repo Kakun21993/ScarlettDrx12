@@ -279,6 +279,11 @@ fn build() -> [u8; 32] {
             if !darner_shader::emit::hw_rt_lift() {
                 bytes.extend_from_slice(b"DARNER_HW_RT_LIFT=0\0");
             }
+            // `DARNER_HW_RT_CAP=1`: lifted queries carry the walk's pass cap.
+            // Only when on, so the translations without it keep their key.
+            if darner_shader::emit::hw_rt_cap() {
+                bytes.extend_from_slice(b"DARNER_HW_RT_CAP=1\0");
+            }
         }
         bytes
     });
@@ -1309,6 +1314,8 @@ mod tests {
             "DARNER_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "DARNER_HW_RT_LIFT",
+            // Keyed only when 1 and hardware ray tracing is on (the pass cap).
+            "DARNER_HW_RT_CAP",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
@@ -1428,5 +1435,22 @@ cache-key-of-child={}", blake3::Hash::from_bytes(build()));
         assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
         assert_ne!(miss, neither);
         assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+    }
+
+    /// `DARNER_HW_RT_CAP=1` changes the lifted queries: keyed with hardware
+    /// ray tracing on, and only when 1.
+    #[test]
+    fn the_pass_cap_changes_the_shader_cache_key_with_hardware_ray_tracing() {
+        const ME: &str = "the_pass_cap_changes_the_shader_cache_key_with_hardware_ray_tracing";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = ["DARNER_HW_RT", "DARNER_HW_RT_CAP", "DARNER_HW_RT_LIFT"];
+        let rt = key_with(ME, &clear, &[("DARNER_HW_RT", "1")]);
+        let capped = key_with(ME, &clear, &[("DARNER_HW_RT", "1"), ("DARNER_HW_RT_CAP", "1")]);
+        assert_ne!(rt, capped);
+        assert_eq!(rt, key_with(ME, &clear, &[("DARNER_HW_RT", "1"), ("DARNER_HW_RT_CAP", "0")]));
+        assert_eq!(key_with(ME, &clear, &[]), key_with(ME, &clear, &[("DARNER_HW_RT_CAP", "1")]));
     }
 }

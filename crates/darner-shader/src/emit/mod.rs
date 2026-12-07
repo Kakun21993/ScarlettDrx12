@@ -364,6 +364,30 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !std::env::var_os("DARNER_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_cap`], for its thread only.
+    pub(crate) static TEST_HW_RT_CAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_HW_RT_CAP=1` (off unless 1): with [`hw_rt`], a lifted query
+/// carries its walk's pass cap. The console's walk counts its passes and ends
+/// a ray when the count reaches a bound (the title's: 65535); the lifted
+/// query counted none and gave the count as 0. With the switch, the host
+/// query counts its candidate steps (`Proceed` returning true), stops at the
+/// walk's bound, and gives the count (the counter's value at the loop's entry
+/// plus the steps) and the walk's overflow flag where the program reads them
+/// after the loop (`lower/rayquery.rs`, `PassCap`). Part of the
+/// translation: the shader cache keys on it when on.
+pub fn hw_rt_cap() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_CAP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_CAP").is_some_and(|v| v == "1"))
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {
