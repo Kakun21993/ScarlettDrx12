@@ -25,7 +25,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, rq_op};
+use super::super::shader::{
+    SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRUCTURE, rq_op,
+    view_start_remainder,
+};
 use super::super::{WalkLoop, WalkRefusal};
 use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
@@ -7251,6 +7254,9 @@ impl<'a> Lower<'a> {
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
         let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
         self.rq_handles.insert(qidx, rq);
+        // `Some`: whether the heap slot shows a host structure; a lane whose
+        // slot does not skips the walk as a miss (below, with `active_guard`).
+        let mut structure = None;
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
             TlasSource::Heap { const_off, dynamic } => {
@@ -7262,6 +7268,18 @@ impl<'a> Lower<'a> {
                 }
                 let k5 = self.s.m.i32(5);
                 let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
+                // A slot read as a structure must show one: its word in the
+                // table of view kinds (`VIEW_STRUCTURE`, read through the
+                // table binding, which makes the host ready no buffers).
+                // (Ported from larp (larpcity), commit d6fd4bf.)
+                if view_start_remainder() {
+                    let slot = self.clamp_view_slot(idx);
+                    let word = self.load_slot_word(SLOT_TABLE_STRIDES, slot);
+                    let kind = self.s.m.i32(VIEW_INTEGER | VIEW_SIGNED);
+                    let kind = self.s.m.bin(c, Bin::And, word, kind);
+                    let shows = self.s.m.i32(VIEW_STRUCTURE);
+                    structure = Some(self.s.m.cmp(c, pred::EQ, kind, shows));
+                }
                 // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
                 self.s.heap_handle(c, idx, false, false, (16, 0))
             }
@@ -7328,15 +7346,27 @@ impl<'a> Lower<'a> {
         // 3b. Optional per-lane active-mask guard (Template B wave-shared loops:
         //     skip `TraceRayInline` + `Proceed` for lanes whose bit in `s_active` is 0,
         //     preserving their pre-loop initial values in `merge_blk`!).
+        //     A lane whose heap slot shows no structure skips them the same way.
         let zero = self.s.m.i32(0);
-        let active_guard = if let Some(mask_v) = q.active_mask
+        let active = if let Some(mask_v) = q.active_mask
             && let Some(&b_node) = self.x.st.masks.get(&mask_v)
             && self.x.st.bools.meet_seen(
                 &[(self.x.st.reach[header_block], true), (b_node, false)],
                 &mut crate::structure::Meets::default(),
             )
         {
-            let active_cond = self.boolean(b_node, entry_blk).map_err(fail)?;
+            Some(self.boolean(b_node, entry_blk).map_err(fail)?)
+        } else {
+            None
+        };
+        let guard = match (active, structure) {
+            (Some(a), Some(s)) => {
+                let no = self.s.m.bool(false);
+                Some(self.s.m.select(entry_blk, a, s, no))
+            }
+            (a, s) => a.or(s),
+        };
+        let active_guard = if let Some(active_cond) = guard {
             // Capture pre-loop initial values for all live-outs before branching!
             let mut live_inits = Vec::with_capacity(q.live_outs.len());
             for &(_, kind, init_phi) in &q.live_outs {

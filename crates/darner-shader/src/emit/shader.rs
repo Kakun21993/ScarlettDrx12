@@ -96,6 +96,17 @@ pub fn view_start_remainder() -> bool {
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: [`VIEW_SIGNED`] without [`VIEW_INTEGER`]
+/// (no buffer view has it), the word of a view heap slot that shows a host
+/// ray-tracing structure (`darner_gpu`'s `HostHeap::refresh_tlas`), and of
+/// no other slot: every other making of the slot writes its own word. A
+/// program that picks a structure from the view heap traces only a slot
+/// with it and takes any other as a miss: another descriptor read as a
+/// structure is undefined, and on AMD RDNA 2 the walk took its bytes as a
+/// node address and removed the device at the world's first frames. Only
+/// with [`view_start_remainder`] (where every making writes the word).
+/// (Ported from larp (larpcity), commit d6fd4bf, its `SHIFT_STRUCTURE`.)
+pub const VIEW_STRUCTURE: u32 = VIEW_SIGNED;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
