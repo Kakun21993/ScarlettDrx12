@@ -48,6 +48,16 @@
 //! [`POSITIONS`]), into 16-bit indices and R32G32B32_FLOAT positions, the
 //! formats the prebuild is told.
 //!
+//! With `DARNER_HW_RT_POSITIONS_MB` (ours: unset, none), each host bottom
+//! level also has a copy of its triangles' positions in one pool buffer
+//! ([`Range`]), written by a pass of ours ([`TRIANGLES`]) from the inputs its
+//! build reads, and each host top level an array of one dword an instance:
+//! the pool offset of the copy of the bottom level the instance names, or
+//! [`NONE`] ([`INSTANCES`]). A translated program that reads the hit
+//! triangle is to be given the pool ([`pool`]) and the array of the top level
+//! it traces ([`bind_with_array`]) as root views; the translator's half is
+//! not there yet.
+//!
 //! Kept from ours, which Larp has not (`super`'s module comment, #3706): a
 //! triangle naming a vertex at or past `VertexCount` becomes `0,0,0` (the
 //! title's 16- and 32-bit indices are copied on the card, as 32-bit, at every
@@ -368,6 +378,12 @@ struct Structure {
     updatable: bool,
     /// A top level: the bottom levels alive when it was built.
     holds: Option<Arc<Holds>>,
+    /// A bottom level's copy of its positions, a top level's instance array
+    /// (none for a bottom level whose copy was refused, or with no triangles,
+    /// or without a pool).
+    range: Option<Arc<Range>>,
+    /// A top level: the copies of the bottom levels alive when it was built.
+    ranges: Option<Arc<Vec<Arc<Range>>>>,
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted
     /// structure is not compacted again).
     compactable: bool,
@@ -445,8 +461,8 @@ fn map() -> std::sync::MutexGuard<'static, Option<BTreeMap<u64, Structure>>> {
 static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 
 /// What the instance pass reads of a bottom level; `None` for a top level.
-fn bottom(s: &Structure) -> Option<(u64, usize)> {
-    (!s.top).then(|| (s.gpu, s.resource.as_raw() as usize))
+fn bottom(s: &Structure) -> Option<(u64, usize, usize)> {
+    (!s.top).then(|| (s.gpu, s.resource.as_raw() as usize, s.range.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize)))
 }
 
 /// Maps `s` at `at`.
@@ -468,11 +484,14 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
 }
 
 /// The bottom levels alive, as a top level's instance pass reads them: the
-/// table of (name, card address) in the order of the names, and what a top
-/// level built from the table holds ([`Holds`]).
+/// table of (name, card address) in the order of the names, beside each
+/// entry the pool offset of its copy, what a top level built from the table
+/// holds ([`Holds`]), and the copies' ranges.
 struct Live {
     table: Vec<u64>,
+    offsets: Vec<u32>,
     holds: Arc<Holds>,
+    ranges: Arc<Vec<Arc<Range>>>,
 }
 
 /// [`Live`]s made, for the report.
@@ -486,7 +505,7 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     #[allow(clippy::type_complexity)]
-    let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Lease>>)>) = {
+    let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>)>) = {
         let m = map();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
@@ -499,7 +518,7 @@ fn live() -> Arc<Live> {
             .map(|m| {
                 m.iter()
                     .filter(|(_, s)| !s.top)
-                    .map(|(&a, s)| (a, s.gpu, s.resource.clone(), s.lease.clone()))
+                    .map(|(&a, s)| (a, s.gpu, s.resource.clone(), s.range.clone(), s.lease.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -508,9 +527,11 @@ fn live() -> Arc<Live> {
     let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let leases = live.iter().filter_map(|e| e.3.clone()).collect();
+    let leases = live.iter().filter_map(|e| e.4.clone()).collect();
     let live = Arc::new(Live {
         table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
+        offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
+        ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
         holds: Arc::new(Holds { _buffers: buffers, _leases: leases }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -590,12 +611,21 @@ fn shown() -> std::sync::MutexGuard<'static, BTreeSet<u64>> {
 pub(crate) fn bind(list: &HostList, title: u64) -> u64 {
     let Some(mgr) = super::manager() else { return 0 };
     let top = (title != 0)
-        .then(|| map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).map(|s| (s.gpu, s.resource.clone(), s.holds.clone())))
+        .then(|| {
+            map()
+                .as_ref()
+                .and_then(|m| m.get(&title))
+                .filter(|s| s.top)
+                .map(|s| (s.gpu, s.resource.clone(), s.holds.clone(), s.ranges.clone()))
+        })
         .flatten();
-    if let Some((gpu, resource, holds)) = top {
+    if let Some((gpu, resource, holds, ranges)) = top {
         list.keep(&resource);
         if let Some(holds) = holds {
             list.hold(Box::new(holds));
+        }
+        if let Some(ranges) = ranges {
+            list.hold(Box::new(ranges));
         }
         add(C_BOUND_HOST, 1);
         return gpu;
@@ -622,11 +652,273 @@ pub(crate) fn view(title: u64) -> Option<(u64, ID3D12Resource)> {
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
 }
 
+// ---- the positions' pool ----
+
+/// The pool's size, `DARNER_HW_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool
+/// offset is a dword; Larp's `LARP_RT_POSITIONS_MB`, default 512 there).
+/// Unset: no pool, no copies and no instance arrays (ours: no translated
+/// program reads them yet, and the pool here is a whole buffer, not Larp's
+/// reserved one).
+fn pool_bytes() -> Option<u64> {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("DARNER_HW_RT_POSITIONS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| (1..4096).contains(&mb))
+            .map(|mb| mb << 20)
+    })
+}
+
+/// An instance array's dword for an instance whose bottom level has no copy.
+const NONE: u32 = u32::MAX;
+
+/// A range of the pool: a bottom level's copy of its triangles' positions, or
+/// a top level's instance array. Its bytes go back to the pool when the last
+/// holder lets it go: the host structure it belongs to, the top levels built
+/// while it was alive, and each list that wrote or bound it (until that list
+/// is reset).
+///
+/// A copy: dword 0 the geometries G, dwords 1 to G the first triangle of each
+/// geometry, dword G + 1 the triangles; from byte 4 (G + 2) 36 bytes a
+/// triangle, its three vertices' float3 in the order of its indices, after
+/// the geometry's Transform3x4 (the bottom level's space). An array: one
+/// dword an instance, in the top level's instance order: the pool offset of
+/// the copy of the bottom level the instance names, or [`NONE`].
+pub(crate) struct Range {
+    at: u64,
+    len: u64,
+    /// A copy's triangles; 0 for an array.
+    triangles: u64,
+    array: bool,
+}
+
+impl Drop for Range {
+    fn drop(&mut self) {
+        if let Some(p) = ranges().as_mut() {
+            p.give(self);
+        }
+    }
+}
+
+/// The pool's ranges: free ones by offset, and what is in use (for the
+/// report).
+struct Pool {
+    size: u64,
+    free: Runs,
+    used: u64,
+    most: u64,
+    copies: u64,
+    copy_bytes: u64,
+    triangles: u64,
+    arrays: u64,
+    array_bytes: u64,
+}
+
+impl Pool {
+    fn new(size: u64) -> Pool {
+        Pool {
+            size,
+            free: Runs::new(size),
+            used: 0,
+            most: 0,
+            copies: 0,
+            copy_bytes: 0,
+            triangles: 0,
+            arrays: 0,
+            array_bytes: 0,
+        }
+    }
+
+    /// The first free range of `len` bytes (a multiple of 16).
+    fn take(&mut self, len: u64, triangles: u64, array: bool) -> Option<Range> {
+        let at = self.free.take(len)?;
+        self.used += len;
+        self.most = self.most.max(self.used);
+        if array {
+            self.arrays += 1;
+            self.array_bytes += len;
+        } else {
+            self.copies += 1;
+            self.copy_bytes += len;
+            self.triangles += triangles;
+        }
+        Some(Range { at, len, triangles, array })
+    }
+
+    /// `r`'s bytes free again, joined with the free ranges beside them.
+    fn give(&mut self, r: &Range) {
+        self.free.give(r.at, r.len);
+        self.used -= r.len;
+        if r.array {
+            self.arrays -= 1;
+            self.array_bytes -= r.len;
+        } else {
+            self.copies -= 1;
+            self.copy_bytes -= r.len;
+            self.triangles -= r.triangles;
+        }
+    }
+}
+
+static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+/// The pool's ranges (taken inside [`map`]'s lock where both are held, never
+/// the reverse).
+fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A range of `len` bytes (on 16), or `None` when the pool has no room (or
+/// there is no pool).
+fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
+    let len = len.max(16).next_multiple_of(16);
+    let r = ranges().as_mut()?.take(len, triangles, array).map(Arc::new);
+    if r.is_none() {
+        pos(if array { X_ARRAYS_REFUSED } else { X_REFUSED }, 1);
+    }
+    r
+}
+
+/// The triangles of a geometry as the host builds it (D3D12's primitive
+/// indices run below it).
+fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
+    // SAFETY: triangle descriptions (`geometry` makes only those).
+    let t = unsafe { d.Anonymous.Triangles };
+    if t.VertexCount == 0 || t.VertexBuffer.StartAddress == 0 {
+        0
+    } else if t.IndexFormat == DXGI_FORMAT_UNKNOWN {
+        t.VertexCount / 3
+    } else {
+        t.IndexCount / 3
+    }
+}
+
+/// The bytes of a copy of `geometries`, with their triangles.
+fn copy_len(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u64, u64) {
+    let triangles: u64 = geometries.iter().map(|g| u64::from(triangles_of(g))).sum();
+    (4 * (geometries.len() as u64 + 2) + 36 * triangles, triangles)
+}
+
+/// Positions' counts ([`POS`]): copies written (and of them in their own
+/// range again), their triangles, copies refused (no room), copies of a
+/// copy, instance arrays written, arrays refused (no room: the top level gets
+/// no host structure), arrays made anew at another place for a top level
+/// that had one ([`instance_array`]).
+const X_WRITTEN: usize = 0;
+const X_IN_PLACE: usize = 1;
+const X_TRIANGLES: usize = 2;
+const X_REFUSED: usize = 3;
+const X_COPIED: usize = 4;
+const X_ARRAYS: usize = 5;
+const X_ARRAYS_REFUSED: usize = 6;
+const X_ARRAYS_MOVED: usize = 7;
+static POS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn pos(i: usize, n: u64) {
+    POS[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The instance counts the title asked top-level sizes for ([`prebuild`]):
+/// the host's size to the largest count answered with it. The title sizes a
+/// top level's memory once, by a prebuild of its capacity, and builds any
+/// count up to that there.
+static TOP_ASKS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+
+fn top_asks() -> std::sync::MutexGuard<'static, BTreeMap<u64, u32>> {
+    TOP_ASKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The top levels' instance arrays by the structure's name, from its first
+/// build until the title gives the memory at that name back
+/// ([`arrays_end`]). Taken with no other lock of this module held but the
+/// pool's inside it.
+static ARRAYS: Mutex<BTreeMap<u64, Arc<Range>>> = Mutex::new(BTreeMap::new());
+
+fn arrays() -> std::sync::MutexGuard<'static, BTreeMap<u64, Arc<Range>>> {
+    ARRAYS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The title gives `len` bytes of structure memory at `at` back: the instance
+/// arrays of the top levels named there go (a list or record that holds one
+/// keeps it until it is reset or replaced).
+fn arrays_end(at: u64, len: u64) {
+    let ended: Vec<Arc<Range>> = {
+        let mut a = arrays();
+        let names: Vec<u64> = a.range(at..at + len.max(1)).map(|(&n, _)| n).collect();
+        names.into_iter().filter_map(|n| a.remove(&n)).collect()
+    };
+    drop(ended);
+}
+
+/// The range of top-level `job`'s instance array: one for the structure's
+/// name, at one place from its first build on. The structure is built in
+/// place at its name, so a list recorded before a build and run after it
+/// traces the new structure: the array it bound when it was recorded must be
+/// the one that build writes. So the array is made for every count the title
+/// can build there: the largest count it asked a top-level size for that
+/// fits the range it gave the structure ([`TOP_ASKS`]: its capacity), and no
+/// less than this build's. A build of more instances than the array holds
+/// gets a new one at another place (counted: must be 0). `None` when the pool
+/// has no room (counted): the top level gets no host structure.
+fn instance_array(job: &Job) -> Option<Arc<Range>> {
+    let len = u64::from(job.count) * 4;
+    if let Some(r) = arrays().get(&job.dest).filter(|r| r.len >= len) {
+        return Some(r.clone());
+    }
+    // (the title's arena entries take a lock of its own: with none of ours held)
+    let given = range_at(job.dest).map_or(0, |r| r.1);
+    let most = top_asks().range(..=given).map(|(_, &count)| count).max().unwrap_or(0);
+    let made = allocate(u64::from(most.max(job.count)) * 4, 0, true);
+    match &made {
+        Some(r) => {
+            if arrays().insert(job.dest, r.clone()).is_some() {
+                pos(X_ARRAYS_MOVED, 1);
+            }
+        }
+        None => {
+            map().as_mut().and_then(|m| gone(m, job.dest));
+        }
+    }
+    made
+}
+
+/// The pool's card address, for a translated program that reads the
+/// positions (root UAV `u<SLOT_POOL> space1` in Larp); `None` without a pool.
+/// (For the translator's half, not there yet.)
+#[allow(dead_code)]
+pub(crate) fn pool() -> Option<u64> {
+    passes().and_then(|p| p.copies.as_ref()).map(|c| c.gpu)
+}
+
+/// The top level bound for a translated program at `title` ([`bind`]) and
+/// the card address of its instance array: for the empty top level, or one
+/// with no instances, the pool's start (a top level with no instances has no
+/// hit, so it is not read). `None` without a pool. (For the translator's
+/// half, not there yet: Larp's `structure` gives both from one look-up.)
+#[allow(dead_code)]
+pub(crate) fn bind_with_array(list: &HostList, title: u64) -> Option<(u64, u64)> {
+    let pool = pool()?;
+    let gpu = bind(list, title);
+    let array = (title != 0)
+        .then(|| map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).and_then(|s| s.range.clone()))
+        .flatten();
+    let at = match array {
+        Some(r) => {
+            let at = pool + r.at;
+            list.hold(Box::new(r));
+            at
+        }
+        None => pool,
+    };
+    Some((gpu, at))
+}
+
 // ---- free runs ----
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none
-/// touching another. Each buffer of the prebuilt structures ([`Slab`]) is
-/// one.
+/// touching another. The positions' pool ([`Pool`]) and each buffer of the
+/// prebuilt structures ([`Slab`]) are one.
 struct Runs(BTreeMap<u64, u64>);
 
 impl Runs {
@@ -932,6 +1224,7 @@ pub fn freed(at: u64) -> bool {
     // The title's arena first: its entries take a lock of the title's.
     if in_arena(at) && handed_out(at) != 0 {
         end_at(at);
+        arrays_end(at, 1);
         return true;
     }
     let (block, title) = {
@@ -952,6 +1245,7 @@ pub fn freed(at: u64) -> bool {
         for (name, s) in ended_here {
             ended(name, Some(s));
         }
+        arrays_end(at, block.len);
         add(C_BLOCKS_RELEASED, 1);
         crate::host::retire_resource(block.resource);
         return false;
@@ -967,6 +1261,7 @@ pub fn freed(at: u64) -> bool {
             );
         }
         end_at(at);
+        arrays_end(at, 1);
     }
     true
 }
@@ -1064,6 +1359,8 @@ struct Job {
     /// Top level: the title's instance array (host address, its bias from 16
     /// bytes).
     instances: Option<(u64, u32)>,
+    /// Top level: its instance array's range ([`instance_array`]).
+    array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None`
@@ -1296,10 +1593,23 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
                 add(C_COMPACTED_TO, n);
             }
             let from_resource = from.resource.clone();
+            let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
             let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
                 gone(m, dest);
                 return false;
             };
+            // The copy's positions: the destination's own range again where it
+            // holds them, else a new one.
+            let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+            let range = from_range.as_ref().and_then(|f| {
+                let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+                own.or_else(|| allocate(f.len, f.triangles, f.array))
+            });
+            if top && from_range.is_some() && range.is_none() {
+                // No room for the instance array: no host structure.
+                gone(m, dest);
+                return false;
+            }
             let how = if compact.is_some() {
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
             } else {
@@ -1309,8 +1619,26 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             unsafe {
                 l4.ResourceBarrier(&[uav_barrier()]);
                 l4.CopyRaytracingAccelerationStructure(dest, from_gpu, how);
-                l4.ResourceBarrier(&[uav_barrier()]);
             }
+            let mut pass = false;
+            if let (Some(f), Some(r), Some(copies)) = (&from_range, &range, passes().and_then(|p| p.copies.as_ref())) {
+                copies.copy.bind(l);
+                let quads = (f.len / 16) as u32;
+                let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
+                // SAFETY: an open list; the pool lives as long as the process,
+                // both ranges while the list holds them.
+                unsafe {
+                    let constants = [f.at as u32, r.at as u32, quads, groups * 64];
+                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                    l.list.Dispatch(groups, 1, 1);
+                }
+                l.hold(Box::new([f.clone(), r.clone()]));
+                pos(X_COPIED, 1);
+                pass = true;
+            }
+            // SAFETY: an open list.
+            unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
             l.keep(&from_resource);
             l.keep(block);
             put(
@@ -1324,6 +1652,8 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
                     top,
                     updatable,
                     holds,
+                    range,
+                    ranges,
                     compactable,
                     compacted,
                     updated,
@@ -1333,7 +1663,7 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             if top && shown().insert(dest) {
                 show_from(l, dest, block.clone());
             }
-            false
+            pass
         }),
     );
     if !recorded {
@@ -1365,6 +1695,7 @@ fn job(dest: u64, inputs: u64, copies: &mut Copies) -> Option<Job> {
         sanes: Vec::new(),
         transforms: Vec::new(),
         instances: None,
+        array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         scratch: None,
@@ -1626,11 +1957,16 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { mgr.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        Ok((h.top, info))
+        Ok((h.top, h.count, info))
     });
     match sized {
-        Ok((top, info)) => {
+        Ok((top, count, info)) => {
             add(if top { C_PREBUILD_TOP } else { C_PREBUILD_BOTTOM }, 1);
+            if top && info.ResultDataMaxSizeInBytes > 0 {
+                let mut asked = top_asks();
+                let most = asked.entry(info.ResultDataMaxSizeInBytes).or_insert(0);
+                *most = (*most).max(count);
+            }
             // A scratch of 0 is the title's word for no structure as much as a
             // result of 0; D3D12 may need none for a structure it builds: the
             // title is told 256 bytes (the scratch's alignment) for it.
@@ -1956,34 +2292,70 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             false
         });
     }
-    // Top levels: the instances with host addresses.
-    let mut tables: Vec<(usize, u64, Arc<Holds>)> = Vec::new();
+    // Top levels: the instances with host addresses, and (with a pool) each
+    // instance's copy in the top level's instance array.
+    let copies = ready.copies.as_ref();
+    let mut tables: Vec<(usize, u64, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
+        // (an empty top level has its array too: a list recorded while it was
+        // empty binds it, and may run after a build with instances)
+        if job.top && copies.is_some() {
+            job.array = instance_array(job);
+        }
         let Some((source, bias)) = job.instances else { continue };
+        let array = job.array.clone();
+        if copies.is_some() && array.is_none() {
+            // No room for its instance array: the top level gets no host structure.
+            continue;
+        }
         let Some((out, out_gpu)) = mgr.lease(l, u64::from(job.count) * 64) else {
             add(C_NO_MEMORY, 1);
             continue;
         };
         let live = live();
-        let (table, holds) = (&live.table, live.holds.clone());
+        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
+        let ranges = live.ranges.clone();
         let bytes = (table.len() as u64 * 8).max(16);
         let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the table fits.
         unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+        let bytes = (offsets.len() as u64 * 4).max(16);
+        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
+        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
         ready.instances.bind(l);
+        // (without a pool the pass writes no array: its view is the counts
+        // buffer, which it does not touch then)
+        // SAFETY: a live buffer.
+        let counts_gpu = unsafe { ready.counts.GetGPUVirtualAddress() };
+        let array_gpu = match (&array, copies) {
+            (Some(array), Some(c)) => {
+                l.hold(Box::new(array.clone()));
+                c.gpu + array.at
+            }
+            _ => counts_gpu,
+        };
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, (table.len() / 2) as u32, bias, u32::from(copies.is_some())];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootUnorderedAccessView(3, out_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, ready.counts.GetGPUVirtualAddress());
+            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
+            l.list.SetComputeRootUnorderedAccessView(4, out_gpu);
+            l.list.SetComputeRootUnorderedAccessView(5, counts_gpu);
+            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            // The array may be written again in place: after any dispatch on
+            // this list that read it.
+            l.list.ResourceBarrier(&[uav_barrier()]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
+        if array.is_some() {
+            pos(X_ARRAYS, 1);
+        }
         passes = true;
-        tables.push((k, out_gpu, holds));
+        tables.push((k, out_gpu, holds, ranges));
         written.push(out);
     }
     let readable = |to: bool| -> Vec<D3D12_RESOURCE_BARRIER> {
@@ -2006,8 +2378,15 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     // The top levels built for the first time: heap slots show them once
     // their list is submitted.
     let mut firsts: Vec<(u64, ID3D12Resource)> = Vec::new();
+    // The bottom levels' copies to write (job, range).
+    let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         let instances = tables.iter().find(|t| t.0 == k);
+        if job.top && job.count > 0 && copies.is_some() && job.array.is_none() {
+            // No room for its instance array (counted).
+            map().as_mut().and_then(|m| gone(m, job.dest));
+            continue;
+        }
         if job.top && job.count > 0 && instances.is_none() {
             Refusal::NoCopy.count();
             map().as_mut().and_then(|m| gone(m, job.dest));
@@ -2078,6 +2457,36 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         if let Some(h) = &holds {
             l.hold(Box::new(h.clone()));
         }
+        let ranges = instances.map(|t| t.3.clone());
+        if let Some(r) = &ranges {
+            l.hold(Box::new(r.clone()));
+        }
+        // A bottom level's copy: in its own range again where its structure
+        // is built in place (an update always is) and the range is large
+        // enough, else in a new one. A top level built before keeps the range
+        // it was built with, so a structure built in place whose copy moved is
+        // read through its old copy until the next top-level build.
+        let range = if job.top {
+            job.array.clone()
+        } else if copies.is_none() {
+            None
+        } else {
+            let (len, triangles) = copy_len(&job.geometries);
+            let own =
+                m.get(&job.dest).filter(|s| s.gpu == gpu).and_then(|s| s.range.clone()).filter(|r| r.len >= len);
+            let range = if triangles == 0 {
+                None
+            } else if let Some(own) = own {
+                pos(X_IN_PLACE, 1);
+                Some(own)
+            } else {
+                allocate(len, triangles, false)
+            };
+            if let Some(r) = &range {
+                writes.push((k, r.clone()));
+            }
+            range
+        };
         if job.top && job.block.is_some() && shown().insert(job.dest) {
             firsts.push((job.dest, resource.clone()));
         }
@@ -2106,6 +2515,8 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
                 top: job.top,
                 updatable: flags & 0x1 != 0,
                 holds,
+                range,
+                ranges,
                 compactable,
                 compacted,
                 updated,
@@ -2169,6 +2580,13 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     // post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
     l.used_pipeline("[layer: host ray-tracing builds]");
+    // The copies of the positions, from what the builds read.
+    if let Some(c) = copies
+        && !writes.is_empty()
+    {
+        write_copies(c, l, &jobs, &writes);
+        passes = true;
+    }
     // SAFETY: an open list; the structures, scratch and inputs live while
     // the list holds them; the geometry descriptions live through the calls.
     unsafe {
@@ -2274,6 +2692,74 @@ fn give_sizes(l: &HostList, post: Option<&Arc<PostBuild>>, jobs: &[Job], built: 
     unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
 }
 
+/// Thread groups a pass of ours dispatches at most in x; its threads step by
+/// the threads dispatched (D3D12's limit is 65535).
+const MOST_GROUPS: u32 = 65535;
+
+/// Records [`TRIANGLES`] for each bottom level of `writes` (its job in
+/// `jobs`, its range): one dispatch a geometry, from the geometry
+/// descriptions as the build takes them (the decoded indices and positions
+/// in place of the console's formats).
+fn write_copies(copies: &Positions, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
+    l.used_pipeline("[layer: position copies]");
+    copies.triangles.bind(l);
+    let align = |a: u64| (a & !15, (a & 15) as u32);
+    for (k, range) in writes {
+        let job = &jobs[*k];
+        let geometries = job.geometries.len() as u32;
+        let mut first = 0u32;
+        for (g, d) in job.geometries.iter().enumerate() {
+            let triangles = triangles_of(d);
+            // SAFETY: triangle descriptions (`geometry` makes only those).
+            let t = unsafe { d.Anonymous.Triangles };
+            let index_size = match t.IndexFormat {
+                DXGI_FORMAT_R16_UINT => 2,
+                DXGI_FORMAT_R32_UINT => 4,
+                _ => 0,
+            };
+            // (a view nothing reads, where a geometry has no such buffer: the
+            // vertices', or the pool's)
+            let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
+            let (vb, vbias) = align(any);
+            let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
+            let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
+            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+            let constants = [
+                triangles,
+                first,
+                g as u32,
+                geometries,
+                t.VertexFormat.0 as u32,
+                t.VertexBuffer.StrideInBytes as u32,
+                t.VertexCount,
+                vbias,
+                index_size,
+                ibias,
+                u32::from(t.Transform3x4 != 0),
+                tbias,
+                groups * 64,
+                0,
+                0,
+                0,
+            ];
+            // SAFETY: an open list; the inputs live while the list holds them
+            // (their copies, the call's lease), the pool as long as the process.
+            unsafe {
+                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                l.list.SetComputeRootShaderResourceView(1, vb);
+                l.list.SetComputeRootShaderResourceView(2, ib);
+                l.list.SetComputeRootShaderResourceView(3, tf);
+                l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                l.list.Dispatch(groups, 1, 1);
+            }
+            first += triangles;
+        }
+        l.hold(Box::new(range.clone()));
+        pos(X_WRITTEN, 1);
+        pos(X_TRIANGLES, u64::from(first));
+    }
+}
+
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -2344,6 +2830,50 @@ struct Passes {
     /// [`INSTANCES`], read for the report).
     counts: ID3D12Resource,
     counts_data: usize,
+    /// The positions' pool and its passes (`DARNER_HW_RT_POSITIONS_MB`).
+    copies: Option<Positions>,
+}
+
+/// The positions' pool (in unordered access for good: it is written on some
+/// lists and read on others, and no list knows at its recording what state
+/// another left it in) and its passes.
+struct Positions {
+    /// The pool, held for the process's life (the passes and binds use `gpu`).
+    _pool: ID3D12Resource,
+    gpu: u64,
+    /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
+    triangles: Pass,
+    /// Our pass that copies a range of the pool to another ([`COPY`]).
+    copy: Pass,
+}
+
+/// The pool of `size` bytes and its passes; `None` (said) where they cannot
+/// be made: then there are no copies and no arrays.
+fn make_positions(mgr: &super::HwRtManager, size: u64) -> Option<Positions> {
+    let made = (|| {
+        let triangles = pass(&mgr.device, "triangle positions", TRIANGLES)?;
+        let copy = pass(&mgr.device, "copies of positions", COPY)?;
+        let pool = super::create_default_buffer(
+            &mgr.device,
+            size,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )
+        .ok()?;
+        crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { pool.GetGPUVirtualAddress() };
+        *ranges() = Some(Pool::new(size));
+        Some(Positions { _pool: pool, gpu, triangles, copy })
+    })();
+    match &made {
+        Some(_) => tracing::info!(mb = size >> 20, "host ray tracing: the triangles' positions are copied into a pool"),
+        None => tracing::warn!(
+            mb = size >> 20,
+            "host ray tracing: the positions' pool or passes could not be made (its size: DARNER_HW_RT_POSITIONS_MB)"
+        ),
+    }
+    made
 }
 
 // SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent
@@ -2367,7 +2897,8 @@ fn passes() -> Option<&'static Passes> {
             crate::host::name(&counts, || "host ray tracing counts".into());
             // SAFETY: the mapping of a buffer of that many bytes.
             unsafe { std::ptr::write_bytes(data, 0, COUNTS_DWORDS * 4) };
-            Some(Passes { decode, positions, instances, counts, counts_data: data as usize })
+            let copies = pool_bytes().and_then(|size| make_positions(mgr, size));
+            Some(Passes { decode, positions, instances, counts, counts_data: data as usize, copies })
         })
         .as_ref()
 }
@@ -2480,13 +3011,20 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// title's can set 0xC0 there, which is no D3D12 flag). An instance whose
 /// structure is not there gets mask 0 and no structure (it stays in its
 /// place, so instance indices do not move), and is counted.
+///
+/// Beside the table, a dword an entry (t2), the pool offset of the entry's
+/// copy or [`NONE`]; instance i's goes to dword i of the instance array (u2),
+/// [`NONE`] for an instance that names no bottom level or one with no host
+/// structure. Ours: only when `arrays` is not 0 (a pool is there).
 const INSTANCES: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0), UAV(u1), UAV(u2)"
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint arrays; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
+ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
+RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -2501,6 +3039,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
     uint2 blas = d3.zw;
+    uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
         uint lo = 0u;
         uint hi = entries;
@@ -2515,6 +3054,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         if (found) {
             d3.zw = table.Load2(16u * lo + 8u);
+            if (arrays != 0u) copy = copies.Load(4u * lo);
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -2526,6 +3066,106 @@ void main(uint3 id : SV_DispatchThreadID) {
     outb.Store4(64u * i + 16u, d1);
     outb.Store4(64u * i + 32u, d2);
     outb.Store4(64u * i + 48u, d3);
+    if (arrays != 0u) arrayb.Store(4u * i, copy);
+}
+"#;
+
+/// A bottom level's copy of its triangles' positions ([`Range`]), one
+/// geometry a dispatch, from the inputs its build reads: vertices at `vbias`
+/// bytes into t0 (stride, count, the DXGI format the build takes: the decoded
+/// format 16 is R32G32B32_FLOAT), indices at `ibias` into t1 (2 or 4 bytes;
+/// 0: none, the vertices in threes), the Transform3x4 at `tbias` into t2
+/// (when `transform`), into u0 from the range's start. A vertex is decoded as
+/// D3D12 reads it: UNORM n / (2^b - 1), SNORM max(n / (2^(b-1) - 1), -1), a
+/// two-component format's z 0, a fourth component not read. An index past
+/// the vertices reads the last vertex (a root view has no bounds). Thread 0
+/// writes the geometry's dword of the header (and the first geometry's the
+/// count, the last's the total); the threads step by `threads`.
+const TRIANGLES: &str = r#"
+#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0)"
+cbuffer C : register(b0) {
+    uint triangles; uint first; uint geometry; uint geometries;
+    uint format; uint stride; uint vertices; uint vbias;
+    uint index_size; uint ibias; uint transform; uint tbias;
+    uint threads; uint unused0; uint unused1; uint unused2;
+};
+ByteAddressBuffer vb : register(t0);
+ByteAddressBuffer ib : register(t1);
+ByteAddressBuffer tf : register(t2);
+RWByteAddressBuffer outb : register(u0);
+uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
+uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+float unorm16(uint h) { return float(h) / 65535.0; }
+float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
+float unorm8(uint b) { return float(b) / 255.0; }
+float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
+float3 vertex(uint v) {
+    uint a = vbias + stride * min(v, vertices - 1u);
+    if (format == 6u) return asfloat(vb.Load3(a));
+    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
+    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
+    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
+    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
+    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
+    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
+    if (format == 24u) {
+        uint w = vb.Load(a);
+        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+    }
+    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
+    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
+    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
+    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
+    return float3(0.0, 0.0, 0.0);
+}
+uint index_of(uint k) {
+    if (index_size == 0u) return k;
+    if (index_size == 2u) {
+        uint a = ibias + 2u * k;
+        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+    }
+    return ib.Load(ibias + 4u * k);
+}
+float3 placed(float3 p) {
+    if (transform == 0u) return p;
+    float4 r0 = asfloat(tf.Load4(tbias));
+    float4 r1 = asfloat(tf.Load4(tbias + 16u));
+    float4 r2 = asfloat(tf.Load4(tbias + 32u));
+    return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0u) {
+        if (geometry == 0u) outb.Store(0u, geometries);
+        outb.Store(4u + 4u * geometry, first);
+        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+    }
+    uint area = 4u * (geometries + 2u);
+    for (uint t = id.x; t < triangles; t += threads) {
+        float3 p0 = placed(vertex(index_of(3u * t)));
+        float3 p1 = placed(vertex(index_of(3u * t + 1u)));
+        float3 p2 = placed(vertex(index_of(3u * t + 2u)));
+        uint at = area + 36u * (first + t);
+        outb.Store3(at, asuint(p0));
+        outb.Store3(at + 12u, asuint(p1));
+        outb.Store3(at + 24u, asuint(p2));
+    }
+}
+"#;
+
+/// A range of the pool copied to another: `quads` 16-byte units from byte
+/// `source` to byte `dest` of u0, the threads stepping by `threads`.
+const COPY: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0)"
+cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
+RWByteAddressBuffer pool : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    for (uint q = id.x; q < quads; q += threads) {
+        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+    }
 }
 "#;
 
@@ -2634,6 +3274,30 @@ pub(crate) fn report_line() {
         got(C_POSITIONS),
         got(C_POSITION_VERTICES),
     );
+    if let Some((size, used, most, copies, copy_bytes, triangles, arrays, array_bytes)) = ranges()
+        .as_ref()
+        .map(|p| (p.size, p.used, p.most, p.copies, p.copy_bytes, p.triangles, p.arrays, p.array_bytes))
+    {
+        let x = |i: usize| POS[i].load(Ordering::Relaxed);
+        tracing::info!(
+            "host ray tracing (larp) positions' pool: {} MB, {} MB used (most {} MB); copies {copies} ({} MB, \
+             {triangles} triangles), arrays {arrays} ({} MB); written {} (in place {}, {} triangles), refused {}, \
+             copied {}; arrays written {}, refused {}, moved {}",
+            size >> 20,
+            used >> 20,
+            most >> 20,
+            copy_bytes >> 20,
+            array_bytes >> 20,
+            x(X_WRITTEN),
+            x(X_IN_PLACE),
+            x(X_TRIANGLES),
+            x(X_REFUSED),
+            x(X_COPIED),
+            x(X_ARRAYS),
+            x(X_ARRAYS_REFUSED),
+            x(X_ARRAYS_MOVED),
+        );
+    }
     tracing::info!(
         "host ray tracing (larp) compaction: copies {} ({} MB to {} MB), of a structure without ALLOW_COMPACTION {}, \
          before the card wrote its size {} (both cloned); updates whose compacted size moved {}; sizes asked of a \
