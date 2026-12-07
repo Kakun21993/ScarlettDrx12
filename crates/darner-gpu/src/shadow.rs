@@ -1313,6 +1313,11 @@ fn card_for(size: u64) -> Option<CardSide> {
     // empty in them. Copies of 1 GiB and more stay whole as well: the compare on the card counts
     // pieces and offsets in 32 bits and was never run past 1 GiB, and there were none (the ten
     // largest copies came to 492 MB).
+    // `DARNER_PORTED_RAM_FLOOR_MB`: below the PC's free RAM floor no second side is made; the
+    // copy stays one buffer in the PC's memory (the port source's card_for, ported).
+    if size < 1 << 30 && cards() && crate::host::ported_ram_floor_refuses(size, false) {
+        return None;
+    }
     if size < 1 << 30
         && crate::pagebuf::two()
         && cards()
@@ -1644,6 +1649,10 @@ fn window_card_for(size: u64) -> Option<CardSide> {
     // memory), the CPU's side a mirror ([`CardCpu`]: a file's view with `DARNER_CARD_CPU_FILE`).
     // The windows were the PC's memory whole, one side the card read over the bus: downtown
     // 7,592 MB of "pc-mapped/card-refused" in 1,226 buffers, nearly all windows.
+    // `DARNER_PORTED_RAM_FLOOR_MB`: below the PC's free RAM floor, as [`card_for`].
+    if cards() && crate::host::ported_ram_floor_refuses(size, true) {
+        return None;
+    }
     if crate::pagebuf::two() && cards() && host().is_some_and(|h| h.card_ready())
         && let Some(buffer) = crate::pagebuf::make(size, crate::pagebuf::Class::Windows)
     {
@@ -7875,6 +7884,37 @@ mod stale_tests {
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Windows let go under `DARNER_PORTED_WINDOW_IDLE_MS` since the start and their bytes; then
+/// those of them Darner's own times would still have kept, and their bytes ([`let_go_idle`]).
+static PORTED_IDLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The ported RAM rules' line, with the frame report's five-second part: what
+/// `DARNER_PORTED_WINDOW_IDLE_MS` let go and `DARNER_PORTED_RAM_FLOOR_MB` turned down since the
+/// start. Nothing when both are off.
+pub(crate) fn ported_line() {
+    let (idle, floor) = (crate::host::ported_window_idle_ms(), crate::host::ported_ram_floor_mb());
+    if idle == 0 && floor == 0 {
+        return;
+    }
+    let mb = |b: u64| b >> 20;
+    let i = PORTED_IDLE.each_ref().map(|a| a.load(Ordering::Relaxed));
+    let r = crate::host::PORTED_FLOOR_REFUSED.each_ref().map(|a| a.load(Ordering::Relaxed));
+    tracing::info!(
+        "ported RAM rules since the start: idle windows (DARNER_PORTED_WINDOW_IDLE_MS={idle}) {} let go, {} MB, \
+         of them {} ({} MB) sooner than Darner's own times; low free RAM (DARNER_PORTED_RAM_FLOOR_MB={floor}) card \
+         copies refused: {} title buffers' ({} MB), {} windows' ({} MB); the PC has {} MB free now",
+        i[0],
+        mb(i[1]),
+        i[2],
+        mb(i[3]),
+        r[0],
+        mb(r[1]),
+        r[2],
+        mb(r[3]),
+        crate::host::available_physical_ram().map_or(0, mb),
+    );
+}
+
 /// Asks of draws on the 4 MiB grid that took a longer window of their cell
 /// there was already instead of making the cell's own, since the start, and
 /// the bytes of the windows not made ([`find_any`]). Each would have been
@@ -8103,9 +8143,36 @@ pub(crate) fn let_go_idle() {
             idle_ms = idle_ms.min(shared_ms);
         }
         let card_ms = card_windows_idle_ms();
+        // `DARNER_PORTED_WINDOW_IDLE_MS`: the port source's times in place of Darner's
+        // (`crate::host::ported_window_idle_ms`); Darner's own (`idle_ms` as it was) is kept to
+        // count what goes sooner by them.
+        let ported = crate::host::ported_window_idle_ms();
+        let darner_ms = idle_ms;
+        let (ported_ms, ported_card_ms) = if ported > 0 {
+            let ms = crate::host::ported_idle_for(crate::host::available_physical_ram(), ported);
+            let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+            (ms, if vram_tight { ms.min(2_000) } else { ms })
+        } else {
+            (0, 0)
+        };
+        let mut sooner = [0u64; 2];
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
+                if ported > 0 {
+                    let ms = if s.mapped || s.card.is_some() { ported_card_ms } else { ported_ms };
+                    let used = s.used.load(Ordering::Relaxed);
+                    let gone = !s.owned
+                        && Arc::strong_count(s) == 1
+                        && crate::host::long_ago(used, ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                        && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1));
+                    if gone && !crate::host::long_ago(used, darner_ms, IDLE_FRAMES) {
+                        sooner[0] += 1;
+                        sooner[1] += s.len;
+                    }
+                    return gone;
+                }
                 let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
@@ -8116,9 +8183,15 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        let gone = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        let gone: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
         drop(map);
         crate::host::sweeper::held(crate::host::sweeper::Held::Windows, held);
+        if ported > 0 && !gone.is_empty() {
+            PORTED_IDLE[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+            PORTED_IDLE[1].fetch_add(gone.iter().map(|s| s.len).sum::<u64>(), Ordering::Relaxed);
+            PORTED_IDLE[2].fetch_add(sooner[0], Ordering::Relaxed);
+            PORTED_IDLE[3].fetch_add(sooner[1], Ordering::Relaxed);
+        }
         gone
     };
     card_late_windows();
