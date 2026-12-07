@@ -1100,7 +1100,7 @@ fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
-/// type then its data, padded to 8 bytes.
+/// type then its data, padded to 8 bytes before the next subobject.
 #[repr(C)]
 pub(crate) struct StreamDesc {
     size: usize,
@@ -1132,6 +1132,32 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         22 => Some((32, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
         _ => None,
+    }
+}
+
+/// Bytes of a subobject the reader uses, excluding its trailing alignment.
+/// Blend and sample-description subobjects are padded to 8 bytes for the next
+/// subobject, but the final subobject need not include that padding: the
+/// type, then `D3D12_BLEND_DESC` (328 bytes) or `DXGI_SAMPLE_DESC` (8).
+/// Ported from larp (larpcity), commit bd86052.
+fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
+    let data_size = match kind {
+        8 => 328,
+        17 => 8,
+        _ => return padded_size,
+    };
+    4 + data_size
+}
+
+/// The exclusive end of a subobject. A missing alignment tail is allowed
+/// only when the subobject's data ends exactly at the end of the stream.
+fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) -> Option<usize> {
+    let data_end = at.checked_add(data_size)?;
+    let padded_end = at.checked_add(padded_size)?;
+    if padded_end <= total {
+        Some(padded_end)
+    } else {
+        (data_end == total).then_some(data_end)
     }
 }
 
@@ -1171,16 +1197,18 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
-        if at.checked_add(size).is_none_or(|end| end > desc.size) {
+        let data_size = subobject_data_size(kind, size);
+        let Some(end) = subobject_end(at, size, data_size, desc.size) else {
             tracing::warn!(
                 kind,
                 at,
                 size,
+                data_size,
                 stream = desc.size,
                 "truncated pipeline subobject; the rest is ignored"
             );
             break;
-        }
+        };
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8 (may be unaligned).
             let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
@@ -1192,13 +1220,13 @@ pub(crate) extern "system" fn create_stream(
         }
         #[cfg(windows)]
         {
-            // SAFETY: a whole subobject of this kind lies at `at`.
+            // SAFETY: the subobject's data bytes, `data_size`, were checked above.
             unsafe {
                 graphics.read(kind, desc.stream.add(at))
             };
             has_depth_stencil |= matches!(kind, 11 | 21);
         }
-        at += size;
+        at = end;
     }
     #[cfg(windows)]
     graphics.apply_stream_defaults(has_depth_stencil);
@@ -1761,6 +1789,51 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+}
+
+/// Ported from larp (larpcity), commit bd86052.
+#[cfg(test)]
+mod stream_tests {
+    use super::{subobject_data_size, subobject_end};
+
+    #[test]
+    fn stream_subobject_bounds_allow_only_missing_final_padding() {
+        // Blend (336 padded, 332 read) and sample description (16 padded,
+        // 12 read) may omit their final 4-byte alignment tail.
+        assert_eq!(subobject_data_size(8, 336), 332);
+        assert_eq!(subobject_data_size(17, 16), 12);
+        assert_eq!(subobject_end(0, 336, 332, 336), Some(336));
+        assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
+        assert_eq!(subobject_end(0, 16, 12, 12), Some(12));
+
+        // Rasterizer's 48 bytes are its 4-byte type plus 44-byte data, not
+        // trailing padding; other subobjects have no optional tail either.
+        assert_eq!(subobject_data_size(10, 48), 48);
+        assert_eq!(subobject_data_size(9, 8), 8);
+        assert_eq!(subobject_end(0, 48, 48, 48), Some(48));
+        assert_eq!(subobject_end(0, 8, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 8, 16), Some(16));
+
+        // Partial padding is not enough to start another subobject.
+        assert_eq!(subobject_end(0, 336, 332, 333), None);
+        assert_eq!(subobject_end(0, 336, 332, 335), None);
+        assert_eq!(subobject_end(0, 336, 332, 331), None);
+        assert_eq!(subobject_end(0, 16, 12, 13), None);
+        assert_eq!(subobject_end(0, 16, 12, 15), None);
+
+        // Checked arithmetic still rejects wrapped offsets and ends.
+        assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    /// The sizes read above are those of the D3D12 types.
+    #[cfg(windows)]
+    #[test]
+    fn stream_subobject_data_sizes_match_the_types() {
+        use windows::Win32::Graphics::{Direct3D12::D3D12_BLEND_DESC, Dxgi::Common::DXGI_SAMPLE_DESC};
+        assert_eq!(subobject_data_size(8, 336), 4 + std::mem::size_of::<D3D12_BLEND_DESC>());
+        assert_eq!(subobject_data_size(17, 16), 4 + std::mem::size_of::<DXGI_SAMPLE_DESC>());
     }
 }
 
