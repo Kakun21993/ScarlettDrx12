@@ -5915,6 +5915,15 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// `DARNER_CLAMP_RING=1` (`crate::indirect::clamp_ring`): this
+    /// recording's ring of clamp scratch buffers, each with its capacity and
+    /// whether a clamp left it readable as indirect arguments (else it is
+    /// common); the clamps through it so far; buffers of it a bigger one
+    /// replaced while readable, moved back to common at the close. All of
+    /// them are in `retired_uavs` too, for the pool at the reset.
+    clamp_ring: Vec<(ID3D12Resource, u64, bool)>,
+    clamp_next: usize,
+    clamp_gone: Vec<ID3D12Resource>,
     /// Ranges `[dst, dst + len)` written on the GPU by `Step::Placed` in
     /// this recording, in order, with the destination host copy.
     placed_written: Vec<(usize, usize, std::sync::Arc<crate::shadow::Shadow>)>,
@@ -5985,6 +5994,10 @@ impl Deferred {
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
         uav_pool::retire_uavs(uavs);
+        // (The ring's buffers were among them: the next list takes them.)
+        self.clamp_ring.clear();
+        self.clamp_next = 0;
+        self.clamp_gone.clear();
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         // Trimmed, not just cleared: 1,100 lists each kept their largest
@@ -9208,6 +9221,7 @@ fn late_line(frames: f64) {
     place::log_narrow(frames);
     crate::list::enhanced::log(frames);
     crate::list::enhanced::moves_log(frames);
+    crate::indirect::ring_log(frames);
     card_steps::log(frames);
     crate::barstat::log(frames);
     crate::port::log(frames);
@@ -14156,6 +14170,7 @@ impl HostList {
                 self.indirect_common(&scratch);
             }
         }
+        self.clamp_ring_common();
         self.batches_common();
         self.between_common();
         self.placed_common();
@@ -16288,6 +16303,90 @@ impl HostList {
             self.deferred().retired_uavs.push((old_buf, old_cap));
         }
         Some(buffer)
+    }
+
+    /// `DARNER_CLAMP_RING=1`: the scratch buffer for the next single clamp
+    /// of at least `size` bytes, the next of the recording's ring
+    /// (`crate::indirect::ring_pick`), its place there and the state it is
+    /// in: common for a buffer new to the recording (from the card's
+    /// scratch pool, given back at the reset), indirect arguments for one a
+    /// clamp of the recording left readable (the ring wrapped).
+    pub(crate) fn clamp_slot(&self, size: u64) -> Option<(ID3D12Resource, usize, D3D12_RESOURCE_STATES)> {
+        use crate::indirect::{RING, RingPick, ring_pick};
+        let needed = size.max(crate::ahead::SIZE);
+        let pick = {
+            let mut d = self.deferred();
+            let mut caps = [0u64; RING];
+            for (cap, slot) in caps.iter_mut().zip(&d.clamp_ring) {
+                *cap = slot.1;
+            }
+            let pick = ring_pick(&caps[..d.clamp_ring.len().min(RING)], d.clamp_next, needed);
+            if let RingPick::Again(i) = pick {
+                d.clamp_next += 1;
+                let (buffer, _, readable) = &d.clamp_ring[i];
+                let state = if *readable { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT } else { D3D12_RESOURCE_STATE_COMMON };
+                crate::cardledger::touch(buffer);
+                return Some((buffer.clone(), i, state));
+            }
+            pick
+        };
+        // (Not under the list's lock: the pool has its own.)
+        let bucket = uav_pool::uav_bucket_size(needed);
+        let buffer = uav_pool::take_uav(host()?, bucket)?;
+        crate::cardledger::asked(&buffer, size);
+        let mut d = self.deferred();
+        d.clamp_next += 1;
+        d.retired_uavs.push((buffer.clone(), bucket));
+        let i = match pick {
+            RingPick::Bigger(i) => {
+                let (old, _, readable) = std::mem::replace(&mut d.clamp_ring[i], (buffer.clone(), bucket, false));
+                if readable {
+                    d.clamp_gone.push(old);
+                }
+                i
+            }
+            _ => {
+                d.clamp_ring.push((buffer.clone(), bucket, false));
+                d.clamp_ring.len() - 1
+            }
+        };
+        Some((buffer, i, D3D12_RESOURCE_STATE_COMMON))
+    }
+
+    /// A clamp recorded in this list left buffer `i` of its ring readable
+    /// as indirect arguments ([`HostList::clamp_slot`]).
+    pub(crate) fn clamp_slot_readable(&self, i: usize) {
+        if let Some(slot) = self.deferred().clamp_ring.get_mut(i) {
+            slot.2 = true;
+        }
+    }
+
+    /// Before the list closes: the ring's buffers a clamp left readable as
+    /// indirect arguments go back to common, in one call, where the pool
+    /// and the next recording expect them (with `DARNER_CLOSE_LEAN=2`, left
+    /// to decay there when the submission finishes, as the list's other
+    /// scratch buffer).
+    fn clamp_ring_common(&self) {
+        let readable = {
+            let mut d = self.deferred();
+            let mut readable = std::mem::take(&mut d.clamp_gone);
+            for slot in d.clamp_ring.iter_mut().filter(|s| s.2) {
+                slot.2 = false;
+                readable.push(slot.0.clone());
+            }
+            readable
+        };
+        if readable.is_empty() || close_lean() >= 2 {
+            return;
+        }
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = readable
+            .iter()
+            .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        let _m = crate::marks::event_n(&self.list, "close: clamp ring to common", barriers.len() as u64);
+        // SAFETY: an open list and live buffers this recording left in
+        // `INDIRECT_ARGUMENT`.
+        unsafe { crate::barstat::rb(&self.list, &barriers) };
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer

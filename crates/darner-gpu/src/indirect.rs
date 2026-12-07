@@ -394,8 +394,88 @@ pub(crate) fn bound(
     wait: bool,
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, (false, wait)).then_some(dst)
+    let (c, budget, (dst, slot)) = (clamp()?, list.budget()?, scratch(list, bytes)?);
+    clamp_into(list, c, &dst, slot, budget, src, count, spec, (false, wait)).then_some(dst)
+}
+
+/// `DARNER_CLAMP_RING=1` (off by default): each single clamp writes a
+/// scratch buffer of its own, the next of a ring of [`RING`] the recording
+/// takes from the card's scratch pool as it needs them
+/// ([`HostList::clamp_slot`]), and not offset 0 of the list's one buffer.
+/// That one was moved from indirect arguments back to unordered access
+/// before every clamp: a wait for the executions before to have read their
+/// records (a write after a read). A buffer of the ring is written the
+/// first time in a recording from the common state, where a buffer is
+/// promoted to unordered access with no barrier, and moved to indirect
+/// arguments after, as before; only when the ring wraps is a buffer an
+/// execution of the list may still read written again, after the barrier
+/// of today. (One buffer cannot be read as indirect arguments at one
+/// offset and written at another: a buffer has one state.) The ring's
+/// buffers go back to common when the list closes and to the pool at its
+/// reset, as the list's other scratch buffers.
+pub(crate) fn clamp_ring() -> bool {
+    crate::asked_for!("DARNER_CLAMP_RING")
+}
+
+/// The buffers in a recording's ring of clamp scratch buffers ([`clamp_ring`]).
+pub(crate) const RING: usize = 8;
+
+/// Where the next clamp through a recording's ring goes ([`ring_pick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingPick {
+    /// A buffer new to the recording, after the ring's last.
+    New,
+    /// Buffer `i` again: big enough.
+    Again(usize),
+    /// Buffer `i`'s place, with a bigger buffer than it had.
+    Bigger(usize),
+}
+
+/// The ring's next place for a clamp of `needed` bytes, of the capacities
+/// of its buffers so far in the recording (`slots`) after `clamps` clamps
+/// through it: the buffers in turn, a new one until there are [`RING`].
+pub(crate) fn ring_pick(slots: &[u64], clamps: usize, needed: u64) -> RingPick {
+    let i = clamps % RING;
+    match slots.get(i) {
+        None => RingPick::New,
+        Some(&cap) if cap >= needed => RingPick::Again(i),
+        Some(_) => RingPick::Bigger(i),
+    }
+}
+
+/// Since the last frame-rate line: clamps through the ring, the moves to
+/// unordered access left out (a buffer written from common), ring wraps (a
+/// buffer an execution may still read moved back first).
+static RING_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The counts per frame on the frame-rate line, with [`clamp_ring`] on or
+/// anything counted (`DARNER_AB`).
+pub(crate) fn ring_log(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if frames <= 0.0 {
+        return;
+    }
+    let s: Vec<f64> = RING_STATS.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+    if !clamp_ring() && s.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "clamp scratch ring per frame (DARNER_CLAMP_RING={}): {:.1} clamps through it, {:.1} clamp barriers left out, {:.1} ring wraps",
+        u8::from(clamp_ring()),
+        s[0],
+        s[1],
+        s[2],
+    );
+}
+
+/// The scratch buffer a single clamp writes: the list's one, or with
+/// [`clamp_ring`] the next of its ring with its place there and its state.
+fn scratch(list: &HostList, bytes: u64) -> Option<(ID3D12Resource, Option<(usize, D3D12_RESOURCE_STATES)>)> {
+    if clamp_ring() {
+        let (buffer, i, state) = list.clamp_slot(bytes)?;
+        return Some((buffer, Some((i, state))));
+    }
+    Some((list.indirect_scratch(bytes)?, None))
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -415,28 +495,40 @@ pub(crate) fn bound_ahead(
     wait: bool,
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, (true, wait)).then_some(dst)
+    let (c, budget, (dst, slot)) = (clamp()?, list.budget()?, scratch(list, bytes)?);
+    clamp_into(list, c, &dst, slot, budget, src, None, spec, (true, wait)).then_some(dst)
 }
 
 /// [`record_clamp`] into `list`'s scratch buffer `dst`, from the state
-/// the list left it in; afterwards the list knows it is readable as
-/// indirect arguments.
+/// the list left it in (`slot`: its place in the ring and its state there,
+/// [`clamp_ring`]); afterwards the list knows it is readable as indirect
+/// arguments.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into(
     list: &HostList,
     c: &Clamp,
     dst: &ID3D12Resource,
+    slot: Option<(usize, D3D12_RESOURCE_STATES)>,
     budget: (&ID3D12Resource, u64),
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     (ahead, wait): (bool, bool),
 ) -> bool {
-    let before = list.indirect_state(dst);
-    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (ahead, wait));
+    let before = slot.map_or_else(|| list.indirect_state(dst), |(_, state)| state);
+    let promote = slot.is_some();
+    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (ahead, wait, promote));
     if recorded {
-        list.indirect_readable(dst);
+        match slot {
+            Some((i, _)) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                RING_STATS[0].fetch_add(1, Relaxed);
+                let common = before == D3D12_RESOURCE_STATE_COMMON;
+                RING_STATS[if common { 1 } else { 2 }].fetch_add(1, Relaxed);
+                list.clamp_slot_readable(i);
+            }
+            None => list.indirect_readable(dst),
+        }
     }
     recorded
 }
@@ -458,10 +550,13 @@ fn record_clamp_as(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
-    record_clamp(c, l, dst, budget, src, count, spec, (ahead, true))
+    record_clamp(c, l, dst, budget, src, count, spec, (ahead, true, false))
 }
 
 /// [`record_clamp_as`], with the pre-clamp scoped UAV waits only if `wait`.
+/// `promote`: `dst` from the common state is promoted to unordered access
+/// by the clamp's write, with no barrier ([`clamp_ring`]: a buffer no
+/// command of the list used yet).
 #[allow(clippy::too_many_arguments)]
 fn record_clamp(
     c: &Clamp,
@@ -471,7 +566,7 @@ fn record_clamp(
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
-    (ahead, wait): (bool, bool),
+    (ahead, wait, promote): (bool, bool, bool),
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -520,7 +615,8 @@ fn record_clamp(
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
-    // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`. Scoped
+    // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT` (from
+    // `COMMON` with `promote`: promoted by the write, a buffer's). Scoped
     // UAV barriers order earlier writes to `src`, `count`, and `budget_buf`
     // before the clamp; `dst`'s transition to `INDIRECT_ARGUMENT` makes the
     // clamped records visible to `ExecuteIndirect`, and the next clamp's
@@ -540,8 +636,12 @@ fn record_clamp(
         None => [src, budget_buf, budget_buf],
     };
     let uav_count = if count.is_some() { 3 } else { 2 };
-    let (first, first_len) =
+    let (first, mut first_len) =
         pre_clamp_barriers::<4>(&uavs[..uav_count], dst, before, wait && records > 0);
+    // (The move to unordered access is the last: left out for a promotion.)
+    if promote && before == D3D12_RESOURCE_STATE_COMMON {
+        first_len -= 1;
+    }
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -549,7 +649,9 @@ fn record_clamp(
     );
     unsafe {
         // Earlier shader writes to the argument, count, and budget buffers first.
-        crate::barstat::rb_for(crate::barstat::Cause::ClampBefore, l, &first[..first_len]);
+        if first_len > 0 {
+            crate::barstat::rb_for(crate::barstat::Cause::ClampBefore, l, &first[..first_len]);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -3910,6 +4012,24 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let what = if run == 0 { "each clamped on its own".to_owned() } else { format!("a batch every {run}") };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
         }
+    }
+
+    #[test]
+    fn clamp_ring_takes_new_buffers_then_wraps_in_turn() {
+        let mut slots: Vec<u64> = Vec::new();
+        // A new buffer for each of the first RING clamps: none is written twice.
+        for clamps in 0..RING {
+            assert_eq!(ring_pick(&slots, clamps, 100), RingPick::New);
+            slots.push(1 << 16);
+        }
+        // Then the first again, and the rest in turn.
+        assert_eq!(ring_pick(&slots, RING, 100), RingPick::Again(0));
+        assert_eq!(ring_pick(&slots, RING + 3, 100), RingPick::Again(3));
+        assert_eq!(ring_pick(&slots, 2 * RING + 1, 1 << 16), RingPick::Again(1));
+        // A buffer too small for the clamp: a bigger one in its place.
+        assert_eq!(ring_pick(&slots, RING + 5, (1 << 16) + 4), RingPick::Bigger(5));
+        // Half a ring so far: the next is new, whatever its size.
+        assert_eq!(ring_pick(&slots[..4], 4, 1 << 20), RingPick::New);
     }
 
     #[test]
