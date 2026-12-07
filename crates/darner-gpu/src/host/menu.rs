@@ -3373,6 +3373,9 @@ impl Menu {
         };
         for (var, value) in rows {
             if let Some(i) = ITEMS.iter().position(|i| i.var == *var) {
+                // A preset that asks for hardware ray tracing takes the software path on
+                // a card without DXR 1.1 (the hardware choice is not offered there).
+                let value = if *var == RT && *value == "hardware" && crate::hwrt::card_supported() == Some(false) { &"software" } else { value };
                 (*value).clone_into(&mut self.values[i]);
             }
         }
