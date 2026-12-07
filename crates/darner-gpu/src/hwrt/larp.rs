@@ -81,11 +81,11 @@ use crate::host::{HostList, transition};
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // The default host side of hardware ray tracing since 2026-12-07 (standstill at
-        // 2560x1440: the submitting thread 9.0 ms against 10.2, frame 24.4 against 25.6);
-        // `DARNER_HW_RT_HOST=own` keeps the earlier one.
+        // Off unless asked for: in a drive (2026-12-07) every ray query was bound the empty top
+        // level under this host side ("bound host 0"), so every ray missed and interiors
+        // were dark; the earlier host side stays the default until that is mended.
         let set = std::env::var("DARNER_HW_RT_HOST").ok();
-        let asked = set.as_deref().map_or(true, |v| v.trim() != "own");
+        let asked = set.as_deref().is_some_and(|v| matches!(v.trim(), "larp" | "inplace"));
         if set.as_deref().is_some_and(|v| v.trim() == "larp") && !super::requested() {
             tracing::warn!("DARNER_HW_RT_HOST=larp without DARNER_HW_RT=1: nothing changes");
         }
