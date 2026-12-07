@@ -50,6 +50,7 @@ use std::time::{Duration, Instant};
 use crate::descriptor::View;
 use crate::shadow::{OBJECT_SIDES, ObjectSide};
 
+pub(crate) mod bind;
 pub(crate) mod rows;
 
 /// Whether the census is asked for (`DARNER_TABLE_BUFFERS=census`).

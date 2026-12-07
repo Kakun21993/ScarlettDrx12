@@ -111,6 +111,8 @@ mod lds_loop_tests;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
+mod page_cross_tests;
+#[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
 #[cfg(all(test, windows))]
@@ -126,6 +128,8 @@ mod probe_tests;
 mod rayquery_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
+#[cfg(all(test, windows))]
+mod table_buffer_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
@@ -144,12 +148,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{TableBufferSites, host_settings, last_table_buffer_sites, table_buffer_totals, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_LISTS, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, TABLE_LIST_BASE, table_lists, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    USER_TABLE_INDEX, TABLE_BUFFER_SLOTS, set_table_buffers, table_buffers,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     SLOT_TABLE_CBV_BASE, SLOT_TABLE_CBV_MAX, TABLE_CBV_STAGE_MAX, table_cbv_root,
 };
@@ -359,6 +364,30 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !std::env::var_os("DARNER_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_cap`], for its thread only.
+    pub(crate) static TEST_HW_RT_CAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_HW_RT_CAP=1` (off unless 1): with [`hw_rt`], a lifted query
+/// carries its walk's pass cap. The console's walk counts its passes and ends
+/// a ray when the count reaches a bound (the title's: 65535); the lifted
+/// query counted none and gave the count as 0. With the switch, the host
+/// query counts its candidate steps (`Proceed` returning true), stops at the
+/// walk's bound, and gives the count (the counter's value at the loop's entry
+/// plus the steps) and the walk's overflow flag where the program reads them
+/// after the loop (`lower/rayquery.rs`, `PassCap`). Part of the
+/// translation: the shader cache keys on it when on.
+pub fn hw_rt_cap() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_CAP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_CAP").is_some_and(|v| v == "1"))
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {
@@ -376,6 +405,110 @@ pub struct RayQueries {
     pub lifted: [u16; 2],
     /// Why the first loop not lifted was not (short).
     pub why: Option<String>,
+    /// Every traversal loop found, in the order found (the per-lane ones
+    /// first): whether it was lifted, and why not. At most [`WALK_LOOPS_KEPT`];
+    /// the rest only counted in `loops_more`.
+    pub loops: Vec<WalkLoop>,
+    /// Loops found past the first [`WALK_LOOPS_KEPT`].
+    pub loops_more: u16,
+}
+
+/// The most traversal loops a [`RayQueries`] keeps one by one.
+pub const WALK_LOOPS_KEPT: usize = 16;
+
+/// One traversal loop of a program ([`RayQueries::loops`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkLoop {
+    /// The wave-shared pair form (`image_bvh_intersect_ray`), not the
+    /// per-lane one (`image_bvh64_intersect_ray`).
+    pub bvh32: bool,
+    /// `None`: lifted to a host ray query.
+    pub refused: Option<WalkRefusal>,
+}
+
+/// Why a traversal loop keeps the software walk: where its recognition
+/// stopped. The numbers are stored in the shader cache: never renumber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum WalkRefusal {
+    LoopShape = 1,
+    Overlap = 2,
+    RayInputs = 3,
+    TlasSource = 4,
+    LeafFetch = 5,
+    Instance = 6,
+    Triangle = 7,
+    Callback = 8,
+    LiveOut = 9,
+    NodeLoad = 10,
+    Unpaired = 11,
+    TlasSlots = 12,
+    LiftOff = 13,
+    Lowering = 14,
+}
+
+impl WalkRefusal {
+    pub const ALL: [WalkRefusal; 14] = [
+        Self::LoopShape,
+        Self::Overlap,
+        Self::RayInputs,
+        Self::TlasSource,
+        Self::LeafFetch,
+        Self::Instance,
+        Self::Triangle,
+        Self::Callback,
+        Self::LiveOut,
+        Self::NodeLoad,
+        Self::Unpaired,
+        Self::TlasSlots,
+        Self::LiftOff,
+        Self::Lowering,
+    ];
+
+    /// Short and stable, for logs and counts.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::LoopShape => "loop-shape",
+            Self::Overlap => "overlap",
+            Self::RayInputs => "ray-inputs",
+            Self::TlasSource => "tlas-source",
+            Self::LeafFetch => "leaf-fetch",
+            Self::Instance => "instance",
+            Self::Triangle => "triangle",
+            Self::Callback => "callback",
+            Self::LiveOut => "live-out",
+            Self::NodeLoad => "node-load",
+            Self::Unpaired => "unpaired",
+            Self::TlasSlots => "tlas-slots",
+            Self::LiftOff => "lift-off",
+            Self::Lowering => "lowering",
+        }
+    }
+
+    /// What the code means.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::LoopShape => "the loop's blocks, exits or latch are not the walk's form",
+            Self::Overlap => "the loop shares blocks with one already taken",
+            Self::RayInputs => "the node test's operands or the ray are not traced to the loop's entry",
+            Self::TlasSource => "where the top-level structure comes from is not recognised",
+            Self::LeafFetch => "the leaf or instance node fetch is not recognised",
+            Self::Instance => "the instance mask or the cull and opacity flags are not recognised",
+            Self::Triangle => "the triangle hit (distance, minimum distance) is not recognised",
+            Self::Callback => "the non-opaque candidate code is not a region that can be lifted",
+            Self::LiveOut => "a value of the loop read after it is not one a ray query gives",
+            Self::NodeLoad => "a load of node memory (vertex positions, say) has no ray query getter",
+            Self::Unpaired => "a 32-bit node test outside the paired loop form",
+            Self::TlasSlots => "more than 12 top-level structures in one program",
+            Self::LiftOff => "DARNER_HW_RT_LIFT=0: no loop lifted",
+            Self::Lowering => "the program's lifted form did not lower: every loop kept the software walk",
+        }
+    }
+
+    /// The refusal of number `n` (`self as u8`).
+    pub fn from_u8(n: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|&r| r as u8 == n)
+    }
 }
 
 impl RayQueries {
@@ -387,6 +520,20 @@ impl RayQueries {
     /// Of those, lifted.
     pub fn lifted(&self) -> u32 {
         u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
+
+    /// The refusals of the loops kept ([`Self::loops`]) by count, the most
+    /// frequent first (ties in code order).
+    pub fn refusals(&self) -> Vec<(WalkRefusal, u32)> {
+        let mut counts: Vec<(WalkRefusal, u32)> = Vec::new();
+        for r in self.loops.iter().filter_map(|l| l.refused) {
+            match counts.iter_mut().find(|(c, _)| *c == r) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((r, 1)),
+            }
+        }
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        counts
     }
 }
 
@@ -686,6 +833,31 @@ pub struct HostShader {
     /// With [`table_cbv_root`]: the constant buffers it reads through tables
     /// as root SRVs (each register also in `root_srvs`); empty otherwise.
     pub table_cbvs: Vec<TableCbv>,
+    /// With [`shader::table_buffers`]: per table parameter it reads, which
+    /// entries the shader resolves itself and which it reads through the
+    /// host's views (sorted by slot); empty otherwise.
+    pub table_reads: Vec<TableReads>,
+}
+
+/// How a program reads the entries of one descriptor table with table
+/// buffers on (`docs/table-buffers.md`, "Bind"): what the host may leave out
+/// of its per-entry work. An entry is a record offset from the table, in
+/// 32-byte records (its descriptor's dword over 8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableReads {
+    /// Root parameter of the table in the title's root signature.
+    pub slot: u8,
+    /// Entries every access of which the shader resolves from the card rows
+    /// (it reads the host's view only when the rows say HOST); sorted.
+    pub resolved: Vec<u32>,
+    /// Entries at least one access of which reads the host's view at the
+    /// table's slot (byte and 16-bit loads, typed and unordered accesses,
+    /// textures, constant buffers, ray-tracing structures); sorted, none of
+    /// them in `resolved`.
+    pub host: Vec<u32>,
+    /// Some access reads an entry the code computes (per lane or by a
+    /// register): any entry may be read through the host's view.
+    pub computed: bool,
 }
 
 /// A constant buffer a shader reads through a descriptor table, read from a
@@ -2190,6 +2362,7 @@ fn emit_program_plain(
         root_indexed_views: res.root_indexed_views.clone(),
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
         table_cbvs: l.table_cbvs,
+        table_reads: l.table_reads,
     };
     Ok((shader, wave_size))
 }
@@ -3284,6 +3457,7 @@ mod tests {
         let ps = super::HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -3298,6 +3472,7 @@ mod tests {
             std::env::var(var).ok().map(|p| super::HostShader {
                 ray_queries: Default::default(),
                 table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -4329,6 +4504,7 @@ mod tests {
         let cs = super::HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4472,6 +4648,7 @@ mod tests {
         let cs = super::HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4622,6 +4799,7 @@ mod tests {
             let cs = super::HostShader {
                 ray_queries: Default::default(),
                 table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4786,6 +4964,7 @@ mod tests {
             let cs = super::HostShader {
                 ray_queries: Default::default(),
                 table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4961,6 +5140,7 @@ mod tests {
         let cs = super::HostShader {
             ray_queries: Default::default(),
             table_cbvs: l.table_cbvs,
+            table_reads: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -5098,6 +5278,7 @@ mod tests {
             let cs = super::HostShader {
                 ray_queries: Default::default(),
                 table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -5544,6 +5725,7 @@ mod barycentric_tests {
         let vs = HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

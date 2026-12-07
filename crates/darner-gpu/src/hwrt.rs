@@ -2522,7 +2522,8 @@ fn lift_class(q: &darner_shader::emit::RayQueries) -> Option<usize> {
 
 /// A compute program's translation is there (`crate::pipeline`): one line
 /// for one with traversal loops, how many of them run on the card's ray
-/// tracing hardware and why the first that does not.
+/// tracing hardware, each refusal's reason with its count, and why the first
+/// that does not.
 pub(crate) fn note_program(container: &[u8], stage: darner_shader::HwStage, q: &darner_shader::emit::RayQueries) {
     if !requested() {
         return;
@@ -2532,13 +2533,14 @@ pub(crate) fn note_program(container: &[u8], stage: darner_shader::HwStage, q: &
     PROGRAMS[class].fetch_add(1, Ordering::Relaxed);
     tracing::info!(
         program = format_args!("{:08x}", darner_shader::emit::program_key(container)),
-        "ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), fell back: {}",
+        "ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), refused: {}, fell back: {}",
         q.lifted(),
         q.found(),
         q.lifted[0],
         q.found[0],
         q.lifted[1],
         q.found[1],
+        census::refusals(q, usize::MAX),
         q.why.as_deref().unwrap_or("none")
     );
 }

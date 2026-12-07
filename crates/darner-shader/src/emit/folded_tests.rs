@@ -150,6 +150,7 @@ fn folded(native: &NativeProgram) -> HostShader {
     let shader = HostShader {
         ray_queries: Default::default(),
         table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -605,6 +606,7 @@ fn two_dimensional_groups_of_several_host_waves_give_every_console_thread_once()
     let shader = HostShader {
         ray_queries: Default::default(),
         table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -673,6 +675,7 @@ fn a_barrier_inside_a_branch_on_exec_still_waits_for_the_group() {
     let shader = HostShader {
         ray_queries: Default::default(),
         table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

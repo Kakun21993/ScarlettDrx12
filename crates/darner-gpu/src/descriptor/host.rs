@@ -3897,6 +3897,10 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         darner_shader::emit::set_view_heap_limit(views - 1);
+        // (`DARNER_TABLE_BUFFERS=shader`: shaders read the rows' fixed slots
+        // below the null slot; until the bind passes the tables' title
+        // indices, `u32::MAX`, they read every table view as before.)
+        darner_shader::emit::set_table_buffers(crate::table_buffers::rows::shader());
     });
 }
 

@@ -25,7 +25,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
+use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, rq_op};
+use super::super::{WalkLoop, WalkRefusal};
 use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
@@ -103,6 +104,74 @@ pub(super) enum LiveOutKind {
     DeadZero,
     /// Index into `Query::accumulators`.
     Accumulator(usize),
+    /// `DARNER_HW_RT_CAP=1`: the walk's pass counter (its header PHI): its
+    /// value at the loop's entry plus the host query's steps.
+    PassCount(Value),
+    /// `DARNER_HW_RT_CAP=1`: the walk's overflow flag, `v_cndmask_b32 0, -1`
+    /// of `test` on the pass counter (its header PHI): `test` of the count
+    /// [`Self::PassCount`] gives, as -1 or 0.
+    PassFlag(Value, PassTest),
+}
+
+/// A test of a walk's pass counter against a constant, as the walk bounds
+/// its passes: `v_cmp_{lt,gt}_u32 K, x` (constant first) or
+/// `s_cmpk_{lt,gt}_u32 x, K` / `s_cmp_{lt,gt}_u32 x, K` (constant second).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::emit) struct PassTest {
+    pub k: u32,
+    /// `<` (else `>`), unsigned.
+    pub less: bool,
+    /// `K op x` (else `x op K`).
+    pub const_first: bool,
+}
+
+impl PassTest {
+    /// Whether the test holds for a count of `x`.
+    pub fn holds(self, x: u32) -> bool {
+        let (a, b) = if self.const_first { (self.k, x) } else { (x, self.k) };
+        if self.less { a < b } else { a > b }
+    }
+
+    /// The count at which the walk stops if this test bounds it: the least
+    /// count where the test changes its answer from what it says at 0 (a
+    /// "go on" test `x < K` stops at K, an "overflow" test `x > K` at K + 1).
+    /// `None` when it never changes (`K > x` with K = 0, `x > K` at the top).
+    pub fn limit(self) -> Option<u32> {
+        let at_zero = self.holds(0);
+        // Both forms are monotonic in `x`: the change is at K or K + 1.
+        [self.k, self.k.checked_add(1)?].into_iter().find(|&x| self.holds(x) != at_zero)
+    }
+
+    /// The test of `inst`, if it is one, and the value it tests.
+    fn of(inst: &Inst) -> Option<(Self, Value)> {
+        let less = match inst.name() {
+            "v_cmp_lt_u32" | "s_cmpk_lt_u32" | "s_cmp_lt_u32" => true,
+            "v_cmp_gt_u32" | "s_cmpk_gt_u32" | "s_cmp_gt_u32" => false,
+            _ => return None,
+        };
+        match &inst.fields {
+            Fields::Valu(v) if v.src.len() >= 2 && v.neg == 0 && v.abs == 0 && v.sdwa.is_none() && v.dpp.is_none() => {
+                if let Some(k) = const_u32(&v.src[0]) {
+                    Some((Self { k, less, const_first: true }, read_op(inst, &v.src[1])?))
+                } else {
+                    let k = const_u32(&v.src[1])?;
+                    Some((Self { k, less, const_first: false }, read_op(inst, &v.src[0])?))
+                }
+            }
+            Fields::Sop { src, imm: Some(k), .. } if src.len() == 1 && inst.name().starts_with("s_cmpk") => {
+                Some((Self { k: u32::from(*k), less, const_first: false }, read_op(inst, &src[0])?))
+            }
+            Fields::Sop { src, .. } if src.len() >= 2 => {
+                if let Some(k) = const_u32(&src[1]) {
+                    Some((Self { k, less, const_first: false }, read_op(inst, &src[0])?))
+                } else {
+                    let k = const_u32(&src[0])?;
+                    Some((Self { k, less, const_first: true }, read_op(inst, &src[1])?))
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A user-level loop-carried accumulator updated inside a non-opaque candidate
@@ -292,6 +361,9 @@ pub(super) struct Query {
     /// is materialized from the `RayQuery`, plus its optional pre-loop initial
     /// value (`header_phi`) preserved for inactive lanes when `active_mask` is set.
     pub live_outs: Vec<(Value, LiveOutKind, Option<Value>)>,
+    /// `DARNER_HW_RT_CAP=1`: the walk's pass counter (its header PHI) and the
+    /// count at which the walk stops ([`PassTest::limit`]).
+    pub pass_cap: Option<(Value, u32)>,
 }
 
 /// Complete lifting plan computed before `Lower::new` / `Lower::run`.
@@ -329,6 +401,8 @@ pub(super) struct Plan {
     pub lifted: [u16; 2],
     /// Why the first loop left in software was.
     pub first_skip: Option<String>,
+    /// Every loop found, in the order found, and why it was not lifted.
+    pub loops: Vec<WalkLoop>,
 }
 
 /// Why a program whose lifted form the lowering refused keeps its software
@@ -346,12 +420,21 @@ impl Plan {
 
     /// The counters of this plan.
     pub(super) fn counts(&self) -> super::super::RayQueries {
+        let kept = self.loops.len().min(super::super::WALK_LOOPS_KEPT);
         super::super::RayQueries {
             tlas_srvs: Vec::new(),
             found: self.found,
             lifted: self.lifted,
             why: self.first_skip.clone(),
+            loops: self.loops[..kept].to_vec(),
+            loops_more: u16::try_from(self.loops.len() - kept).unwrap_or(u16::MAX),
         }
+    }
+
+    /// A loop found: its index in [`Self::loops`].
+    fn found_loop(&mut self, bvh32: bool, refused: Option<WalkRefusal>) -> usize {
+        self.loops.push(WalkLoop { bvh32, refused });
+        self.loops.len() - 1
     }
 
     fn skipped(&mut self, tag: &str, reason: &str) {
@@ -737,14 +820,19 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // Phase 1: Run structural analysis (Steps 1..7) on every `bvh64` site AND
     // every outer `bvh32` loop pair to collect all non-overlapping candidate loops!
     let mut candidates: Vec<LoopCandidate> = Vec::new();
+    // Each candidate's index in `plan.loops`.
+    let mut records: Vec<usize> = Vec::new();
     let mut claimed_blocks: HashSet<usize> = HashSet::new();
     for bvh_site in bvh64_sites {
-        match analyze_bvh64_structure(parts, &ir, bvh_site, &claimed_blocks) {
+        let mut stage = WalkRefusal::LoopShape;
+        match analyze_bvh64_structure(parts, &ir, bvh_site, &claimed_blocks, &mut stage) {
             Ok(cand) => {
                 claimed_blocks.extend(cand.loop_blocks.iter().copied());
                 candidates.push(cand);
+                records.push(plan.found_loop(false, None));
             }
             Err(reason) => {
+                plan.found_loop(false, Some(stage));
                 plan.skipped("bvh64", &reason);
                 if why {
                     let off = parts.p.blocks[bvh_site.0].insts[bvh_site.1].machine.offset;
@@ -777,6 +865,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     }
     plan.found[1] = u16::try_from(bvh32_outer_candidates.len()).unwrap_or(u16::MAX);
     for (outer_bvh, outer_header, outer_blocks) in bvh32_outer_candidates {
+        let mut stage = WalkRefusal::LoopShape;
         match analyze_bvh32_structure(
             parts,
             &ir,
@@ -784,12 +873,15 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             outer_header,
             outer_blocks,
             &claimed_blocks,
+            &mut stage,
         ) {
             Ok(cand) => {
                 claimed_blocks.extend(cand.loop_blocks.iter().copied());
                 candidates.push(cand);
+                records.push(plan.found_loop(true, None));
             }
             Err(reason) => {
+                plan.found_loop(true, Some(stage));
                 plan.skipped("bvh32", &reason);
                 if why {
                     let off = parts.p.blocks[outer_bvh.0].insts[outer_bvh.1].machine.offset;
@@ -804,6 +896,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     for bvh_site in bvh32_other {
         if !claimed_blocks.contains(&bvh_site.0) {
             plan.found[1] = plan.found[1].saturating_add(1);
+            plan.found_loop(true, Some(WalkRefusal::Unpaired));
             plan.skipped("bvh32", "orphan inner/unpaired bvh32");
             if why {
                 let off = parts.p.blocks[bvh_site.0].insts[bvh_site.1].machine.offset;
@@ -820,6 +913,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // with hardware ray tracing (`intersect::bvh_miss`).
     if !super::super::hw_rt_lift() {
         plan.first_skip = Some("DARNER_HW_RT_LIFT=0: no loop lifted".to_owned());
+        for &r in &records {
+            plan.loops[r].refused = Some(WalkRefusal::LiftOff);
+        }
         return plan;
     }
 
@@ -833,7 +929,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // AND lift multi-query shaders completely!
     let mut active: Vec<bool> = vec![true; candidates.len()];
     let mut final_results: Vec<Option<FinalizedCandidate>> = (0..candidates.len()).map(|_| None).collect();
-    let mut skip_reasons: Vec<Option<String>> = vec![None; candidates.len()];
+    let mut skip_reasons: Vec<Option<(WalkRefusal, String)>> = vec![None; candidates.len()];
 
     loop {
         let mut dropped_any = false;
@@ -989,10 +1085,14 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     for (idx, cand) in candidates.into_iter().enumerate() {
         let tag = if cand.is_bvh32 { "bvh32" } else { "bvh64" };
         let Some(mut fin) = final_results[idx].take() else {
-            plan.skipped(tag, skip_reasons[idx].as_deref().unwrap_or("skipped"));
+            let (code, reason) = match &skip_reasons[idx] {
+                Some((code, reason)) => (*code, reason.as_str()),
+                None => (WalkRefusal::LiveOut, "skipped"),
+            };
+            plan.loops[records[idx]].refused = Some(code);
+            plan.skipped(tag, reason);
             if why {
                 let off = parts.p.blocks[cand.bvh_site.0].insts[cand.bvh_site.1].machine.offset;
-                let reason = skip_reasons[idx].as_deref().unwrap_or("skipped");
                 eprintln!(
                     "HWRT-SKIP {tag} at B{}:{} ({off:#x}): {reason}",
                     cand.bvh_site.0, cand.bvh_site.1
@@ -1007,6 +1107,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                     slot
                 } else {
                     if next_tlas_slot > SLOT_TLAS_MAX {
+                        plan.loops[records[idx]].refused = Some(WalkRefusal::TlasSlots);
                         plan.skipped(tag, "more than 12 TLAS root SRV slots");
                         if why {
                             let off = parts.p.blocks[cand.bvh_site.0].insts[cand.bvh_site.1].machine.offset;
@@ -1056,6 +1157,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             callback: cand.tri_info.callback,
             accumulators: fin.accumulators,
             live_outs: fin.live_outs,
+            pass_cap: fin.pass_cap,
         };
 
         if why {
@@ -1133,7 +1235,32 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             .map(|q| q.accumulators.iter().map(|a| a.min_t).collect())
             .collect();
     });
+    #[cfg(test)]
+    TEST_PASS_CAP.with_borrow_mut(|m| {
+        *m = plan
+            .query_list
+            .iter()
+            .map(|q| {
+                let count = |f: fn(&LiveOutKind) -> bool| q.live_outs.iter().filter(|(_, k, _)| f(k)).count();
+                (
+                    q.pass_cap.map(|(_, l)| l),
+                    count(|k| matches!(k, LiveOutKind::PassCount(_))),
+                    count(|k| matches!(k, LiveOutKind::PassFlag(..))),
+                    count(|k| matches!(k, LiveOutKind::IterOverflowZero)),
+                )
+            })
+            .collect();
+    });
     plan
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per lifted query of this thread's last [`analyze`]: the pass cap's
+    /// count, and the live-outs that are pass counts, overflow flags, and
+    /// still 0 (`DARNER_HW_RT_CAP`).
+    pub(in crate::emit) static TEST_PASS_CAP: std::cell::RefCell<Vec<(Option<u32>, usize, usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -1175,6 +1302,7 @@ struct LoopCandidate {
 
 struct FinalizedCandidate {
     live_outs: Vec<(Value, LiveOutKind, Option<Value>)>,
+    pass_cap: Option<(Value, u32)>,
     accumulators: Vec<Accumulator>,
     attr_loads: Vec<(Site, AttrLoad)>,
     dead_sites: Vec<(Site, u32)>,
@@ -1189,15 +1317,18 @@ fn analyze_bvh64_structure(
     ir: &IrIndex<'_>,
     bvh_site: Site,
     claimed_blocks: &HashSet<usize>,
+    stage: &mut WalkRefusal,
 ) -> Result<LoopCandidate, String> {
     let p = parts.p;
     let st = parts.st;
 
     // 1. Find innermost natural loop containing `bvh_site.0`.
+    *stage = WalkRefusal::LoopShape;
     let (header, loop_blocks) = ir
         .innermost_loop_containing(bvh_site.0)
         .ok_or_else(|| "not inside a natural loop".to_owned())?;
     if loop_blocks.iter().any(|b| claimed_blocks.contains(b)) {
+        *stage = WalkRefusal::Overlap;
         return Err("overlaps an already-lifted loop".to_owned());
     }
     // Verify no second `image_bvh*_intersect_ray` inside this same loop.
@@ -1255,6 +1386,7 @@ fn analyze_bvh64_structure(
     }
 
     // 3. Extract `image_bvh64_intersect_ray` operands & results.
+    *stage = WalkRefusal::RayInputs;
     let bvh_inst = ir.inst(bvh_site);
     let Fields::Image { data, addr, .. } = &bvh_inst.fields else {
         return Err("not an image instruction".to_owned());
@@ -1302,17 +1434,21 @@ fn analyze_bvh64_structure(
     }
 
     // 4. Trace TLAS table descriptor `(table_root_slot, table_dword)` & `(s_tlas_lo, s_tlas_hi)`.
+    *stage = WalkRefusal::TlasSource;
     let tlas_info = trace_tlas_source(parts, ir, bvh_addr[0], header, &loop_blocks)?;
 
     // 5. Find leaf/instance-fetch block (`global_load_dwordx4` right after `bvh_inst`)
     //    to identify `v_inst48`, `cur_inst`, `cur_tri`.
+    *stage = WalkRefusal::LeafFetch;
     let leaf_info = find_leaf_fetch_info(ir, bvh_site, header, &loop_blocks)?;
 
     // 6. Find instance block (`kind == 6`): extract `instance_mask` & `cull/opacity flags`.
+    *stage = WalkRefusal::Instance;
     let inst_block_info = find_instance_block_info(ir, &leaf_info, &loop_blocks)?;
 
     // 7. Find triangle-hit block (`v_rcp_f32` of `bvh_res[1]`): extract `tmin`,
     //    `accept_first_hit`, committed hit PHIs, and optional non-opaque `Callback`.
+    *stage = WalkRefusal::Triangle;
     let tri_info = find_triangle_hit_info(
         parts,
         ir,
@@ -1323,6 +1459,7 @@ fn analyze_bvh64_structure(
         tmax_phi,
         &leaf_info,
         &inst_block_info,
+        stage,
     )?;
 
     // Combine constant ray flags.
@@ -1375,6 +1512,7 @@ fn analyze_bvh32_structure(
     outer_header: usize,
     outer_blocks: HashSet<usize>,
     claimed_blocks: &HashSet<usize>,
+    stage: &mut WalkRefusal,
 ) -> Result<LoopCandidate, String> {
     let p = parts.p;
     let st = parts.st;
@@ -1382,8 +1520,10 @@ fn analyze_bvh32_structure(
     // 1. Verify no overlap with previously claimed loops and find the unique
     //    inner `image_bvh_intersect_ray` loop nested strictly inside `outer_blocks`.
     if outer_blocks.iter().any(|b| claimed_blocks.contains(b)) {
+        *stage = WalkRefusal::Overlap;
         return Err("overlaps an already-lifted loop".to_owned());
     }
+    *stage = WalkRefusal::LoopShape;
     let mut inner_bvh_opt = None;
     for &b in &outer_blocks {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
@@ -1481,6 +1621,7 @@ fn analyze_bvh32_structure(
         .unwrap();
 
     // 3. Extract outer (11 addr VGPRs + 4 rsrc SGPRs) and inner `image_bvh_intersect_ray` operands.
+    *stage = WalkRefusal::RayInputs;
     let outer_inst = ir.inst(outer_bvh);
     let Fields::Image { addr: outer_addr_ops, rsrc: outer_rsrc, .. } = &outer_inst.fields else {
         return Err("outer bvh32 not an image instruction".to_owned());
@@ -1558,6 +1699,7 @@ fn analyze_bvh32_structure(
         find_bvh32_active_mask_and_preloop(ir, st, outer_header, &outer_blocks);
 
     // 4. Trace TLAS source & pre-loop `s_load_dword s_root, [TLAS + 48]`!
+    *stage = WalkRefusal::TlasSource;
     let (tlas_info, tlas_root_load) =
         trace_tlas_source_bvh32(parts, ir, outer_rsrc_lo, s_node_phi, outer_header, &outer_blocks)?;
 
@@ -1599,6 +1741,7 @@ fn analyze_bvh32_structure(
     }
 
     // 5. Collect outer instance `dw0_vals`, scalar `cur_inst_vals`, and inner `cur_tri_vals`!
+    *stage = WalkRefusal::LeafFetch;
     let leaf_info = find_leaf_fetch_info_bvh32(
         ir,
         inner_bvh,
@@ -1610,10 +1753,12 @@ fn analyze_bvh32_structure(
     )?;
 
     // 6. Extract scalar instance mask (in `outer_blocks \ inner_blocks`) & `v_bfi_b32 ..., 60, ...` flags!
+    *stage = WalkRefusal::Instance;
     let inst_block_info = find_instance_block_info_bvh32(ir, &leaf_info, &outer_blocks, &inner_blocks)?;
 
     // 7. Find triangle-hit block & optional non-opaque callback inside `inner_blocks`
     //    (tracing PHIs all the way back to `outer_header`!).
+    *stage = WalkRefusal::Triangle;
     let tri_info = find_triangle_hit_info(
         parts,
         ir,
@@ -1624,6 +1769,7 @@ fn analyze_bvh32_structure(
         tmax_phi,
         &leaf_info,
         &inst_block_info,
+        stage,
     )?;
 
     // Combine constant ray flags.
@@ -1677,13 +1823,14 @@ fn finalize_candidate(
     other_skipped: &HashSet<usize>,
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
-) -> Result<FinalizedCandidate, String> {
+) -> Result<FinalizedCandidate, (WalkRefusal, String)> {
     let p = parts.p;
     let st = parts.st;
+    let node_load = |e: String| (WalkRefusal::NodeLoad, e);
 
     // 8. Identify EVERY genuinely live-out SSA value defined in `loop_blocks` and
     //    used outside `loop_blocks`, and verify every single one is accounted for!
-    let (live_outs, accumulators, committed_inst_vals, committed_tri_vals) = classify_live_outs(
+    let (live_outs, accumulators, committed_inst_vals, committed_tri_vals, pass_cap) = classify_live_outs(
         ir,
         st,
         cand.header,
@@ -1695,7 +1842,8 @@ fn finalize_candidate(
         other_seeds,
         cand.tmax_phi,
         &cand.tri_info,
-    )?;
+    )
+    .map_err(|e| (WalkRefusal::LiveOut, e))?;
 
     // 9. Identify ALL `global_load_dword*` attribute loads (both candidate loads
     //    inside `callback` and committed loads outside `loop_blocks`), and verify
@@ -1719,7 +1867,8 @@ fn finalize_candidate(
             true,
             &mut attr_loads,
             &mut dead_sites_raw,
-        )?;
+        )
+        .map_err(node_load)?;
     }
 
     // 9b. Committed attribute loads outside `loop_blocks` (ignoring other skipped loops).
@@ -1737,7 +1886,8 @@ fn finalize_candidate(
         false,
         &mut attr_loads,
         &mut dead_sites_raw,
-    )?;
+    )
+    .map_err(node_load)?;
 
     // 10. Find dead pre-loop setup instructions (TLAS+48 root load, LDS stack init `ds_write_b32` + `v_mbcnt`).
     if !cand.is_bvh32 {
@@ -1747,6 +1897,7 @@ fn finalize_candidate(
     let dead_sites = dead_sites_raw.into_iter().map(|s| (s, 0u32)).collect();
     Ok(FinalizedCandidate {
         live_outs,
+        pass_cap,
         accumulators,
         attr_loads,
         dead_sites,
@@ -2902,6 +3053,7 @@ fn find_triangle_hit_info(
     tmax_phi: Option<Value>,
     leaf: &LeafFetchInfo,
     inst_info: &InstanceBlockInfo,
+    stage: &mut WalkRefusal,
 ) -> Result<TriHitInfo, String> {
     let p = parts.p;
     let st = parts.st;
@@ -3242,6 +3394,7 @@ fn find_triangle_hit_info(
 
     // 7e. Non-opaque callback exists at `(search_blk, ni)`!
     let ni = nonop_idx.unwrap();
+    *stage = WalkRefusal::Callback;
     let (cb_kind, tri_merge_block, cb_inst_sites) =
         extract_callback_region(p, st, ir, search_blk, ni, loop_blocks)?;
 
@@ -4455,6 +4608,7 @@ fn classify_live_outs(
         Vec<Accumulator>,
         HashSet<Value>,
         HashSet<Value>,
+        Option<(Value, u32)>,
     ),
     String,
 > {
@@ -4577,6 +4731,8 @@ fn classify_live_outs(
     // Also detect loop-carried iteration counters whose back-edge passes through
     // inner-loop / box-join merge PHIs (`v_add_nc_u32 v_iter, 1, v_iter` or
     // `s_add_i32 s_iter, s_iter, 1` outside callback, reading & feeding the same header PHI)!
+    // (Each increment's block and counter, for the pass cap.)
+    let mut increments: Vec<(usize, Value)> = Vec::new();
     for &b in loop_blocks {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             if cb_site_set.contains(&(b, i)) {
@@ -4609,9 +4765,14 @@ fn classify_live_outs(
                 && find_updated_header_phi(ir, w, header, loop_blocks) == Some(hp)
             {
                 iter_counter_phis.insert(hp);
+                increments.push((b, hp));
             }
         }
     }
+
+    // `DARNER_HW_RT_CAP=1`: the pass counters, their bound and overflow flags.
+    let cap = super::super::hw_rt_cap();
+    let pass = if cap { find_pass_counters(ir, header, loop_blocks, &cb_site_set, &increments) } else { PassCounters::default() };
 
     for v in live_out_vals {
         // Resolve `v` to a header PHI if it's carried around the loop.
@@ -4624,7 +4785,16 @@ fn classify_live_outs(
             });
 
         if is_iter_inst(v) || header_phi.is_some_and(|hp| iter_counter_phis.contains(&hp)) {
-            live_outs.push((v, LiveOutKind::IterOverflowZero, None));
+            let kind = if let Some((c, test)) = pass.flag(ir, v, header_phi, header, loop_blocks) {
+                LiveOutKind::PassFlag(c, test)
+            } else if let Some(hp) = header_phi
+                && pass.counters.contains(&hp)
+            {
+                LiveOutKind::PassCount(hp)
+            } else {
+                LiveOutKind::IterOverflowZero
+            };
+            live_outs.push((v, kind, None));
             continue;
         }
 
@@ -4792,7 +4962,165 @@ fn classify_live_outs(
         live_outs.push((dv, LiveOutKind::DeadZero, None));
     }
 
-    Ok((live_outs, accumulators, committed_inst_vals, committed_tri_vals))
+    Ok((live_outs, accumulators, committed_inst_vals, committed_tri_vals, pass.cap))
+}
+
+/// `DARNER_HW_RT_CAP=1`: the pass counters of a walk loop that count at least
+/// one pass for every node test, their bound and the flags made of them.
+#[derive(Default)]
+struct PassCounters {
+    /// Header PHIs of counters incremented by one in a block that dominates
+    /// each node test of the walk within the innermost loop around it: every
+    /// node test (and so every leaf test that can give a candidate) counts
+    /// once at least, so the count is never below the host query's candidate
+    /// steps. (The wave-shared pair form counts its outer passes only: its
+    /// inner, per-lane tests are not counted, so it gets no counter.)
+    counters: HashSet<Value>,
+    /// The counter and the count at which the walk stops: of the tests of a
+    /// counter inside the loop ([`PassTest::of`]), the largest
+    /// [`PassTest::limit`] (the latest end, should they differ).
+    cap: Option<(Value, u32)>,
+}
+
+/// The `v_add_nc_u32 x, 1` / `s_add_i32 x, 1` of `inst`: the `x`.
+fn add_one_src(inst: &Inst) -> Option<Value> {
+    match (inst.name(), &inst.fields) {
+        ("v_add_nc_u32", Fields::Valu(val)) if val.src.len() >= 2 => {
+            if const_u32(&val.src[0]) == Some(1) {
+                read_op(inst, &val.src[1])
+            } else if const_u32(&val.src[1]) == Some(1) {
+                read_op(inst, &val.src[0])
+            } else {
+                None
+            }
+        }
+        ("s_add_i32", Fields::Sop { src, .. }) if src.len() >= 2 => {
+            if const_u32(&src[1]) == Some(1) {
+                read_op(inst, &src[0])
+            } else if const_u32(&src[0]) == Some(1) {
+                read_op(inst, &src[1])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn find_pass_counters(
+    ir: &IrIndex<'_>,
+    header: usize,
+    loop_blocks: &HashSet<usize>,
+    cb_sites: &HashSet<Site>,
+    increments: &[(usize, Value)],
+) -> PassCounters {
+    let p = ir.p;
+    let mut pass = PassCounters::default();
+    // Each node test's block, and the header of the innermost loop around it.
+    let mut tests: Vec<(usize, usize)> = Vec::new();
+    for &b in loop_blocks {
+        if p.blocks[b].insts.iter().any(|i| i.name().starts_with("image_bvh"))
+            && let Some((h, _)) = ir.innermost_loop_containing(b)
+        {
+            tests.push((b, h));
+        }
+    }
+    if tests.is_empty() {
+        return pass;
+    }
+    // An increment counts every pass of a node test when it lies in the same
+    // innermost loop and dominates the test: each pass to the test goes
+    // through it.
+    let counts_test = |&(b, hp): &(usize, Value), &(t, h): &(usize, usize)| {
+        increments.contains(&(b, hp))
+            && ir.innermost_loop_containing(b).is_some_and(|(hb, _)| hb == h)
+            && ir.dominates(b, t)
+    };
+    for &(_, hp) in increments {
+        if tests.iter().all(|t| increments.iter().any(|i| i.1 == hp && counts_test(i, t))) {
+            pass.counters.insert(hp);
+        }
+    }
+    for &b in loop_blocks {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if cb_sites.contains(&(b, i)) {
+                continue;
+            }
+            if let Some((test, x)) = PassTest::of(inst)
+                && let Some(c) = pass.counter_of(ir, x, header, loop_blocks)
+                && let Some(limit) = test.limit()
+                && pass.cap.is_none_or(|(_, l)| limit > l)
+            {
+                pass.cap = Some((c, limit));
+            }
+        }
+    }
+    pass
+}
+
+impl PassCounters {
+    /// The counter `x` is (a copy of) or is one more than: its header PHI.
+    /// One more counts as the counter itself: a test of it then ends the
+    /// walk one pass later than the host query would, never sooner.
+    fn counter_of(&self, ir: &IrIndex<'_>, x: Value, header: usize, loop_blocks: &HashSet<usize>) -> Option<Value> {
+        let x = ir.strip_mov(x);
+        let hp = ir.trace_to_header_phi(x, header, loop_blocks).or_else(|| {
+            let src = add_one_src(ir.inst(*ir.def_inst.get(&x)?))?;
+            ir.trace_to_header_phi(ir.strip_mov(src), header, loop_blocks)
+        })?;
+        self.counters.contains(&hp).then_some(hp)
+    }
+
+    /// The counter and test of a walk's overflow flag `v` (`v_cndmask_b32 0,
+    /// -1` of a test of a counter, or a header PHI `hp` every back edge of
+    /// which is one, all the same), if it is one.
+    fn flag(
+        &self,
+        ir: &IrIndex<'_>,
+        v: Value,
+        hp: Option<Value>,
+        header: usize,
+        loop_blocks: &HashSet<usize>,
+    ) -> Option<(Value, PassTest)> {
+        if self.counters.is_empty() {
+            return None;
+        }
+        let of_cndmask = |w: Value| -> Option<(Value, PassTest)> {
+            let inst = ir.inst(*ir.def_inst.get(&ir.strip_mov(w))?);
+            let Fields::Valu(val) = &inst.fields else { return None };
+            if inst.name() != "v_cndmask_b32"
+                || val.src.len() < 3
+                || const_u32(&val.src[0]) != Some(0)
+                || const_u32(&val.src[1]) != Some(u32::MAX)
+            {
+                return None;
+            }
+            let mask = read_op(inst, &val.src[2])?;
+            let (test, x) = PassTest::of(ir.inst(*ir.def_inst.get(&mask)?))?;
+            Some((self.counter_of(ir, x, header, loop_blocks)?, test))
+        };
+        if let Some(f) = of_cndmask(v) {
+            return Some(f);
+        }
+        // A PHI of the flag: every back edge of its header PHI keeps it or
+        // sets it by the same test.
+        let hp = hp?;
+        let &(hb, pi) = ir.def_phi.get(&hp)?;
+        let mut found = None;
+        for (k, &arg) in ir.p.blocks[hb].phis[pi].args.iter().enumerate() {
+            if !loop_blocks.contains(&ir.p.blocks[hb].preds[k])
+                || ir.trace_to_header_phi(ir.strip_mov(arg), header, loop_blocks) == Some(hp)
+            {
+                continue;
+            }
+            let f = of_cndmask(arg)?;
+            if found.is_some_and(|g| g != f) {
+                return None;
+            }
+            found = Some(f);
+        }
+        found
+    }
 }
 
 /// Returns true if `start` (defined inside `loop_blocks`) is produced solely by
@@ -6982,6 +7310,20 @@ impl<'a> Lower<'a> {
             })?;
             acc_inits.push(iv);
         }
+        // `DARNER_HW_RT_CAP=1`: the pass counters' values at the loop's entry
+        // (the steps are counted only when there are any).
+        let mut pass_inits: HashMap<Value, V> = HashMap::new();
+        let counters = q.live_outs.iter().filter_map(|&(_, kind, _)| match kind {
+            LiveOutKind::PassCount(c) | LiveOutKind::PassFlag(c, _) => Some(c),
+            _ => None,
+        });
+        for c in counters.chain(q.pass_cap.map(|(c, _)| c)) {
+            if !pass_inits.contains_key(&c) {
+                // (Unknown: 0, which only lowers the count: never a sooner end.)
+                let iv = self.i32_of(c).unwrap_or_else(|_| self.s.m.i32(0));
+                pass_inits.insert(c, iv);
+            }
+        }
 
         // 3b. Optional per-lane active-mask guard (Template B wave-shared loops:
         //     skip `TraceRayInline` + `Proceed` for lanes whose bit in `s_active` is 0,
@@ -7002,6 +7344,9 @@ impl<'a> Lower<'a> {
                     LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
                     LiveOutKind::Accumulator(ai) => acc_inits[ai],
                     LiveOutKind::CommittedRayT => tmax_i32,
+                    // A lane that does not walk: its counter as it came, no flag.
+                    LiveOutKind::PassCount(c) => pass_inits[&c],
+                    LiveOutKind::PassFlag(..) => zero,
                     _ => init_phi
                         .and_then(|hp| self.i32_of(hp).ok())
                         .unwrap_or(zero),
@@ -7050,7 +7395,14 @@ impl<'a> Lower<'a> {
             acc_phis.push(self.s.m.phi(proceed_hdr, i32t));
         }
 
-        let has_more = self.s.ray_query_proceed(proceed_hdr, rq);
+        // `DARNER_HW_RT_CAP=1`: the steps (`Proceed` returning true) counted
+        // in `proceed_hdr`, and the walk's bound tested there before the next.
+        let steps = (!pass_inits.is_empty()).then(|| {
+            let cap = q.pass_cap.map(|(c, limit)| (pass_inits[&c], limit));
+            bounded_proceed(&mut self.s, proceed_hdr, done_blk, cap)
+        });
+        let proceed_blk = steps.map_or(proceed_hdr, |s| s.go);
+        let has_more = self.s.ray_query_proceed(proceed_blk, rq);
 
         if let Some(cb) = &q.callback {
             let cb_check = self.s.m.new_block();
@@ -7058,7 +7410,10 @@ impl<'a> Lower<'a> {
             let cb_latch = self.s.m.new_block();
             self.s
                 .m
-                .terminate(proceed_hdr, Term::CondBr(has_more, cb_check, done_blk));
+                .terminate(proceed_blk, Term::CondBr(has_more, cb_check, done_blk));
+            if let Some(s) = steps {
+                s.close(&mut self.s, trace_c, cb_latch);
+            }
 
             // Guard: only run triangle candidate callback if `CandidateType(rq) == 0` (non-opaque triangle).
             let ctype = self.s.ray_query_state_i32(cb_check, rq, rq_op::CANDIDATE_TYPE);
@@ -7372,7 +7727,10 @@ impl<'a> Lower<'a> {
             // Opaque-only: trivial `while (rayQuery_Proceed(rq)) {}` loop.
             self.s
                 .m
-                .terminate(proceed_hdr, Term::CondBr(has_more, proceed_hdr, done_blk));
+                .terminate(proceed_blk, Term::CondBr(has_more, proceed_hdr, done_blk));
+            if let Some(s) = steps {
+                s.close(&mut self.s, trace_c, proceed_blk);
+            }
         }
 
         // 6. Materialize all live-out committed values in `done_blk`!
@@ -7446,6 +7804,15 @@ impl<'a> Lower<'a> {
                 }),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
                 LiveOutKind::Accumulator(idx) => acc_outs[idx],
+                LiveOutKind::PassCount(c) => {
+                    let steps = steps.expect("counted").steps;
+                    self.s.m.bin(done_blk, Bin::Add, pass_inits[&c], steps)
+                }
+                LiveOutKind::PassFlag(c, test) => {
+                    let steps = steps.expect("counted").steps;
+                    let count = self.s.m.bin(done_blk, Bin::Add, pass_inits[&c], steps);
+                    pass_flag(&mut self.s, done_blk, count, test)
+                }
             };
             rq_live_vals.push(v);
         }
@@ -7744,4 +8111,60 @@ impl<'a> Lower<'a> {
 fn min_t_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DARNER_HWRT_MIN_T").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `DARNER_HW_RT_CAP=1`: the host query's loop with its steps counted
+/// ([`bounded_proceed`]).
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Steps {
+    /// `Proceed` calls that returned true before this pass of the loop
+    /// (a PHI of its head): at the loop's end, the steps it took.
+    pub steps: V,
+    /// The block that calls `Proceed`, after the head.
+    pub go: usize,
+    /// `steps + 1`, in `go`: the count the next pass starts with.
+    next: V,
+}
+
+impl Steps {
+    /// The loop's edges into its head are known: from `entry` (no step yet)
+    /// and the back edge from `back` (one more).
+    pub(in crate::emit) fn close(self, s: &mut Shader, entry: usize, back: usize) {
+        let zero = s.m.i32(0);
+        s.m.set_phi(self.steps, vec![(zero, entry), (self.next, back)]);
+    }
+}
+
+/// `DARNER_HW_RT_CAP=1`: the head `hdr` of the host query's loop counts the
+/// steps and, with `cap` (the counter's value at the loop's entry, the count
+/// at which the walk stops), goes to `done` once the counter's value plus the
+/// steps reaches it, before the next `Proceed`, which the caller emits in
+/// [`Steps::go`]. A step is one candidate the host's traversal stops at; the
+/// console's walk counts a pass for every node test, and a candidate is a
+/// leaf test of it, so the host's count is never above the walk's for the
+/// same candidates: the query ends no sooner than the walk would.
+pub(in crate::emit) fn bounded_proceed(s: &mut Shader, hdr: usize, done: usize, cap: Option<(V, u32)>) -> Steps {
+    let steps = s.m.phi(hdr, s.t.i32);
+    let go = s.m.new_block();
+    match cap {
+        Some((init, limit)) => {
+            let count = s.m.bin(hdr, Bin::Add, init, steps);
+            let limit = s.m.i32(limit);
+            let at_cap = s.m.cmp(hdr, pred::IUGE, count, limit);
+            s.m.terminate(hdr, Term::CondBr(at_cap, done, go));
+        }
+        None => s.m.terminate(hdr, Term::Br(go)),
+    }
+    let one = s.m.i32(1);
+    let next = s.m.bin(go, Bin::Add, steps, one);
+    Steps { steps, go, next }
+}
+
+/// The walk's overflow flag for a pass count `count`: -1 where `test` holds.
+pub(in crate::emit) fn pass_flag(s: &mut Shader, block: usize, count: V, test: PassTest) -> V {
+    let k = s.m.i32(test.k);
+    let (a, b) = if test.const_first { (k, count) } else { (count, k) };
+    let holds = s.m.cmp(block, if test.less { pred::IULT } else { pred::IUGT }, a, b);
+    let (all, none) = (s.m.i32(u32::MAX), s.m.i32(0));
+    s.m.select(block, holds, all, none)
 }

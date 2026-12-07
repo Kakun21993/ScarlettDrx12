@@ -16,7 +16,8 @@
 //! Written for this tree; the lifting is ported from
 //! Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c, original by dakisback2 85b0b11b.
 
-use super::bitcode::{Attr, Cast, Term, pred};
+use super::bitcode::{Attr, Bin, Cast, Term, pred};
+use super::lower::rayquery;
 use super::intersect_tests::{WHOLE, native, program};
 use super::shader::{SLOT_TLAS_BASE, Shader, rq_op};
 use super::{HostShader, TEST_HW_RT, lower, validator};
@@ -76,6 +77,12 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
     assert_eq!(rq.found, [1, 0], "the one bvh64 site is found");
     assert_eq!(rq.lifted, [0, 0], "and not lifted");
     assert!(rq.tlas_srvs.is_empty());
+    assert_eq!(
+        rq.loops,
+        [super::WalkLoop { bvh32: false, refused: Some(super::WalkRefusal::LoopShape) }],
+        "the loop is recorded with its reason"
+    );
+    assert_eq!(rq.refusals(), [(super::WalkRefusal::LoopShape, 1)]);
     let why = rq.why.expect("a reason");
     assert!(why.contains("not inside a natural loop"), "{why}");
     let missed = {
@@ -163,6 +170,29 @@ fn a_node_test_of_the_32_bit_form_alone_is_not_lifted_either() {
     assert_eq!(rq.found, [0, 1]);
     assert_eq!(rq.lifted, [0, 0]);
     assert!(rq.why.is_some());
+    assert_eq!(rq.loops, [super::WalkLoop { bvh32: true, refused: Some(super::WalkRefusal::Unpaired) }]);
+}
+
+/// Every refusal keeps its number (the shader cache stores it) and its code.
+#[test]
+fn walk_refusals_keep_their_numbers_and_codes() {
+    use super::WalkRefusal as R;
+    let mut codes = std::collections::HashSet::new();
+    for (i, r) in R::ALL.into_iter().enumerate() {
+        assert_eq!(r as u8, i as u8 + 1, "{r:?}");
+        assert_eq!(R::from_u8(r as u8), Some(r));
+        assert!(codes.insert(r.code()), "{} twice", r.code());
+        assert!(!r.text().is_empty());
+    }
+    assert_eq!(R::from_u8(0), None);
+    assert_eq!(R::from_u8(R::ALL.len() as u8 + 1), None);
+    // The counts, the most frequent first.
+    let l = |refused| super::WalkLoop { bvh32: false, refused };
+    let rq = super::RayQueries {
+        loops: vec![l(Some(R::LiveOut)), l(None), l(Some(R::Callback)), l(Some(R::LiveOut))],
+        ..Default::default()
+    };
+    assert_eq!(rq.refusals(), [(R::LiveOut, 2), (R::Callback, 1)]);
 }
 
 /// A compute program as `emit_ray_query` builds one: the handle allocated in
@@ -170,6 +200,14 @@ fn a_node_test_of_the_32_bit_form_alone_is_not_lifted_either() {
 /// a `Proceed` loop committing non-opaque triangles, the committed getters,
 /// stored to the root UAV `u0`.
 fn ray_query_program() -> HostShader {
+    ray_query_program_with(None)
+}
+
+/// [`ray_query_program`], with `cap` (`DARNER_HW_RT_CAP=1`): the loop counts
+/// its steps from a pass counter that came in as `cap.0` (here a constant),
+/// ends at `cap.1`, and stores the count and the overflow flag of the
+/// title's test `65534 < x` beside the rest.
+fn ray_query_program_with(cap: Option<(u32, u32)>) -> HostShader {
     let mut s = Shader::new(false);
     s.threads = Some([32, 1, 1]);
     let entry = s.entry;
@@ -186,14 +224,29 @@ fn ray_query_program() -> HostShader {
     let (head, body, commit, latch, done) =
         (s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block(), s.m.new_block());
     s.m.terminate(entry, Term::Br(head));
-    let more = s.ray_query_proceed(head, rq);
-    s.m.terminate(head, Term::CondBr(more, body, done));
+    let steps = cap.map(|(init, limit)| {
+        let init = s.m.i32(init);
+        (init, rayquery::bounded_proceed(&mut s, head, done, Some((init, limit))))
+    });
+    let go = steps.map_or(head, |(_, st)| st.go);
+    let more = s.ray_query_proceed(go, rq);
+    s.m.terminate(go, Term::CondBr(more, body, done));
     let kind = s.ray_query_state_i32(body, rq, rq_op::CANDIDATE_TYPE);
     let triangle = s.m.cmp(body, pred::EQ, kind, zero);
     s.m.terminate(body, Term::CondBr(triangle, commit, latch));
     s.ray_query_commit_non_opaque(commit, rq);
     s.m.terminate(commit, Term::Br(latch));
     s.m.terminate(latch, Term::Br(head));
+    // The count and flag where the program reads them after the loop.
+    let (count, flag) = match steps {
+        Some((init, st)) => {
+            st.close(&mut s, entry, latch);
+            let count = s.m.bin(done, Bin::Add, init, st.steps);
+            let test = rayquery::PassTest { k: 65534, less: true, const_first: true };
+            (count, rayquery::pass_flag(&mut s, done, count, test))
+        }
+        None => (zero, zero),
+    };
     let i32t = s.t.i32;
     let void = s.t.void;
     let status = s.ray_query_state_i32(done, rq, rq_op::COMMITTED_STATUS);
@@ -210,7 +263,7 @@ fn ray_query_program() -> HostShader {
     let (mask4, align) = (s.m.i8(15), s.m.i32(4));
     let (at0, at16) = (s.m.i32(0), s.m.i32(16));
     s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at0, undef, status, t, u, front, mask4, align]);
-    s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at16, undef, instance, row, zero, zero, mask4, align]);
+    s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at16, undef, instance, row, count, flag, mask4, align]);
     s.m.terminate(done, Term::Ret);
     HostShader {
         stage: HwStage::Cs,
@@ -227,8 +280,11 @@ fn ray_query_program() -> HostShader {
             found: [1, 0],
             lifted: [1, 0],
             why: None,
+            loops: vec![super::WalkLoop { bvh32: false, refused: None }],
+            loops_more: 0,
         },
         table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     }
 }
 
@@ -246,9 +302,17 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_RAYTRACING_TIER_1_1,
     };
-    let mut cs = ray_query_program();
+    // Without the pass cap, and with it (`DARNER_HW_RT_CAP=1`): the title's
+    // bound, and a counter that came in past its bound.
+    let mut programs: Vec<HostShader> =
+        [None, Some((0, 65535)), Some((7, 3))].into_iter().map(ray_query_program_with).collect();
+    assert_ne!(programs[0].dxil, programs[1].dxil, "the cap is in the program");
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        Ok(mut v) => v.validate(&mut cs.dxil).expect("dxil.dll accepts the RayQuery program"),
+        Ok(mut v) => {
+            for cs in &mut programs {
+                v.validate(&mut cs.dxil).expect("dxil.dll accepts the RayQuery program");
+            }
+        }
         Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
     }
     if super::host::on_wine() {
@@ -271,7 +335,32 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
         eprintln!("WARP without DXR 1.1 here: pipeline not made");
         return;
     }
-    host.compute_pipeline(&cs).expect("a compute pipeline with the structure as root SRV t230");
+    for cs in &programs {
+        host.compute_pipeline(cs).expect("a compute pipeline with the structure as root SRV t230");
+    }
+}
+
+/// `DARNER_HW_RT_CAP`: the title's tests of its walk's pass counter, and the
+/// count at which each ends the walk: a "go on" test `x < 65535` ends it at
+/// 65535, an "overflow" test `x > 65534` at 65535 too.
+#[test]
+fn a_pass_test_ends_the_walk_where_the_title_does() {
+    let t = |k, less, const_first| rayquery::PassTest { k, less, const_first };
+    // v_cmp_gt_u32 65535, x (x < 65535: go on)
+    let go_on = t(65535, false, true);
+    assert!(go_on.holds(0) && go_on.holds(65534) && !go_on.holds(65535));
+    assert_eq!(go_on.limit(), Some(65535));
+    // v_cmp_lt_u32 65534, x (x > 65534: overflow)
+    let over = t(65534, true, true);
+    assert!(!over.holds(65534) && over.holds(65535));
+    assert_eq!(over.limit(), Some(65535));
+    // s_cmpk_gt_u32 x, 65534 and s_cmpk_lt_u32 x, 65535
+    assert_eq!(t(65534, false, false).limit(), Some(65535));
+    assert_eq!(t(65535, true, false).limit(), Some(65535));
+    // Tests that never change their answer bound nothing.
+    assert_eq!(t(0, false, true).limit(), None, "0 > x never holds");
+    assert_eq!(t(u32::MAX, false, false).limit(), None, "x > MAX never holds");
+    assert_eq!(t(0, true, false).limit(), None, "x < 0 never holds");
 }
 
 /// `cargo test -p darner-shader --features host rayquery_tests -- --ignored --nocapture`
@@ -289,6 +378,9 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     let (mut programs, mut whole, mut partly, mut none, mut failed, mut invalid) = (0, 0, 0, 0, 0, 0);
     let (mut found, mut lifted) = ([0u32; 2], [0u32; 2]);
     let mut reasons: std::collections::BTreeMap<String, u32> = Default::default();
+    let mut codes: std::collections::BTreeMap<&str, u32> = Default::default();
+    let mut caps: std::collections::BTreeMap<Option<u32>, u32> = Default::default();
+    let mut pass_outs = [0usize; 3];
     let mut pos = 0;
     while pos + 37 <= bytes.len() {
         let hash = &bytes[pos + 1..pos + 9];
@@ -321,6 +413,18 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
                 if let Some(why) = &rq.why {
                     *reasons.entry(why.clone()).or_default() += 1;
                 }
+                for (r, n) in rq.refusals() {
+                    *codes.entry(r.code()).or_default() += n;
+                }
+                // (`DARNER_HW_RT_CAP=1`: what the lifted queries carry of the walk's cap.)
+                if super::hw_rt_cap() {
+                    for (limit, counts, flags, zeros) in rayquery::TEST_PASS_CAP.with_borrow(Clone::clone) {
+                        *caps.entry(limit).or_default() += 1;
+                        pass_outs[0] += counts;
+                        pass_outs[1] += flags;
+                        pass_outs[2] += zeros;
+                    }
+                }
                 let (n, m) = (rq.lifted(), rq.found());
                 match (n, m) {
                     (0, _) => none += 1,
@@ -348,6 +452,16 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     );
     for (why, n) in &reasons {
         eprintln!("  {n:5} {why}");
+    }
+    eprintln!("refused loops by reason (the first 16 of each program):");
+    for (code, n) in &codes {
+        eprintln!("  {n:5} {code}");
+    }
+    if super::hw_rt_cap() {
+        eprintln!(
+            "pass cap (DARNER_HW_RT_CAP=1): lifted queries by bound {caps:?}; read after the loop: counts {}, flags {}, still 0 {}",
+            pass_outs[0], pass_outs[1], pass_outs[2]
+        );
     }
     assert_eq!(invalid, 0, "every lifted program validates");
 }

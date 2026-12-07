@@ -19,6 +19,32 @@ use darner_shader::emit::RayQueries;
 const BLOCK: Duration = Duration::from_secs(30);
 /// The most program lines a block holds.
 const MOST: usize = 40;
+/// The most refusal reasons a program line names.
+const REASONS: usize = 4;
+
+/// The refusals of a translation's loops by reason, the most frequent first,
+/// at most `most` reasons ("live-out 2, callback 1", then "other N"); the loops past those the
+/// translation keeps one by one are counted apart. "none" without any.
+pub(crate) fn refusals(q: &RayQueries, most: usize) -> String {
+    let counts = q.refusals();
+    let mut s = counts
+        .iter()
+        .take(most)
+        .map(|(r, n)| format!("{} {n}", r.code()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if counts.len() > most {
+        let n: u32 = counts[most..].iter().map(|(_, n)| n).sum();
+        s.push_str(&format!(", other {n}"));
+    }
+    if q.loops_more > 0 {
+        if !s.is_empty() {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("{} loops past the first {} not told", q.loops_more, q.loops.len()));
+    }
+    if s.is_empty() { "none".to_owned() } else { s }
+}
 
 /// `DARNER_HW_RT_CENSUS=1`, read once.
 pub(crate) fn on() -> bool {
@@ -37,6 +63,8 @@ struct Program {
     lifted: u32,
     /// Why the first loop not lifted was not, if the translation says.
     why: Option<String>,
+    /// [`refusals`] of the translation, at most [`REASONS`] of them.
+    refusals: String,
     /// Draws and dispatches, card microseconds: the 5 s period running.
     period: (u64, u64),
     /// The same of the last whole 5 s period.
@@ -109,6 +137,7 @@ fn entry<'a>(
         found: q.found(),
         lifted: q.lifted(),
         why: q.why.clone(),
+        refusals: if q.loops.is_empty() && q.loops_more == 0 { String::new() } else { refusals(q, REASONS) },
         ..Default::default()
     }))
 }
@@ -250,10 +279,12 @@ fn block(c: &Census, t: &Totals, timed: bool) -> Vec<String> {
     )];
     for (hash, p) in rows.iter().take(MOST) {
         let refused = p.found - p.lifted;
-        let why = match (refused, &p.why) {
-            (0, _) => String::new(),
-            (_, Some(why)) => format!(", first refusal: {why}"),
-            (_, None) => ", reason not carried".to_owned(),
+        let why = match (refused, p.refusals.is_empty(), &p.why) {
+            (0, ..) => String::new(),
+            (_, false, Some(why)) => format!(" ({}; first: {why})", p.refusals),
+            (_, false, None) => format!(" ({})", p.refusals),
+            (_, true, Some(why)) => format!(", first refusal: {why}"),
+            (_, true, None) => ", reason not carried".to_owned(),
         };
         lines.push(format!(
             "  {hash} ({:08x}) {} {}: loops {}, lifted {}, refused {refused}{why}; last 5 s {} uses ({:.1} a frame), {}; \
@@ -306,7 +337,56 @@ fn block(c: &Census, t: &Totals, timed: bool) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Census, Program, Totals, block};
+    use super::{Census, Program, REASONS, Totals, block, refusals};
+    use darner_shader::emit::{RayQueries, WalkLoop, WalkRefusal as R};
+
+    #[test]
+    fn a_program_line_names_up_to_four_refusal_reasons_with_counts() {
+        let l = |refused| WalkLoop { bvh32: false, refused };
+        let mut q = RayQueries {
+            found: [9, 0],
+            lifted: [1, 0],
+            why: Some("bvh64: unrecognized live-out value".to_owned()),
+            loops: [
+                Some(R::LiveOut),
+                Some(R::LiveOut),
+                Some(R::LiveOut),
+                None,
+                Some(R::Callback),
+                Some(R::Callback),
+                Some(R::Triangle),
+                Some(R::NodeLoad),
+                Some(R::TlasSlots),
+            ]
+            .into_iter()
+            .map(l)
+            .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            refusals(&q, REASONS),
+            "live-out 3, callback 2, triangle 1, node-load 1, other 1"
+        );
+        q.loops_more = 3;
+        assert!(refusals(&q, usize::MAX).ends_with("tlas-slots 1, 3 loops past the first 9 not told"));
+        assert_eq!(refusals(&RayQueries::default(), REASONS), "none");
+        let mut c = Census::new();
+        let mut programs = std::mem::take(&mut c.programs);
+        let p = super::entry(&mut programs, "00000000000000cc", b"no container", darner_shader::HwStage::Cs, &q)
+            .expect("a program with loops")
+            .clone();
+        c.programs = programs;
+        assert_eq!(p.refusals, "live-out 3, callback 2, triangle 1, node-load 1, other 1, 3 loops past the first 9 not told");
+        let lines = block(&c, &Totals::default(), false);
+        assert!(
+            lines[1].contains(
+                "loops 9, lifted 1, refused 8 (live-out 3, callback 2, triangle 1, node-load 1, other 1, \
+                 3 loops past the first 9 not told; first: bvh64: unrecognized live-out value);"
+            ),
+            "{}",
+            lines[1]
+        );
+    }
 
     #[test]
     fn the_census_lists_the_busiest_first_and_says_what_it_lacks() {

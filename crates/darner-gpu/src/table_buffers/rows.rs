@@ -2,8 +2,10 @@
 //! card from which a translated shader is to resolve a buffer shader view of
 //! a descriptor table without a host view, by the record the title's slot
 //! holds. This slice makes and keeps them and checks them on the CPU
-//! (`DARNER_TABLE_BUFFERS_CHECK`); nothing reads them for drawing yet and no
-//! shader changes. Off, nothing here is allocated and no host slot moves.
+//! (`DARNER_TABLE_BUFFERS_CHECK`); with `rows` nothing reads them for
+//! drawing and no shader changes; with `shader` translated shaders read them
+//! (`docs/table-buffers.md`, "Shader"). Off, nothing here is allocated and
+//! no host slot moves.
 //!
 //! **Why.** The census (`DARNER_TABLE_BUFFERS=census`) counts the buffer
 //! entries of the title's tables; most of the shader views among them are
@@ -29,7 +31,8 @@
 //! - *A row*: w0 bits 0-29 the generation (entry rows; 0 in shape rows and
 //!   in rows never written), bits 30-31 the mode ([`HOST`] 0, [`DIRECT`] 1).
 //!   w1 bits 0-7 the view slot (DIRECT entry rows: a piece view below 64, a
-//!   pool view from 64; 0 in shape rows) or
+//!   pool view from 64, the heap twin's view 112, [`TWIN_SLOT`]; 0 in shape
+//!   rows) or
 //!   the reason (HOST rows, [`Reason`]), bits 8-19 the stride (structured;
 //!   0 otherwise), bits 20-31 the format code ([`FORMAT_RAW`] 0,
 //!   [`FORMAT_STRUCTURED`] 0xfff, else the host's typed DXGI format
@@ -46,7 +49,10 @@
 //!   header pool `p` (bytes `B` > 0, base `P`) has `P <= t < P + B`, then
 //!   with `d = t - P` it is DIRECT only if `d + w3 <= B` and `(d & (2^28 -
 //!   1)) + w3 <= min(2^29, B - (d >> 28) 2^28)`: slot `first_p + (d >> 28)`,
-//!   offset `d & (2^28 - 1)`; else HOST. Outside every pool, `t - base`
+//!   offset `d & (2^28 - 1)`; else HOST. Outside every pool, if the twin
+//!   (`T = w4-w5`, `R = min(w6, 2^29)` bytes, w5 = 0) has `T <= t < T + R`:
+//!   DIRECT only if `t - T + w3 <= R`, slot 112, offset `t - T`; else HOST.
+//!   Outside the twin, `t - base`
 //!   (base from the header) below `PIECE_VIEWS * 2^28`: slot `(t - base) >>
 //!   28`, offset `(t - base) & (2^28 - 1)`, `w3` bytes. Anything else takes
 //!   the host path.
@@ -82,7 +88,23 @@
 //! when the rows are next sent or checked ([`take`], [`check`]); a row is
 //! DIRECT only if, when applied, the view is a raw or structured buffer
 //! shader view whose bytes lie wholly in one live piece with a piece view,
-//! or wholly in one live pool within one of its views. A pool made or freed
+//! wholly in one live pool within one of its views, or wholly in the heap
+//! twin's view (`crate::heap_twin`: the title's graphics heap, constants of
+//! the transient pool read as buffers; the twin lives as long as the
+//! process, and its chunks are marked read by the card when the row is
+//! decided, so that the sync before each submission keeps them).
+//!
+//! **The twin's bytes are the host path's.** A buffer the host path makes
+//! for a view of the twin is placed in the twin itself
+//! (`crate::heap_twin::place`) and never refreshed at a bind
+//! (`crate::shadow`'s refresh returns for it): both read the twin as the
+//! sync before the submission left it. A draw recorded earlier in a
+//! submission reads what the title wrote up to that sync on either path
+//! (the twin's first assumption: the title does not rewrite bytes a list it
+//! submitted still reads). Only a placement the twin refused (counted in
+//! the port's line) gives the host path a copy refreshed at the bind; the
+//! self-check counts views whose title buffer object's copy is not in the
+//! twin. A pool made or freed
 //! (`crate::rebar_pool`, under its registry's lock) is an event too.
 //! Changed rows go up ahead of the next submission's lists, behind the
 //! pieces' copies, on the same queue (`crate::host`'s `table_rows_send`),
@@ -121,16 +143,26 @@ use super::{DIM_BUFFER, Form, form};
 use crate::descriptor::View;
 use crate::pieces::{CopyUp, LARGE};
 
-/// Whether the rows are kept (`DARNER_TABLE_BUFFERS=rows`, read once: the
-/// host heaps' slots are laid out by it).
+/// Whether translated shaders read the rows (`DARNER_TABLE_BUFFERS=shader`,
+/// or a roll-out value `shader:compute`, `shader:transient`, which change
+/// only what the bind passes, `super::bind`; it keeps them as `rows` does;
+/// read once: translations are made by it).
+pub(crate) fn shader() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::bind::parse_scope(std::env::var("DARNER_TABLE_BUFFERS").ok().as_deref()).is_some())
+}
+
+/// Whether the rows are kept (`DARNER_TABLE_BUFFERS=rows` or `shader`, read
+/// once: the host heaps' slots are laid out by it).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("DARNER_TABLE_BUFFERS").is_ok_and(|v| v.trim() == "rows");
+        let on = shader() || std::env::var("DARNER_TABLE_BUFFERS").is_ok_and(|v| v.trim() == "rows");
         if on {
             tracing::info!(
                 check_every = check_every(),
-                "table buffers rows: card tables of the title's buffer views are kept and checked, read by no shader yet (DARNER_TABLE_BUFFERS=rows)"
+                shaders = shader(),
+                "table buffers rows: card tables of the title's buffer views are kept and checked; read by translated shaders when shaders is true (DARNER_TABLE_BUFFERS=rows or shader)"
             );
         }
         on
@@ -162,6 +194,9 @@ pub(crate) const POOL_WINDOWS: u32 = 12;
 /// bytes from `k 2^28`).
 pub(crate) const POOL_VIEWS: u32 = POOLS * POOL_WINDOWS;
 pub(crate) const POOL_SLOT0: u32 = PIECE_VIEWS;
+/// The view slot code of the heap twin's view (host slot `N - 3`): a view
+/// whose bytes lie wholly in the twin as a shader reads it ([`twin_reach`]).
+pub(crate) const TWIN_SLOT: u32 = POOL_SLOT0 + POOL_VIEWS;
 /// Host view slots reserved below the null slot: the pool views, the piece
 /// views, then the heap twin, the entry rows and the shape rows.
 pub(crate) const PIECES_FROM_NULL: u32 = PIECE_VIEWS + 3;
@@ -267,7 +302,7 @@ const REASON_NAMES: [&str; REASONS] =
     ["unwritten", "not SRV", "typed", "not in one piece", "window-backed", "released", "no view", "across a pool's end"];
 
 impl Reason {
-    fn from_code(code: u32) -> Reason {
+    pub(super) fn from_code(code: u32) -> Reason {
         match code {
             1 => Reason::NotSrv,
             2 => Reason::Typed,
@@ -351,6 +386,16 @@ pub(crate) struct Facts {
     pub(crate) view_bytes: u64,
     /// Outside the pieces: the live ReBAR pool holding the first byte.
     pub(crate) pool: Option<PoolAt>,
+    /// The title addresses the heap twin's view shows (`[start, end)`,
+    /// [`twin_reach`]), when the rows have the twin.
+    pub(crate) twin: Option<(u64, u64)>,
+}
+
+/// The twin's view slot and the offset in it of `[at, at + len)` wholly in
+/// `twin` (`[start, end)` as the view shows it); none outside it.
+pub(crate) fn twin_slot_of(at: u64, len: u64, twin: Option<(u64, u64)>) -> Option<(u32, u64)> {
+    let (start, end) = twin?;
+    (at >= start && at.checked_add(len)? <= end).then(|| (TWIN_SLOT, at - start))
 }
 
 /// The entry row of a view at `generation` from `f`.
@@ -377,6 +422,17 @@ pub(crate) fn decide(generation: u32, f: &Facts) -> Row {
             }
             _ => host(Reason::NoView),
         };
+    }
+    // The title's graphics heap (its constants read as buffers): the twin the
+    // card reads, brought up to date before each submission as the host
+    // path's buffers placed there are.
+    if !f.in_pieces
+        && let Some((slot, offset)) = twin_slot_of(at, len, f.twin)
+    {
+        if stride > 0xfff || len > u64::from(u32::MAX) {
+            return host(Reason::NoView);
+        }
+        return Row::Direct { generation, slot, offset: offset as u32, length: len as u32, stride, format };
     }
     let (Some(base), true) = (f.base, f.in_pieces) else { return host(Reason::Window) };
     let Some((start, bytes)) = f.piece else { return host(Reason::Released) };
@@ -422,10 +478,17 @@ pub(crate) fn resolve_entry(row: Row, generation: u32) -> Result<(u32, u64, u32)
 }
 
 /// What a shader resolves a placed record holding `address` to through its
-/// shape row, with the pieces' range from `base` and the live pools as the
-/// header gives them: the pools first (their ranges are exact), then the
-/// pieces' arithmetic.
-pub(crate) fn resolve_placed(row: Row, address: u64, base: Option<u64>, pools: &[Option<PoolAt>]) -> Result<(u32, u64, u32), Reason> {
+/// shape row, with the pieces' range from `base`, the live pools and the
+/// twin's reach (`twin`, [`twin_reach`]) as the header gives them: the pools
+/// first (their ranges are exact), then the twin's, then the pieces'
+/// arithmetic.
+pub(crate) fn resolve_placed(
+    row: Row,
+    address: u64,
+    base: Option<u64>,
+    pools: &[Option<PoolAt>],
+    twin: Option<(u64, u64)>,
+) -> Result<(u32, u64, u32), Reason> {
     match row {
         Row::Host { reason, .. } => Err(reason),
         Row::Direct { offset, length, .. } => {
@@ -434,15 +497,19 @@ pub(crate) fn resolve_placed(row: Row, address: u64, base: Option<u64>, pools: &
                 let (slot, offset) = pool_slot_of(at, u64::from(length), &pool).ok_or(Reason::NotInOnePool)?;
                 return Ok((slot, offset, length));
             }
+            if twin.is_some_and(|(start, end)| (start..end).contains(&at)) {
+                let (slot, offset) = twin_slot_of(at, u64::from(length), twin).ok_or(Reason::NoView)?;
+                return Ok((slot, offset, length));
+            }
             let (slot, offset) = base.and_then(|base| slot_of(at, base)).ok_or(Reason::Window)?;
             Ok((slot, offset, length))
         }
     }
 }
 
-/// The facts of a view, as the host finds them now, with the pools as the
-/// rows have them.
-fn facts_of(view: &View, slots: &[Option<SlotView>], pools: &[Option<PoolAt>]) -> Facts {
+/// The facts of a view, as the host finds them now, with the pools and the
+/// twin's reach as the rows have them.
+fn facts_of(view: &View, slots: &[Option<SlotView>], pools: &[Option<PoolAt>], twin: Option<(u64, u64)>) -> Facts {
     let pc = |f: Form| match f {
         Form::Typed(format) => Form::Typed(crate::resource::pc_format(format)),
         f => f,
@@ -473,7 +540,7 @@ fn facts_of(view: &View, slots: &[Option<SlotView>], pools: &[Option<PoolAt>]) -
         Some((at, _)) if !in_pieces && at != 0 => pool_holding(pools, at),
         _ => None,
     };
-    Facts { srv, form, range, base, in_pieces, piece, view_bytes, pool }
+    Facts { srv, form, range, base, in_pieces, piece, view_bytes, pool, twin }
 }
 
 /// What happened, in order, for the rows ([`EVENTS`]).
@@ -638,6 +705,7 @@ struct Rows {
     live_direct: u64,
     live_host: u64,
     live_pool: u64,
+    live_twin: u64,
     pools_unseen: u64,
     shape_rows: u64,
     shape_direct: u64,
@@ -651,6 +719,12 @@ struct Rows {
     writes_most: u64,
     bytes_sum: u64,
     since: Option<Instant>,
+    /// With `DARNER_TABLE_BUFFERS_VERIFY=1`: the entries a bind found DIRECT
+    /// by their row, with the number of sends so far then ([`resolve_bound`]);
+    /// those of the last two sends are looked for when their holder leaves
+    /// ([`Rows::holder_left`], [`LEFT_UNDER_BIND`]).
+    bound: HashMap<u32, u64>,
+    sends: u64,
 }
 // SAFETY: D3D12 objects are free-threaded; the staging mappings are written
 // only under [`ROWS`].
@@ -679,6 +753,7 @@ impl Rows {
             live_direct: 0,
             live_host: 0,
             live_pool: 0,
+            live_twin: 0,
             pools_unseen: 0,
             shape_rows: 0,
             shape_direct: 0,
@@ -691,19 +766,34 @@ impl Rows {
             writes_most: 0,
             bytes_sum: 0,
             since: None,
+            bound: HashMap::new(),
+            sends: 0,
         }
     }
 
     /// The events queued so far, applied in order.
     fn apply(&mut self) {
         let events = std::mem::take(&mut *EVENTS.lock().unwrap_or_else(PoisonError::into_inner));
+        if !events.is_empty() {
+            // (Views of the twin are decided against it from the first event on.)
+            self.take_twin();
+        }
+        let twin = self.twin_reach();
         for event in events {
             match event {
                 Event::Made(i, generation, view) => {
                     let pools = self.pool_ats();
-                    let f = facts_of(&view, &self.slots, &pools);
+                    let f = facts_of(&view, &self.slots, &pools, twin);
                     let row = decide(generation, &f);
                     let holder = match (row, f.piece, f.pool) {
+                        // (The twin lives as long as the process: no holder leaves.)
+                        (Row::Direct { slot: TWIN_SLOT, offset, length, .. }, _, _) => {
+                            if let Some((start, _)) = twin {
+                                // The card reads it from now on: the twin keeps it up to date.
+                                crate::heap_twin::note_used(start + u64::from(offset), u64::from(length));
+                            }
+                            0
+                        }
                         (Row::Direct { slot, .. }, _, Some(pool)) if slot >= POOL_SLOT0 => pool.base,
                         (Row::Direct { .. }, Some((start, _)), _) => start,
                         _ => 0,
@@ -714,7 +804,7 @@ impl Rows {
                     self.set_entry(i, Row::Host { generation, reason: Reason::Released, stride: 0, format: 0 }, 0);
                 }
                 Event::Shape(n, view) => {
-                    let f = facts_of(&view, &[], &[]);
+                    let f = facts_of(&view, &[], &[], None);
                     self.set_shape(n, decide_shape(f.srv, f.form, f.range));
                 }
                 Event::BufferMade(first, slots, size, resource) => {
@@ -778,9 +868,52 @@ impl Rows {
             if self.entry_piece.get(i as usize) != Some(&start) {
                 continue;
             }
+            if self.bound.get(&i).is_some_and(|&at| at + 1 >= self.sends) {
+                crate::tally::add(&LEFT_UNDER_BIND, 1);
+            }
             let generation = self.entries[i as usize][0] & GENERATION_MASK;
             self.set_entry(i, Row::Host { generation, reason: Reason::Released, stride: 0, format: 0 }, 0);
         }
+    }
+
+    /// What a shader resolves the record `[tag, w1, w2]` to through the rows
+    /// as they stand ([`resolve_entry`], [`resolve_placed`]); none for a
+    /// record kind with no row (a constant view named whole).
+    fn resolve(&self, record: [u32; 3]) -> Option<Result<(u32, u64, u32), Reason>> {
+        let kind = crate::descriptor::record_kind(record);
+        if kind == 0 {
+            let row = self.entries.get(record[1] as usize).copied().unwrap_or([0; 4]);
+            return Some(resolve_entry(Row::decode(row), record[2]));
+        }
+        if kind != crate::descriptor::RECORD_PLACED {
+            return None;
+        }
+        let (n, address) = crate::descriptor::placed_parts(record)?;
+        let row = self.shapes.get(n as usize).copied().unwrap_or([0; 4]);
+        Some(resolve_placed(Row::decode(row), address, crate::pieces::base(), &self.pool_ats(), self.twin_reach()))
+    }
+
+    /// The row a record resolves through, decoded ([`Self::resolve`]'s).
+    fn row_of(&self, record: [u32; 3]) -> Row {
+        let words = if crate::descriptor::record_kind(record) == 0 {
+            self.entries.get(record[1] as usize)
+        } else {
+            crate::descriptor::placed_parts(record).and_then(|(n, _)| self.shapes.get(n as usize))
+        };
+        Row::decode(words.copied().unwrap_or([0; 4]))
+    }
+
+    /// The buffer view slot `slot` shows (a piece view's, a pool view's or
+    /// the twin's).
+    fn view_buffer(&self, slot: u32) -> Option<&ID3D12Resource> {
+        if slot < POOL_SLOT0 {
+            return self.slots.get(slot as usize)?.as_ref().map(|v| &v.resource);
+        }
+        if slot == TWIN_SLOT {
+            return self.twin.as_ref().map(|t| &t.0);
+        }
+        let p = (slot - POOL_SLOT0) / POOL_WINDOWS;
+        self.pools.get(p as usize)?.as_ref().map(|v| &v.resource)
     }
 
     /// The live pools' places, by their place in the header.
@@ -793,6 +926,10 @@ impl Rows {
     fn view_gpu(&self, slot: u32) -> Option<u64> {
         if slot < POOL_SLOT0 {
             return self.slots.get(slot as usize)?.as_ref().map(|v| v.gpu);
+        }
+        if slot == TWIN_SLOT {
+            // SAFETY: a live buffer.
+            return self.twin.as_ref().map(|t| unsafe { t.0.GetGPUVirtualAddress() });
         }
         let (p, k) = ((slot - POOL_SLOT0) / POOL_WINDOWS, (slot - POOL_SLOT0) % POOL_WINDOWS);
         let v = self.pools.get(p as usize)?.as_ref()?;
@@ -816,7 +953,8 @@ impl Rows {
         match Row::decode(self.entries[at]) {
             Row::Direct { slot, .. } => {
                 self.live_direct -= 1;
-                self.live_pool -= u64::from(slot >= POOL_SLOT0);
+                self.live_pool -= u64::from((POOL_SLOT0..TWIN_SLOT).contains(&slot));
+                self.live_twin -= u64::from(slot == TWIN_SLOT);
             }
             Row::Host { generation: 0, reason: Reason::Unwritten, .. } => {}
             Row::Host { .. } => self.live_host -= 1,
@@ -824,7 +962,8 @@ impl Rows {
         match row {
             Row::Direct { slot, .. } => {
                 self.live_direct += 1;
-                self.live_pool += u64::from(slot >= POOL_SLOT0);
+                self.live_pool += u64::from((POOL_SLOT0..TWIN_SLOT).contains(&slot));
+                self.live_twin += u64::from(slot == TWIN_SLOT);
             }
             Row::Host { .. } => self.live_host += 1,
         }
@@ -872,6 +1011,23 @@ impl Rows {
         }
     }
 
+    /// The heap twin, once it is there: its view written in every heap.
+    fn take_twin(&mut self) {
+        if self.twin.is_none()
+            && let Some(twin) = crate::heap_twin::buffer()
+        {
+            self.twin = Some(twin);
+            for h in &self.heaps {
+                self.write_fixed(h);
+            }
+        }
+    }
+
+    /// The title addresses the twin's view shows ([`twin_reach`]).
+    fn twin_reach(&self) -> Option<(u64, u64)> {
+        self.twin.as_ref().and_then(|t| twin_reach(t.1, t.2))
+    }
+
     /// The card buffers, the twin's view and the header, as far as they
     /// can be had now.
     fn ready(&mut self) {
@@ -892,14 +1048,7 @@ impl Rows {
                 }
             }
         }
-        if self.twin.is_none()
-            && let Some(twin) = crate::heap_twin::buffer()
-        {
-            self.twin = Some(twin);
-            for h in &self.heaps {
-                self.write_fixed(h);
-            }
-        }
+        self.take_twin();
         let base = crate::pieces::base().unwrap_or(0);
         let (twin_start, twin_bytes) = self.twin.as_ref().map_or((0, 0), |t| (t.1, t.2));
         self.header = header_words(base, twin_start, twin_bytes, &self.pool_ats());
@@ -1008,20 +1157,21 @@ impl Rows {
     fn line(&self) {
         let frames = self.frames.max(1) as f64;
         let take = |a: &AtomicU64| a.swap(0, Relaxed);
-        let [checks, by_piece, by_pool, mismatches, elsewhere] = CHECKS.each_ref().map(take);
+        let [checks, by_piece, by_pool, mismatches, elsewhere, by_twin, twin_elsewhere] = CHECKS.each_ref().map(take);
         let reasons: Vec<String> =
             REASON_NAMES.iter().zip(&CHECK_HOST).map(|(name, n)| format!("{name} {}", take(n))).collect();
         let views = self.slots.iter().filter(|s| s.is_some()).count();
         let pools = self.pools.iter().flatten().count();
         tracing::info!(
-            "table buffers rows (DARNER_TABLE_BUFFERS=rows): entry rows live {} (DIRECT {} of which on a ReBAR pool {}, HOST {}), \
+            "table buffers rows (DARNER_TABLE_BUFFERS=rows): entry rows live {} (DIRECT {} of which on a ReBAR pool {}, on the heap twin {}, HOST {}), \
              shape rows {} (DIRECT {}), piece views {views}, ReBAR pools with views {pools} (made with no room {}), host heaps {}, \
              row writes per frame (mean {:.1}, max {}), bytes uploaded per frame {:.0}, rows past the buffers {}; checks {checks}: \
-             direct by piece {by_piece}, direct by pool {by_pool} (the host path reading another copy {elsewhere}), host {} by \
-             reason ({}), mismatches {mismatches}",
+             direct by piece {by_piece}, direct by pool {by_pool} (the host path reading another copy {elsewhere}), direct by twin \
+             {by_twin} (the host path reading another copy {twin_elsewhere}), host {} by reason ({}), mismatches {mismatches}",
             self.live_direct + self.live_host,
             self.live_direct,
             self.live_pool,
+            self.live_twin,
             self.live_host,
             self.shape_rows,
             self.shape_direct,
@@ -1031,7 +1181,7 @@ impl Rows {
             self.writes_most,
             self.bytes_sum as f64 / frames,
             self.past,
-            checks - by_piece - by_pool,
+            checks - by_piece - by_pool - by_twin,
             reasons.join(", "),
         );
     }
@@ -1120,17 +1270,99 @@ pub(crate) fn take(number: u64) -> Vec<CopyUp> {
     rows.ready();
     let copies = rows.batch(number);
     rows.tick();
+    rows.sends += 1;
+    if !rows.bound.is_empty() {
+        let sends = rows.sends;
+        rows.bound.retain(|_, at| *at + 1 >= sends);
+    }
     copies
 }
 
+/// With `DARNER_TABLE_BUFFERS_VERIFY=1`: entry rows a bind of the last two
+/// sends found DIRECT whose piece or pool left before the next send (the
+/// window of `super::bind`'s note on holders leaving). Taken by the bind line.
+pub(crate) static LEFT_UNDER_BIND: AtomicU64 = AtomicU64::new(0);
+
+/// The bind (`DARNER_TABLE_BUFFERS=shader`, `super::bind`): what a shader
+/// resolves each of a table's entries to through the rows as they stand now
+/// (the events queued so far applied), under one hold of the rows' lock.
+/// Each entry is its record's title address, its record, and whether the
+/// shader's loads of it are of structured elements (they then read the piece
+/// or pool view only through a structured row). `out` gets per entry the
+/// buffer the view slot shows (kept with the list, as a refresh keeps a
+/// piece's) and the view slot (a piece's below [`POOL_SLOT0`], the twin's
+/// [`TWIN_SLOT`], else a pool's), or why the shader takes the host path.
+/// False, with `out` untouched: the rows are not ready (no card buffers, no
+/// twin or no host heap with fixed slots yet): every shader then reads its
+/// host views.
+pub(crate) fn resolve_bound(
+    entries: &[(u64, [u32; 3], bool)],
+    out: &mut Vec<Result<(ID3D12Resource, u32), super::bind::HostWhy>>,
+) -> bool {
+    use super::bind::HostWhy;
+    let mut g = ROWS.lock().unwrap_or_else(PoisonError::into_inner);
+    let rows = g.get_or_insert_with(Rows::new);
+    rows.apply();
+    // (The twin the header names at the next send: `ready` takes it then if not yet.)
+    let Some((_, start, bytes)) = rows.twin.as_ref().filter(|_| rows.card.is_some() && !rows.heaps.is_empty()) else {
+        return false;
+    };
+    let reach = twin_reach(*start, *bytes);
+    let watch = super::bind::verify();
+    for &(at, record, structured) in entries {
+        // (Its index, the address over 32, below 2^27 as the shader asks.)
+        out.push(if !reach.is_some_and(|(from, to)| at >= from && at + 12 <= to && at >> 32 == 0) {
+            Err(HostWhy::OutsideTwin)
+        } else {
+            match rows.resolve(record) {
+                None => Err(HostWhy::Row(Reason::NotSrv)),
+                Some(Err(reason)) => Err(HostWhy::Row(reason)),
+                Some(Ok((slot, offset, length))) => {
+                    let entry = crate::descriptor::record_kind(record) == 0;
+                    if watch && entry {
+                        let sends = rows.sends;
+                        rows.bound.insert(record[1], sends);
+                    }
+                    // (A placed record's bytes in the twin: kept up to date from now
+                    // on, as an entry row's are when it is decided, `Rows::apply`.)
+                    if slot == TWIN_SLOT
+                        && !entry
+                        && let Some((start, _)) = rows.twin_reach()
+                    {
+                        crate::heap_twin::note_used(start + offset, u64::from(length));
+                    }
+                    let row_structured = matches!(rows.row_of(record), Row::Direct { format: FORMAT_STRUCTURED, .. });
+                    match rows.view_buffer(slot) {
+                        _ if structured && !row_structured => Err(HostWhy::NotStructured),
+                        Some(buffer) => Ok((buffer.clone(), slot)),
+                        None => Err(HostWhy::Row(Reason::NoView)),
+                    }
+                }
+            }
+        });
+    }
+    true
+}
+
+/// The title addresses whose records a shader reads from the twin: from the
+/// twin's start to its end or the most its view reaches, and only below 4
+/// GiB (the header's start is one word there, `docs/table-buffers.md`).
+fn twin_reach(start: u64, bytes: u64) -> Option<(u64, u64)> {
+    (bytes > 0 && start >> 32 == 0).then(|| (start, start + bytes.min(VIEW_MOST)))
+}
+
 /// Checks; DIRECT by piece view, by pool view; mismatches; DIRECT by pool
-/// whose title buffer object's host copy is not in the pool. HOST by reason.
-static CHECKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// whose title buffer object's host copy is not in the pool; DIRECT by the
+/// twin's view, of them whose title buffer object's host copy is not placed
+/// in the twin. HOST by reason.
+static CHECKS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const C_ALL: usize = 0;
 const C_PIECE: usize = 1;
 const C_POOL: usize = 2;
 const C_MISMATCH: usize = 3;
 const C_POOL_ELSEWHERE: usize = 4;
+const C_TWIN: usize = 5;
+const C_TWIN_ELSEWHERE: usize = 6;
 static CHECK_HOST: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
 /// Mismatches logged.
 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1188,21 +1420,16 @@ pub(crate) fn check(record: Option<[u32; 3]>, view: Option<&View>) {
         return;
     }
     let kind = crate::descriptor::record_kind(record);
-    let resolved = {
+    let (resolved, twin) = {
         let mut g = ROWS.lock().unwrap_or_else(PoisonError::into_inner);
         let rows = g.get_or_insert_with(Rows::new);
         rows.apply();
-        let resolved = if kind == 0 {
-            let row = rows.entries.get(record[1] as usize).copied().unwrap_or([0; 4]);
-            resolve_entry(Row::decode(row), record[2])
-        } else if kind == crate::descriptor::RECORD_PLACED {
-            let Some((n, address)) = crate::descriptor::placed_parts(record) else { return };
-            let row = rows.shapes.get(n as usize).copied().unwrap_or([0; 4]);
-            resolve_placed(Row::decode(row), address, crate::pieces::base(), &rows.pool_ats())
-        } else {
-            return;
-        };
-        resolved.map(|(slot, offset, length)| (slot, rows.view_gpu(slot).map(|gpu| gpu + offset), length))
+        let Some(resolved) = rows.resolve(record) else { return };
+        let twin = rows.twin.as_ref().map(|t| {
+            // SAFETY: a live buffer.
+            (t.1, unsafe { t.0.GetGPUVirtualAddress() })
+        });
+        (resolved.map(|(slot, offset, length)| (slot, rows.view_gpu(slot).map(|gpu| gpu + offset), length)), twin)
     };
     CHECKS[C_ALL].fetch_add(1, Relaxed);
     let (slot, card, length) = match resolved {
@@ -1212,13 +1439,32 @@ pub(crate) fn check(record: Option<[u32; 3]>, view: Option<&View>) {
         }
         Ok(found) => found,
     };
-    let by_pool = slot >= POOL_SLOT0;
-    CHECKS[if by_pool { C_POOL } else { C_PIECE }].fetch_add(1, Relaxed);
+    let by_twin = slot == TWIN_SLOT;
+    let by_pool = slot >= POOL_SLOT0 && !by_twin;
+    CHECKS[if by_twin {
+        C_TWIN
+    } else if by_pool {
+        C_POOL
+    } else {
+        C_PIECE
+    }]
+    .fetch_add(1, Relaxed);
     let range = match view {
         View::Shader(r, None) => crate::resource::buffer_bytes(*r as crate::object::This).map(|(at, len)| (at as u64, len)),
         _ => crate::descriptor::host::buffer_range(view),
     };
-    let (host, live) = if by_pool {
+    let (host, live) = if by_twin {
+        // The twin at the view's bytes: what a buffer the host path places in the twin reads
+        // (`crate::heap_twin::place`). A title buffer object whose copy is not placed there is
+        // counted: there the host path reads another copy.
+        if let Some((at, len)) = range
+            && crate::shadow::title_buffer_seen(at, len).is_some_and(|o| o.side != crate::shadow::ObjectSide::Twin)
+        {
+            CHECKS[C_TWIN_ELSEWHERE].fetch_add(1, Relaxed);
+        }
+        let host = range.zip(twin).and_then(|((at, len), (start, gpu))| Some((gpu + at.checked_sub(start)?, len)));
+        (host, range.is_some_and(|(at, len)| crate::heap_twin::contains(at, len)))
+    } else if by_pool {
         // The pool's own whole buffer at the view's bytes: what a copy placed in the pool reads
         // too. A title buffer object whose copy is not in the pool is counted: there the host
         // path reads another copy.
@@ -1269,6 +1515,7 @@ mod tests {
             piece,
             view_bytes: LARGE,
             pool: None,
+            twin: None,
         }
     }
 
@@ -1333,9 +1580,41 @@ mod tests {
         // A placed record in a pool: the pool's range first, by arithmetic from the header.
         let shape = decide_shape(true, Form::Raw, Some((0x40, 0x80)));
         let pools = [Some(POOL), None, None, None];
-        assert_eq!(resolve_placed(shape, POOL_BASE + LARGE, Some(0x10_0000_0000), &pools), Ok((POOL.first + 1, 0x40, 0x80)));
-        assert_eq!(resolve_placed(shape, POOL_BASE + POOL.bytes - 0x80, None, &pools), Err(Reason::NotInOnePool));
-        assert_eq!(resolve_placed(shape, POOL_BASE, None, &[None; 4]), Err(Reason::Window));
+        assert_eq!(resolve_placed(shape, POOL_BASE + LARGE, Some(0x10_0000_0000), &pools, None), Ok((POOL.first + 1, 0x40, 0x80)));
+        assert_eq!(resolve_placed(shape, POOL_BASE + POOL.bytes - 0x80, None, &pools, None), Err(Reason::NotInOnePool));
+        assert_eq!(resolve_placed(shape, POOL_BASE, None, &[None; 4], None), Err(Reason::Window));
+    }
+
+    /// The twin as the shader's view shows it: from 0x1000_0000, 0x0a00_0000 bytes.
+    const TWIN: (u64, u64) = (0x1000_0000, 0x1a00_0000);
+
+    #[test]
+    fn views_wholly_in_the_heap_twin_are_direct_by_its_view() {
+        assert_eq!(TWIN_SLOT, 112);
+        assert!(TWIN_SLOT <= 0xff, "in the row's 8-bit slot field");
+        let twinned = |at: u64, len: u64| Facts { in_pieces: false, piece: None, view_bytes: 0, twin: Some(TWIN), ..facts((at, len), None) };
+        assert_eq!(
+            decide(4, &twinned(TWIN.0 + 0x2_0040, 0x100)),
+            Row::Direct { generation: 4, slot: TWIN_SLOT, offset: 0x2_0040, length: 0x100, stride: 16, format: FORMAT_STRUCTURED }
+        );
+        let host = |row: Row| match row {
+            Row::Host { reason, .. } => reason,
+            Row::Direct { .. } => panic!("{row:?}"),
+        };
+        // Across the twin's end, before it, typed, no twin: as before.
+        assert_eq!(host(decide(4, &twinned(TWIN.1 - 0x10, 0x20))), Reason::Window);
+        assert_eq!(host(decide(4, &twinned(TWIN.0 - 0x10, 0x20))), Reason::Window);
+        assert_eq!(host(decide(4, &Facts { form: Form::Typed(41), ..twinned(TWIN.0, 0x20) })), Reason::Typed);
+        assert_eq!(host(decide(4, &Facts { twin: None, ..twinned(TWIN.0, 0x20) })), Reason::Window);
+        // A pool holding it comes first (they never meet; the order is the shader's).
+        let both = Facts { pool: Some(POOL), ..twinned(POOL_BASE, 0x20) };
+        assert!(matches!(decide(4, &both), Row::Direct { slot, .. } if slot == POOL.first));
+        // A placed record in the twin: by arithmetic, after the pools, before the pieces.
+        let shape = decide_shape(true, Form::Raw, Some((0x40, 0x80)));
+        let base = Some(0x10_0000_0000);
+        assert_eq!(resolve_placed(shape, TWIN.0 + 0x1000, base, &[None; 4], Some(TWIN)), Ok((TWIN_SLOT, 0x1040, 0x80)));
+        assert_eq!(resolve_placed(shape, TWIN.1 - 0x60, base, &[None; 4], Some(TWIN)), Err(Reason::NoView));
+        assert_eq!(resolve_placed(shape, TWIN.0 + 0x1000, base, &[None; 4], None), Err(Reason::Window));
     }
 
     #[test]
@@ -1410,9 +1689,9 @@ mod tests {
         assert_eq!(resolve_entry(freed, 9), Err(Reason::Released));
         // A placed record: its address plus the shape's offset, by arithmetic.
         let shape = decide_shape(true, Form::Structured(8), Some((0x100, 0x800)));
-        assert_eq!(resolve_placed(shape, base + LARGE + 0x1000, Some(base), &[]), Ok((1, 0x1100, 0x800)));
-        assert_eq!(resolve_placed(shape, 0x1000, Some(base), &[]), Err(Reason::Window));
-        assert_eq!(resolve_placed(shape, base, None, &[]), Err(Reason::Window));
+        assert_eq!(resolve_placed(shape, base + LARGE + 0x1000, Some(base), &[], None), Ok((1, 0x1100, 0x800)));
+        assert_eq!(resolve_placed(shape, 0x1000, Some(base), &[], None), Err(Reason::Window));
+        assert_eq!(resolve_placed(shape, base, None, &[], None), Err(Reason::Window));
         assert_eq!(decide_shape(false, Form::Raw, Some((0, 4))), Row::Host { generation: 0, reason: Reason::NotSrv, stride: 0, format: 0 });
         assert!(matches!(decide_shape(true, Form::Raw, Some((1 << 33, 4))), Row::Host { reason: Reason::NoView, .. }));
     }
