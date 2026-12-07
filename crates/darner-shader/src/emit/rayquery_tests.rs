@@ -363,6 +363,61 @@ fn a_pass_test_ends_the_walk_where_the_title_does() {
     assert_eq!(t(0, true, false).limit(), None, "x < 0 never holds");
 }
 
+/// A walk-shaped loop: a pass counter `v1` (one more a pass) and a value
+/// `v2` that is none (two more), a flag `v_cndmask_b32 0, -1` of a test of
+/// each against a constant (`v3`, `v4`), the walk's node `s0` (four more a
+/// pass, to 64) copied to `v5`, and another scalar `s1` copied to `v6`.
+fn walk_shaped_loop() -> ir::Program {
+    use crate::fold::{Asm, int, sgpr, vgpr};
+    let mut a = Asm::default();
+    a.sop1("s_mov_b32", 0, int(0));
+    a.sop1("s_mov_b32", 1, int(5));
+    a.vop1("v_mov_b32", 1, int(0));
+    a.vop1("v_mov_b32", 2, int(0));
+    let top = a.words.len();
+    a.vop3("v_add_nc_u32", 1, 0, &[int(1), vgpr(1)]);
+    a.vop3("v_add_nc_u32", 2, 0, &[int(2), vgpr(2)]);
+    a.vop3("v_cmp_lt_u32", 10, 0, &[int(60), vgpr(1)]);
+    a.vop3("v_cndmask_b32", 3, 0, &[int(0), int(-1), sgpr(10)]);
+    a.vop3("v_cmp_lt_u32", 12, 0, &[int(7), vgpr(2)]);
+    a.vop3("v_cndmask_b32", 4, 0, &[int(0), int(-1), sgpr(12)]);
+    a.vop1("v_mov_b32", 5, sgpr(0));
+    a.vop1("v_mov_b32", 6, sgpr(1));
+    a.sop2("s_add_u32", 0, sgpr(0), int(4));
+    a.sop2("s_add_i32", 1, sgpr(1), int(3));
+    a.sopc("s_cmp_lt_u32", sgpr(0), int(64));
+    let back = top as i32 - (a.words.len() as i32 + 1);
+    a.sopp("s_cbranch_scc1", back as i16 as u16);
+    a.sopp("s_endpgm", 0);
+    let code: Vec<u8> = a.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ir::build(&code, false, 8).expect("ir::build")
+}
+
+/// A `v_cndmask_b32 0, -1` after the walk is its overflow flag (the host
+/// query has none: 0) only when it is a test of the walk's pass counter;
+/// one of another value is classified as any other live-out.
+#[test]
+fn only_a_flag_of_the_pass_counter_is_taken_for_the_overflow_flag() {
+    let p = walk_shaped_loop();
+    let iter = rayquery::test_iter_vals(&p);
+    let of = |name: &str| -> Vec<bool> { iter.iter().filter(|(n, _)| n == name).map(|&(_, k)| k).collect() };
+    assert_eq!(of("v_add_nc_u32"), [true, false], "the counter, not the value that grows by two: {iter:?}");
+    assert_eq!(of("v_cndmask_b32"), [true, false], "the counter's flag, not the other value's: {iter:?}");
+    assert_eq!(of("v_mov_b32"), [false, false], "{iter:?}");
+}
+
+/// A register the walk uses as scratch and in which its hit block parks the
+/// walk's node (the pair form's `s_node`) reads after the walk as its value
+/// at the loop's entry (`LiveOutKind::EntryValue`); a copy of
+/// any other scalar there is no scratch and is still refused.
+#[test]
+fn a_copy_of_the_walks_node_in_the_hit_block_is_scratch_and_nothing_else_is() {
+    let p = walk_shaped_loop();
+    assert!(rayquery::test_node_copy_scratch(&p, ir::Reg::S(0), ir::Reg::V(5)), "the node's copy");
+    assert!(!rayquery::test_node_copy_scratch(&p, ir::Reg::S(0), ir::Reg::V(6)), "another scalar's copy");
+    assert!(!rayquery::test_node_copy_scratch(&p, ir::Reg::S(1), ir::Reg::V(5)), "with another node");
+}
+
 /// `cargo test -p darner-shader --features host rayquery_tests -- --ignored --nocapture`
 /// with `DARNER_KNOWN_SHADERS` the path of a local `known-shaders.bin`.
 #[test]
