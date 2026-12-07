@@ -381,6 +381,8 @@ const KEPT: &[&str] = &[
     "DARNER_VEHICLE_AUTO_CENTER",
     "DARNER_PROMPTS",
     "DARNER_VIEW_START_REMAINDER",
+    // (A profile, not a switch: `crate::port_profile` reads it from here too.)
+    crate::port_profile::PORT_PROFILE,
 ];
 
 /// The switch that turns [`auto_switches`] on (`DARNER_AUTO_SWITCHES=1`, in the settings file or
@@ -1552,6 +1554,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.remove("DARNER_FRAMEGEN_ROOM_RESERVE");
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    // `DARNER_PORT_PROFILE=1`: the port source's default switches, over the built-in defaults,
+    // under what the player set (`crate::port_profile`, docs/port-profile.md).
+    if crate::port_profile::wanted(menu, &more, std::env::var(crate::port_profile::PORT_PROFILE).ok().as_deref()) {
+        let reflex_theirs = saved("DARNER_REFLEX").is_some()
+            || o.reflex != "off"
+            || more.iter().filter_map(|m| m.split_once('=')).any(|(k, _)| k.trim() == "DARNER_REFLEX");
+        let machine = crate::port_profile::Machine::this();
+        crate::port_profile::apply(&mut s, menu, &more, series_s, reflex_theirs, streamline, &machine);
     }
     if s.get("DARNER_REFLEX").is_some_and(|v| matches!(v.as_str(), "" | "off")) {
         s.remove("DARNER_REFLEX");
@@ -3916,6 +3927,25 @@ DARNER_MENU_ULTRA=1
         o.framegen_ready = true;
         let (s, _) = settings(&o, &[], None);
         assert!(!s.contains_key("DARNER_FSR_FRAMEGEN") && !s.contains_key("DARNER_FRAMEGEN_X"));
+    }
+
+    #[test]
+    fn the_port_profile_sets_its_switches_under_the_players() {
+        let mut o = options();
+        o.more = vec!["DARNER_PORT_PROFILE=1".to_owned(), "DARNER_PORTED_INPUT=0".to_owned()];
+        let menu = vec![("DARNER_WINDOWS_BAR_MB".to_owned(), "0".to_owned())];
+        let (s, _) = settings(&o, &menu, Some(Path::new("sl")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("DARNER_PORTED_SHADERS"), Some("1"));
+        assert_eq!(get("DARNER_SCENE_POOL_MB"), Some("2048"));
+        assert_eq!(get("DARNER_REFLEX"), Some("on"));
+        assert_eq!(get("DARNER_PORTED_INPUT"), Some("0"));
+        assert_eq!(get("DARNER_WINDOWS_BAR_MB"), Some("0"));
+        // Built-in defaults the profile does not touch stay.
+        assert_eq!(get("DARNER_LEAVE_OUT"), Some("02384a60fda6f2d0,731a39171b568298"));
+        // Off: nothing of it.
+        let (s, _) = settings(&options(), &[], None);
+        assert!(!s.contains_key("DARNER_PORTED_SHADERS") && !s.contains_key("DARNER_PORT_PROFILE"));
     }
 
     #[test]
