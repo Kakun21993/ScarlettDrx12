@@ -6012,6 +6012,7 @@ impl State {
                 continue;
             }
             outcome(slot_outcome::TAKEN);
+            crate::stagetimes::standwait::took(std::ptr::from_ref(host) as usize, index);
             if page_census {
                 crate::viewpages::note(crate::viewpages::PASS, crate::queue::presented(), index, 1);
             }

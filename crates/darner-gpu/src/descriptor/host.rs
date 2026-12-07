@@ -5433,6 +5433,7 @@ impl HostHeap {
         let heap = std::ptr::from_ref(self) as usize;
         let late = Some(crate::frame::current());
         job.then(move || {
+            crate::stagetimes::standwait::flip_handed(heap, index, key);
             let flip = Flip { after: 0, heap, index, handle, key, late, force: false };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
@@ -5491,6 +5492,7 @@ impl HostHeap {
                 return;
             };
             flip.after = crate::host::submissions().0;
+            crate::stagetimes::standwait::flip_handed(flip.heap, flip.index, flip.key);
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -5644,6 +5646,7 @@ impl HostHeap {
             let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
+                crate::stagetimes::standwait::flip_missed(f.heap, f.index, f.key);
                 continue;
             };
             // Its memory went meanwhile: the texture pass finds that.
@@ -5654,10 +5657,15 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    crate::stagetimes::standwait::flip_missed(f.heap, f.index, f.key);
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            let kept = make(&view, self.at(f.index));
+            if kept.is_none() {
+                crate::stagetimes::standwait::flip_missed(f.heap, f.index, f.key);
+            }
+            if let Some(kept) = kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);

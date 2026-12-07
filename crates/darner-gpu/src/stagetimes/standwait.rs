@@ -20,10 +20,17 @@
 //! applies), with the newest streaming write over its memory
 //! ([`super::newest_mark`]) to tell bytes streamed after the slot's write.
 //!
-//! Every 5 s, after the stage line, three lines: `stand-ins
-//! (DARNER_STREAM_STAGES)`, `stand-in waits by cause` and `stand-ins still
-//! waiting`; with `DARNER_SAMPLED_MARKS=1` a fourth, what the shader marks
-//! said of the slots shown the neutral texture.
+//! Every 5 s, after the stage line, four lines: `stand-ins
+//! (DARNER_STREAM_STAGES)`, `stand-in waits by cause`, `stand-in long
+//! waits` and `stand-ins still waiting`; with `DARNER_SAMPLED_MARKS=1` a
+//! fifth, what the shader marks said of the slots shown the neutral texture.
+//!
+//! The long waits are those that ended after more than [`LONG_MS`]: by cause, how
+//! many a draw read, and the longest [`LONG_EXAMPLES`] with their stages in
+//! ms from the write ([`Long`]): when the pass first took the slot
+//! ([`took`]), its first and last word, the stream mark, the upload listed,
+//! the list carrying the slot's flip submitted ([`flip_handed`]), a flip
+//! taken but not made ([`flip_missed`]), made ready (and by what route).
 //!
 //! The slots waiting over 10 s are classed when the third line is made, by
 //! what their host heap knows of each then ([`SlotState`], a slot's lock at
@@ -263,6 +270,11 @@ fn cause_of(began: Began, saw: u16, streamed: bool) -> Cause {
 
 /// A slot noted: its record, when (ms), when its upload was handed off,
 /// the pass's last word ([`last_of`]), draws' reads this period, its view.
+/// For the long waits ([`Long`]), all in ms: when the pass first took it
+/// and how often, its first word and when, when its last word came and how
+/// many words, when the list with its flip was submitted (or its upload
+/// sent ahead ran) and when a flip of it was not made (the newest, and how
+/// many), draws' reads of the whole wait, pressure at the write.
 #[derive(Clone, Copy, Debug)]
 struct Wait {
     key: u64,
@@ -273,15 +285,75 @@ struct Wait {
     last: u8,
     reads: u32,
     what: What,
+    took: Option<u32>,
+    takes: u16,
+    first: Option<(u32, u8)>,
+    last_at: u32,
+    looks: u16,
+    submitted: Option<u32>,
+    missed: Option<u32>,
+    misses: u16,
+    reads_all: u32,
+    pressure_at_write: bool,
 }
 
 impl Wait {
     fn new(key: u64, at: u32, began: Began, saw: u16, what: What) -> Wait {
         // (Shown after its upload: the pass listed it.)
         let last = if began == Began::Upload { last_of(HANDED) } else { 0 };
-        Wait { key, at, handed: None, began, saw, last, reads: 0, what }
+        Wait {
+            key,
+            at,
+            handed: None,
+            began,
+            saw,
+            last,
+            reads: 0,
+            what,
+            took: None,
+            takes: 0,
+            first: None,
+            last_at: at,
+            looks: 0,
+            submitted: None,
+            missed: None,
+            misses: 0,
+            reads_all: 0,
+            pressure_at_write: saw & PRESSURE != 0,
+        }
     }
 }
+
+/// A wait that ended after more than [`LONG_MS`] ([`Book::ready`]): times
+/// in ms from the slot's write ([`Wait`] says what each is); `mark` the
+/// newest stream mark over its memory against the write
+/// ([`MARK_BEFORE`] ...) and how far from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Long {
+    index: u32,
+    cause: Cause,
+    route: Route,
+    wait: u32,
+    took: Option<u32>,
+    takes: u16,
+    first: Option<(u32, u8)>,
+    last: Option<(u32, u8)>,
+    looks: u16,
+    mark: usize,
+    mark_ms: u32,
+    handed: Option<u32>,
+    submitted: Option<u32>,
+    missed: Option<u32>,
+    misses: u16,
+    what: What,
+    reads: u32,
+    pressure: (bool, bool),
+}
+
+/// A wait longer than this (ms) is a long one ([`Long`]).
+const LONG_MS: u32 = 1_000;
+/// Long waits named a line at most (and kept a shard).
+const LONG_EXAMPLES: usize = 8;
 
 /// What is known now of a slot waiting over [`STUCK_MS`], asked of its host
 /// heap when the line is made (`descriptor::stand_states`), each slot's lock
@@ -330,7 +402,7 @@ struct Done {
     pressure: bool,
 }
 
-/// Slots noted at most ([`SHARDS`] of a sixteenth each; about 100 bytes a
+/// Slots noted at most ([`SHARDS`] of a sixteenth each; about 150 bytes a
 /// slot).
 const MOST_WAITING: usize = 1 << 16;
 /// Ended waits kept a period at most (each shard a sixteenth).
@@ -346,6 +418,22 @@ struct Shard {
     done: Vec<Done>,
     /// Ended waits past [`MOST_DONE`] this period.
     lost: u64,
+    /// The period's long waits: by cause, how many a draw read, the
+    /// longest [`LONG_EXAMPLES`] ([`keep_longest`]).
+    long_causes: [u64; CAUSES],
+    long_read: u64,
+    long: Vec<Long>,
+}
+
+/// Keeps `long` among the [`LONG_EXAMPLES`] longest of `kept`.
+fn keep_longest(kept: &mut Vec<Long>, long: Long) {
+    if kept.len() < LONG_EXAMPLES {
+        kept.push(long);
+    } else if let Some(least) = kept.iter_mut().min_by_key(|l| l.wait)
+        && least.wait < long.wait
+    {
+        *least = long;
+    }
 }
 
 /// The book: slots noted, by shard; per place of [`HINT_BITS`] how many
@@ -443,6 +531,7 @@ impl Book {
         }
         if let Some(w) = self.shard(p).waiting.get_mut(&(heap, index)) {
             w.reads = w.reads.saturating_add(1);
+            w.reads_all = w.reads_all.saturating_add(1);
             self.tied.fetch_add(1, Relaxed);
         }
     }
@@ -455,8 +544,44 @@ impl Book {
         if let Some(w) = self.shard(p).waiting.get_mut(&(heap, index)) {
             w.saw |= what | if pressure { PRESSURE } else { 0 };
             w.last = last_of(what);
+            w.first.get_or_insert((now, w.last));
+            w.last_at = now;
+            w.looks = w.looks.saturating_add(1);
             if what & HANDED != 0 {
                 w.handed.get_or_insert(now);
+            }
+        }
+    }
+
+    /// The texture pass took slot `index` from its queue (before any word
+    /// of it).
+    fn took(&self, heap: usize, index: u32, now: u32) {
+        let p = place(heap, index);
+        if !self.maybe(p) {
+            return;
+        }
+        if let Some(w) = self.shard(p).waiting.get_mut(&(heap, index)) {
+            w.took.get_or_insert(now);
+            w.takes = w.takes.saturating_add(1);
+        }
+    }
+
+    /// A flip of slot `index` to the record `key`: its list was submitted
+    /// (or its upload sent ahead ran); with `missed`, it was taken and the
+    /// slot not made.
+    fn flip(&self, heap: usize, index: u32, key: u64, missed: bool, now: u32) {
+        let p = place(heap, index);
+        if !self.maybe(p) {
+            return;
+        }
+        if let Some(w) = self.shard(p).waiting.get_mut(&(heap, index))
+            && w.key == key
+        {
+            if missed {
+                w.missed = Some(now);
+                w.misses = w.misses.saturating_add(1);
+            } else {
+                w.submitted = Some(now);
             }
         }
     }
@@ -479,13 +604,46 @@ impl Book {
             self.other_record.fetch_add(1, Relaxed);
         }
         self.routes[route as usize].fetch_add(1, Relaxed);
-        let streamed = mark().is_some_and(|ms| ms > w.at);
+        let mark = mark();
+        let streamed = mark.is_some_and(|ms| ms > w.at);
         let done = Done {
             cause: cause_of(w.began, w.saw, streamed),
             wait: now.saturating_sub(w.at),
             handed: w.handed.map(|h| (h.saturating_sub(w.at), now.saturating_sub(h))),
             pressure: pressure || w.saw & PRESSURE != 0,
         };
+        if done.wait > LONG_MS {
+            let since = |ms: u32| ms.saturating_sub(w.at);
+            let (mark, mark_ms) = match mark {
+                Some(ms) if ms > w.at => (MARK_AFTER, ms - w.at),
+                Some(ms) => (MARK_BEFORE, w.at - ms),
+                None if w.what.memory.is_some() => (MARK_NONE, 0),
+                None => (MARK_UNKNOWN, 0),
+            };
+            shard.long_causes[done.cause as usize] += 1;
+            shard.long_read += u64::from(w.reads_all > 0);
+            let long = Long {
+                index,
+                cause: done.cause,
+                route,
+                wait: done.wait,
+                took: w.took.map(since),
+                takes: w.takes,
+                first: w.first.map(|(ms, word)| (since(ms), word)),
+                last: (w.looks > 0).then(|| (since(w.last_at), w.last)),
+                looks: w.looks,
+                mark,
+                mark_ms,
+                handed: w.handed.map(since),
+                submitted: w.submitted.map(since),
+                missed: w.missed.map(since),
+                misses: w.misses,
+                what: w.what,
+                reads: w.reads_all,
+                pressure: (w.pressure_at_write, pressure),
+            };
+            keep_longest(&mut shard.long, long);
+        }
         if shard.done.len() < MOST_DONE / SHARDS {
             shard.done.push(done);
         } else {
@@ -521,10 +679,16 @@ impl Book {
         let (mut waiting, mut oldest) = (0u64, 0u32);
         let mut stuck = Stuck::default();
         let mut held: Vec<(usize, u32, Wait)> = Vec::new();
+        let mut long = Longs::default();
         for shard in self.shards.iter() {
             let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
             done.append(&mut shard.done);
             lost += std::mem::take(&mut shard.lost);
+            for (all, n) in long.causes.iter_mut().zip(std::mem::take(&mut shard.long_causes)) {
+                *all += n;
+            }
+            long.read += std::mem::take(&mut shard.long_read);
+            long.examples.append(&mut shard.long);
             let before = shard.waiting.len();
             shard.waiting.retain(|&(h, i), w| {
                 let keep = now.saturating_sub(w.at) < GIVE_UP_MS;
@@ -583,6 +747,8 @@ impl Book {
         }
         stuck.examples.sort_unstable_by_key(|e| std::cmp::Reverse((e.age, e.index)));
         stuck.examples.truncate(EXAMPLES);
+        long.examples.sort_unstable_by_key(|l| std::cmp::Reverse((l.wait, l.index)));
+        long.examples.truncate(LONG_EXAMPLES);
         let take = |a: &AtomicU64| a.swap(0, Relaxed);
         let count = done.len() as u64 + lost;
         let mut all: Vec<u32> = done.iter().map(|d| d.wait).collect();
@@ -612,9 +778,87 @@ impl Book {
             after_hand: spread(after_hand.len() as u64, &mut after_hand, 0),
             pressured: done.iter().filter(|d| d.pressure).count() as u64,
             stuck,
+            long,
         }
     }
 }
+
+/// The period's long waits ([`Long`]): by cause, how many a draw read
+/// while they waited, the longest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Longs {
+    causes: [u64; CAUSES],
+    read: u64,
+    examples: Vec<Long>,
+}
+
+impl Longs {
+    /// The line after the waits by cause.
+    fn line(&self) -> String {
+        use std::fmt::Write as _;
+        let n: u64 = self.causes.iter().sum();
+        let mut line = format!("stand-in long waits (DARNER_STREAM_STAGES): {n} over {} s this period; by cause:", LONG_MS / 1000);
+        let mut any = false;
+        for (name, &c) in CAUSE_NAMES.iter().zip(&self.causes) {
+            if c > 0 {
+                let _ = write!(line, "{} \"{name}\" {c}", if any { "," } else { "" });
+                any = true;
+            }
+        }
+        if !any {
+            line.push_str(" none");
+        }
+        let _ = write!(line, "; {} read by a draw while waiting; examples (longest first, ms from the write):", self.read);
+        if self.examples.is_empty() {
+            line.push_str(" none");
+        }
+        let at = |t: Option<u32>| t.map_or_else(|| "-".to_string(), |t| t.to_string());
+        let word = |w: Option<(u32, u8)>| match w {
+            Some((t, w)) => format!("{t} \"{}\"", LAST_NAMES[usize::from(w).min(LASTS - 1)]),
+            None => "-".to_string(),
+        };
+        for (n, l) in self.examples.iter().enumerate() {
+            let w = &l.what;
+            let mark = match l.mark {
+                MARK_AFTER => format!("after the write +{}", l.mark_ms),
+                MARK_BEFORE => format!("before the write -{}", l.mark_ms),
+                m => MARK_NAMES[m].to_string(),
+            };
+            let _ = write!(
+                line,
+                "{} slot {} \"{}\" waited {}, made by {}; pass took it first {} ({} times), first word {}, last word {} ({} words); \
+                 stream mark {mark}; upload listed {}, list submitted {}, flip not made {} ({} times), made ready {}; \
+                 {} {:.2} MB {}x{} levels {}; {} draw reads; pressure at write {}, at end {}",
+                if n == 0 { "" } else { " |" },
+                l.index,
+                CAUSE_NAMES[l.cause as usize],
+                l.wait,
+                ROUTE_NAMES[l.route as usize],
+                at(l.took),
+                l.takes,
+                word(l.first),
+                word(l.last),
+                l.looks,
+                at(l.handed),
+                at(l.submitted),
+                at(l.missed),
+                l.misses,
+                l.wait,
+                KIND_NAMES[usize::from(w.kind).min(KINDS - 1)],
+                w.bytes as f64 / 1e6,
+                w.width,
+                w.height,
+                w.levels,
+                l.reads,
+                if l.pressure.0 { "on" } else { "off" },
+                if l.pressure.1 { "on" } else { "off" },
+            );
+        }
+        line
+    }
+}
+
+const ROUTE_NAMES: [&str; ROUTES] = ["texture pass", "host copy made", "draw", "title write", "after upload", "bake"];
 
 /// The age histogram's place: under 1 s, 1-10 s, 10-60 s, over 60 s.
 fn age_bucket(ms: u32) -> usize {
@@ -688,13 +932,15 @@ struct Report {
     after_hand: Spread,
     pressured: u64,
     stuck: Stuck,
+    long: Longs,
 }
 
 impl Report {
-    /// The three lines; `secs` the period, `marked` title slots a shader
-    /// marked since they showed the neutral texture (`noneutral`, asked
-    /// every 600 frames), `pressure` whether host memory pressure is on now.
-    fn lines(&self, secs: f64, marked: u64, pressure: bool) -> [String; 3] {
+    /// The four lines (the long waits third); `secs` the period, `marked`
+    /// title slots a shader marked since they showed the neutral texture
+    /// (`noneutral`, asked every 600 frames), `pressure` whether host memory
+    /// pressure is on now.
+    fn lines(&self, secs: f64, marked: u64, pressure: bool) -> [String; 4] {
         use std::fmt::Write as _;
         let w = &self.written;
         let r = &self.ready;
@@ -791,7 +1037,7 @@ impl Report {
                 e.reads,
             );
         }
-        [first, second, third]
+        [first, second, self.long.line(), third]
     }
 }
 
@@ -829,6 +1075,35 @@ pub(crate) fn saw(heap: usize, index: u32, what: u16) {
         && let Some(book) = BOOK.get()
     {
         book.saw(heap, index, what, super::now_ms(), pressured());
+    }
+}
+
+/// The texture pass took slot `index` from its queue (if it is noted).
+pub(crate) fn took(heap: usize, index: u32) {
+    if super::on()
+        && let Some(book) = BOOK.get()
+    {
+        book.took(heap, index, super::now_ms());
+    }
+}
+
+/// The list that flips slot `index` to the record `key` was submitted, or
+/// the upload sent ahead it waits for ran (if it is noted).
+pub(crate) fn flip_handed(heap: usize, index: u32, key: u64) {
+    if super::on()
+        && let Some(book) = BOOK.get()
+    {
+        book.flip(heap, index, key, false, super::now_ms());
+    }
+}
+
+/// A flip of slot `index` to the record `key` was taken and the slot not
+/// made (record changed, memory gone, the make failed).
+pub(crate) fn flip_missed(heap: usize, index: u32, key: u64) {
+    if super::on()
+        && let Some(book) = BOOK.get()
+    {
+        book.flip(heap, index, key, true, super::now_ms());
     }
 }
 
@@ -1098,7 +1373,7 @@ mod tests {
         assert_eq!(r.stuck.read, 20);
         assert_eq!(r.stuck.examples.iter().map(|e| e.index).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
         let lines = r.lines(5.0, 0, false);
-        let third = &lines[2];
+        let third = &lines[3];
         assert_eq!(third.matches(" slot ").count(), EXAMPLES, "{third}");
         assert!(third.contains("oldest read: slot 0 age 30.0 s, later, pass: never seen, mark: memory not known, other, 0.00 MB 0x0x0 levels 0 dimension 0 format 0, 1 reads; slot 1 "), "{third}");
     }
@@ -1245,7 +1520,7 @@ mod tests {
         });
         assert_eq!(r.stuck.classes, [1, 1, 1, 2, 1]);
         assert_eq!(r.stuck.truly, [1, 1, 1, 1]);
-        let third = &r.lines(5.0, 0, false)[2];
+        let third = &r.lines(5.0, 0, false)[3];
         assert!(
             third.contains(
                 "now: record changed 1, made another way 1, kept neutral 1, truly waiting 2 (heap gone 1); of the truly waiting \
@@ -1261,12 +1536,62 @@ mod tests {
     }
 
     #[test]
+    fn the_long_waits_name_the_longest_with_their_stages() {
+        let book = Book::new();
+        // Ten long waits of nothing seen (1.1-2.0 s), one short one.
+        for index in 0..10 {
+            book.note(HEAP, index, 1, Began::Placed, 0, false);
+            book.ready(HEAP, index, 1, Route::Pass, 1_100 + index * 100, false, || None);
+        }
+        book.note(HEAP, 20, 1, Began::Placed, 0, false);
+        book.ready(HEAP, 20, 1, Route::Pass, 1_000, false, || None);
+        // The longest: every stage.
+        let what = What { kind: KIND_PLACED, memory: Some((0x10_0000, 4 << 20)), bytes: 4 << 20, width: 1024, height: 1024, depth: 1, levels: 11, dimension: 3, format: 71 };
+        book.written(HEAP, 100, 7, Began::Placed, 1_000, false, || what);
+        book.took(HEAP, 100, 1_100);
+        book.saw(HEAP, 100, BUDGET, 1_100, false);
+        book.saw(HEAP, 100, HANDED, 3_000, false);
+        book.flip(HEAP, 100, 7, false, 3_010);
+        // Of another record: not this wait's.
+        book.flip(HEAP, 100, 8, true, 3_100);
+        book.flip(HEAP, 100, 7, true, 3_500);
+        book.read(HEAP, 100);
+        book.ready(HEAP, 100, 7, Route::Flip, 61_000, true, || None);
+        let long = book.taken(62_000).long;
+        assert_eq!(long.causes[Cause::Look as usize], 10);
+        assert_eq!(long.causes[Cause::Budget as usize], 1);
+        assert_eq!(long.read, 1);
+        let named: Vec<u32> = long.examples.iter().map(|l| l.index).collect();
+        assert_eq!(named, [100, 9, 8, 7, 6, 5, 4, 3]);
+        let line = long.line();
+        assert!(
+            line.starts_with(
+                "stand-in long waits (DARNER_STREAM_STAGES): 11 over 1 s this period; by cause: \"pass out of time or bytes\" 1, \"not looked at\" 10; \
+                 1 read by a draw while waiting; examples (longest first, ms from the write): slot 100 \"pass out of time or bytes\" waited 60000, \
+                 made by after upload; pass took it first 100 (1 times), first word 100 \"out of time or bytes\", last word 2000 \"upload listed\" (2 words); \
+                 stream mark none; upload listed 2000, list submitted 2010, flip not made 2500 (1 times), made ready 60000; \
+                 placed without host copy 4.19 MB 1024x1024 levels 11; 1 draw reads; pressure at write off, at end on | slot 9 \"not looked at\" waited 2000, \
+                 made by texture pass; pass took it first - (0 times), first word -, last word - (0 words); stream mark memory not known; upload listed -,"
+            ),
+            "{line}"
+        );
+        assert_eq!(line.matches(" slot ").count(), LONG_EXAMPLES, "{line}");
+        // Taken once.
+        assert_eq!(book.taken(63_000).long, Longs::default());
+    }
+
+    #[test]
     fn the_lines_name_every_cause() {
         let book = Book::new();
         book.note(HEAP, 1, 1, Began::Placed, 0, false);
         book.drew[SHOWN_NEUTRAL].fetch_add(6, Relaxed);
         book.drew[SHOWN_NOT_TEXTURE].fetch_add(4, Relaxed);
-        let [first, second, third] = book.taken(2000).lines(5.0, 3, true);
+        let [first, second, long, third] = book.taken(2000).lines(5.0, 3, true);
+        assert_eq!(
+            long,
+            "stand-in long waits (DARNER_STREAM_STAGES): 0 over 1 s this period; by cause: none; 0 read by a draw while waiting; \
+             examples (longest first, ms from the write): none"
+        );
         assert!(first.starts_with("stand-ins (DARNER_STREAM_STAGES): last 5.0 s; texture slots written with a stand-in 1 ([1, 0, 0, 0]"), "{first}");
         assert!(first.contains("still waiting 1, the oldest 2.0 s"), "{first}");
         assert!(
