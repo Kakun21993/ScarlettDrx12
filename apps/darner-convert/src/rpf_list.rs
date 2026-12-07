@@ -51,7 +51,7 @@ fn args(list: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-fn attach_console() {
+pub(crate) fn attach_console() {
     // SAFETY: plain Win32 call; failing (no parent console, or a pipe
     // already given) leaves the standard handles as they are.
     unsafe {

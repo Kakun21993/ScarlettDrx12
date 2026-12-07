@@ -18,11 +18,16 @@
 //!
 //! `rpf-list <archive> [--game <exe>] [--verify] [--names]` opens no window:
 //! it lists what an `.rpf` archive holds (`rpf_list.rs`).
+//! `rpf-census <folder-or-archive>... --game <exe> [--nested]` neither: what
+//! the game's archives hold by kind and size, and their textures
+//! (`rpf_census.rs`).
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod backend;
 #[cfg(windows)]
 mod repack;
+#[cfg(windows)]
+mod rpf_census;
 #[cfg(windows)]
 mod rpf_list;
 mod state;
@@ -71,6 +76,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "rpf-list") {
         return rpf_list::main(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == "rpf-census") {
+        return rpf_census::main(&args[1..]);
     }
     let o = match options(args) {
         Ok(o) => o,

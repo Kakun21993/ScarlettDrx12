@@ -8,7 +8,9 @@ substitution and table stages, CBC chaining, the shape checks that find its
 tables) were learned from gta6-explorer's `gta6x/rpf9.py`,
 `rpf9_crypto.py` and `rpf9_payload.py`, which in turn adapt forge9's RPF9
 reader (commit `4381033b41de3bcddb2ef2c267ceaa14a5ccf5e6`). Both are under
-the licences below.
+the licences below. The texture descriptor fields that `rpf/textures.rs`
+reads (the census of texture dictionaries) were learned from
+gta6-explorer's `gta6x/embedded.py`.
 
 Neither project's key material is used or included, and neither is this
 repository's: the tables and keys are found in the user's own executable at

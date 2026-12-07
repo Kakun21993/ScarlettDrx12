@@ -442,6 +442,22 @@ fn splits_a_resource_in_two_parts() {
 }
 
 #[test]
+fn reads_a_head_from_the_first_chunks_only() {
+    let m = Material::new(4, 1);
+    let made = entries(&mut Rng(8));
+    let (_dir, path) = written(&build(&made, &names(made.len()), Some((&m, 0))));
+    let a = Archive::open(&path, &m.cipher()).unwrap();
+    // The resource's system part is its first chunk: that chunk alone.
+    let e = &a.entries[3];
+    assert_eq!(a.read_head(e, 256).unwrap(), made[3].data[..256]);
+    assert_eq!(a.read_head(e, 0).unwrap(), made[3].data[..256]);
+    assert_eq!(a.read_head(e, 257).unwrap(), made[3].data);
+    // Stored: the bytes asked for; raw deflate: the whole entry.
+    assert_eq!(a.read_head(&a.entries[0], 10).unwrap(), made[0].data[..10]);
+    assert_eq!(a.read_head(&a.entries[1], 10).unwrap(), made[1].data);
+}
+
+#[test]
 fn rejects_a_corrupted_directory_and_foreign_keys() {
     let m = Material::new(5, 2);
     let made = entries(&mut Rng(8));

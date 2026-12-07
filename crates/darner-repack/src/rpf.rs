@@ -41,6 +41,7 @@ mod cipher;
 mod exe;
 #[cfg(test)]
 mod tests;
+pub mod textures;
 
 pub use cipher::{Cipher, KEY_BYTES, TABLE_BYTES};
 pub use exe::{GameExe, from_executable};
@@ -249,7 +250,9 @@ pub struct Entry {
     /// Bytes once read.
     pub size: u64,
     /// A resource's split: its first `system` bytes, then `size - system`
-    /// graphics bytes.
+    /// graphics bytes. In the game's archives every resource with a graphics
+    /// part has a chunk ending where its system part ends (`rpf-census`); a
+    /// graphics size of 0 is real (resources of system bytes only).
     pub system: Option<u64>,
     pub name_hash: Option<u64>,
     pub short_hash: Option<u32>,
@@ -598,20 +601,45 @@ impl Archive {
     /// The bytes of `entry` once read: chunks inflated (libdeflate, as
     /// Darner's streaming does), a resource's two parts one after the other.
     pub fn read(&self, entry: &Entry) -> Result<Vec<u8>> {
+        self.read_head(entry, entry.size)
+    }
+
+    /// At least the first `want` bytes of `entry` once read (all of them if
+    /// it has fewer): of a chunked entry only the chunks that hold them are
+    /// read and inflated, so its start (a resource's header or system part)
+    /// costs a fraction of the whole. A raw deflate stream is read whole.
+    pub fn read_head(&self, entry: &Entry, want: u64) -> Result<Vec<u8>> {
         ensure!(!entry.encrypted_payload, "rpf: entry {}'s bytes are encrypted (payload cipher not supported)", entry.index);
-        let stored = self.read_stored(entry)?;
         let size = usize::try_from(entry.size)?;
-        let mut out = vec![0u8; size];
         match entry.compression {
-            Compression::Stored => out.copy_from_slice(&stored[..size]),
+            Compression::Stored => {
+                let mut out = vec![0u8; size.min(usize::try_from(want)?)];
+                read_at(&self.file, &mut out, self.start + entry.offset)?;
+                Ok(out)
+            }
             Compression::Deflate => {
+                let stored = self.read_stored(entry)?;
+                let mut out = vec![0u8; size];
                 let n = darner_hle::modules::dstorage::inflate_raw(&stored, &mut out)
                     .map_err(|e| anyhow!("rpf: entry {}: {e}", entry.index))?;
                 ensure!(n == size, "rpf: entry {} inflates to {n} bytes, not {size}", entry.index);
+                Ok(out)
             }
             Compression::Chunks { .. } => {
+                // The chunks that hold the first `want` bytes, and the stored
+                // bytes they span.
+                let (mut take, mut produced) = (0usize, 0u64);
+                while take < entry.chunks.len() && (produced < want || take == 0) {
+                    produced += entry.chunks[take].size;
+                    take += 1;
+                }
+                let chunks = &entry.chunks[..take];
+                let span = chunks.last().map_or(0, |c| c.offset + c.read);
+                let mut stored = vec![0u8; usize::try_from(span)?];
+                read_at(&self.file, &mut stored, self.start + entry.offset)?;
+                let mut out = vec![0u8; usize::try_from(produced)?];
                 let mut at = 0usize;
-                for (i, c) in entry.chunks.iter().enumerate() {
+                for (i, c) in chunks.iter().enumerate() {
                     let source = &stored[c.offset as usize..(c.offset + c.read) as usize];
                     let dest = &mut out[at..at + c.size as usize];
                     if c.codec == 0 {
@@ -623,8 +651,8 @@ impl Archive {
                     }
                     at += c.size as usize;
                 }
+                Ok(out)
             }
         }
-        Ok(out)
     }
 }
