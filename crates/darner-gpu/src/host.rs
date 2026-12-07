@@ -8237,12 +8237,14 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
     }
 }
 
-/// [`settle_now`] at a present, and for a fence the title blocks on.
+/// [`settle_now`] at a present, and for a fence the title blocks on (or
+/// another caller, `by`, that needs everything in the air run; counted by
+/// caller in [`settlers`]).
 pub(crate) fn settle_for_present() {
-    settle_now(WHY_SYNC);
+    settlers::counted(Settler::Other, || settle_now(WHY_SYNC));
 }
-pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
+pub(crate) fn settle_for_fence(by: Settler) {
+    settlers::counted(by, || settle_now(WHY_FENCE));
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -9156,6 +9158,8 @@ fn recycled(
     Some((buffer, data))
 }
 mod send;
+pub(crate) mod settlers;
+pub(crate) use settlers::Settler;
 pub(crate) mod split2;
 pub(crate) mod submit_detail;
 pub(crate) use send::{goes_as_words, own as own_sends, words_under};
@@ -12725,7 +12729,7 @@ impl Host {
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
+            settlers::counted(Settler::Sweep, || self.settle(&mut submitted, WHY_SYNC));
             settled_for_sweep = true;
             if early_watch.is_active() {
                 early_watch.cancel();

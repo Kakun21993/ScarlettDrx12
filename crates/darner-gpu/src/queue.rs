@@ -1248,7 +1248,7 @@ extern "system" fn suspend_x(_: This, flags: u32) -> HRESULT {
     {
         before_sync();
         if crate::host::late() {
-            crate::host::settle_for_fence();
+            crate::host::settle_for_fence(crate::host::Settler::Other);
         }
         release_held(false);
     }

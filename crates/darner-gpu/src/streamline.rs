@@ -3765,7 +3765,7 @@ fn shut_down() -> Option<String> {
     let sl = SL.get()?;
     if CHECK_DEVICE.load(Relaxed) && let Some(host) = crate::host::host() {
         resizing();
-        crate::host::settle_for_fence();
+        crate::host::settle_for_fence(crate::host::Settler::Other);
         fsr::drop_swap_chain();
         host.drop_presenter();
     }
@@ -3967,7 +3967,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             host.present_planes(&base, 0, None, frame, false);
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
-        crate::host::settle_for_fence();
+        crate::host::settle_for_fence(crate::host::Settler::Other);
         lines.push(format!(
             "frame generation: 180 presents, {} with it on, {} frames shown by it, {} presents tagged with a colour without the interface, status {:#x} (0 is fine){}",
             FG_ON_ALL.load(Relaxed) - on,
@@ -4051,7 +4051,7 @@ fn check_present_with_fsr(
             active += u32::from(fsr::shown_per_frame() == Some(2));
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
-        crate::host::settle_for_fence();
+        crate::host::settle_for_fence(crate::host::Settler::Other);
         // SAFETY: a plain query on the live host device.
         unsafe { device.GetDeviceRemovedReason() }.map_err(|e| e.to_string())?;
         lines.push(format!("FSR 3 + DLSS {render:?} -> {output:?}: 72 DLSS evaluations, {active}/72 presents with FSR active"));

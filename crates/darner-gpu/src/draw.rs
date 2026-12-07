@@ -4629,7 +4629,7 @@ impl State {
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                crate::host::settle_for_fence();
+                crate::host::settle_for_fence(crate::host::Settler::OutOfSlots);
                 host.dynamic(1)
             }) else {
                 return false;
@@ -4718,7 +4718,7 @@ impl State {
         };
         let key = std::ptr::from_ref(heap) as usize;
         let Some(index) = host.dynamic(1).or_else(|| unparked_room(key, host, 1)).or_else(|| {
-            crate::host::settle_for_fence();
+            crate::host::settle_for_fence(crate::host::Settler::OutOfSlots);
             host.dynamic(1)
         }) else {
             return false;
@@ -4771,7 +4771,7 @@ impl State {
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
-                crate::host::settle_for_fence();
+                crate::host::settle_for_fence(crate::host::Settler::OutOfSlots);
                 host.dynamic(1)
             }) else {
                 return false;
@@ -5048,18 +5048,26 @@ impl State {
         let drained = crate::texture::ahead::drain();
         let mut settled = false;
         let mut flipped = 0usize;
+        let mut passes = 0;
         for _ in 0..4 {
-            let need_settle = host.needs_gpu_settle_for_bake();
+            passes += 1;
+            let need_settle = host.bake_need().any();
             if need_settle {
                 settled = true;
-                crate::host::settle_for_fence();
+                crate::host::settle_for_fence(crate::host::Settler::BakeFlush);
             }
             flipped += host.texture_views_remade();
             flipped += host.texture_slots_flip();
-            if !need_settle || !host.needs_gpu_settle_for_bake() {
+            if !need_settle {
                 break;
             }
+            let after = host.bake_need();
+            if !after.any() {
+                break;
+            }
+            crate::host::settlers::still_needed(&after);
         }
+        crate::host::settlers::bake_flushed(passes);
         let pending = host.take_pending_list_flips();
         let mut promoted = 0usize;
         if !pending.is_empty() {
@@ -5441,7 +5449,7 @@ impl State {
                 // (colour noise on skin).
                 // `DARNER_BAKE_SETTLE=0`: not.
                 if bake_settle() {
-                    crate::host::settle_for_fence();
+                    crate::host::settle_for_fence(crate::host::Settler::BakeSettle);
                 }
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
@@ -5484,7 +5492,7 @@ impl State {
                     gpu.execute_sync_internal(bake_list);
                     bake_list.reset();
                 } else if !sync.publish.is_empty() {
-                    crate::host::settle_for_fence();
+                    crate::host::settle_for_fence(crate::host::Settler::BakeOther);
                 }
                 for (index, handle, key) in sync.publish {
                     let _ = host.publish_uploaded_slot(index, handle, key);
@@ -8481,7 +8489,7 @@ impl State {
                     host.dynamic(n)
                         .or_else(|| unparked_room(heap_key.0, host, n))
                         .or_else(|| {
-                            crate::host::settle_for_fence();
+                            crate::host::settle_for_fence(crate::host::Settler::OutOfSlots);
                             host.dynamic(n)
                         })
                 }
@@ -8489,7 +8497,7 @@ impl State {
                 host.dynamic(n)
                     .or_else(|| unparked_room(heap_key.0, host, n))
                     .or_else(|| {
-                        crate::host::settle_for_fence();
+                        crate::host::settle_for_fence(crate::host::Settler::OutOfSlots);
                         host.dynamic(n)
                     })
             };
@@ -8884,7 +8892,7 @@ impl State {
         }
         if own > 0 {
             let first = host.dynamic(own).or_else(|| unparked_room(heap_key, host, own)).or_else(|| {
-                crate::host::settle_for_fence();
+                crate::host::settle_for_fence(crate::host::Settler::OutOfSlots);
                 host.dynamic(own)
             })?;
             self.dynamic.push((heap_key, host.id(), first, own));

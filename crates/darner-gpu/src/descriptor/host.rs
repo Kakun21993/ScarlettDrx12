@@ -5603,26 +5603,22 @@ impl HostHeap {
         });
     }
 
-    /// Whether any deferred slot flip or view remake for this heap requires
-    /// settling in-flight GPU submissions before exposing real textures to a
-    /// one-shot decoration bake draw.
-    pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
+    /// The deferred slot flips and view remakes for this heap that keep real
+    /// textures from a one-shot decoration bake draw, by state (in lists not
+    /// yet submitted; in flight, to which submission; levels made again
+    /// after a submission not yet run, of any heap). The bake settles for
+    /// them while [`crate::host::settlers::BakeNeed::any`].
+    pub(crate) fn bake_need(&self) -> crate::host::settlers::BakeNeed {
         let own = std::ptr::from_ref(self) as usize;
         let finished = crate::host::submissions().1;
-        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
-            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.iter().any(|p| p.flip.heap == own) {
-                return true;
-            }
-        }
-        {
-            let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.iter().any(|f| f.heap == own && f.after > finished) {
-                return true;
-            }
-        }
-        let after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
-        after.iter().any(|&(at, _)| at > finished)
+        let unsubmitted = PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0
+            && PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.flip.heap == own);
+        // The highest of each, one lock at a time (an `Option` is a list of
+        // at most one).
+        let flips =
+            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|f| f.heap == own).map(|f| f.after).max();
+        let reshown = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|&(at, _)| at).max();
+        crate::host::settlers::BakeNeed::of(unsubmitted, flips, reshown, finished)
     }
 
     /// Drains deferred flips still sitting in unsubmitted command lists for

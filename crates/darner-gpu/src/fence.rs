@@ -216,7 +216,7 @@ fn block_until(this: This, value: u64) -> HRESULT {
     let reached = || fence.value.load(Ordering::Acquire) >= value;
     let settle = || {
         if crate::host::late() {
-            crate::host::settle_for_fence();
+            crate::host::settle_for_fence(crate::host::Settler::TitleWait);
         }
     };
     // What the title gave its queues before goes to the card first.
