@@ -54,7 +54,7 @@
 //! | 0x050 | u64 | drawn: the draws the title has made so far, as of that Present (the difference between two Presents is the draws of the frames between) |
 //! | 0x058 | u32 x 8 | patch_status: 0 never tried, 1 in place, 2 refused, 3 failed, 4 the original bytes put back |
 //! | 0x078 | u32 | tags_seen: the tags_seq of the last tag record taken (0 until one is) |
-//! | 0x07C | 4 bytes | free |
+//! | 0x07C | u32 | route_state (version 4, `DARNER_BENCH_ROUTE` set): the in-game route (`crate::route`): phase in the low byte (0 idle, 1 holding the first point, 2 flying, 3 holding the last point, 4 done, 5 given up, 6 no route file), above it the share of the checked steps that had the player's body, in thousandths; else free |
 //! | 0x080 | 64 x { u32 status; u32 applied } | pin_status: status 0 never tried, 1 written, 2 refused (outside the window, or len 0 or over 64), 3 the write failed (memory not there or not writable); applied counts successful writes, wrapping |
 //!
 //! Tool writes, layer reads:
@@ -63,7 +63,7 @@
 //! |---|---|---|
 //! | 0x400 | 4 x 40 bytes | pad: { u32 seq; u32 mode; u32 buttons; f32 lt, rt, lx, ly, rx, ry; u32 reserved } |
 //! | 0x600 | u32 | shot_request |
-//! | 0x604 | u32 | reserved |
+//! | 0x604 | u32 | route_go (version 4): a new nonzero value (other than the one at the block's opening) starts the route `DARNER_BENCH_ROUTE` names (`crate::route`); else reserved |
 //! | 0x608 | u8 x 1016 | shot_path: UTF-8, NUL-terminated, absolute, ending in `.png` (any case) |
 //! | 0xA00 | u32 | pins_seq: the seqlock of the whole pin table |
 //! | 0xA04 | u32 | reserved |
@@ -233,6 +233,9 @@ pub const SIZE: usize = 0x2000;
 pub const MAGIC: u32 = 0x314D_5256;
 /// 3 since the tag record; 2 had none, 1 no patch table either.
 pub const VERSION: u32 = 3;
+/// 4: version 3 plus the in-game route's two words (route_state, route_go),
+/// said only with `DARNER_BENCH_ROUTE` set (pull request #665 of Darner).
+pub const VERSION_WITH_ROUTE: u32 = 4;
 /// Pad slots in the block.
 pub const PADS: usize = 4;
 /// Entries in the pin table.
@@ -290,6 +293,10 @@ pub const TAGS_SEQ_AT: usize = TAGS_AT;
 pub const TAGS_RECORD_LEN: usize = 32;
 /// tags_seen, in the layer's half.
 pub const TAGS_SEEN_AT: usize = 0x078;
+/// route_state, in the layer's half (version 4).
+pub const ROUTE_STATE_AT: usize = 0x07C;
+/// route_go, in the tool's half (version 4).
+pub const ROUTE_GO_AT: usize = 0x604;
 /// How long the heartbeat may stand still before the patches come out.
 pub const HEARTBEAT_STALE: Duration = Duration::from_secs(2);
 
@@ -299,7 +306,8 @@ const _: () = assert!(SHOT_TAKEN_AT + 4 <= PAD_SEEN_AT);
 const _: () = assert!(PAD_SEEN_AT + 4 * PADS <= DRAWN_AT);
 const _: () = assert!(DRAWN_AT + 8 <= PATCH_STATUS_AT);
 const _: () = assert!(PATCH_STATUS_AT + 4 * PATCHES <= TAGS_SEEN_AT);
-const _: () = assert!(TAGS_SEEN_AT + 4 <= PIN_STATUS_AT);
+const _: () = assert!(TAGS_SEEN_AT + 4 <= ROUTE_STATE_AT && ROUTE_STATE_AT + 4 <= PIN_STATUS_AT);
+const _: () = assert!(SHOT_REQUEST_AT + 4 <= ROUTE_GO_AT && ROUTE_GO_AT + 4 <= SHOT_PATH_AT);
 const _: () = assert!(PIN_STATUS_AT + PIN_STATUS_LEN * PINS <= PAD_AT);
 const _: () = assert!(PAD_AT + PAD_LEN * PADS <= SHOT_REQUEST_AT);
 const _: () = assert!(SHOT_REQUEST_AT + 8 <= SHOT_PATH_AT);
@@ -535,6 +543,12 @@ pub struct Block {
     /// The last few tag records taken, each with the title Present it was
     /// first taken at.
     tags: Mutex<TagsTaken>,
+    /// Whether the in-game route is on (`DARNER_BENCH_ROUTE` set): version
+    /// 4, and the route's step at each poll and Present.
+    route: bool,
+    /// route_go as it was when the block was opened: that value does not
+    /// start the route.
+    route_opened: AtomicU32,
     /// Kept alive with the block when it came from the switch.
     _mapping: Option<Mapping>,
 }
@@ -610,8 +624,15 @@ impl Block {
             image: Mutex::new(None),
             tags_opened: AtomicU32::new(0),
             tags: Mutex::new(TagsTaken::default()),
+            route: false,
+            route_opened: AtomicU32::new(0),
             _mapping: None,
         }
+    }
+
+    /// The same block with the in-game route on or off.
+    pub fn with_route(self, route: bool) -> Block {
+        Block { route, ..self }
     }
 
     /// Whether patches may go in at all (`DARNER_REMOTE_PATCH=1`).
@@ -664,9 +685,13 @@ impl Block {
             self.u32_at(PATCH_STATUS_AT + 4 * i).store(0, Ordering::Relaxed);
         }
         self.u32_at(TAGS_SEEN_AT).store(0, Ordering::Relaxed);
+        self.u32_at(ROUTE_STATE_AT).store(0, Ordering::Relaxed);
+        let go = self.u32_at(ROUTE_GO_AT).load(Ordering::Acquire);
+        self.route_opened.store(go, Ordering::Relaxed);
         let opened = self.u32_at(TAGS_SEQ_AT).load(Ordering::Acquire);
         self.tags_opened.store(opened, Ordering::Relaxed);
-        self.u32_at(VERSION_AT).store(VERSION, Ordering::Relaxed);
+        let version = if self.route { VERSION_WITH_ROUTE } else { VERSION };
+        self.u32_at(VERSION_AT).store(version, Ordering::Relaxed);
         self.u32_at(PID_AT).store(std::process::id(), Ordering::Relaxed);
         self.u32_at(PADS_AT).store(PADS as u32, Ordering::Relaxed);
         self.u64_at(WINDOW_LO_AT).store(self.window.0, Ordering::Relaxed);
@@ -712,6 +737,7 @@ impl Block {
         });
         drop(last);
         self.apply_pins_at(PIN_AT_POLL);
+        self.route_step(None);
         let polls = self.u64_at(POLLS_AT);
         polls.store(polls.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
         slots
@@ -945,6 +971,32 @@ impl Block {
         self.u32_at(TAGS_SEEN_AT).store(tags[0], Ordering::Release);
     }
 
+    /// Whether the tool has asked for the route: route_go nonzero and not
+    /// the value it had when the block was opened.
+    fn route_asked(&self) -> bool {
+        let go = self.u32_at(ROUTE_GO_AT).load(Ordering::Acquire);
+        go != 0 && go != self.route_opened.load(Ordering::Relaxed)
+    }
+
+    /// With the route on, one route step (`crate::route::step`) at title
+    /// Present `frame` (or a pad poll with `None`): route_state follows,
+    /// and at a Present the route's tag record is taken as if the tool had
+    /// written it.
+    fn route_step(&self, frame: Option<u64>) {
+        if !self.route {
+            return;
+        }
+        let image = title_image().map(|(base, _)| base);
+        let Some((state, tags)) = crate::route::step(self.route_asked(), image, frame) else {
+            return;
+        };
+        self.u32_at(ROUTE_STATE_AT).store(state, Ordering::Release);
+        if let (Some(frame), Some(tags)) = (frame, tags) {
+            self.tags.lock().unwrap_or_else(|e| e.into_inner()).push((frame, tags));
+            self.u32_at(TAGS_SEEN_AT).store(tags[0], Ordering::Release);
+        }
+    }
+
     /// The tag record of title Present `present`: the newest one first
     /// taken at or before it, and the Present it was first taken at; `None`
     /// before one was (or when every record kept is newer).
@@ -1012,6 +1064,35 @@ fn write_own(address: u64, bytes: &[u8]) -> bool {
         WriteProcessMemory(process, address as _, source, bytes.len(), &mut done) != 0
     };
     ok && done == bytes.len()
+}
+
+/// Stores `bytes` at `address` in our own process as the title would (the
+/// pins' way, [`write_own`]); false when it could not. For `crate::route`.
+pub(crate) fn store(address: u64, bytes: &[u8]) -> bool {
+    write_own(address, bytes)
+}
+
+/// Reads `out.len()` bytes at `address` in our own process: the guarded copy
+/// first, then `ReadProcessMemory`, as [`write_own`] writes; false when
+/// neither could (part of `out` may be written). For `crate::route`.
+pub(crate) fn load(address: u64, out: &mut [u8]) -> bool {
+    // SAFETY: the destination is our own slice; a fault at the source fails
+    // cleanly.
+    if crate::safecopy::on()
+        && unsafe { crate::safecopy::copy(out.as_mut_ptr(), address as *const u8, out.len()) }
+    {
+        return true;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0;
+    // SAFETY: the call checks the source itself and fails cleanly; the
+    // destination is our own slice.
+    let ok = unsafe {
+        let process = GetCurrentProcess();
+        ReadProcessMemory(process, address as _, out.as_mut_ptr().cast(), out.len(), &mut done) != 0
+    };
+    ok && done == out.len()
 }
 
 /// Makes both end pages of `[address, address + len)` writable and
@@ -1128,7 +1209,8 @@ fn block() -> Option<&'static Block> {
                 Ok(mapping) => {
                     // SAFETY: a page-aligned view of `SIZE` bytes, kept
                     // (in the block) for the rest of the process.
-                    let mut block = unsafe { Block::new(mapping.base(), WINDOW) };
+                    let mut block = unsafe { Block::new(mapping.base(), WINDOW) }
+                        .with_route(crate::route::wanted());
                     block._mapping = Some(mapping);
                     // Read directly, not through `asked_for!`, whose
                     // `DARNER_AB` could turn code patching on without it.
@@ -1137,7 +1219,8 @@ fn block() -> Option<&'static Block> {
                     block.allow_patches(patches);
                     block.announce();
                     let name = name.to_string_lossy();
-                    tracing::info!(name = %name, size = SIZE, patches, "remote block open");
+                    let route = block.route;
+                    tracing::info!(name = %name, size = SIZE, patches, route, "remote block open");
                     Some(block)
                 }
                 Err(error) => {
@@ -1177,6 +1260,7 @@ pub fn presented(frame: u64) {
         return;
     };
     block.apply_pins();
+    block.route_step(Some(frame));
     block.take_tags(frame);
     block.set_image(title_image());
     block.apply_patches(Instant::now());

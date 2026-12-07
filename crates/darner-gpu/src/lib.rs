@@ -373,6 +373,10 @@ pub mod query;
 pub mod queue;
 #[cfg(windows)]
 pub mod remote;
+// The bench kit's in-game route (`DARNER_BENCH_ROUTE`, pull request #665 of
+// Darner): stepped by the remote block; off unless its switch is set.
+#[cfg(windows)]
+mod route;
 #[cfg(all(windows, any(feature = "diagnostics", feature = "record")))]
 pub mod replay;
 #[cfg(windows)]
