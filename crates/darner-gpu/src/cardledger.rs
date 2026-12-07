@@ -1257,7 +1257,7 @@ pub(crate) fn summary_line() {
     if !counting() {
         return;
     }
-    let Some(memory) = crate::host::host().and_then(|h| h.video_memory()) else { return };
+    let Some(memory) = crate::host::host_made().and_then(|h| h.video_memory()) else { return };
     let mut samples = LEDGER.samples();
     let tex = crate::pool::texture_census();
     if let Some(tc) = tex {
@@ -1280,7 +1280,7 @@ pub(crate) fn census_lines() -> Vec<String> {
     }
     let samples = LEDGER.samples();
     let sum = |kinds: &[Kind]| mb(kinds.iter().map(|&k| samples[k as usize].live).sum());
-    let dxgi = crate::host::host().and_then(|h| h.video_memory());
+    let dxgi = crate::host::host_made().and_then(|h| h.video_memory());
     let mut line = format!(
         "ledger sum {} MB (DXGI local used {}); texture copies {} (committed {}, in blocks {}, tiled heaps {}); buffer copies {} (in the card's memory {}, mapped {}, windows {}, paged tiles {}); \
          targets {} (render {}, depth {}, shader-written textures {}, depth twins {}, aliased heaps {}); scratch {} (scratch {}, pool {}, indirect {}, ahead {}, ray tracing {}); \

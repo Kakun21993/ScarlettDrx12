@@ -1376,12 +1376,12 @@ pub(crate) fn log_memory() {
     let taken = census_for_line();
     let census = taken.map_or([0; 10], |c| c.textures);
     let kinds: Vec<u64> = crate::resource::KINDS.iter().map(|k| k.load(Relaxed)).collect();
-    let card = crate::host::host()
+    let card = crate::host::host_made()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
     // Everything the system says of the two memory groups, beside the
     // budget and use the lines below print.
-    if let Some(h) = crate::host::host() {
+    if let Some(h) = crate::host::host_made() {
         h.log_video_memory("with the memory line");
     }
     // What else holds memory: the map, on a thread of its own, with every
