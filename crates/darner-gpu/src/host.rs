@@ -265,6 +265,89 @@ pub(crate) fn host_ram_ok() -> bool {
     host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
 }
 
+/// `DARNER_PORTED_RAM_FLOOR_MB` (off: unset, `0` or junk): the port source's rule that no new
+/// card copy of title memory is made while the PC has less free physical RAM than this many MiB
+/// (the port source's value: 768). The port source gates its title buffers' card copies on it
+/// (its `card_for`, `crates/*-gpu/src/shadow.rs:301`, through `host_ram_ok`, `host.rs:723-750`);
+/// Darner gates its title buffers' and its windows' card sides (`crate::shadow`), each a second
+/// copy beside the CPU's. Paths that return host memory are never gated on it.
+pub(crate) fn ported_ram_floor_mb() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| ported_ram_floor_from(std::env::var("DARNER_PORTED_RAM_FLOOR_MB").ok().as_deref()))
+}
+
+/// `DARNER_PORTED_RAM_FLOOR_MB`'s value: its MiB count; unset or junk is off (0).
+fn ported_ram_floor_from(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(1 << 26)
+}
+
+/// Card copies [`ported_ram_floor_refuses`] turned down since the start: title buffers' copies
+/// and their bytes, then windows' copies and their bytes.
+pub(crate) static PORTED_FLOOR_REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether `DARNER_PORTED_RAM_FLOOR_MB` turns down a new card copy of `size` bytes now (counted
+/// when it does); `window`: a window's, else a title buffer's.
+pub(crate) fn ported_ram_floor_refuses(size: u64, window: bool) -> bool {
+    let floor = ported_ram_floor_mb();
+    if floor == 0 || host_ram_ok_for(available_physical_ram(), floor) {
+        return false;
+    }
+    let at = if window { 2 } else { 0 };
+    PORTED_FLOOR_REFUSED[at].fetch_add(1, Ordering::Relaxed);
+    PORTED_FLOOR_REFUSED[at + 1].fetch_add(size, Ordering::Relaxed);
+    true
+}
+
+/// `DARNER_PORTED_WINDOW_IDLE_MS` (off: unset, `0` or junk): idle windows of title memory are
+/// let go by the port source's times, not Darner's: this many milliseconds (the port source's
+/// value: 10,000), 5,000 with under 4 GiB of the PC's RAM free, 2,000 under 2 GiB, and 2,000 for
+/// a window with a side in the card's memory while the card's memory is at its target (the port
+/// source's `let_go_idle`, `crates/*-gpu/src/shadow.rs:1594-1640`, with `ram_idle_ms`,
+/// `host.rs:702-720`). Darner's own rule keeps them five minutes while 12 GiB are free
+/// ([`keep_freed`]).
+pub(crate) fn ported_window_idle_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("DARNER_PORTED_WINDOW_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+    })
+}
+
+/// The port source's idle time for windows with `avail` bytes of the PC's RAM free, its 10 s
+/// replaced by `normal` (a shorter `normal` wins at every step).
+pub(crate) fn ported_idle_for(avail: Option<u64>, normal: u64) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match avail {
+        Some(a) if a < 2 * GIB => normal.min(2_000),
+        Some(a) if a < 4 * GIB => normal.min(5_000),
+        _ => normal,
+    }
+}
+
+#[cfg(test)]
+mod ported_ram_tests {
+    use super::*;
+
+    #[test]
+    fn the_ported_floor_is_off_unless_set() {
+        assert_eq!(ported_ram_floor_from(None), 0);
+        assert_eq!(ported_ram_floor_from(Some("768")), 768);
+        assert_eq!(ported_ram_floor_from(Some(" 0 ")), 0);
+        assert_eq!(ported_ram_floor_from(Some("soon")), 0);
+    }
+
+    #[test]
+    fn the_ported_idle_times_are_the_port_sources() {
+        let gib = 1u64 << 30;
+        assert_eq!(ported_idle_for(None, 10_000), 10_000);
+        assert_eq!(ported_idle_for(Some(8 * gib), 10_000), 10_000);
+        assert_eq!(ported_idle_for(Some(4 * gib), 10_000), 10_000);
+        assert_eq!(ported_idle_for(Some(4 * gib - 1), 10_000), 5_000);
+        assert_eq!(ported_idle_for(Some(2 * gib), 10_000), 5_000);
+        assert_eq!(ported_idle_for(Some(2 * gib - 1), 10_000), 2_000);
+        assert_eq!(ported_idle_for(Some(gib), 1_000), 1_000);
+    }
+}
+
 #[cfg(test)]
 mod host_ram_floor_tests {
     use super::*;
@@ -20759,6 +20842,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             self.each.line();
             crate::procmem::line();
+            crate::shadow::ported_line();
             crate::cardledger::summary_line();
             crate::hwrt::report_line(frames);
             let table_slot_drops = crate::draw::take_table_slot_drops();

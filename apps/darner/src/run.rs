@@ -927,9 +927,10 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { darner_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
     }
-    // `DARNER_STREAM_ARENA=1` (experimental, off by default): the known
-    // build's streaming pager replaced by an arena committed as it is
-    // handed out (`darner_hle::pager`), in place of the title's physical pool.
+    // `DARNER_STREAM_ARENA=unsafe` (experimental, off by default; `=1` is
+    // refused, `darner_hle::pager::refused` says why): the known build's
+    // streaming pager replaced by an arena committed as it is handed out
+    // (`darner_hle::pager`), in place of the title's physical pool.
     // `DARNER_STREAM_BUDGET_MB=n` (off by default): the title's stream pool
     // and its category budgets lowered to n MB at the pager's init.
     #[cfg(windows)]
@@ -951,9 +952,22 @@ pub fn run(
         }
     }
     #[cfg(windows)]
+    if execute && darner_hle::pager::refused() {
+        println!(
+            "stream arena   refused: the title's mip streaming reads the pool's page table the arena never \
+             builds (needs the mip streaming port); the title's pager stays (DARNER_STREAM_ARENA=1; =unsafe \
+             places it anyway)"
+        );
+        tracing::warn!(
+            "stream arena: refused, the title's pager stays: without a port of the mip streaming replacements \
+             the first mip residency job reads the pool's page table (title+0x71bfb08), null with the arena \
+             (DARNER_STREAM_ARENA=1; =unsafe places it anyway)"
+        );
+    }
+    #[cfg(windows)]
     if execute && darner_hle::pager::wanted() {
         match build.and_then(|b| b.stream_pager) {
-            None => println!("stream arena   not for this build: the title's pager stays (DARNER_STREAM_ARENA=1)"),
+            None => println!("stream arena   not for this build: the title's pager stays (DARNER_STREAM_ARENA=unsafe)"),
             Some(p) => {
                 let base = image.base();
                 let f = |t: darner_game::TitleFn| (base + t.rva as usize, t.entry);
@@ -993,7 +1007,7 @@ pub fn run(
                 // SAFETY: the original executable's hash matched this build;
                 // the image stays mapped and nothing of it has run yet.
                 match unsafe { darner_hle::pager::replace(hooks) } {
-                    Ok(()) => println!("stream arena   the title's pager is replaced: streamed memory committed as handed out (DARNER_STREAM_ARENA=1)"),
+                    Ok(()) => println!("stream arena   the title's pager is replaced: streamed memory committed as handed out (DARNER_STREAM_ARENA=unsafe)"),
                     Err(e) => println!("stream arena   not placed: {e}"),
                 }
             }
