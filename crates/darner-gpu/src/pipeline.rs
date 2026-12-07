@@ -565,6 +565,17 @@ pub(crate) fn is_left_out(this: This) -> bool {
     !this.is_null() && make::is_left_out(&pipeline(this).host)
 }
 
+/// Whether the draws of title pipeline `this` may write depth or stencil
+/// ([`host::GraphicsState::may_write_depth`]); `None` without a pipeline or
+/// its graphics state.
+#[cfg(windows)]
+pub(crate) fn may_write_depth(this: This) -> Option<bool> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).host.graphics.as_deref().map(host::GraphicsState::may_write_depth)
+}
+
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;

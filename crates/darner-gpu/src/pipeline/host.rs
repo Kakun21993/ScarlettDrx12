@@ -122,6 +122,12 @@ impl Default for GraphicsState {
     }
 }
 
+/// Whether a depth-stencil state may write depth or stencil
+/// ([`GraphicsState::may_write_depth`]).
+fn depth_state_writes(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    d.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO || d.StencilEnable.as_bool() && d.StencilWriteMask != 0
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
@@ -200,6 +206,13 @@ impl GraphicsState {
                 || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
             && self.targets.NumRenderTargets > 0
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+
+    /// Whether its draws may write depth or stencil: false only with the
+    /// depth write mask off and the stencil off or its write mask zero
+    /// (`DARNER_TWIN_TEST_ONLY`).
+    pub(crate) fn may_write_depth(&self) -> bool {
+        depth_state_writes(&self.depth)
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
@@ -3560,6 +3573,17 @@ mod tests {
                 assert_eq!(state.depth_bounds, bounds);
             }
         }
+    }
+
+    #[test]
+    fn twin_only_a_state_without_depth_or_stencil_writes_cannot_write() {
+        let mut d = GraphicsState::default().depth;
+        assert!(super::depth_state_writes(&d));
+        d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        // Stencil on with a write mask: a write.
+        assert!(super::depth_state_writes(&D3D12_DEPTH_STENCIL_DESC { StencilEnable: true.into(), ..d }));
+        assert!(!super::depth_state_writes(&D3D12_DEPTH_STENCIL_DESC { StencilEnable: true.into(), StencilWriteMask: 0, ..d }));
+        assert!(!super::depth_state_writes(&d));
     }
 
     #[test]

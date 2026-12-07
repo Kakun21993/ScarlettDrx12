@@ -4043,7 +4043,13 @@ impl State {
             } else {
                 crate::twintrace::Trigger::DepthBind
             };
-            list.twin_use(self.depth as This, false, true, trigger);
+            // (`DARNER_TWIN_TEST_ONLY`: a bind that cannot write depth or
+            // stencil, by its view or the pipeline's state, is a read.)
+            let write = !twin_test_only()
+                || bind_writes_depth(self.depth_state == DEPTH_READ, crate::pipeline::may_write_depth(self.pipeline as This));
+            if list.twin_use(self.depth as This, false, write, trigger) && !write {
+                crate::resource::TWINS[4].fetch_add(1, Ordering::Relaxed);
+            }
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -9864,6 +9870,34 @@ pub(crate) fn view_kind(view: &View) -> Option<ResourceType> {
 /// the write state.
 /// shortcut: whole textures have one state, so a view that writes one of
 /// two planes counts as writing.
+/// `DARNER_TWIN_TEST_ONLY=1`: a depth target bound only to test leaves its
+/// colour twin as it is (the bind is a read of the depth side, not a write
+/// the twin must be brought up to). Off by default.
+pub(crate) fn twin_test_only() -> bool {
+    crate::asked_for!("DARNER_TWIN_TEST_ONLY")
+}
+
+/// Whether a depth target bind may write depth or stencil: not with a view
+/// read-only for both planes (`read_only`), nor with a pipeline whose state
+/// writes neither (`pipeline`: `None` when not known, a write).
+fn bind_writes_depth(read_only: bool, pipeline: Option<bool>) -> bool {
+    !read_only && pipeline != Some(false)
+}
+
+#[cfg(test)]
+mod twin_tests {
+    use super::bind_writes_depth;
+
+    #[test]
+    fn twin_a_bind_is_a_read_only_when_known_not_to_write() {
+        assert!(bind_writes_depth(false, None));
+        assert!(bind_writes_depth(false, Some(true)));
+        assert!(!bind_writes_depth(false, Some(false)));
+        assert!(!bind_writes_depth(true, None));
+        assert!(!bind_writes_depth(true, Some(true)));
+    }
+}
+
 fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
     // D16_UNORM and D32_FLOAT: depth formats without a stencil plane.
     const ONE_PLANE: [i32; 2] = [55, 40];

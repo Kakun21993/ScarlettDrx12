@@ -14668,7 +14668,8 @@ impl HostList {
     /// state its use needs, as for any texture. A twin still ahead when the
     /// list closes is copied then (`twins_to_depth`).
     /// shortcut: every depth target bound for a draw counts as written
-    /// (also when the draw only tests), and every unordered access view a
+    /// (also when the draw only tests, unless `DARNER_TWIN_TEST_ONLY` and
+    /// its view or pipeline cannot write), and every unordered access view a
     /// shader names as written; views a shader picks from the heap by a
     /// computed index are not seen here at all. `trigger`: the use, for
     /// `DARNER_TWIN_TRACE` ([`crate::twintrace`]).
@@ -20650,6 +20651,13 @@ impl Meter {
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        // Marks left out that would have asked for such copies, by the
+        // switches that leave them out (none printed with them off).
+        let mut twin_marks = String::new();
+        let test_only = crate::resource::TWINS[4].swap(0, Ordering::Relaxed);
+        if test_only > 0 || crate::draw::twin_test_only() {
+            twin_marks += &format!(", marks left out: {:.1} depth binds that only test", test_only as f64 / frames);
+        }
         // Depth planes drawn from their twins.
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
@@ -21031,7 +21039,7 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
                 refused = format!(
-                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins{twin_marks}; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
                     crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                     crate::shadow::OWN_MADE.load(Ordering::Relaxed),
                     crate::resource::TWINS[0].load(Ordering::Relaxed),
