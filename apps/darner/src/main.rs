@@ -3,6 +3,7 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+mod build_stamp;
 #[cfg(windows)]
 mod audio_lock;
 #[cfg(windows)]
@@ -667,6 +668,7 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
 }
 
 fn main() -> Result<()> {
+    build_stamp::install();
     let command_line: Vec<_> = std::env::args_os().collect();
     // Settings, saves and caches kept under the project's earlier name are found under this one.
     // Not for a look at the help or the version (codeberg #171): those moved the old folder.

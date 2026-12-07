@@ -1871,7 +1871,7 @@ For logs and tests:
 | `DARNER_BENCH_WARP` | any value = on | off (not set) | Only for developer measurement tests: runs them on Windows' software renderer instead of the graphics card; not read by the game. |
 | `DARNER_BLOCK_WAY` | a test mode name | not set | Only for a developer measurement test of the card that runs one way per process; not read by the game. |
 | `DARNER_BUILD` | none | set when the program is built | Not a setting: the build name compiled into the program (shown in the stats panel and used to know a build's first start). |
-| `DARNER_BUILD_NAME` | a name | the git tag | Only when compiling the program: the build name to use instead of one made from the git tag. Not read by the game. |
+| `DARNER_BUILD_NAME` | a name | the git tag | Only when compiling the program: the build name to use instead of one made from the git tag (it is also what the window title shows; without it the title shows the build date and commit counts). Not read by the game. |
 | `DARNER_BVH_QUARANTINE` | 1 = on | off (not set) | A check for the ray-tracing builder: what it writes stays in the program's copies and never reaches game memory. Not a way to play: the game then gets none of its results back. |
 | `DARNER_C` | none | not a setting | Not a setting: a name used only inside the program's own tests. |
 | `DARNER_CACHE_BVH_NO_HIT_KEY_CHILD` | none | not a setting | Not a setting: set internally by a developer test of the shader cache key. |
