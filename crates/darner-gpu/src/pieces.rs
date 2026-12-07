@@ -1332,6 +1332,16 @@ pub(crate) fn buffer_at(address: u64) -> Option<(u64, u64, ID3D12Resource)> {
     Some((s.slot_address(first), b.size, b.resource.clone()?))
 }
 
+/// The first address of the live piece holding `address`; none outside the
+/// range or where no piece lives (`crate::table_buffers`'s census).
+pub(crate) fn piece_at(address: u64) -> Option<u64> {
+    if !holds(address, 1) {
+        return None;
+    }
+    let g = state();
+    g.as_ref()?.at(address).map(|(&a, _)| a)
+}
+
 /// The system copy of piece address `address`: where the CPU finds the
 /// bytes the piece was made from. None for an address with no live piece.
 pub fn system(address: u64) -> Option<u64> {

@@ -95,6 +95,10 @@ pub use darner_gpu::heap_announce;
 /// gives the pool's globals, and its `heap_events` detours the pages enqueued).
 #[cfg(windows)]
 pub use darner_gpu::transient_census;
+/// The census of the buffer entries of the title's tables (`DARNER_TABLE_BUFFERS=census`;
+/// `apps/darner` gives it the transient pool's globals).
+#[cfg(windows)]
+pub use darner_gpu::table_buffers;
 /// The view heap page census (`DARNER_REF_STATS`; `apps/darner` tells it the
 /// title's heap size when `DARNER_TRANSIENT_PAGES` shrinks it).
 #[cfg(windows)]

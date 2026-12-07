@@ -12682,6 +12682,16 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether a title buffer object holds `[address, address + len)`, as
+/// [`lookup_buffer`] finds one, with nothing made or remembered
+/// (`crate::table_buffers`'s census).
+pub(crate) fn in_title_buffer(address: u64, len: u64) -> bool {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return false;
+    };
+    buffers_read().find(address, end).is_some()
+}
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     buffers().insert_with_flags(resource, start, len, true);

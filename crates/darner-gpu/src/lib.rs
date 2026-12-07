@@ -390,6 +390,9 @@ pub mod tablefill;
 /// A census of the title's transient pool (`DARNER_TRANSIENT_CENSUS=1`, logging only).
 #[cfg(windows)]
 pub mod transient_census;
+/// A census of the buffer entries of the title's tables (`DARNER_TABLE_BUFFERS=census`, logging only).
+#[cfg(windows)]
+pub mod table_buffers;
 /// The PC's card, memory and monitor, and the F1 settings picked from them.
 #[cfg(windows)]
 pub mod rig;

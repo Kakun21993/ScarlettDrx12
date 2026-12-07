@@ -3081,6 +3081,12 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     (words[0] == VIEW_TAG).then_some(words)
 }
 
+/// The kind of the record `[tag, i, generation]` ([`record_at`]): 0 an entry
+/// of the table of views, [`CONSTANT`] or [`PLACED`] a view named whole.
+pub(crate) fn record_kind(record: [u32; 3]) -> u32 {
+    record[2] >> KIND_SHIFT
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {

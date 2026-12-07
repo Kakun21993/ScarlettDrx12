@@ -983,6 +983,17 @@ pub fn run(
             None => println!("transient pool census: no hook table for this build (DARNER_TRANSIENT_CENSUS)"),
         }
     }
+    // `DARNER_TABLE_BUFFERS=census` (off by default, logging only): the census
+    // of the title's table buffer entries tells tables in the transient pool
+    // by the same globals (given once; a second giving is ignored).
+    #[cfg(windows)]
+    if execute && darner_hle::table_buffers::census() {
+        if let Some(events) = build.and_then(|b| b.hooks()).and_then(|h| h.heap_events) {
+            let (tp, base) = (&events.transient, image.base());
+            darner_hle::transient_census::globals(base + tp.pool_base, base + tp.pool_size, base + tp.page_count, base + tp.page_size);
+        }
+        println!("table buffers census on (DARNER_TABLE_BUFFERS=census): a line every 5 s");
+    }
     // `DARNER_TRANSIENT_PAGES` (off by default): whether the title made the
     // pool it was patched for, told once `transient_pool_init` has run.
     #[cfg(windows)]

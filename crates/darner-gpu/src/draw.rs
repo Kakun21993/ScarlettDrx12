@@ -8054,6 +8054,40 @@ impl State {
         }
     }
 
+    /// `DARNER_TABLE_BUFFERS=census`: what the entries of the tables of
+    /// `plan` are, each table classified once a frame per content
+    /// (`crate::table_buffers`). Only counts: reads the title's slots.
+    fn note_table_buffers(&self, plan: &TablePlan, compute: bool) {
+        let pool = crate::transient_census::pool_range();
+        for group in &plan.groups {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                continue;
+            };
+            if self.heap_of(table).is_none_or(|heap| heap.samplers()) {
+                continue;
+            }
+            let mut records = 0xcbf2_9ce4_8422_2325u64;
+            for u in &group.entries {
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                // SAFETY: a descriptor slot in title memory, as `note_table_refs` reads.
+                let record = unsafe { (handle as *const [u64; 2]).read_unaligned() };
+                for word in std::iter::once(u64::from(u.table_offset_dwords)).chain(record) {
+                    records = (records ^ word).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(17);
+                }
+            }
+            if !crate::table_buffers::table_bound(table, records) {
+                continue;
+            }
+            let in_pool = pool.is_some_and(|(start, end)| (start..end).contains(&table));
+            let mut t = crate::table_buffers::Table::new(in_pool);
+            for u in &group.entries {
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                t.entry(crate::descriptor::record_at(handle), crate::descriptor::view(handle).as_ref());
+            }
+            t.done();
+        }
+    }
+
     /// The direct table entries of `plan` ([`Self::tables`]), with
     /// `DARNER_TABLEFILL` and `DARNER_TABLE_SAME` on: a group whose table the
     /// title filled, at the same version, for the same plan, brought up to
@@ -8230,6 +8264,9 @@ impl State {
         }
         if crate::transient_census::on() {
             self.note_transient(plan, compute);
+        }
+        if crate::table_buffers::census() {
+            self.note_table_buffers(plan, compute);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);
