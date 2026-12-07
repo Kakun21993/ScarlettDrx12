@@ -599,6 +599,7 @@ impl Host {
             },
             ..Default::default()
         };
+        let _zone = darner_tracy::zone!("pipeline: create (compute)");
         // SAFETY: the description points at live data.
         unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(|e| self.explained(e))
     }
@@ -733,6 +734,7 @@ impl Host {
             desc.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
             desc.DepthStencilState.StencilEnable = true.into();
         }
+        let _zone = darner_tracy::zone!("pipeline: create (graphics)");
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
         pso.map_err(err)
@@ -844,6 +846,7 @@ impl Host {
             pPipelineStateSubobjectStream: (&raw mut stream).cast(),
         };
         let device: ID3D12Device2 = self.device.cast().map_err(err)?;
+        let _zone = darner_tracy::zone!("pipeline: create (mesh)");
         // SAFETY: the stream points at live data and outlives the call.
         unsafe { device.CreatePipelineState(&desc) }.map_err(err)
     }
@@ -941,6 +944,11 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
     }
 }
 
@@ -2040,6 +2048,11 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
         };
         let ps = stub_ps();
         let vs = stub_vs(&ps).expect("stub_vs");

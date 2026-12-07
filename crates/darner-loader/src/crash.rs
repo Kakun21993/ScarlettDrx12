@@ -177,6 +177,9 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
+    // larp's TLS write watch (diagnostics builds, `DARNER_LARP_TLS_WATCH=1`).
+    #[cfg(feature = "diagnostics")]
+    crate::tls_watch::install();
 }
 
 /// What the vectored handler reports as it happens.
@@ -831,6 +834,18 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         && let Some(words) = title_tls_words(tls_array(), index)
     {
         line(words);
+        // What larp's TLS write watch saw of this thread's words.
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut slot = [0u8; 8];
+            let array = tls_array();
+            if array != 0 && read_memory((array + index as usize * 8) as u64, &mut slot) {
+                let block = usize::from_ne_bytes(slot);
+                if block != 0 {
+                    line(crate::tls_watch::at_assertion(block));
+                }
+            }
+        }
     }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
@@ -867,7 +882,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 /// instruction up, by the unwind data of each image (the Windows loader
 /// registered it for title images too). Code without unwind data (our
 /// thunks, leaf functions) is taken to have its return address at `rsp`.
-fn unwind(context: CONTEXT) -> Vec<u64> {
+pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };

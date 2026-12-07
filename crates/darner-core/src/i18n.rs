@@ -3,8 +3,12 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const LANGUAGE: &str = "DARNER_MENU_LANGUAGE";
+
+/// larp's name for the same switch, read when [`LANGUAGE`] is unset or empty.
+pub const LARP_LANGUAGE: &str = "DARNER_LANGUAGE";
 
 struct Catalog {
     tag: &'static str,
@@ -23,6 +27,20 @@ impl Catalog {
 include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
 static SELECTED: OnceLock<Option<&Catalog>> = OnceLock::new();
+
+/// The catalog [`set_language`] switched to at run time (an index into
+/// `CATALOGS`), or `UNSET`: then the one [`initialize`] chose.
+const UNSET: usize = usize::MAX;
+static SWITCHED: AtomicUsize = AtomicUsize::new(UNSET);
+
+/// The language in effect: the run-time switch's, else the one chosen at
+/// start (`None`: English at lookup).
+fn selected() -> Option<&'static Catalog> {
+    match SWITCHED.load(Ordering::Acquire) {
+        UNSET => SELECTED.get().copied().flatten(),
+        index => CATALOGS.get(index),
+    }
+}
 
 fn find(tag: &str) -> Option<&'static Catalog> {
     let tag = tag.trim().split(['.', '@']).next().unwrap_or_default();
@@ -85,12 +103,36 @@ fn select<T: AsRef<str>>(
 pub fn initialize(explicit: Option<&str>) {
     SELECTED.get_or_init(|| {
         let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
-        let env = specified.is_none().then(|| std::env::var(LANGUAGE).ok()).flatten();
+        let env = specified.is_none().then(|| {
+            std::env::var(LANGUAGE).ok().filter(|tag| !tag.trim().is_empty())
+                .or_else(|| std::env::var(LARP_LANGUAGE).ok())
+        }).flatten();
         let has_env = env.as_deref().is_some_and(|tag| !tag.trim().is_empty());
         let saved = (specified.is_none() && !has_env).then(saved_language).flatten();
         let system = std::iter::once_with(system_languages).flatten();
         select(specified, env.as_deref(), saved.as_deref(), system)
     });
+}
+
+/// Switches the active language at run time (for example from a settings
+/// menu). `None`, `"auto"` or `"system"` take the system's language; an
+/// unknown tag takes English.
+pub fn set_language(tag: Option<&str>) {
+    let catalog = select(tag, None, None, std::iter::once_with(system_languages).flatten());
+    let index = catalog
+        .and_then(|catalog| CATALOGS.iter().position(|c| std::ptr::eq(c, catalog)))
+        .unwrap_or(ENGLISH);
+    SWITCHED.store(index, Ordering::Release);
+}
+
+/// The display name of the catalog `tag` names (`Deutsch`, `简体中文`).
+pub fn language_name(tag: &str) -> Option<&'static str> {
+    find(tag).map(|locale| locale.name)
+}
+
+/// The tag of the language in effect (`en` when none was found).
+pub fn language() -> &'static str {
+    selected().unwrap_or(&CATALOGS[ENGLISH]).tag
 }
 
 #[cfg(windows)]
@@ -122,11 +164,11 @@ fn system_languages() -> Vec<String> {
 }
 
 pub fn chinese() -> bool {
-    SELECTED.get().copied().flatten().is_some_and(|locale| locale.tag == "zh-CN")
+    selected().is_some_and(|locale| locale.tag == "zh-CN")
 }
 
 pub fn lookup(key: &str) -> Option<&'static str> {
-    lookup_in(SELECTED.get().copied().flatten(), key)
+    lookup_in(selected(), key)
 }
 
 pub fn text(key: &str) -> &str {
@@ -163,6 +205,33 @@ pub fn format(key: &str, args: &[&dyn Display]) -> String {
     format_template(text(key), args)
 }
 
+/// Terminal / overlay column width of a single Unicode scalar value:
+/// 2 for CJK / full-width characters, 1 for ASCII and European Latin.
+pub fn char_width(c: char) -> usize {
+    let cp = c as u32;
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Total overlay column width of `text`.
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +243,17 @@ mod tests {
         assert_eq!(language_tag("en-GB"), Some("en"));
         assert_eq!(language_tag("en_US.UTF-8"), Some("en"));
         assert_eq!(language_tag("en-AU"), Some("en"));
+        assert_eq!(language_tag("de-AT"), Some("de"));
+        assert_eq!(language_tag("fr-CA"), Some("fr"));
+        assert_eq!(language_tag("es-ES"), Some("es"));
+        assert_eq!(language_tag("es_MX.UTF-8"), Some("es"));
+        assert_eq!(language_tag("pl-PL"), Some("pl"));
+        assert_eq!(language_tag("pt"), Some("pt-BR"));
+        assert_eq!(language_tag("pt-BR"), Some("pt-BR"));
+        assert_eq!(language_tag("pt_BR.UTF-8"), Some("pt-BR"));
+        assert_eq!(language_tag("tr-TR"), Some("tr"));
+        assert_eq!(language_tag("zh-Hant-TW"), Some("zh-TW"));
+        assert_eq!(language_tag("zh-HK"), Some("zh-TW"));
         assert_eq!(language_tag("ZH_cn.UTF-8@Hans"), Some("zh-CN"));
         assert_eq!(language_tag("zh-CN-u-ca-chinese"), Some("zh-CN"));
         assert_eq!(language_tag("  zh-CN  "), Some("zh-CN"));
@@ -246,6 +326,14 @@ mod tests {
             format_template("missing {2}, named {name}, trailing {", &[&"a"]),
             "missing {2}, named {name}, trailing {"
         );
+    }
+
+    #[test]
+    fn display_width_counts_cjk_double_and_latin_single() {
+        assert_eq!(display_width("Settings"), 8);
+        assert_eq!(display_width("Français / Türkçe / Łódź"), 24);
+        assert_eq!(display_width("设置 Settings"), 13);
+        assert_eq!(display_width("繁體中文"), 8);
     }
 
     fn placeholders(text: &str) -> BTreeSet<&str> {

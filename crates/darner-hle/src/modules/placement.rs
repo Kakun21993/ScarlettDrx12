@@ -41,6 +41,15 @@
 //!   the cores its mask names. A host with fewer than fourteen such cores gets
 //!   no placement (the masks are not passed on).
 //! - `free`: nothing is bound and the title's group masks are not passed on.
+//!
+//! From larp, each off by default:
+//! - `DARNER_LARP_CORES_DEFAULT=1`: larp's default, `fast` where
+//!   `DARNER_CORES` is unset or not understood.
+//! - `DARNER_LARP_CORES_ONE_L3=1`: larp's choice among third-level caches of
+//!   one size ([`largest_cache_mask`]): on a processor with several caches of
+//!   the same size (a symmetric multi-CCD one) the lowest-numbered one that
+//!   holds all fourteen console processors, where Darner takes all of them
+//!   (and so binds nothing, all cores being alike).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -82,11 +91,25 @@ fn parse(value: Option<&str>) -> Option<Mode> {
     }
 }
 
+/// [`parse`], or larp's default where it gives none and `larp_default`
+/// (`DARNER_LARP_CORES_DEFAULT=1`): `fast`.
+fn parse_with_default(value: Option<&str>, larp_default: bool) -> Option<Mode> {
+    parse(value).or(larp_default.then_some(Mode::Fast))
+}
+
+/// Whether a larp switch of this module is `1`.
+fn larp_switch(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
 /// The mode, read once.
 pub(crate) fn mode() -> Option<Mode> {
     static MODE: OnceLock<Option<Mode>> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse(std::env::var("DARNER_CORES").ok().as_deref());
+        let mode = parse_with_default(
+            std::env::var("DARNER_CORES").ok().as_deref(),
+            larp_switch("DARNER_LARP_CORES_DEFAULT"),
+        );
         if let Some(mode) = mode {
             tracing::info!(?mode, "thread placement: DARNER_CORES (DARNER_TITLE_AFFINITY is not used)");
         }
@@ -187,10 +210,54 @@ fn third_level(entries: &[Vec<u8>]) -> Vec<(u64, u64)> {
 fn better_of(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<u64> {
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    let over: Vec<&(u64, u64)> = caches.iter().filter(|cache| cache.1 & fast != 0).collect();
-    let largest = over.iter().map(|cache| cache.0).max();
-    let under = over.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
+    let under = if one_l3() {
+        largest_cache_mask(caches, fast)
+    } else {
+        let over: Vec<&(u64, u64)> = caches.iter().filter(|cache| cache.1 & fast != 0).collect();
+        let largest = over.iter().map(|cache| cache.0).max();
+        over.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1)
+    };
     Some(if under & fast != 0 { under & fast } else { fast })
+}
+
+/// `DARNER_LARP_CORES_ONE_L3=1`, read once.
+fn one_l3() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_switch("DARNER_LARP_CORES_ONE_L3"))
+}
+
+/// larp's processors under the largest L3 cache(s), restricted to the
+/// fastest core class (`DARNER_LARP_CORES_ONE_L3=1`).
+///
+/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
+/// unioned and disable `fast` placement. Pick the lowest-numbered domain only
+/// when it can provide all console processors; otherwise preserve the union.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return 0;
+    };
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
+        .map(|(_, mask)| *mask & fast)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() > 1
+        && let Some(mask) = masks
+            .iter()
+            .copied()
+            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+    {
+        return mask;
+    }
+    masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
 /// The host's better cores ([`better_of`]); `None` where the host does not
@@ -247,8 +314,13 @@ fn chosen() -> Option<usize> {
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are bound
 /// to, and has our frame threads bound as they start. Called once, before
 /// any title code runs (when the modules are listed).
-pub(crate) fn start() {
-    if bound_to().is_some() {
+/// Public (and once only) for larp's start, which calls it before the
+/// modules are listed.
+pub fn start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let mut first = false;
+    ONCE.call_once(|| first = true);
+    if first && bound_to().is_some() {
         darner_gpu::on_frame_thread(frame_thread);
     }
 }
@@ -610,5 +682,76 @@ mod tests {
         // A size past the end is not trusted.
         bytes[52] = 60;
         assert!(entries(&bytes, CACHE).is_none());
+    }
+
+    #[test]
+    fn larp_switch_default_is_fast_only_when_asked() {
+        assert_eq!(parse_with_default(None, false), None);
+        assert_eq!(parse_with_default(None, true), Some(Mode::Fast));
+        assert_eq!(parse_with_default(Some(""), true), Some(Mode::Fast));
+        assert_eq!(parse_with_default(Some("keep"), true), Some(Mode::Fast));
+        assert_eq!(parse_with_default(Some("free"), true), Some(Mode::Free));
+        assert_eq!(parse_with_default(Some("title"), false), Some(Mode::Title));
+    }
+
+    // larp's tests of `largest_cache_mask` (DARNER_LARP_CORES_ONE_L3).
+    #[test]
+    fn symmetric_l3_domains_choose_one_console_sized_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(largest_cache_mask(&[(32, second), (32, first)], first | second), first);
+    }
+
+    #[test]
+    fn symmetric_l3_domains_smaller_than_console_keep_the_union() {
+        let first = 0x0fff;
+        let second = 0x0fff_0000;
+        assert_eq!(largest_cache_mask(&[(32, first), (32, second)], first | second), first | second);
+    }
+
+    #[test]
+    fn symmetric_l3_tie_uses_the_exact_console_processor_threshold() {
+        let fourteen = (1u64 << CONSOLE_PROCESSORS) - 1;
+        let second_fourteen = fourteen << 16;
+        assert_eq!(
+            largest_cache_mask(&[(32, second_fourteen), (32, fourteen)], fourteen | second_fourteen),
+            fourteen
+        );
+
+        let thirteen = (1u64 << (CONSOLE_PROCESSORS - 1)) - 1;
+        let second_thirteen = thirteen << 16;
+        assert_eq!(
+            largest_cache_mask(&[(32, second_thirteen), (32, thirteen)], thirteen | second_thirteen),
+            thirteen | second_thirteen
+        );
+    }
+
+    #[test]
+    fn unequal_l3_sizes_keep_the_largest_domain() {
+        let first = 0xffff;
+        let second = 0xffff_0000;
+        assert_eq!(largest_cache_mask(&[(32, first), (96, second)], first | second), second);
+    }
+
+    #[test]
+    fn a_single_largest_l3_domain_keeps_existing_selection() {
+        let larger_cache = 0x0fff;
+        let smaller_cache = 0xffff_0000;
+        assert_eq!(
+            largest_cache_mask(&[(96, larger_cache), (32, smaller_cache)], larger_cache | smaller_cache),
+            larger_cache
+        );
+    }
+
+    #[test]
+    fn selected_l3_mask_is_limited_to_the_fastest_class() {
+        let first = 0xffff;
+        let fastest = 0x00ff;
+        assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+    }
+
+    #[test]
+    fn no_l3_cache_data_returns_an_empty_mask() {
+        assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
     }
 }

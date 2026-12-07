@@ -14,7 +14,15 @@
 //! The control-flow graph keeps its shape and must be reducible (DXIL's
 //! only requirement). Helper lanes of a pixel shader count as live: on PC
 //! their side effects are dropped too, and what they compute is only read
-//! through derivatives.
+//! through derivatives and quad reads.
+//!
+//! A pixel program's kill is the exception to "each lane can decide alone"
+//! ([`live_quad_sources`]): the console clears the killed lanes from its live
+//! mask, leaves when no lane of the wave is live, and otherwise goes on in
+//! whole-quad mode (`s_wqm` of the live mask into EXEC), so a killed lane of a
+//! quad that still has a live lane runs on and its quad reads its values. The
+//! lane's condition for leaving is that no lane of its quad is live
+//! ([`Atom::QuadLive`]), not that its own bit is clear.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -44,12 +52,34 @@ pub enum Atom {
     Phi(Value),
     /// `s_wqm` result: some lane of the quad is in the source mask.
     Quad(Value),
+    /// Some lane of the quad has its bit of this mask value set: a pixel program's live
+    /// mask after a kill, which `s_wqm` widens into EXEC ([`live_quad_sources`]). The
+    /// branch that leaves where SCC of the kill says no lane is live is taken by the
+    /// lanes of the quads without a live lane.
+    QuadLive(Value),
     /// A mask the pass cannot see into (loaded, built from scalars, an
     /// EXEC write it does not follow): the lane's bit of the register pair
-    /// this value is a dword of.
-    Opaque(Value),
+    /// as it is read where the mask is used, (low dword, high dword); in
+    /// wave32 both are the one dword. Lanes 32-63 take theirs from the high
+    /// dword, whichever instruction wrote it: the halves of a mask moved
+    /// apart (two `s_mov_b32`, a parked pair restored as two scalars) are
+    /// still the pair the use reads.
+    Opaque(Value, Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+}
+
+impl Atom {
+    /// The values the atom's lane bit is read from: one, both dwords of an
+    /// opaque mask, none for a constant.
+    pub fn values(self) -> impl Iterator<Item = Value> {
+        let (a, b) = match self {
+            Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::QuadLive(v) => (Some(v), None),
+            Atom::Opaque(lo, hi) => (Some(lo), (hi != lo).then_some(hi)),
+            Atom::Constant(_) => (None, None),
+        };
+        a.into_iter().chain(b)
+    }
 }
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
@@ -104,6 +134,15 @@ const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
 const MAX_MEETS: usize = 1 << 18;
 
+/// (larp) `DARNER_LARP_MEET_FREE=1`: conditions [`Meets`] already found that no
+/// lane satisfies cost nothing when met again, so a search can finish where
+/// one that splits them anew gives up. Off: they cost the case splits they
+/// took (the same answer as splitting anew).
+fn larp_meet_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_MEET_FREE").is_some_and(|v| v == "1"))
+}
+
 /// What [`Bools::meet`] found out about one [`Bools`], for its later calls:
 /// the conditions no lane satisfies, and the case splits it took to find
 /// that out of each.
@@ -126,6 +165,49 @@ impl Bools {
             ids: Map::default(),
             overflow: false,
         }
+    }
+
+    /// An empty table that has a variable for each atom of `self`, a later atom nearer
+    /// the root (here, it is the other way round).
+    fn reversed(&self) -> Self {
+        let mut b = Bools::new();
+        b.atoms = self.atoms.iter().rev().copied().collect();
+        b.born = self.born.iter().rev().copied().collect();
+        b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
+        b
+    }
+
+    /// A table with the nodes and variables of `self`, without its memo of results.
+    fn same_nodes(&self) -> Self {
+        Bools {
+            nodes: self.nodes.clone(),
+            unique: self.unique.clone(),
+            memo: Map::default(),
+            atoms: self.atoms.clone(),
+            born: self.born.clone(),
+            ids: self.ids.clone(),
+            overflow: self.overflow,
+        }
+    }
+
+    /// `x`, a node of `other`, as a node here: its Shannon expansion rebuilt in this
+    /// table's order, so the same function. `memo` holds the nodes of `other` this
+    /// made before. Every atom of `other` has a variable here.
+    fn import(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if x == Bool::TRUE || x == Bool::FALSE {
+            return x;
+        }
+        if let Some(&r) = memo.get(&x) {
+            return r;
+        }
+        let (v, lo, hi) = other.nodes[x.0 as usize];
+        let lo = self.import(other, lo, memo);
+        let hi = self.import(other, hi, memo);
+        let var = self.ids[&other.atoms[v as usize]];
+        let var = self.mk(var, Bool::FALSE, Bool::TRUE);
+        let r = self.ite(var, hi, lo);
+        memo.insert(x, r);
+        r
     }
 
     /// The atom tested at the top of `b` and the results when it is false
@@ -249,19 +331,19 @@ impl Bools {
         }
     }
 
-    fn and(&mut self, a: Bool, b: Bool) -> Bool {
+    pub(crate) fn and(&mut self, a: Bool, b: Bool) -> Bool {
         self.ite(a, b, Bool::FALSE)
     }
 
-    fn or(&mut self, a: Bool, b: Bool) -> Bool {
+    pub(crate) fn or(&mut self, a: Bool, b: Bool) -> Bool {
         self.ite(a, Bool::TRUE, b)
     }
 
-    fn not(&mut self, a: Bool) -> Bool {
+    pub(crate) fn not(&mut self, a: Bool) -> Bool {
         self.ite(a, Bool::FALSE, Bool::TRUE)
     }
 
-    fn xor(&mut self, a: Bool, b: Bool) -> Bool {
+    pub(crate) fn xor(&mut self, a: Bool, b: Bool) -> Bool {
         let nb = self.not(b);
         self.ite(a, nb, b)
     }
@@ -275,7 +357,9 @@ impl Bools {
 
     /// [`Self::meet`], which looks up in `seen` what earlier calls on these
     /// `Bools` found out and adds what it finds. The answer is the one
-    /// `meet` gives.
+    /// `meet` gives. (larp, `DARNER_LARP_MEET_FREE=1`: where `meet` answers
+    /// that no lane satisfies them, so does this; it can also answer so where
+    /// `meet` gives up.)
     pub fn meet_seen(&self, all: &[(Bool, bool)], seen: &mut Meets) -> bool {
         self.meet_within(all, MAX_MEET, seen)
     }
@@ -303,6 +387,14 @@ impl Bools {
     /// would (nothing below such conditions ends it early, so it either
     /// makes all those splits or runs out among them), and gives the same
     /// answer.
+    ///
+    /// (larp, `DARNER_LARP_MEET_FREE=1`: meeting such conditions again costs
+    /// nothing: the budget counts the splits this search makes, and it gives
+    /// up only when the distinct conditions are that many. A search that
+    /// splitting everything anew gives up for the paths through one large
+    /// condition (a block's reach beside two small masks that exclude each
+    /// other) finishes; and where splitting anew finds that no lane satisfies
+    /// the conditions, this one finds the same.)
     fn meet_in(
         &self,
         at: usize,
@@ -338,6 +430,10 @@ impl Bools {
         }
         work.truncate(end);
         if let Some(&splits) = seen.none.get(&work[at..]) {
+            if larp_meet_free() {
+                work.truncate(at);
+                return false;
+            }
             let within = splits <= *budget;
             *budget = budget.saturating_sub(splits);
             work.truncate(at);
@@ -365,7 +461,7 @@ impl Bools {
         found
     }
 
-    fn implies(&mut self, a: Bool, b: Bool) -> bool {
+    pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
         let nb = self.not(b);
         self.and(a, nb) == Bool::FALSE
     }
@@ -409,6 +505,48 @@ impl Bools {
         r
     }
 
+    /// Whether more nodes were asked for than the table holds: every result since is wrong.
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
+    /// The variable of `atom` as a boolean, if any function so far depends on it.
+    pub(crate) fn var(&mut self, atom: Atom) -> Option<Bool> {
+        let v = *self.ids.get(&atom)?;
+        Some(self.mk(v, Bool::FALSE, Bool::TRUE))
+    }
+
+    /// `b` with the variable `var` (a [`Self::var`]) replaced by the function `f`.
+    pub(crate) fn compose(&mut self, b: Bool, var: Bool, f: Bool) -> Bool {
+        let v = self.nodes[var.0 as usize].0;
+        if v == TERMINAL {
+            return b;
+        }
+        let hi = self.restrict(b, v, true, &mut Map::default());
+        let lo = self.restrict(b, v, false, &mut Map::default());
+        self.ite(f, hi, lo)
+    }
+
+    /// `b` with every atom born at a reverse-postorder index for which `gone` holds
+    /// existentially quantified: what still holds for some value of those atoms.
+    pub(crate) fn forget_where(&mut self, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
+        fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            if v == TERMINAL {
+                return b;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let lo = go(s, lo, gone, memo);
+            let hi = go(s, hi, gone, memo);
+            let r = if gone(s.born[v as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
+            memo.insert(b, r);
+            r
+        }
+        go(self, b, gone, &mut Map::default())
+    }
+
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
@@ -421,6 +559,63 @@ impl Bools {
             }
         }
         b
+    }
+}
+
+/// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
+/// the root: the form they are lowered to code from.
+///
+/// The structurisation creates a branch's condition after the conditions it is nested
+/// in, and its table puts a later atom further from the root. A nested guard (its
+/// parent's and one atom more) then tests that atom at the bottom of every path: it
+/// shares no node with its parent's guard, and code made node by node repeats the whole
+/// parent for each nested guard and each test of one. In this order the nested guard is
+/// a node on the new atom whose other branch is the parent's guard itself, and its code
+/// is the parent's and one instruction. A reduced ordered decision diagram is the
+/// function under any variable order, so a guard imported here holds in the same lanes
+/// (in diagnostics builds, [`Self::import`] imports each result back and checks that it
+/// is the node it came from).
+pub(crate) struct Reordered {
+    b: Bools,
+    /// The nodes of the structurisation's table imported so far, and theirs here.
+    from: Map<Bool, Bool>,
+    /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
+    /// this one imported back into it.
+    back: Option<(Bools, Map<Bool, Bool>)>,
+}
+
+impl Reordered {
+    /// An empty table over the atoms of `of`.
+    pub(crate) fn new(of: &Bools) -> Self {
+        Reordered {
+            b: of.reversed(),
+            from: Map::default(),
+            back: None,
+        }
+    }
+
+    /// `x`, a node of `of` (the table this was made for), as a node here; `None` once
+    /// this table is full.
+    pub(crate) fn import(&mut self, of: &Bools, x: Bool) -> Option<Bool> {
+        let r = self.b.import(of, x, &mut self.from);
+        if self.b.overflowed() {
+            return None;
+        }
+        if cfg!(feature = "diagnostics") {
+            let (back, memo) = self.back.get_or_insert_with(|| (of.same_nodes(), Map::default()));
+            let again = back.import(&self.b, r, memo);
+            // (a copy too full to finish proves nothing either way)
+            assert!(
+                back.overflowed() || again == x,
+                "a lane boolean reordered for lowering is another function"
+            );
+        }
+        Some(r)
+    }
+
+    /// [`Bools::node`] of a node of this table.
+    pub(crate) fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
+        self.b.node(b)
     }
 }
 
@@ -481,6 +676,18 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// Per block closed by an `s_cbranch_execz` a stripped form left out
+    /// ([`crate::ir::left`]): the lane's own condition for it (its EXEC bit is clear there).
+    /// The console's wave takes the branch when that holds in every lane.
+    pub left: HashMap<usize, Bool>,
+    /// Instructions (block, index) inside the region of such a branch whose EXEC is not
+    /// known to hold only lanes that were in EXEC at the branch: a wave the console takes
+    /// past the region must be kept from them by more than their guard.
+    pub revived: HashSet<(usize, usize)>,
+    /// Such branches (by block) whose region may hand on an EXEC with lanes that were not
+    /// in EXEC at the branch: after the region a wave the console took past it would have
+    /// lanes it does not have on the console.
+    pub leaks: HashSet<usize>,
 }
 
 impl Structured {
@@ -491,6 +698,39 @@ impl Structured {
         }
         .copied()
     }
+}
+
+/// The mask values an `s_wqm` reads (low and high dwords): a pixel program's live mask,
+/// whose quads go on in whole-quad mode. SCC of the mask operation that writes such a value
+/// (`s_andn2 live, live, exec`, the kill) is "some lane is live", and the branch on it that
+/// leaves when none is ([`Atom::QuadLive`]) is not the lane's own bit's to take: past it
+/// the console's EXEC is `wqm(live)`, which holds the killed lanes of every quad with a
+/// live lane. The quad reads (`ds_swizzle` and DPP quad permutations, derivatives) after
+/// it take those lanes' values.
+pub fn live_quad_sources(program: &Program) -> HashSet<Value> {
+    let mut sources = HashSet::new();
+    for inst in program.blocks.iter().flat_map(|b| &b.insts) {
+        if inst.name().starts_with("s_wqm_b") {
+            sources.extend(inst.reads.iter().filter(|r| matches!(r.0, Reg::S(_))).map(|r| r.1));
+        }
+    }
+    sources
+}
+
+thread_local! {
+    /// Off inside [`without_live_quads`], and everywhere unless `DARNER_LARP_LIVE_QUADS=1`
+    /// ([`crate::emit::larp_live_quads`]): Darner's structure for every caller.
+    static LIVE_QUADS: std::cell::Cell<bool> = std::cell::Cell::new(crate::emit::larp_live_quads());
+}
+
+/// `f` with a pixel program's killed lanes leaving at the kill on their own bit, as every
+/// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
+/// them going on with their quad does not translate.
+pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
+    let was = LIVE_QUADS.replace(false);
+    let r = f();
+    LIVE_QUADS.set(was);
+    r
 }
 
 /// Builds the per-lane form of `program`.
@@ -520,6 +760,7 @@ pub fn structure_wide_host(
     wide: &HashSet<usize>,
     host: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
+    let _zone = darner_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
     l.wide = wide.union(host).copied().collect();
     l.host = host.difference(wide).copied().collect();
@@ -591,6 +832,12 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// See [`Structured::left`].
+    left: Vec<Option<Bool>>,
+    /// [`live_quad_sources`]; empty inside [`without_live_quads`].
+    quad_sources: HashSet<Value>,
+    /// For branches: SCC of a kill ([`Atom::QuadLive`]), in place of [`Self::scc_lane`]'s.
+    scc_quad: Map<Value, Bool>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -672,6 +919,9 @@ impl<'a> Lanes<'a> {
             host: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            left: vec![None; blocks.len()],
+            quad_sources: if LIVE_QUADS.get() { live_quad_sources(p) } else { HashSet::new() },
+            scc_quad: Map::default(),
         })
     }
 
@@ -681,6 +931,7 @@ impl<'a> Lanes<'a> {
         self.other.clear();
         self.seen.clear();
         self.scc_lane.clear();
+        self.scc_quad.clear();
         self.scc_every.clear();
         self.wave_any.fill(None);
         self.joins.clear();
@@ -688,6 +939,7 @@ impl<'a> Lanes<'a> {
         self.phi_join_ids.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
+        self.left.fill(None);
         self.active.clear();
     }
 
@@ -742,6 +994,14 @@ impl<'a> Lanes<'a> {
             {
                 self.when[b] = Some(self.branch(last));
                 self.wave_any[b] = self.wave_kind(last);
+            }
+            // A branch a stripped form left out: the block only goes on, and the lane's
+            // condition for it is kept beside the path conditions (it narrows no edge).
+            if let Exit::Jump(_) = p.blocks[b].exit
+                && let Some(last) = p.blocks[b].insts.last()
+                && last.name() == "s_cbranch_execz"
+            {
+                self.left[b] = Some(self.branch(last));
             }
         }
         execs
@@ -827,7 +1087,12 @@ impl<'a> Lanes<'a> {
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
         let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        // (per joined mask: its block, and what each edge brings where the edge is taken;
+        // only where a stripped form left a branch out)
+        let sites = crate::ir::left(self.p);
+        let mut joined: Vec<(Value, usize, Vec<Bool>)> = Vec::new();
         for pj in phi_joins {
+            let mut brought = Vec::new();
             let incoming: Vec<Bool> = pj
                 .args
                 .into_iter()
@@ -836,9 +1101,15 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[pj.block][n];
                     let e = self.edge(cond[q], q, taken);
                     let m = self.mask(a).0;
+                    if !sites.is_empty() {
+                        brought.push(self.b.and(m, e));
+                    }
                     self.b.given(m, e)
                 })
                 .collect();
+            if !sites.is_empty() {
+                joined.push((pj.id, pj.block, brought));
+            }
             phi_masks.insert(pj.id, incoming);
         }
         let blocks = &self.p.blocks;
@@ -904,6 +1175,87 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        let mut left = HashMap::new();
+        let mut revived = HashSet::new();
+        let mut leaks = HashSet::new();
+        for site in &sites {
+            let Some(gone) = self.left[site.block] else { continue };
+            let stayed = self.b.not(gone);
+            // Masks joined inside the region (the lanes still in a loop, the lanes of
+            // either arm of a branch) hold only lanes that stayed if every edge brings
+            // only such lanes, taking the same of the other joins: the largest set of
+            // joins for which that holds, found by dropping the ones that fail.
+            let mut tame: Vec<usize> =
+                (0..joined.len()).filter(|&j| site.region[joined[j].1]).collect();
+            let mut known;
+            loop {
+                known = Bool::TRUE;
+                for &j in &tame {
+                    let born = self.index[joined[j].1];
+                    let phi = self.b.atom(Atom::Phi(joined[j].0), born);
+                    let not = self.b.not(phi);
+                    let within = self.b.or(not, stayed);
+                    known = self.b.and(known, within);
+                }
+                let before = tame.len();
+                tame.retain(|&j| {
+                    joined[j].2.iter().all(|&m| {
+                        let m = self.b.and(m, known);
+                        self.b.implies(m, stayed)
+                    })
+                });
+                if tame.len() == before {
+                    break;
+                }
+            }
+            for x in (0..blocks.len()).filter(|&x| site.region[x]) {
+                for (i, e) in execs[x].iter().enumerate() {
+                    let &Some(e) = e else { continue };
+                    let e = self.b.and(e, cond[x]);
+                    let e = self.b.and(e, known);
+                    if !self.b.implies(e, stayed) {
+                        revived.insert((x, i));
+                    }
+                }
+            }
+            // EXEC as the region leaves it: joined after the region from one of its blocks, or
+            // written in it and read after it. (A pair no instruction reads as a mask is no
+            // one's EXEC.)
+            let wave64 = self.p.wave64;
+            let mut handed: Vec<(Key, Bool)> = Vec::new();
+            for (t, block) in blocks.iter().enumerate().filter(|(t, _)| !site.region[*t]) {
+                let arg = |reg: Reg, n: usize| block.phis.iter().find(|f| f.reg == reg).map(|f| f.args[n]);
+                for n in 0..self.incoming[t].len() {
+                    let (q, taken) = self.incoming[t][n];
+                    if !site.region[q] {
+                        continue;
+                    }
+                    let Some(lo) = arg(Reg::S(EXEC), n) else { continue };
+                    let hi = if wave64 { arg(Reg::S(EXEC + 1), n).unwrap_or(lo) } else { lo };
+                    let e = self.edge(cond[q], q, taken);
+                    handed.push(((lo, hi), e));
+                }
+                for inst in &block.insts {
+                    let Some(k) = self.key(|r| inst.read(r), EXEC) else { continue };
+                    let made = self.defs.get(&k.0).or(self.phis.get(&k.0)).map(|d| d.0);
+                    if made.is_some_and(|x| site.region[x]) {
+                        handed.push((k, Bool::TRUE));
+                    }
+                }
+            }
+            for (k, e) in handed {
+                let Some(&m) = self.masks.get(&k).or(self.other.get(&k)) else { continue };
+                let m = self.b.and(m, e);
+                let m = self.b.and(m, known);
+                if !self.b.implies(m, stayed) {
+                    leaks.insert(site.block);
+                }
+            }
+            left.insert(site.block, self.b.given(gone, cond[site.block]));
+        }
+        if !sites.is_empty() && self.b.overflow {
+            return Err(TOO_LARGE);
+        }
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
@@ -924,6 +1276,9 @@ impl<'a> Lanes<'a> {
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
             phi_masks,
+            left,
+            revived,
+            leaks,
             bools: self.b,
             exits,
             guards,
@@ -997,15 +1352,11 @@ impl<'a> Lanes<'a> {
                     })
                 };
                 let derived = exec_write(lo, k.0) || exec_write(hi, k.1);
-                // shortcut: the atom names the pair by its low dword, and
-                // lowering takes the high dword written beside it. For halves
-                // written apart (two `s_mov_b32`) lanes 32-63 are wrong unless
-                // lowering has no value for the low dword (EXEC, compares)
-                // and refuses. Give the atom both dwords when such code
-                // turns up.
+                // The atom holds both dwords as read here, so each lane
+                // tests its own half however the two were written.
                 let m = m.unwrap_or_else(|| {
-                    let born = self.born(k.0);
-                    self.b.atom(Atom::Opaque(k.0), born)
+                    let born = self.born(k.0).max(self.born(k.1));
+                    self.b.atom(Atom::Opaque(k.0, k.1), born)
                 });
                 (m, derived)
             }
@@ -1304,6 +1655,16 @@ impl<'a> Lanes<'a> {
                     }
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
                         self.scc_lane.insert(scc, m);
+                        // A kill: SCC is "the result is not zero", and `s_wqm` widens the
+                        // result into EXEC past the branch on it.
+                        if let (Some((k, d)), None) = (r.dst, r.exec)
+                            && d == m
+                            && self.quad_sources.contains(&k.0)
+                        {
+                            let born = self.born(k.0);
+                            let q = self.b.atom(Atom::QuadLive(k.0), born);
+                            self.scc_quad.insert(scc, q);
+                        }
                     }
                 }
                 // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
@@ -1438,7 +1799,7 @@ impl<'a> Lanes<'a> {
                 let Some(scc) = inst.read(Reg::Scc) else {
                     return Bool::FALSE;
                 };
-                let set = match self.scc_lane.get(&scc) {
+                let set = match self.scc_quad.get(&scc).or(self.scc_lane.get(&scc)) {
                     Some(&m) => m,
                     None => {
                         let born = self.born(scc);

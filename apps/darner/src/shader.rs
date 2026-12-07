@@ -191,6 +191,12 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
                             if disasm {
                                 listing.push(format!("    {:?} stage I/O: {:?}", n.stage, n.io));
+                                // What a rule that replaces code is keyed by (from larp).
+                                listing.push(format!(
+                                    "    code {} B, FNV-1a {:#018x}",
+                                    n.code.len(),
+                                    darner_shader::emit::code_key(&n.code)
+                                ));
                                 listing.extend(n.layout.iter().map(|p| format!("    {p:?}")));
                                 listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
                             }

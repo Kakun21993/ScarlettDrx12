@@ -301,6 +301,27 @@ const _: () = assert!(size_of::<MipOut>() == 0x70);
 const _: () = assert!(size_of::<PlaneOut>() == 0x6c8);
 const _: () = assert!(size_of::<LayoutOut>() == 0x1b40);
 
+/// Whether tail mips are reported in larp's way (`DARNER_LARP_TAIL_SWIZZLE=1`,
+/// off by default): in the 256-byte mode of their kind ([`tail_swizzle`])
+/// rather than the surface's own mode.
+fn larp_tail_swizzle() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("DARNER_LARP_TAIL_SWIZZLE").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+/// larp: the mode a tail mip is reported in: the 256-byte one of its kind (3
+/// for the render kind, which GFX10 lacks), the depth mode itself.
+fn tail_swizzle(swizzle: Swizzle) -> u32 {
+    match swizzle.0 {
+        2 | 6 | 10 | 18 | 22 | 26 => Swizzle::SW_256B_D.0,
+        23 | 27 => 3,
+        24 => swizzle.0,
+        _ => Swizzle::SW_256B_S.0,
+    }
+}
+
 fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
     let m = &l.mips[i];
     let bpe = u64::from(l.desc.element_bytes);
@@ -333,6 +354,9 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         Some(t) => {
             out.in_tail = 1;
             out.alignment = 256;
+            if larp_tail_swizzle() {
+                out.swizzle = tail_swizzle(l.desc.swizzle);
+            }
             if l.thick {
                 // A 3D tail mip is placed by position, not by offset.
                 out.slice_size = l.alignment / u64::from(l.block[2]);

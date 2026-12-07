@@ -8,6 +8,16 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
+//!
+//! Ported from larp (GPL-3.0, as ours), each off unless asked for:
+//! `DARNER_LARP_INPUT=1` routes input larp's way ([`mouse`]: its mouse and
+//! keyboard from `controls.ini`, the keyboard pressing every connected pad,
+//! short taps kept for one read ([`taps`]), its F10 settings menu's keys,
+//! F9 for the performance panel, F7/F8 for the diagnostics recorders);
+//! `DARNER_LARP_SDL=1` reads the host pads through SDL3 when its DLL is
+//! there ([`sdl`]); `DARNER_LARP_RUMBLE=1` sets motor speeds from a thread
+//! of their own; `DARNER_LARP_INPUT_STATS=1` logs the input counts ([`stats`]);
+//! `DARNER_INPUT_SCRIPT` plays a script of presses on host slot 0 (`script`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -40,6 +50,15 @@ mod haptics;
 // Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
+// From larp: its mouse and keyboard (`DARNER_LARP_INPUT=1`), short key taps,
+// scripted pad input (`DARNER_INPUT_SCRIPT`), SDL3 pads (`DARNER_LARP_SDL=1`)
+// and the input counts (`DARNER_LARP_INPUT_STATS=1`).
+pub mod mouse;
+mod taps;
+mod script;
+#[cfg(windows)]
+mod sdl;
+mod stats;
 
 /// `darner pads`: the pads XInput lists, then what each generic HID pad
 /// sends for `seconds` (its button numbers, for `DARNER_PAD_BUTTONS`).
@@ -94,6 +113,77 @@ pub(crate) fn stop_rumble() {
         // Their readers send it with their next report.
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+/// Stops rumble and releases DualSense adaptive trigger resistance on all open
+/// PlayStation pads before process exit (larp, #875); true when a pad had
+/// something to stop. The caller waits for the readers' next report.
+pub fn stop_playstation_rumble() -> bool {
+    #[cfg(windows)]
+    {
+        playstation::stop_rumble()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
+/// any of the four slots right now. Asked once at start for the prompt style:
+/// an empty slot can take up to ~67 ms to answer (larp).
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..PADS as u32).any(|slot| {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: room for the state.
+        unsafe { XInputGetState(slot, &mut state) == 0 }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn xinput_pad_present() -> bool {
+    false
+}
+
+/// Installs the DualSense adaptive-trigger hook (larp's runner calls it once
+/// the image is mapped; [`module`] asks first, and a second call does nothing).
+pub fn install_dualsense_triggers() {
+    #[cfg(windows)]
+    playstation::install_hook();
+}
+
+/// `DARNER_LARP_INPUT=1` (off by default): input is routed larp's way, see
+/// the module's notes. Also asked by [`crate::mousehook`] (larp's direct
+/// camera) and meant for the window procedure's choice of mouse handler.
+pub fn larp_input() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_LARP_INPUT").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// `DARNER_LARP_SDL=1` (off by default): host pads through SDL3 ([`sdl`])
+/// when `SDL3.dll` is there and starts; else the host as without it.
+#[cfg(windows)]
+fn larp_sdl() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_LARP_SDL").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// `DARNER_LARP_RUMBLE=1` (off by default): `SetRumble` returns at once and
+/// a thread of its own sets the newest levels on the host (larp), instead of
+/// the host's call on the title's thread.
+fn larp_rumble() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("DARNER_LARP_RUMBLE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// `DARNER_LARP_INPUT_STATS=1` (off by default): larp's input counts
+/// ([`stats`]), two debug lines per report.
+fn larp_stats() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("DARNER_LARP_INPUT_STATS").is_some_and(|v| v == "1"));
+    *ON
 }
 
 /// The documented errors.
@@ -196,6 +286,140 @@ struct PadState {
     left_y: f32,
     right_x: f32,
     right_y: f32,
+}
+
+impl PadState {
+    /// Whether anything on the pad is pressed or held off its rest.
+    fn pressed(&self) -> bool {
+        self.buttons != 0
+            || [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
+                .iter()
+                .any(|v| v.abs() > 0.25)
+    }
+}
+
+/// A pad of the host's (not the script, not the keyboard) has pressed
+/// something since the start (larp).
+static HOST_PAD_USED: AtomicBool = AtomicBool::new(false);
+
+/// larp (`DARNER_LARP_INPUT=1`): per host slot, until when the pad there
+/// has the input, after it last pressed something. While none has, the
+/// mapped keys and mouse drive the pads ([`maps_keys`]).
+struct LarpActivity([AtomicU64; PADS]);
+
+impl LarpActivity {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; PADS])
+    }
+
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
+        if pad.pressed() {
+            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+        }
+    }
+
+    fn gone(&self, slot: usize) {
+        self.0[slot].store(0, Ordering::Relaxed);
+    }
+
+    fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+        match mode {
+            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Mnk => true,
+            // Preserve the legacy keyboard stand-in in pad mode.
+            mouse::ControlsMode::Pad => !ever_used,
+        }
+    }
+}
+
+static ACTIVITY: LarpActivity = LarpActivity::new();
+
+/// Whether the keyboard and mouse drive the pads now (larp's routing).
+fn maps_keys() -> bool {
+    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+#[cfg(test)]
+#[test]
+fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
+    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    let activity = LarpActivity::new();
+    let pressed = PadState { buttons: A, ..Default::default() };
+    activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
+    assert!(activity.maps_keys(Auto, false, 10));
+    activity.observe(0, &pressed, 100);
+    assert!(!activity.maps_keys(Auto, true, 101));
+    assert!(activity.maps_keys(Mnk, true, 101));
+    // Polling a held, unchanged packet renews its priority.
+    activity.observe(0, &pressed, 290_100);
+    activity.observe(1, &pressed, 300_000);
+    activity.gone(0);
+    assert!(!activity.maps_keys(Auto, true, 599_999));
+    assert!(activity.maps_keys(Auto, true, 600_000));
+    activity.observe(1, &pressed, 610_000);
+    activity.gone(1);
+    assert!(activity.maps_keys(Auto, true, 610_001));
+    assert!(!activity.maps_keys(Pad, true, 610_001));
+}
+
+/// Per host slot: the times the host's state for it changed (its packet
+/// number), since the last report (larp's [`stats`]).
+static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
+/// Per host slot: by how much its packet number rose, since the last
+/// report (above [`HOST_PACKETS`]: the host's state changed more than once
+/// between two polls).
+static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
+
+/// What a read of a host slot with a pad feeds besides its state, for
+/// either host source (larp): the counts of its packet number
+/// ([`HOST_PACKETS`], [`HOST_PACKET_STEPS`]), a debug line per press and
+/// release, larp's pad activity, and [`HOST_PAD_USED`].
+#[derive(Default)]
+struct Packets {
+    /// The packet number last seen per slot.
+    packet: [Option<u32>; PADS],
+    /// Per slot, what was down when last read: XInput's button bits, and
+    /// above them the two triggers past half way.
+    down: [u32; PADS],
+}
+
+impl Packets {
+    /// A read of `slot`: its packet number (a count of the host state's
+    /// changes), what is down (in [`Packets::down`]'s layout), its state.
+    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
+        if self.packet[slot] != Some(packet) {
+            self.packet[slot] = Some(packet);
+            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
+            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+        }
+        // A line per press and release, with the log's own time: beside
+        // the kernel's time for the same event (`evtest` on the pad) it
+        // gives the delay below this read.
+        if down != self.down[slot] {
+            tracing::debug!(
+                "input edge: host slot {slot} buttons {:#06x} -> {:#06x}, triggers down (left, right) {:?} -> {:?}, \
+                 packet number up {steps}",
+                self.down[slot] & 0xffff,
+                down & 0xffff,
+                (self.down[slot] >> 16 & 1, self.down[slot] >> 17 & 1),
+                (down >> 16 & 1, down >> 17 & 1),
+            );
+            self.down[slot] = down;
+        }
+        ACTIVITY.observe(slot, pad, now());
+        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
+            HOST_PAD_USED.store(true, Ordering::Relaxed);
+            tracing::debug!(slot, "input: first activity on a host pad");
+        }
+    }
+
+    /// `slot` was found empty: the next pad there starts a count of its own.
+    fn gone(&mut self, slot: usize) {
+        if self.packet[slot].take().is_some() {
+            ACTIVITY.gone(slot);
+        }
+    }
 }
 
 /// `DARNER_SKIP_START=1` (off unless set): the title's start screen, where it
@@ -494,8 +718,154 @@ trait Source: Send {
     }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// Motor speeds: low frequency (left), high frequency (right).
-    fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Motor speeds: low frequency (left), high frequency (right). Our hosts
+    /// set them here; larp's (`sdl`, `script`) through [`Source::rumbler`].
+    fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+        (self.rumbler())(slot, low, high);
+    }
+    /// larp's form: what sets a pad's motor speeds on the host (slot; low
+    /// frequency, left; high frequency, right), apart from the source. None
+    /// here: our hosts override [`Source::rumble`] instead.
+    fn rumbler(&self) -> Rumbler {
+        Box::new(|_, _, _| {})
+    }
+}
+
+/// larp's motor setter ([`Source::rumbler`]).
+type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
+
+/// larp's stand-in pad (`DARNER_LARP_INPUT=1`): its mouse and keyboard when
+/// that is on ([`mouse::mnk_pad`]), else the keys' stand-in pad.
+fn larp_typed(keys: &[KeyState]) -> PadState {
+    if mouse::mnk_enabled() {
+        return mouse::mnk_pad(keys);
+    }
+    fallback_for_seat(keys, VehicleSeat::None)
+}
+
+/// A pad with the keyboard's stand-in state on top: its buttons added, and
+/// a trigger or stick the keys drive taking the keys' value while held (larp).
+fn with_keys(pad: PadState, keys: &PadState) -> PadState {
+    let or = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
+    PadState {
+        buttons: pad.buttons | keys.buttons,
+        left_trigger: or(pad.left_trigger, keys.left_trigger),
+        right_trigger: or(pad.right_trigger, keys.right_trigger),
+        left_x: or(pad.left_x, keys.left_x),
+        left_y: or(pad.left_y, keys.left_y),
+        right_x: or(pad.right_x, keys.right_x),
+        right_y: or(pad.right_y, keys.right_y),
+    }
+}
+
+/// larp (`DARNER_LARP_INPUT=1`): the performance panel's key, F9
+/// (`darner_gpu::overlay::perf`): each press shows the next size or hides
+/// the panel. The title is not given the key.
+fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F9: u8 = 0x78;
+    // (The panel also reads the key itself now and then, for when the title does not poll.)
+    darner_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
+    keys.retain(|k| k.virtual_key != F9);
+    keys
+}
+
+/// larp (`DARNER_LARP_INPUT=1`), diagnostics: F7 captures the next frame
+/// with its targets (`darner_gpu::capture::key`); F8, while the pass
+/// recorder is on (`darner_gpu::passrec`), starts or stops its continuous
+/// recording. The title is not given a key taken here.
+#[cfg(feature = "diagnostics")]
+fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const KEYS: [u8; 2] = [0x76, 0x77];
+    static HELD: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let taken = [true, darner_gpu::passrec::on()];
+    for (i, key) in KEYS.into_iter().enumerate() {
+        if !taken[i] {
+            continue;
+        }
+        let held = keys.iter().any(|k| k.virtual_key == key);
+        if HELD[i].swap(held, Ordering::Relaxed) != held && held {
+            if i == 0 {
+                darner_gpu::capture::key();
+            } else {
+                darner_gpu::passrec::key();
+            }
+        }
+    }
+    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
+    keys
+}
+
+/// larp (`DARNER_LARP_INPUT=1`): the F10 settings menu's share of a poll
+/// (`crate::settings`): the actions held on the host's pads and keyboard.
+/// While the menu takes the input the title gets pads at rest and no keys.
+fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+    use crate::settings as menu;
+    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+    // Q and E (the tabs of the new look), Space and F (back to the default:
+    // the row, the tab).
+    const KEYS: [(u8, u32); 15] = [
+        (0x79, menu::TOGGLE),
+        (0x76, menu::FIRST_PERSON),
+        (0x26, menu::UP),
+        (0x28, menu::DOWN),
+        (0x25, menu::LEFT),
+        (0x27, menu::RIGHT),
+        (0x0D, menu::CONFIRM),
+        (0x1B, menu::BACK),
+        (0x09, menu::NEXT_PAGE),
+        (0x21, menu::PREV_PAGE),
+        (0x22, menu::NEXT_PAGE),
+        (0x51, menu::PREV_PAGE),
+        (0x45, menu::NEXT_PAGE),
+        (0x20, menu::RESET),
+        (0x46, menu::RESET_ALL),
+    ];
+    const BUTTONS: [(u32, u32); 10] = [
+        (UP, menu::UP),
+        (DOWN, menu::DOWN),
+        (LEFT, menu::LEFT),
+        (RIGHT, menu::RIGHT),
+        (A, menu::CONFIRM),
+        (B, menu::BACK),
+        (LEFT_SHOULDER, menu::PREV_PAGE),
+        (RIGHT_SHOULDER, menu::NEXT_PAGE),
+        (X, menu::RESET),
+        (Y, menu::RESET_ALL),
+    ];
+    let mut held = KEYS
+        .iter()
+        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .fold(0, |all, (_, action)| all | action);
+    for pad in pads.iter().flatten() {
+        // Controller toggle for the F10 settings menu (larp issue #32):
+        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
+        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
+        const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
+            || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
+        {
+            held |= menu::TOGGLE;
+        }
+        held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+        // The left stick as a d-pad.
+        for (on, action) in [
+            (pad.left_y > 0.5, menu::UP),
+            (pad.left_y < -0.5, menu::DOWN),
+            (pad.left_x < -0.5, menu::LEFT),
+            (pad.left_x > 0.5, menu::RIGHT),
+        ] {
+            if on {
+                held |= action;
+            }
+        }
+    }
+    let pad_pressed = pads.iter().flatten().any(PadState::pressed);
+    if pad_pressed || !keys.is_empty() {
+        menu::from_pad(pad_pressed && keys.is_empty());
+    }
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let anything = !keys.is_empty() || pad_pressed;
+    menu::input_with_keys(held, anything, &raw_vks)
 }
 
 /// `DARNER_KEY_STICK_MENU` (0.1..1.0, unset/invalid = 0.5; 1 = the full push, as before; F1 MAP KEY SPEED, live):
@@ -987,6 +1357,11 @@ struct State {
     /// not a device the title can use, and counting it as one would take the
     /// keyboard's stand-in pad away.
     shown_input: [bool; PADS],
+    /// larp's routing (`DARNER_LARP_INPUT=1`): the keys and mouse drove the
+    /// pads at the last poll ([`maps_keys`]).
+    mapped: bool,
+    /// larp's routing: per pad device, key taps kept for one read.
+    taps: [taps::Taps; FALLBACK + 1],
 }
 
 pub struct Hub {
@@ -997,6 +1372,10 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// `DARNER_LARP_RUMBLE=1`: the motor levels the title asked for last on
+    /// each pad device and the rumble thread has not set yet: [`RUMBLE_SET`],
+    /// the low motor's level << 16, the high's.
+    rumble: [AtomicU64; PADS + 1],
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1034,6 +1413,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            rumble: [const { AtomicU64::new(0) }; PADS + 1],
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1041,6 +1421,8 @@ impl Hub {
                 running: Vec::new(),
                 look: MouseLook::default(),
                 shown_input: [false; PADS],
+                mapped: true,
+                taps: Default::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -1057,6 +1439,10 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
+        if larp_stats() {
+            darner_gpu::on_every_report(stats::report);
+            darner_gpu::queue::on_present(stats::presented);
+        }
         hub.poll();
         std::thread::spawn(move || {
             // (The title's input callbacks run here: `DARNER_CORES` binds it.)
@@ -1067,7 +1453,46 @@ impl Hub {
                 hub.poll();
             }
         });
+        if larp_rumble() {
+            std::thread::spawn(move || {
+                darner_tracy::thread_name("gameinput: rumble");
+                loop {
+                    std::thread::sleep(POLL);
+                    hub.rumble();
+                }
+            });
+        }
         hub
+    }
+
+    /// `DARNER_LARP_RUMBLE=1`: sets on the host the motor levels the title
+    /// asked for since the last time, the newest per pad device.
+    fn rumble(&self) {
+        for (index, wanted) in self.rumble.iter().enumerate() {
+            let wanted = wanted.swap(0, Ordering::Relaxed);
+            if wanted & RUMBLE_SET != 0 {
+                self.set_motors(index, (wanted >> 16) as u16, wanted as u16);
+            }
+        }
+    }
+
+    /// Sets the motor speeds of pad device `index` on the host: the one pad
+    /// is every host pad.
+    fn set_motors(&self, index: usize, low: u16, high: u16) {
+        let asked = Instant::now();
+        let mut source = lock(&self.source);
+        if self.one_pad && index == FALLBACK {
+            for slot in 0..PADS {
+                if source.pad(slot).is_some() {
+                    source.rumble(slot, low, high);
+                }
+            }
+        } else if index < PADS {
+            source.rumble(index, low, high);
+        }
+        if larp_stats() {
+            stats::set_state(asked.elapsed());
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1076,8 +1501,18 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
+        if larp_input() {
+            self.poll_larp();
+            return;
+        }
+        let counted = larp_stats();
+        if counted {
+            stats::poll_begins();
+        }
         let (pads, keys, mouse, overlay, scripted) = {
+            let asked = Instant::now();
             let mut source = lock(&self.source);
+            let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             padtape::apply(&mut pads);
             // An outside tool's pads (`DARNER_REMOTE`), on this poll thread.
@@ -1091,7 +1526,11 @@ impl Hub {
             for pad in pads.iter_mut().flatten() {
                 pad.buttons &= !held;
             }
+            let typed = Instant::now();
             let keys = source.keys();
+            if counted {
+                stats::poll_host(wait, typed.elapsed());
+            }
             let mouse = source.mouse();
             let overlay = source.overlay(&pads, &keys);
             (pads, keys, mouse, overlay, scripted)
@@ -1113,6 +1552,65 @@ impl Hub {
         let events = self
             .state()
             .poll(&self.devices, routing, pads, keys, mouse, overlay);
+        if counted {
+            stats::polled();
+        }
+        self.deliver(events);
+    }
+
+    /// [`Hub::poll`] larp's way (`DARNER_LARP_INPUT=1`): no mouse device and
+    /// no overlay of ours; larp's mouse and keyboard ([`larp_typed`]) presses
+    /// every pad, and its F10 settings menu takes the input while open.
+    fn poll_larp(&self) {
+        let counted = larp_stats();
+        if counted {
+            stats::poll_begins();
+        }
+        let (pads, keys) = {
+            let asked = Instant::now();
+            let mut source = lock(&self.source);
+            let wait = asked.elapsed();
+            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            padtape::apply(&mut pads);
+            #[cfg(windows)]
+            let _ = remote_pads(&mut pads);
+            // `DARNER_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
+            let held = menu_share::exchange(pads.iter().flatten().fold(0, |all, p| all | p.buttons));
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons &= !held;
+            }
+            let typed = Instant::now();
+            let keys = source.keys();
+            if counted {
+                stats::poll_host(wait, typed.elapsed());
+            }
+            (pads, keys)
+        };
+        // Which pad has the input: one that pressed something lately.
+        let now = now();
+        for (slot, pad) in pads.iter().enumerate() {
+            match pad {
+                Some(pad) => {
+                    ACTIVITY.observe(slot, pad, now);
+                    if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
+                        HOST_PAD_USED.store(true, Ordering::Relaxed);
+                    }
+                }
+                None => ACTIVITY.gone(slot),
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        let keys = record_keys(keys);
+        let keys = perf_key(keys);
+        let menu_open = darner_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+        // Neutralise mapped mouse buttons as well as host keys/pads while
+        // a settings menu or pipeline prewarm owns input.
+        let blocked = menu_input(&pads, &keys) || menu_open || darner_gpu::pipeline::holding_input();
+        let start = start_press::now(menu_open);
+        let events = self.state().poll_larp(&self.devices, pads, keys, blocked, start);
+        if counted {
+            stats::polled();
+        }
         self.deliver(events);
     }
 
@@ -1236,6 +1734,53 @@ impl State {
         events
     }
 
+    /// [`State::poll`] larp's way (`DARNER_LARP_INPUT=1`): the keys and mouse
+    /// press every connected pad and, with none, the stand-in pad; short taps
+    /// stay down until a read ([`taps`]). `start`: A for the start screen
+    /// (`DARNER_SKIP_START=1`).
+    fn poll_larp(
+        &mut self,
+        devices: &[Device; DEVICES],
+        mut pads: [Option<PadState>; PADS],
+        mut keys: Vec<KeyState>,
+        blocked: bool,
+        start: bool,
+    ) -> Vec<Event> {
+        let now = now();
+        let mut events = std::mem::take(&mut self.pending);
+        if blocked {
+            pads = pads.map(|p| p.map(|_| PadState::default()));
+            keys.clear();
+        }
+        let any_pad = pads.iter().any(Option::is_some);
+        let mapped = !blocked && maps_keys();
+        if std::mem::replace(&mut self.mapped, mapped) != mapped {
+            // Relative mouse packets received during the other device's turn
+            // must not all become one turn of the camera on hand-off.
+            mouse::discard_motion();
+        }
+        let mut typed = if mapped { larp_typed(&keys) } else { PadState::default() };
+        if start {
+            typed.buttons |= A;
+        }
+        let capture = mapped && mouse::mouse_captured();
+        let fallback = (!any_pad).then(PadState::default);
+        for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
+            // The keyboard also presses every connected pad: hosts list
+            // pads that press nothing (a keyboard's analog-joystick
+            // interface, a virtual copy of a pad), and with one listed the
+            // stand-in is gone, so a title waiting on "its" pad (at its
+            // start screen) never heard the keyboard.
+            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let pad = pad.map(|p| with_keys(p, &keys));
+            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+        }
+        // larp has no mouse device: its mouse drives the pads.
+        self.update(devices, MOUSE, None, now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        events
+    }
+
     /// Records a device's state: a reading when it changed, callbacks when
     /// the device came or went.
     fn update(
@@ -1253,6 +1798,11 @@ impl State {
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
             slot.sequence += 1;
+            if let Value::Pad(pad) = &value
+                && larp_stats()
+            {
+                stats::changed(index, slot.sequence, now, pad);
+            }
             if slot.history.len() == HISTORY {
                 slot.history.pop_front();
             }
@@ -1383,6 +1933,13 @@ pub fn printed_letters() -> [u8; 26] {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
+    // `DARNER_LARP_SDL=1`: pads from SDL3 when it starts (larp), else ours.
+    if larp_sdl() {
+        match sdl::start() {
+            Ok(sdl) => return sdl,
+            Err(why) => tracing::warn!("host pads: SDL3 did not start (DARNER_LARP_SDL=1), ours instead: {why}"),
+        }
+    }
     Box::new(host::Host::default())
 }
 
@@ -1401,7 +1958,8 @@ fn host() -> Box<dyn Source> {
     Box::new(Nothing)
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
+// `DARNER_INPUT_SCRIPT` (larp): a script of presses on host slot 0.
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1454,6 +2012,9 @@ extern "system" fn add_ref(_: *const c_void) -> u32 {
 }
 
 extern "system" fn timestamp(_: This) -> u64 {
+    if larp_stats() {
+        stats::timestamp();
+    }
     now()
 }
 
@@ -1464,7 +2025,10 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    if larp_stats() {
+        stats::call(stats::Call::Current, hub.index(device));
+    }
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1489,7 +2053,36 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    if larp_stats() {
+        counted(&state, hub.index(device), found, true);
+    }
+    // larp's routing: a pad's read takes the key taps it shows ([`taps`]).
+    let seen = found.filter(|_| larp_input()).and_then(|r| match r.value {
+        Value::Pad(p) => Some((hub.index(r.device)?, p)),
+        _ => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK
+        && let Some((slot, pad)) = seen
+        && let Some(taps) = state.taps.get_mut(slot)
+    {
+        taps.read(pad);
+    }
+    result
+}
+
+/// Counts what a reading call on `device` answers (larp's [`stats`]).
+fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: bool) {
+    match found {
+        Some(r) if matches!(r.value, Value::Pad(_)) => {
+            // SAFETY: our readings name one of the hub's devices.
+            let index = unsafe { (*r.device).index };
+            let newest = state.slots[index].sequence;
+            stats::pad_reading(index, r.sequence, r.timestamp, newest, current);
+        }
+        Some(_) => {}
+        None => stats::failed(device, false),
+    }
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1507,6 +2100,10 @@ fn relative(
     let hub = hub(this);
     // SAFETY: a reading we handed out and the title still holds.
     let reference = unsafe { &*reference };
+    let counting = larp_stats();
+    if counting {
+        stats::call(if forward { stats::Call::Next } else { stats::Call::Previous }, hub.index(reference.device));
+    }
     // shortcut: with no device given only the reference's device is walked,
     // not every device's readings in time order; the title walks
     // only keyboard readings (one device) and the current pad's previous one.
@@ -1522,6 +2119,9 @@ fn relative(
         .front()
         .is_none_or(|oldest| reference.sequence < oldest.sequence)
     {
+        if counting {
+            stats::failed(Some(index), true);
+        }
         return fail(out, REFERENCE_TOO_OLD);
     }
     let wanted = |r: &&Ref| r.kind() & kind != 0;
@@ -1537,6 +2137,9 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
+    if counting {
+        counted(&state, Some(index), found, false);
+    }
     hand(out, found)
 }
 extern "system" fn next_reading(
@@ -1565,12 +2168,20 @@ extern "system" fn temporal_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    let counting = larp_stats();
+    if counting {
+        stats::call(stats::Call::Temporal, hub.index(device));
+    }
     let Some(index) = hub.index(device) else {
         return fail(out, E_INVALIDARG);
     };
     let state = hub.state();
     let history = &state.slots[index].history;
-    hand(out, history.iter().rev().find(|r| r.timestamp <= time))
+    let found = history.iter().rev().find(|r| r.timestamp <= time);
+    if counting {
+        counted(&state, Some(index), found, false);
+    }
+    hand(out, found)
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1871,6 +2482,19 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     #[cfg(not(windows))]
     let _ = (left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    if larp_rumble() {
+        // larp: the call returns at once, as the API's does: the levels are
+        // left for the rumble thread, which sets the newest on the host. The
+        // host's call can block, and under the source's lock it held up the
+        // readings as well.
+        let asked = Instant::now();
+        let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
+        device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+        if larp_stats() {
+            stats::rumble(asked.elapsed());
+        }
+        return;
+    }
     let mut source = lock(&device.hub().source);
     if one_pad {
         // The one pad is every host pad.
@@ -1883,6 +2507,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         source.rumble(device.index, speed(low), speed(high));
     }
 }
+/// A level in [`Hub::rumble`] the rumble thread has to set.
+const RUMBLE_SET: u64 = 1 << 32;
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
@@ -3893,11 +4519,69 @@ mod host {
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
         pad_activity: PadActivity,
+        /// larp's packet counts and edge lines for the XInput slots (with
+        /// `DARNER_LARP_INPUT=1` or `DARNER_LARP_INPUT_STATS=1`).
+        packets: Packets,
+    }
+
+    /// `DARNER_LARP_XINPUT_SLOTS=1` (off by default): larp's way with empty
+    /// XInput slots. Asking about one is slow (up to 67 ms), so a thread of
+    /// its own asks about them once a second ([`empty_slots`]) and the poll
+    /// thread only about slots with a pad, instead of the poll thread asking
+    /// again once a second ([`EMPTY_SLOT_RECHECK`]).
+    fn larp_xinput_slots() -> bool {
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("DARNER_LARP_XINPUT_SLOTS").is_some_and(|v| v == "1"));
+        *ON
+    }
+
+    /// Per host slot: a pad was there when it was last asked about
+    /// (`DARNER_LARP_XINPUT_SLOTS=1`).
+    static SLOT_HAS_PAD: [std::sync::atomic::AtomicBool; PADS] =
+        [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
+
+    /// Asks XInput (and GameInput's, with `DARNER_GAMEPAD_SHIM=1`) about every
+    /// slot that had no pad when last asked (larp).
+    fn empty_slots() {
+        use std::sync::atomic::Ordering;
+        for (slot, has_pad) in SLOT_HAS_PAD.iter().enumerate() {
+            if has_pad.load(Ordering::Relaxed) {
+                continue;
+            }
+            let mut state = XINPUT_STATE::default();
+            let asked = Instant::now();
+            // SAFETY: room for the state.
+            let found = gameinput_shim().is_some_and(|(get, _)| unsafe { get(slot as u32, &mut state) } == 0)
+                || unsafe { XInputGetState(slot as u32, &mut state) } == 0;
+            if larp_stats() {
+                stats::get_state(asked.elapsed(), false);
+            }
+            has_pad.store(found, Ordering::Relaxed);
+        }
     }
 
     impl Host {
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
-            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
+            if larp_xinput_slots() {
+                use std::sync::atomic::Ordering;
+                // The slots are asked about once here, so that the first poll
+                // sees the pads there are, then by a thread of their own.
+                static EMPTY: std::sync::Once = std::sync::Once::new();
+                EMPTY.call_once(|| {
+                    empty_slots();
+                    std::thread::spawn(|| {
+                        darner_tracy::thread_name("gameinput: empty slots");
+                        loop {
+                            std::thread::sleep(EMPTY_SLOT_RECHECK);
+                            empty_slots();
+                        }
+                    });
+                });
+                if !SLOT_HAS_PAD[slot].load(Ordering::Relaxed) {
+                    self.packets.gone(slot);
+                    return None;
+                }
+            } else if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
             let mut state = XINPUT_STATE::default();
@@ -3933,12 +4617,29 @@ mod host {
                     }
                 }
             }
-            if !self.shim_slots[slot] && unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+            let asked = Instant::now();
+            // SAFETY: room for the state.
+            let failed = !self.shim_slots[slot] && unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+            if larp_stats() && !self.shim_slots[slot] {
+                stats::get_state(asked.elapsed(), !failed);
+            }
+            if failed {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                SLOT_HAS_PAD[slot].store(false, std::sync::atomic::Ordering::Relaxed);
+                self.packets.gone(slot);
                 return None;
             }
             self.empty_until[slot] = None;
-            Some(convert(&state.Gamepad))
+            let pad = convert(&state.Gamepad);
+            if larp_stats() || larp_input() {
+                // A trigger pressed past half way counts as down in the edge lines.
+                const TRIGGER_DOWN: u8 = 128;
+                let down = u32::from(state.Gamepad.wButtons)
+                    | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+                    | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
+                self.packets.read(slot, state.dwPacketNumber, down, &pad);
+            }
+            Some(pad)
         }
     }
 
@@ -4234,39 +4935,7 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            // The F1 settings menu takes the keyboard while it is shown.
-            if matches!(controls(), Controls::Gamepad | Controls::DualSense)
-                || darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return Vec::new();
-            }
-            let mut down = scripted();
-            let scripted_keys = down.len();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
-            down.into_iter()
-                .enumerate()
-                .map(|(i, vk)| KeyState {
-                    // A scripted letter is the stand-in pad's key of that
-                    // name, where a US layout has it (`pad_key`).
-                    scan_code: (i < scripted_keys).then_some(vk).and_then(super::letter_position).unwrap_or_else(|| {
-                        // SAFETY: plain query.
-                        unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
-                    }),
-                    virtual_key: vk,
-                    // shortcut: no characters (code point 0);
-                    // the title reads scan codes and virtual keys only.
-                    ..Default::default()
-                })
-                .collect()
+            keys()
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -4293,6 +4962,49 @@ mod host {
                 }
             }
         }
+    }
+
+    /// Keys held down while our process has focus, none without it, nor
+    /// while the F1 settings menu is shown ([`Host`]'s, and larp's `sdl`).
+    pub(super) fn keys() -> Vec<KeyState> {
+        // The F1 settings menu takes the keyboard while it is shown.
+        if matches!(controls(), Controls::Gamepad | Controls::DualSense)
+            || darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        let mut down = scripted();
+        let scripted_keys = down.len();
+        if focused() {
+            // Left/right modifier keys only, as devices report them; no
+            // mouse buttons (below 0x08).
+            let held: Vec<u8> = (0x08..=0xFE_u8)
+                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                // SAFETY: plain queries.
+                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                .collect();
+            down.extend(held);
+        }
+        down.into_iter()
+            .enumerate()
+            .map(|(i, vk)| KeyState {
+                // A scripted letter is the stand-in pad's key of that
+                // name, where a US layout has it (`pad_key`).
+                scan_code: (i < scripted_keys).then_some(vk).and_then(super::letter_position).unwrap_or_else(|| {
+                    // SAFETY: plain query.
+                    unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
+                }),
+                virtual_key: vk,
+                // shortcut: no characters (code point 0);
+                // the title reads scan codes and virtual keys only.
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Our button bits as XInput's (larp's `sdl`).
+    pub(super) fn xinput_buttons(buttons: u32) -> u16 {
+        BUTTONS.iter().filter(|(_, bit)| buttons & bit != 0).fold(0, |all, (host, _)| all | host)
     }
 
     /// A scripted key's virtual key: a letter, a digit, or `Enter`, `Esc`,

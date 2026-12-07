@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 pub mod census;
 pub mod opt;
+mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -116,6 +117,9 @@ pub(crate) enum Cast {
 
 /// Compare predicates: floats 0-15, integers 32-41.
 pub(crate) mod pred {
+    // FALSE and TRUE are not emitted: WARP removes its device on them (and
+    // DXC folds them away), so constant compares lower as constants.
+    #[allow(dead_code)]
     pub const FALSE: u8 = 0;
     pub const OEQ: u8 = 1;
     pub const OGT: u8 = 2;
@@ -134,6 +138,7 @@ pub(crate) mod pred {
     pub const ULT: u8 = 12;
     pub const ULE: u8 = 13;
     pub const UNE: u8 = 14;
+    #[allow(dead_code)]
     pub const TRUE: u8 = 15;
     pub const EQ: u8 = 32;
     pub const NE: u8 = 33;
@@ -636,7 +641,14 @@ impl Module {
     ///
     /// Adapted from powplusplus's 364c1bc and desplmfao's 91e3bdf in
     /// Marvisak/VIctory#2309 (head ec845d633b47e4f98789a8f0353c172f3070d942).
+    ///
+    /// `DARNER_LARP_SINGLE_LATCHES=1` uses larp's two passes instead
+    /// ([`Self::larp_single_latches`]).
     pub fn single_latches(&mut self) {
+        if larp_single_latches_on() {
+            self.larp_single_latches();
+            return;
+        }
         let n = self.blocks.len();
         if n == 0 {
             return;
@@ -743,6 +755,11 @@ impl Module {
         };
     }
 
+    /// How `block` ends, once it does.
+    pub fn term(&self, block: usize) -> Option<Term> {
+        self.blocks[block].term
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -823,6 +840,189 @@ impl Module {
             Op::Select(c, t, f) => Some((c, t, f)),
             _ => None,
         }
+    }
+
+    /// Gives every loop one latch ([`Self::split_shared_latches`],
+    /// [`Self::unify_latches`]) and changes nothing else: no value is
+    /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
+    /// v3.1-83 and later) converts programs with several returns and loops
+    /// of several exits as they are, but never finishes on a header with two
+    /// back edges. Its legacy structurizer, in older vkd3d-proton builds, got
+    /// loops leaving both to a return and to the code after them wrong, and
+    /// the NVIDIA Linux driver crashed compiling what it made of them; the
+    /// module is not reshaped for those builds.
+    ///
+    /// larp's way (`DARNER_LARP_SINGLE_LATCHES=1`); [`Self::single_latches`]
+    /// is the default.
+    pub fn larp_single_latches(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        self.split_shared_latches();
+        self.unify_latches();
+    }
+
+    /// A block that branches back to two loop headers (the inner loop's,
+    /// and the outer's: "continue the outer loop" from inside the inner one)
+    /// gets a latch block of its own for the outer loop, so each loop has
+    /// one. dxil-spirv's structurizer never finished on a compute program
+    /// with such a block.
+    fn split_shared_latches(&mut self) {
+        let (rpo, _, idom) = self.analyze();
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        for u in rpo {
+            let Some(Term::CondBr(c, t, f)) = self.blocks[u].term else { continue };
+            if t == f || !dominates(t, u) || !dominates(f, u) {
+                continue;
+            }
+            // The outer header dominates the inner one.
+            let outer_is_t = dominates(t, f);
+            let outer = if outer_is_t { t } else { f };
+            let latch = self.new_block();
+            self.terminate(latch, Term::Br(outer));
+            for p in self.blocks[outer].phis.clone() {
+                if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                    for x in inc.iter_mut().filter(|x| x.1 == u) {
+                        x.1 = latch;
+                    }
+                }
+            }
+            self.blocks[u].term = Some(if outer_is_t {
+                Term::CondBr(c, latch, f)
+            } else {
+                Term::CondBr(c, t, latch)
+            });
+        }
+    }
+
+    /// A loop header reached by two or more back edges ("continue" from
+    /// two places) gets one latch block they all go through, as DXC's loops
+    /// have (LLVM's loop-simplify). dxil-spirv's structurizer never finished
+    /// on compute programs with such a header (the title's
+    /// irradiance cache shading).
+    fn unify_latches(&mut self) {
+        let (rpo, preds, idom) = self.analyze();
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        for &h in &rpo {
+            let mut back: Vec<usize> = preds[h].iter().copied().filter(|&u| dominates(h, u)).collect();
+            back.sort_unstable();
+            back.dedup();
+            if back.len() < 2 {
+                continue;
+            }
+            let latch = self.new_block();
+            self.terminate(latch, Term::Br(h));
+            for p in self.blocks[h].phis.clone() {
+                let ty = self.insts[p as usize].ty;
+                let Op::Phi(incoming) = self.insts[p as usize].op.clone() else { continue };
+                let (round, mut kept): (Vec<_>, Vec<_>) = incoming.into_iter().partition(|x| back.contains(&x.1));
+                let Some(&(first, _)) = round.first() else { continue };
+                let v = if round.iter().all(|x| x.0 == first) {
+                    first
+                } else {
+                    let q = self.phi(latch, ty);
+                    self.set_phi(q, round);
+                    q
+                };
+                kept.push((v, latch));
+                self.set_phi(V::Inst(p), kept);
+            }
+            let to = |b: usize| if b == h { latch } else { b };
+            for &u in &back {
+                self.blocks[u].term = match self.blocks[u].term {
+                    Some(Term::Br(t)) => Some(Term::Br(to(t))),
+                    Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, to(t), to(f))),
+                    other => other,
+                };
+            }
+        }
+    }
+
+    /// Reverse postorder from the entry, predecessors, immediate dominators
+    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
+    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+        let n = self.blocks.len();
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let mut seen = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let rpo = post;
+        let mut order = vec![usize::MAX; n];
+        for (i, &b) in rpo.iter().enumerate() {
+            order[b] = i;
+        }
+        let mut preds = vec![Vec::new(); n];
+        for &b in &rpo {
+            for &s in succs(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &p in &preds[b] {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while order[x] > order[y] {
+                                x = idom[x];
+                            }
+                            while order[y] > order[x] {
+                                y = idom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if new != idom[b] {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        (rpo, preds, idom)
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -1219,6 +1419,35 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             idx.iter().copied().for_each(f);
         }
     }
+}
+
+fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
+    match op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+            f(a);
+            f(b);
+        }
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::VolatileLoad(v) => f(v),
+        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+            f(a);
+            f(b);
+            f(c);
+        }
+        Op::Call(_, args) => args.iter_mut().for_each(f),
+        Op::Phi(inc) => inc.iter_mut().for_each(|x| f(&mut x.0)),
+        Op::Gep(_, p, idx) => {
+            f(p);
+            idx.iter_mut().for_each(f);
+        }
+    }
+}
+
+/// `DARNER_LARP_SINGLE_LATCHES=1`: larp's latch passes (split shared latches,
+/// then one latch per header, by dominators) in place of Darner's
+/// depth-first [`Module::single_latches`]. Off by default.
+fn larp_single_latches_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_SINGLE_LATCHES").is_some_and(|v| v == "1"))
 }
 
 /// A block's successors (at most two), without allocating.

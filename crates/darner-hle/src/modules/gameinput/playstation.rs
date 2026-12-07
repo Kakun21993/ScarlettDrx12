@@ -10,6 +10,10 @@
 //! Unset, `DARNER_DS_TRIGGERS` defaults to on when a PlayStation controller is
 //! detected (forwarding the title's PS5 adaptive-trigger effects, light bar, R2
 //! vehicle notch and PS5 rumble curve); set `0` to turn them off.
+//! `DARNER_LARP_DS_DECODE=1` (off by default) reads the title's trigger
+//! effects as larp does ([`larp_effect`]: the object's subtype picks the
+//! trigger, its three floats the zones and force) instead of
+//! [`super::ps5_trigger`]'s decoding by target.
 //!
 //! The DualShock 4 reading and the rumble reports (both pads, with the CRC
 //! that Bluetooth output reports carry) are ported from
@@ -322,6 +326,107 @@ fn vibration(level: f32) -> Trigger {
     }
 }
 
+/// `DARNER_LARP_DS_DECODE=1` (off by default): the title's trigger effects
+/// are decoded as larp decodes them ([`larp_effect`]).
+fn larp_decode() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("DARNER_LARP_DS_DECODE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+// larp's decoding of the title's effects (`DARNER_LARP_DS_DECODE=1`).
+fn param_to_zone(pos: f32) -> usize {
+    (pos.clamp(0.0, 1.0) * 9.0).round() as usize
+}
+
+fn param_to_strength(val: f32) -> u8 {
+    if val <= 0.0 {
+        0
+    } else {
+        (val.clamp(0.0, 1.0) * 7.0).round() as u8 + 1
+    }
+}
+
+/// Encodes a range-based feedback/weapon/vibration effect using `start..=end`.
+fn range_effect(mode: u8, start_pos: f32, end_pos: f32, strength: f32, frequency: u8) -> Trigger {
+    let start = param_to_zone(start_pos);
+    let end = param_to_zone(end_pos).max(start);
+    let force = param_to_strength(strength);
+    if force == 0 {
+        // Sending mode 0x26 with all 10 zone bits set and packed force=0 leaves
+        // DualSense R2 latched at resistance level 1 (#875); always release cleanly.
+        return effect_off();
+    }
+    let mut strengths = [0u8; 10];
+    for s in &mut strengths[start..=end] {
+        *s = force;
+    }
+    encode_multi_position(mode, strengths, frequency)
+}
+
+/// Encodes a linear slope across `start_pos..=end_pos` into 10-zone `0x21`.
+fn slope_effect(start_pos: f32, end_pos: f32, strength: f32) -> Trigger {
+    let start = param_to_zone(start_pos);
+    let end = param_to_zone(end_pos).max(start);
+    let peak = param_to_strength(strength);
+    if peak == 0 {
+        return effect_off();
+    }
+    let span = (end - start).max(1) as f32;
+    let mut strengths = [0u8; 10];
+    for (idx, z) in (start..=end).enumerate() {
+        let t = idx as f32 / span;
+        let val = (1.0 + t * f32::from(peak - 1)).round() as u8;
+        strengths[z] = val.clamp(1, 8);
+    }
+    encode_multi_position(0x21, strengths, 0)
+}
+
+// The title's effect type is the DualSense mode for the low values (3 slope,
+// 4 vibration, 6 weapon); the high ones are its own enum and go to the modes
+// the PS5 dispatcher uses for them. 10 is a vibration strength the original
+// method still applies, so it is left alone here.
+fn larp_trigger_mode(ty: i32) -> u8 {
+    match ty {
+        1 => 0x01,
+        3 => 0x03,
+        4 => 0x04,
+        5 => 0x05,
+        6 => 0x06,
+        7 => 0x21,  // feedback
+        8 => 0x08,
+        9 => 0x09,
+        11 => 0x0b,
+        59 => 0x25, // bow
+        68 => 0x26, // galloping
+        79 => 0x21, // feedback
+        _ => 0,
+    }
+}
+
+/// larp's effect for the title's type `ty` and its three parameters (start,
+/// end or frequency, strength).
+fn larp_effect(ty: i32, params: [f32; 3]) -> Trigger {
+    let start = params[0];
+    let end = if params[1] > 0.0 { params[1] } else { 1.0 };
+    let strength = params[2];
+    match larp_trigger_mode(ty) {
+        0 | 0x12 => [0u8; 11],
+        0x05 => effect_off(),
+        0x03 => slope_effect(start, end, strength),
+        0x04 | 0x26 => {
+            let freq = if params[1] > 1.0 {
+                params[1].clamp(1.0, 250.0).round() as u8
+            } else {
+                0x40
+            };
+            range_effect(0x26, start, 1.0, strength, freq)
+        }
+        0x06 | 0x25 => range_effect(0x25, start, end, strength, 0),
+        _ => range_effect(0x21, start, end, strength, 0),
+    }
+}
+
 /// Where the title's `pad` class apply lives in the 1.0.2.1 image, and the
 /// vtable slot that holds it (also the base vtable's slot 22).
 #[cfg(windows)]
@@ -460,7 +565,18 @@ fn note_target(ty: i32, target: u32) {
 unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
     // The title sends an effect when it changes, not every frame: a trigger
     // keeps its effect until the title sends another or releases it.
+    // (larp's way, `DARNER_LARP_DS_DECODE=1`: only this frame's effects
+    // count, and a frame without any clears them.)
+    let larp = larp_decode();
+    let clear_for_larp = || {
+        if larp {
+            *HOOKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+        }
+    };
     if list.is_null() {
+        clear_for_larp();
         return;
     }
     // SAFETY: the title passes this layout.
@@ -468,12 +584,13 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         unsafe { std::ptr::read_unaligned(list.cast::<*const *const std::ffi::c_void>()) };
     let count = unsafe { std::ptr::read_unaligned((list as *const u8).add(8).cast::<u32>()) };
     if objects.is_null() || count == 0 || count > 64 {
+        clear_for_larp();
         return;
     }
     let in_image = |address: usize, size: usize| {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
-    let mut found = lock_triggers(&HOOKED);
+    let mut found = if larp { Triggers::default() } else { lock_triggers(&HOOKED) };
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -496,6 +613,39 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             unsafe { std::mem::transmute(getter) };
         // SAFETY: a method of this object's vtable.
         let ty = unsafe { getter(object) };
+        if larp {
+            // larp: a subtype (0 the left trigger, else the right) and three
+            // floats from +0x10.
+            // SAFETY: the object has a subtype and parameters at these offsets.
+            let subtype = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
+            let params = unsafe {
+                let p = (object as *const u8).add(0x10);
+                [
+                    f32::from_bits(std::ptr::read_unaligned(p.cast::<u32>())),
+                    f32::from_bits(std::ptr::read_unaligned(p.add(4).cast::<u32>())),
+                    f32::from_bits(std::ptr::read_unaligned(p.add(8).cast::<u32>())),
+                ]
+            };
+            // The title's own effect types 0 and 10 are the two trigger
+            // strengths (0x10 is the same level as a byte); type 2 resets one.
+            // The other types are the adaptive effects the PS5 dispatcher names.
+            let built = match ty {
+                0 => vibration(params[0]),
+                // SAFETY: as above.
+                10 => vibration(f32::from(unsafe { *(object as *const u8).add(0x10) }) / 255.0),
+                2 => effect_off(),
+                _ => larp_effect(ty, params),
+            };
+            if built[0] == 0 {
+                continue;
+            }
+            if subtype == 0 {
+                found.left = built;
+            } else {
+                found.right = built;
+            }
+            continue;
+        }
         // SAFETY: the object has its target at +8 and its values from +0x10.
         let target = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
         let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
@@ -865,7 +1015,7 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, Triggers, lightbar, dongle_empty, mac, parse,
+        DONGLE, PadState, SONY, Sony, Triggers, lightbar, dongle_empty, effect_off, mac, parse,
         resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, triggers,
     };
 
@@ -938,10 +1088,16 @@ mod host {
 
     /// Asks every open pad to stop its motors (the game is ending: a pad
     /// left rumbling would run on until it is switched off). Their readers
-    /// send it with their next report, within a few milliseconds.
+    /// send it with their next report, within a few milliseconds. The
+    /// title's trigger effects are dropped too, so a DualSense's triggers
+    /// are released and not left stiff until it is switched off (larp, #875).
     pub(in super::super) fn stop_rumble() -> bool {
+        let release = |slot: &'static Mutex<Triggers>| {
+            std::mem::take(&mut *slot.lock().unwrap_or_else(PoisonError::into_inner)) != Triggers::default()
+        };
+        let triggers_set = release(&super::HOOKED) | release(&super::LEVELS);
         let mut pads = lock();
-        let any = pads.iter().any(|pad| pad.rumble != (0, 0));
+        let any = pads.iter().any(|pad| pad.rumble != (0, 0)) || (triggers_set && !pads.is_empty());
         for pad in pads.iter_mut() {
             pad.rumble = (0, 0);
         }
@@ -1298,6 +1454,9 @@ mod host {
             bluetooth,
             "PlayStation pad disconnected"
         );
+        // Release adaptive triggers before closing the HID handle so resistance
+        // does not stick until the pad is power-cycled (larp, #1285).
+        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
         lock().retain(|pad| pad.id != id);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
@@ -1307,6 +1466,32 @@ mod host {
                 }
             }
             CloseHandle(handle);
+        }
+    }
+
+    /// Writes DualSense `effect_off` (mode `0x05`) on both triggers. No-op for
+    /// DualShock 4 or when output reports / write event are unavailable (larp).
+    fn release_adaptive_triggers(
+        handle: HANDLE,
+        wrote: HANDLE,
+        kind: Sony,
+        bluetooth: bool,
+        output_len: usize,
+    ) {
+        if kind != Sony::DualSense || output_len == 0 || wrote.is_null() {
+            return;
+        }
+        let off = Triggers {
+            left: effect_off(),
+            right: effect_off(),
+        };
+        let report = rumble_report_with_lightbar(kind, bluetooth, output_len, 0, 0, off, None);
+        if !write(handle, wrote, &report) {
+            tracing::debug!(
+                pad = kind.name(),
+                bluetooth,
+                "DualSense adaptive-trigger release report did not go out"
+            );
         }
     }
 
@@ -1748,6 +1933,36 @@ mod tests {
         let released = resolve_trigger_transition(active, Triggers::default());
         assert_eq!(released.left, effect_off());
         assert_eq!(released.right, [0u8; 11]);
+    }
+
+    /// larp's decoding (`DARNER_LARP_DS_DECODE=1`).
+    #[test]
+    fn larp_trigger_modes_map_the_title_effect_types() {
+        assert_eq!(larp_effect(3, [0.0, 1.0, 0.5])[0], 0x21); // slope -> 10-zone ramp
+        assert_eq!(larp_effect(4, [0.5, 40.0, 0.5])[0], 0x26); // vibration (non-zero strength)
+        assert_eq!(larp_effect(4, [0.5, 0.0, 0.0])[0], 0x05); // vibration (zero strength -> off, #875)
+        assert_eq!(larp_effect(6, [0.2, 0.8, 1.0])[0], 0x25); // weapon
+        assert_eq!(larp_effect(7, [0.2, 0.8, 1.0])[0], 0x21);
+        assert_eq!(larp_effect(59, [0.0, 0.0, 0.0])[0], 0x05); // zero strength -> off
+        assert_eq!(larp_effect(10, [0.0; 3])[0], 0);
+        // Range-aware weapon (0.5..=1.0 -> zones 5..=9): mask 0b11_1110_0000 = 0x03E0.
+        let weapon = larp_effect(6, [0.5, 1.0, 1.0]);
+        assert_eq!(weapon[0], 0x25);
+        assert_eq!(&weapon[1..3], &[0xE0, 0x03]);
+    }
+
+    #[test]
+    fn larp_zero_strength_vibration_range_releases_trigger_off() {
+        // #875: mode 0x26 with strength 0 must emit effect_off (0x05), not an
+        // all-zones-enabled payload with force=0 (which DualSense latches stiff).
+        assert_eq!(range_effect(0x26, 0.0, 1.0, 0.0, 40), effect_off());
+        assert_eq!(range_effect(0x21, 0.0, 1.0, 0.0, 0), effect_off());
+        let active = Triggers {
+            left: [0; 11],
+            right: vibration(0.5),
+        };
+        let released = resolve_trigger_transition(active, Triggers::default());
+        assert_eq!(released.right, effect_off());
     }
 
     #[test]

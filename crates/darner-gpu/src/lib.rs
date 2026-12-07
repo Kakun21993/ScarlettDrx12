@@ -30,8 +30,9 @@ mod bench;
 pub use bench::flush_frame_csv_on_exit;
 #[cfg(windows)]
 mod mirror;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod capture;
+// Public and in every Windows build (larp): `darner-hle` calls `capture::key()` (F7).
+#[cfg(windows)]
+pub mod capture;
 #[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]
@@ -83,6 +84,94 @@ pub mod device;
 mod draw;
 #[cfg(windows)]
 pub mod dxr;
+
+// larp's modules (ported in the larp merge), declared with larp's gating.
+mod submitzones;
+pub mod framewaits;
+#[cfg(feature = "aftermath")]
+mod aftermath;
+mod askwhy;
+mod barriers;
+mod byteviews;
+mod pix;
+mod made;
+mod heaps;
+mod sparse;
+pub mod cardmem;
+mod hostmem;
+mod poolheap;
+pub mod heapfeed;
+/// What ends the host's render passes, counted.
+#[cfg(feature = "diagnostics")]
+mod passes;
+pub mod pager;
+pub mod pieces;
+// cut (merge): `mod mips` (streamed mip levels on the card under handles;
+// file kept) needs larp's texture events (`crate::texevents`) and host
+// texture queue, not ported.
+mod bufobj;
+/// The title's freed view slots, held back from its pool while lists in flight can name them.
+pub mod slotfree;
+/// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
+mod shows;
+/// Diagnostics: the slots a material's texture-index table names, by what each names.
+#[cfg(feature = "diagnostics")]
+pub mod tableslots;
+pub mod bvh;
+pub mod dlss;
+pub mod dlssfg;
+/// The programs of the title's depth of field, listed; nothing acts on them yet.
+pub mod dof;
+pub mod mfg;
+pub mod slfg;
+pub mod ffx;
+pub mod fsr;
+mod fsrfg;
+mod mvfg;
+pub mod copyback;
+#[cfg(feature = "diagnostics")]
+mod constcheck;
+#[cfg(feature = "diagnostics")]
+pub mod passrec;
+mod perf_flags;
+mod finals;
+pub mod cardzones;
+// cut (merge, gB): `mod fillclose` (file kept) needs larp's `host::StepFrom`
+// copy steps, not ported.
+mod formatviews;
+mod halves;
+pub mod hdr;
+pub(crate) mod hudless;
+pub mod nvapi;
+mod queues;
+pub mod reflex;
+pub mod regions;
+pub mod rootsize;
+mod rt;
+pub mod shader_replace;
+mod staging;
+// cut (merge): `mod nullviews` (diagnostics; file kept): its only writer is
+// `descriptor::stage`, larp's staged views, not ported.
+#[cfg(feature = "diagnostics")]
+mod skinstat;
+// cut (merge): `mod texevents` (larp's texture events for placed textures;
+// file kept) needs larp's descriptor design (decision 0007, `host::By`
+// makings, slot lists), resource registry (`resource::object_at`,
+// `textures_at`, `evented`, `AtAddress`, `host_copy_stated`) and
+// enhanced-barrier layouts, none ported.
+// cut (merge): `mod pickwatch` (diagnostics, `DARNER_WATCH_PICKS`; file
+// kept) needs larp's host heap `pick_key`/`describe_pick`, not ported.
+#[cfg(feature = "diagnostics")]
+mod texlevels;
+mod titleviews;
+pub mod planes;
+pub mod streamed;
+mod vmcalls;
+pub mod wcheap;
+pub mod wcdemand;
+#[cfg(feature = "diagnostics")]
+mod writers;
+pub mod hud_layout;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
@@ -263,7 +352,11 @@ pub fn cbv_align_level() -> u32 {
 #[cfg(windows)]
 mod land;
 pub mod list;
+#[cfg(feature = "diagnostics")]
+mod loopreport;
 pub mod object;
+pub mod overlay;
+mod output_mode;
 pub mod pipeline;
 mod program_text;
 #[cfg(windows)]
@@ -345,7 +438,7 @@ pub mod title_window;
 #[cfg(windows)]
 pub mod upscale_fallback;
 #[cfg(windows)]
-mod sharpen;
+pub mod sharpen;
 mod stall;
 mod switch;
 #[cfg(windows)]
@@ -396,6 +489,11 @@ mod root_args;
 
 #[cfg(windows)]
 pub use host::on_failure;
+// larp's host hooks (Darner's own `on_frame_thread` below stays).
+#[cfg(windows)]
+pub use host::{alt_enter, on_every_report, on_report, set_borderless};
+pub use output_mode::{set_default_present_cap, set_present_size};
+pub use hostmem::title_wc_heap;
 /// Host HDR display luminance `[min, max, max_full_frame]` in nits when `DARNER_HDR=1`.
 #[cfg(windows)]
 pub use host::hdr_display_info;
@@ -493,7 +591,16 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 }
 
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_committed, title_memory_section_gone, title_memory_view};
+pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_committed, title_memory_section_gone};
+
+/// A view of title memory mapped at `[at, at + len)` from `section` at
+/// `offset`: Darner's `inplace` keeps it, and larp's `titleviews` (the
+/// aliases `watch` reads) is told as well.
+#[cfg(windows)]
+pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    inplace::title_memory_view(at, len, section, offset);
+    titleviews::title_memory_view(at, len, section, offset);
+}
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_protection, title_memory_write_combined,
@@ -505,6 +612,13 @@ pub use watch::{
     title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
     title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views,
     stream_written as stream_memory_written, writing as kernel_will_write, Remapping,
+};
+// larp's: view counts and the kernel's writes (Darner's signatures of the
+// reading/remapping functions above stay the exported ones).
+#[cfg(windows)]
+pub use watch::{
+    ViewShort, kernel_write_begins, kernel_wrote, title_memory_view_again, title_memory_view_call, title_memory_view_cut,
+    title_memory_view_short,
 };
 
 #[doc(hidden)]
@@ -541,4 +655,65 @@ mod key_stick_menu_tests {
         assert_eq!(parse_key_stick_menu(Some("0")), 0.1);
         assert_eq!(parse_key_stick_menu(Some("7")), 1.0);
     }
+}
+
+/// For the runtime's changes of mapping (`darner-hle` xmem): `f`, a call
+/// that maps (`unmap` false) or takes away (true) a view of title memory,
+/// timed with our own memory-map calls in diagnostics builds.
+pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
+    let _zone = if unmap {
+        darner_tracy::zone!("title memory: unmap a view")
+    } else {
+        darner_tracy::zone!("title memory: map a view")
+    };
+    vmcalls::timed(f, |_| if unmap { vmcalls::Vm::Unmap } else { vmcalls::Vm::Map })
+}
+/// The runtime's memory-map calls other than mapping a view into a
+/// placeholder and taking one away ([`mapping_call`]).
+#[derive(Clone, Copy)]
+pub enum MappingCall {
+    /// Splitting a placeholder around a range before mapping a view there,
+    /// or joining the placeholders a range lies over.
+    Split,
+}
+/// For the runtime's other memory-map calls: `f`, a call of kind `kind`,
+/// timed with our own memory-map calls in diagnostics builds; `ok` says
+/// whether it did what it was asked (a split that failed is counted apart).
+pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnOnce(&T) -> bool) -> T {
+    let _zone = match kind {
+        MappingCall::Split => darner_tracy::zone!("title memory: split a placeholder"),
+    };
+    vmcalls::timed(f, |r| match kind {
+        MappingCall::Split if ok(r) => vmcalls::Vm::Split,
+        MappingCall::Split => vmcalls::Vm::SplitFailed,
+    })
+}
+/// Diagnostics, for the runtime's changes of mapping: counts `n` under
+/// `what` (0 scattered mappings, 1 their pages, 2 their runs of addresses
+/// that follow one another, 3 pages mapped where they are shown already,
+/// 4 placeholder splits not made as the range was known to be one
+/// placeholder, 5 of those mappings failing all the same).
+pub fn mapping_note(what: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
+    vmcalls::mapping_note(what, n);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (what, n);
+}
+/// Where a change of title memory's mapping comes from ([`mapping_change`]).
+#[derive(Clone, Copy)]
+pub enum MappingOrigin {
+    /// `XMemMapPhysicalPages` called by `XMemMapPhysicalPagesScatter`, page
+    /// by page.
+    Scatter,
+    /// `XMemMapPhysicalPages` called by the title, returning to `at`; the
+    /// title's image is at `image` (0 unknown).
+    Title { at: usize, image: usize },
+}
+/// Diagnostics: one change of title memory's mapping from `origin`, mapping
+/// (`map`) or clearing `pages` pages.
+pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
+    #[cfg(feature = "diagnostics")]
+    vmcalls::mapping_change(origin, map, pages);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (origin, map, pages);
 }

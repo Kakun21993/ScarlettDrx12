@@ -189,7 +189,7 @@ pub(crate) extern "system" fn set_interval(
     // The loader patches the title's own rate to the same interval, so its
     // limiter does not keep a 33.3 ms tick under a 1 ms clock.
     let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
-    tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
+    tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -215,8 +215,14 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
-/// Frames begun so far (frame waits that ended).
-pub(crate) fn current() -> u64 {
+/// The clock's interval now (a sixtieth before the title set one).
+fn clock_interval() -> Duration {
+    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+}
+
+/// Frames begun so far (frame waits that ended). Public: the front end's
+/// pad statistics and scripts read it too.
+pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
@@ -272,9 +278,17 @@ pub(crate) extern "system" fn wait(
     flags: u32,
     token: *mut u64,
 ) -> HRESULT {
+    darner_tracy::title_thread_name("title: waits for frame events");
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    // A poll: its time is up before the clock's next tick can come.
+    let _timed = crate::framewaits::call(if limit < clock_interval() {
+        crate::framewaits::Call::EventPoll
+    } else {
+        crate::framewaits::Call::EventWait
+    });
     // A blocking wait for an event that has happened since the last wait
     // for it ended (a frame took longer than a tick) ends at once, on the
     // tick that passed: sleeping on to the next one cost 17 ms of every
@@ -290,6 +304,7 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
+    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -311,6 +326,11 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        // The title's frame as it begins one: the origin event's new token.
+        darner_tracy::frame_mark_named!("title frame (origin event)");
+        crate::host::tick();
+        crate::stall::start();
+        crate::reflex::submit_begin();
         pace::begun();
         #[cfg(windows)]
         {

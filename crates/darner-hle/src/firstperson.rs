@@ -31,7 +31,8 @@ static ON: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicU32 = AtomicU32::new(0);
 
-/// The option's value.
+/// The option's value (also from larp's settings `first_person`, its menu
+/// row and F7: `crate::settings`).
 pub fn set(on: bool) {
     ON.store(on, Ordering::Release);
 }

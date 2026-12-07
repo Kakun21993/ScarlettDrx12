@@ -112,11 +112,13 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        let looking = darner_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        if let Ok(meta) = std::fs::metadata(&path)
-            && meta.is_file()
-        {
+        let found = std::fs::metadata(&path).ok().filter(|meta| meta.is_file());
+        // The look-up zone ends here, so it does not cover a conversion.
+        drop(looking);
+        if let Some(meta) = found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             touch(&path, &meta);
             return Ok(path);
@@ -145,6 +147,7 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let _zone = darner_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.

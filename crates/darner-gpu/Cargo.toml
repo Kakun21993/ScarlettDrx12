@@ -20,6 +20,8 @@ darner-formats.workspace = true
 darner-simd.workspace = true
 darner-pipeline.workspace = true
 darner-shader = { workspace = true, features = ["host"] }
+# larp: Tracy profiler zones (crates/darner-tracy).
+darner-tracy.workspace = true
 
 [build-dependencies]
 blake3.workspace = true
@@ -38,12 +40,14 @@ bench-remote = []
 # The frame recorder (`DARNER_RECORD`, crate::replay::record) without the rest of diagnostics:
 # the offline player stays in diagnostics builds.
 record = []
+# NVIDIA's Aftermath (`aftermath.rs`, from larp): off in every build unless asked for.
+aftermath = []
 
 [lints]
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Wdk_Graphics_Direct3D", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Wdk_Graphics_Direct3D", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows = { workspace = true, features = [
     "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
@@ -56,5 +60,6 @@ windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

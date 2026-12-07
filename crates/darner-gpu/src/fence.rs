@@ -64,7 +64,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    tracing::debug!(initial, flags, "fence");
+    tracing::debug!(initial, flags, "fence: made");
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
@@ -140,7 +140,13 @@ impl Drop for FenceRef {
         }
     }
 }
+/// The title's call: the value.
 pub(crate) extern "system" fn completed(this: This) -> u64 {
+    let _zone = darner_tracy::zone_fine!("fence: completed value");
+    fence(this).value.load(Ordering::Acquire)
+}
+/// The value, for the layer's own looks.
+pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 /// The title's `GetCompletedValue`.
@@ -151,6 +157,7 @@ extern "system" fn completed_called(this: This) -> u64 {
     value
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let _zone = darner_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -166,6 +173,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return block_until(this, value);
     }
     waiters.push((value, event as usize));
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::fence_asked(event as usize);
     S_OK
 }
 
@@ -268,10 +277,13 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    crate::framewaits::reached(this as usize, value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
             set_event(event);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::fence_set(event);
         }
         !reached
     });

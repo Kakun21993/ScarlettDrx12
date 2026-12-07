@@ -433,6 +433,11 @@ mod tests {
     fn host() -> HostShader {
         HostShader {
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
             stage: HwStage::Cs,
             dxil: b"translation".to_vec(),
             user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],

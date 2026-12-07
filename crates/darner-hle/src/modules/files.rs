@@ -1367,16 +1367,44 @@ pub extern "system" fn ReadFile(
 
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
-/// faulting into the guard. So the bytes are read beside, a chunk at a time
-/// (a caller may ask for far more than the file holds), and copied in from
-/// user mode, where a guarded block faults into the guard like the title's
-/// own writes. Returns the items read, as the CRT does; the bytes of a
-/// partial last item are copied too, as the CRT leaves them.
+/// faulting into the guard. By default the kernel's write is announced
+/// (`darner_gpu::kernel_writing`) and goes straight in.
+///
+/// `DARNER_LARP_FREAD_BESIDE=1` (larp's way, off by default): the bytes are
+/// read beside, a chunk at a time (a caller may ask for far more than the
+/// file holds), and copied in from user mode, where a guarded block faults
+/// into the guard like the title's own writes. Returns the items read, as
+/// the CRT does; the bytes of a partial last item are copied too, as the CRT
+/// leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let _writing = darner_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
-    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
-        buffer, size, count, stream,
-    )
+    let read = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize);
+    static BESIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let beside =
+        *BESIDE.get_or_init(|| std::env::var_os("DARNER_LARP_FREAD_BESIDE").is_some_and(|v| v == "1"));
+    let total = size.saturating_mul(count);
+    if !beside || buffer.is_null() || total == 0 {
+        // Darner's way; or the CRT's own checks and answer (EINVAL, or
+        // nothing to read).
+        let _writing = darner_gpu::kernel_writing(buffer as usize, total);
+        return read(buffer, size, count, stream);
+    }
+    const CHUNK: usize = 1 << 20;
+    let mut scratch = vec![0u8; total.min(CHUNK)];
+    let mut done = 0;
+    while done < total {
+        let want = (total - done).min(CHUNK);
+        let n = read(scratch.as_mut_ptr(), 1, want, stream);
+        if n > 0 {
+            // SAFETY: the caller's buffer holds `size * count` bytes, and
+            // `done + n` is at most that.
+            unsafe { std::ptr::copy_nonoverlapping(scratch.as_ptr(), buffer.add(done), n) };
+            done += n;
+        }
+        if n < want {
+            break;
+        }
+    }
+    done / size
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {

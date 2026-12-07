@@ -12,6 +12,8 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+toml = "1.2.2"
+serde = { version = "1.0.229", features = ["derive"] }
 # Internal crates
 darner-core = { path = "crates/darner-core" }
 darner-pe = { path = "crates/darner-pe" }
@@ -23,6 +25,7 @@ darner-formats = { path = "crates/darner-formats" }
 darner-pipeline = { path = "crates/darner-pipeline" }
 darner-game = { path = "crates/darner-game" }
 darner-simd = { path = "crates/darner-simd" }
+darner-tracy = { path = "crates/darner-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -30,8 +33,6 @@ thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-serde = { version = "1.0.229", features = ["derive"] }
-toml = "1.2.2"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
@@ -101,3 +102,9 @@ inherits = "release"
 lto = false
 codegen-units = 256
 incremental = true
+
+# The profiling build (from larp): release code generation plus the `tracy`
+# feature (`cargo build --profile tracy -p darner --features tracy`), in its own
+# folder beside release and diag.
+[profile.tracy]
+inherits = "release"

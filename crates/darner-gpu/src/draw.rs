@@ -509,7 +509,7 @@ struct BakeSync {
 /// The pixel shaders of the title's decoration bake, by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 13] = [
     "c0a7fe77b1862e10",
     "0d1575a396dfe513",
     "b7cfd8dda91ebb6b",
@@ -517,6 +517,15 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
     "fa455c8a3c32577b",
     "d126bcae5d5d8d26",
     "fcee612943c008e0",
+    // From larp: one-time env BRDF / area light / hair phase LUT integration
+    // (larp e4d137db, #335): dropped once, these targets stay zeroed (black
+    // skin, crushed interiors).
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
 ];
 
 /// Geometry stages shared by every ped texture compositor / decoration bake
@@ -722,6 +731,10 @@ pub(crate) struct State {
     pipeline: usize,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
+    /// From larp: the HUD layout's radar group (`crate::hud_layout`): 1 while
+    /// the radar's stencil quad group is drawn, 2 after the radar texture
+    /// (its clock and glyph follow), 0 otherwise ([`State::hud_viewport`]).
+    hud_radar_group: u8,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1053,6 +1066,133 @@ pub(crate) static HEAP_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// From larp (for its memory line, `crate::host`): buffer views the pass
+/// looked at, and the host copies it refreshed ([`heap_buffer_pass`]).
+pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// From larp: of the views looked at, by what named them: the slot was
+/// written; a release ended its view; the host copies of its memory changed;
+/// a pass over every slot; the sweep's share. Darner's pass
+/// ([`heap_buffer_pass`]) counts only "written" (0) and "every slot" (3).
+pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// From larp: what its event-driven pass's sweep found that no event had
+/// named. Darner's pass has no such sweep: these stay 0 (kept for the
+/// report that reads them).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_SWEEP_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// From larp: draws that recorded their vertex buffers or index buffer on
+/// the host list, and draws that found both as recorded. Darner sets them
+/// on every draw: nothing counts here yet.
+#[cfg(feature = "diagnostics")]
+static INPUT_SETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The diagnostics report's line of [`INPUT_SETS`] (from larp).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn input_report(frames: f64) {
+    let n = |k: usize| INPUT_SETS[k].swap(0, Ordering::Relaxed) as f64 / frames;
+    tracing::debug!(
+        "vertex and index buffers per frame: draws that recorded them on their host list {:.0}, draws that found them as \
+         recorded {:.0}",
+        n(0),
+        n(1)
+    );
+}
+
+/// Diagnostics (from larp): the quad sample mask's counts ([`quad_report`]).
+/// Darner draws a quad mask with `USER_PIXEL_MASK` in the masked pixel
+/// shaders ([`State::set_sample_mask`]); the set counts and larp's variant
+/// counts (from `crate::pipeline`) are kept here.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+enum QuadN {
+    /// Per frame: masks set, of them not all enabled.
+    Set,
+    SetOther,
+    /// Since the start: pixel programs' variants translated, of programs the
+    /// console depth-tests before they run, of those storing through views;
+    /// variant pipelines made, of them given a pixel stage.
+    Translated,
+    TranslatedFirst,
+    TranslatedFirstStores,
+    Made,
+    MadeStage,
+}
+
+#[cfg(feature = "diagnostics")]
+static QUAD: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+#[cfg(feature = "diagnostics")]
+fn quad_count(n: QuadN, by: u64) {
+    QUAD[n as usize].fetch_add(by, Ordering::Relaxed);
+}
+
+/// Diagnostics: a pixel program's quad mask variant was translated; whether the
+/// console depth-tests the program before it runs, and whether it stores.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn quad_variant_translated(first: bool, stores: bool) {
+    quad_count(QuadN::Translated, 1);
+    if first {
+        quad_count(QuadN::TranslatedFirst, 1);
+        if stores {
+            quad_count(QuadN::TranslatedFirstStores, 1);
+        }
+    }
+}
+
+/// Diagnostics: a quad mask variant pipeline was made; whether it was given a
+/// pixel stage.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn quad_variant_made(stage: bool) {
+    quad_count(QuadN::Made, 1);
+    if stage {
+        quad_count(QuadN::MadeStage, 1);
+    }
+}
+
+/// Diagnostics: each distinct quad sample mask value, the first time it is set
+/// (at most 1,024 of them).
+#[cfg(feature = "diagnostics")]
+fn quad_value_seen(mask: u64) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() < 1024 && seen.insert(mask) {
+        let fields = [0, 1, 2, 3].map(|i| format!("{:#06x}", (mask >> (16 * i)) & 0xffff));
+        tracing::debug!(
+            frame = crate::frame::current(),
+            "quad sample mask: first set: {mask:#018x} (by pixel of the quad, x even y even, x odd y even, x even y \
+             odd, x odd y odd: {})",
+            fields.join(" ")
+        );
+    }
+}
+
+/// The quad sample mask line (diagnostics), per frame and since the start.
+#[cfg(feature = "diagnostics")]
+fn quad_report(frames: f64) {
+    use QuadN::*;
+    let take = |n: QuadN| QUAD[n as usize].swap(0, Ordering::Relaxed) as f64 / frames;
+    let [set, other] = [Set, SetOther].map(take);
+    let total = |n: QuadN| QUAD[n as usize].load(Ordering::Relaxed);
+    tracing::debug!(
+        "  quad sample mask, per frame: {set:.1} set ({other:.1} not all enabled); since the start: {} pixel \
+         programs' variants translated ({} of programs the console depth-tests before they run, {} of those storing \
+         through views), {} variant pipelines made ({} given a pixel stage)",
+        total(Translated),
+        total(TranslatedFirst),
+        total(TranslatedFirstStores),
+        total(Made),
+        total(MadeStage),
+    );
+}
+
+/// The indirect lines (diagnostics, from larp): the quad sample mask's.
+/// (larp's split-dispatch and list-block root view lines have no Darner
+/// counterpart.)
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_report(frames: f64) {
+    quad_report(frames);
+}
 /// Of the passes, nanoseconds since the last frame line: looking at slots,
 /// the spans and refreshes of their copies, the texture side.
 #[cfg(feature = "diagnostics")]
@@ -2014,6 +2154,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         changed
     };
     *passes += 1;
+    // (larp's memory line: the slots looked at, by why: written, or every slot.)
+    HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+    HEAP_PASS_WHY[if all { 3 } else { 0 }].fetch_add(slots.len() as u64, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     if crate::shadow::grow() {
         HEAP_LOOKS[1].fetch_add(1, Ordering::Relaxed);
@@ -2153,6 +2296,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     let copies = spans.len();
     *last_spans = copies;
+    HEAP_PASS_VIEWS[1].fetch_add(copies as u64, Ordering::Relaxed);
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -2264,8 +2408,67 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        self.hud_radar_group = 0;
         if crate::tablefill::active() {
             self.tablefill.reset();
+        }
+    }
+
+    /// From larp (`State::clear`, for its spare states of lists that have
+    /// run): as dropping the state and taking `State::default()`; the drop
+    /// gives the dynamic slots and shared tables back first. (larp kept the
+    /// containers' capacity; Darner's state does not keep a pool of them.)
+    pub(crate) fn clear(&mut self) {
+        drop(std::mem::take(self));
+    }
+
+    /// From larp: the list handed `[at, at + len)` out to the title
+    /// (`list.rs`, `allocate_upload`). larp showed root views inside such
+    /// blocks from the list's upload memory; Darner reads those blocks as it
+    /// reads any title memory (`list.rs`'s own handling of
+    /// `allocate_upload`), so nothing is kept here.
+    pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
+        let _ = (at, len);
+    }
+
+    /// From larp: the title's quad sample mask (slot 142, vt+0x470). Darner
+    /// draws it through the masked pixel shaders ([`Self::set_sample_mask`]);
+    /// larp's diagnostics counts are kept.
+    pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        self.set_sample_mask(mask);
+        #[cfg(feature = "diagnostics")]
+        {
+            quad_count(QuadN::Set, 1);
+            if mask != u64::MAX {
+                quad_count(QuadN::SetOther, 1);
+            }
+            quad_value_seen(mask);
+        }
+    }
+
+    /// From larp: work of the layer's recorded on the host list set its own
+    /// compute root signature and pipeline (`crate::rt`): the next dispatch
+    /// sets the title's again.
+    pub(crate) fn host_compute_lost(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+    }
+
+    /// From larp: something not of ours recorded into `list` and left it in
+    /// a state of its own (NGX, `crate::dlss`; `crate::fsr`,
+    /// `crate::sharpen`): as after a cut ([`Self::replay`]), the next draw or
+    /// dispatch sets the heaps, root signatures and pipeline, and the
+    /// fixed-function state the title set is set again.
+    pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        self.replay(list);
+    }
+
+    /// From larp: a title draw on `list`, recorded on the host if `ran`. The
+    /// title's occlusion queries open there are told when it was not
+    /// (Darner's way, `HostList::taint_queries`, as its own draws do).
+    pub(crate) fn queried(&self, list: &HostList, ran: bool) {
+        if !ran {
+            list.taint_queries();
         }
     }
 
@@ -2304,6 +2507,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.hud_radar_group = 0;
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -7278,7 +7482,13 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            // (From larp: the HUD layout's viewport, `crate::hud_layout`.)
+            let hud = self.hud_viewport();
+            let frontend =
+                hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
+            if let Some(viewport) = hud {
+                self.set_hud_scissors(list, viewport);
+            }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
@@ -7287,6 +7497,9 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if hud.is_some() {
+                self.sync_scissors(list, true);
+            }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -7332,6 +7545,95 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    /// From larp: the title's scissors, authored on the 3840x2160 canvas,
+    /// mapped into the HUD layout's `viewport` ([`Self::hud_viewport`]) and
+    /// clamped to the bound targets as Darner's own are. The draw puts the
+    /// title's back after it ([`Self::sync_scissors`]).
+    fn set_hud_scissors(&self, list: &HostList, viewport: D3D12_VIEWPORT) {
+        if self.scissors.is_empty() {
+            return;
+        }
+        let rects: Vec<RECT> = self
+            .scissors
+            .iter()
+            .map(|r| {
+                clamp_scissor(
+                    RECT {
+                        left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
+                        right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
+                        top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
+                        bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
+                    },
+                    self.target_bounds,
+                )
+            })
+            .collect();
+        scissors(list, &rects);
+    }
+
+    /// From larp: with the HUD layout on (`crate::hud_layout::active`, the
+    /// F1 minimap placement and scale on a native output), the viewport a
+    /// HUD draw into the 3840x2160 interface target is made under: the
+    /// radar group (its stencil quad, the radar texture, then its clock and
+    /// glyph) placed and scaled as asked, the rest of the HUD on the
+    /// layout's stage. `None` for any other draw.
+    fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
+        if !crate::hud_layout::active() {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else { return None };
+        let resource = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        let [viewport] = self.viewports.as_slice() else { return None };
+        let viewport = *viewport;
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
+            || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
+        {
+            return None;
+        }
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        // A stencil quad begins the radar background group. Identify its
+        // geometry as well as its shader, since menus use the same shader.
+        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
+            let matched = (|| {
+                let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+                let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
+                let mut bytes = [0u8; 16];
+                if !crate::host::read_into(address as *const u8, &mut bytes) {
+                    return None;
+                }
+                let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
+                let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
+                Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
+            })()
+            .unwrap_or(false);
+            self.hud_radar_group = u8::from(matched);
+        }
+        let minimap = (|| {
+            if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
+                || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
+            {
+                return None;
+            }
+            let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+            let View::Shader(source, _) = crate::descriptor::view(*table)? else { return None };
+            let source = crate::resource::host_copy_made(source as This)?;
+            // SAFETY: the shared host copy remains live for this query.
+            let source = unsafe { source.texture.GetDesc() };
+            // The isolated radar surface observed in the retail Series X capture.
+            Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
+        })()
+        .unwrap_or(false);
+        let radar_group = self.hud_radar_group != 0;
+        if minimap {
+            // The adjacent clock and mouse glyph are submitted after the
+            // radar texture, until the next stencil group starts.
+            self.hud_radar_group = 2;
+        }
+        crate::hud_layout::viewport(viewport, minimap || radar_group)
     }
 
     /// With a 1440p output (`DARNER_NATIVE_1440P=1`, set by the runner when
@@ -7472,11 +7774,21 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            // (From larp: the HUD layout's viewport, `crate::hud_layout`.)
+            let hud = self.hud_viewport();
+            if let Some(viewport) = hud {
+                self.set_hud_scissors(list, viewport);
+                viewports(list, &[viewport]);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if hud.is_some() {
+                self.sync_scissors(list, true);
+                viewports(list, &self.viewports);
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
