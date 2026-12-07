@@ -24,6 +24,8 @@ mod alias_rt;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod backing;
 #[cfg(windows)]
+mod barq;
+#[cfg(windows)]
 mod barstat;
 mod ambient;
 mod bench;

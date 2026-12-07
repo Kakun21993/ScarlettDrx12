@@ -1467,8 +1467,9 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        // SAFETY: an open list and a live texture (held by the list's states, and by the queue while
+        // it waits there).
+        unsafe { crate::barstat::rb_queued(&list.list, &[barrier]) };
         enhanced::use_moved(list);
     }
     list.flush_activations();

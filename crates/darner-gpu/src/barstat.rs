@@ -243,11 +243,42 @@ pub(crate) fn engaged() -> bool {
 #[derive(Default)]
 pub(crate) struct Shared {
     inner: std::sync::Mutex<Inner>,
+    /// Barriers in the queue, for a look without the lock.
+    queued: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Default)]
 struct Inner {
     tally: Tally,
+    /// Barriers waiting for the list's next piece of work (`crate::barq`).
+    queue: crate::barq::Queue,
+    /// The resources they name, held until they are recorded.
+    keep: Vec<ID3D12Resource>,
+}
+
+impl Inner {
+    /// Queues `b`, holding what it names.
+    fn push(&mut self, b: &D3D12_RESOURCE_BARRIER) {
+        let Some(bar) = crate::barq::Bar::of(b) else { return };
+        let mut hold = |r: &Option<ID3D12Resource>| {
+            if let Some(r) = r {
+                self.keep.push(r.clone());
+            }
+        };
+        // SAFETY: the type says which member is set.
+        unsafe {
+            match b.Type {
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => hold(&b.Anonymous.Transition.pResource),
+                D3D12_RESOURCE_BARRIER_TYPE_UAV => hold(&b.Anonymous.UAV.pResource),
+                D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+                    hold(&b.Anonymous.Aliasing.pResourceBefore);
+                    hold(&b.Anonymous.Aliasing.pResourceAfter);
+                }
+                _ => {}
+            }
+        }
+        self.queue.push(bar);
+    }
 }
 
 impl Shared {
@@ -255,11 +286,76 @@ impl Shared {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The list was reset or closed: what was counted since its last work goes.
+    /// The list was reset: what was counted since its last work goes, and the barriers not yet
+    /// recorded go with the recording.
     pub(crate) fn forget(&self) {
         if engaged() {
-            self.inner().tally = Tally::default();
+            let mut inner = self.inner();
+            inner.tally = Tally::default();
+            inner.queue.clear();
+            inner.keep.clear();
+            self.queued.store(0, Relaxed);
+            drop(inner);
+            if check_mode() {
+                crate::barq::check::PENDING
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(_, s)| !std::ptr::eq(&**s, self));
+            }
         }
+    }
+
+    /// Barriers were queued on `list`: noted for the quick look of [`work`] (and the watch of
+    /// `DARNER_BARRIER_BATCH=check`).
+    fn queued_now(self: &std::sync::Arc<Self>, inner: &Inner, list: &ID3D12GraphicsCommandList) {
+        use windows::core::Interface;
+        let was = self.queued.swap(inner.queue.len() as u32, Relaxed);
+        if was == 0 && check_mode() {
+            let at = list.as_raw() as usize;
+            let mut pending = crate::barq::check::PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.iter().any(|(_, s)| std::sync::Arc::ptr_eq(s, self)) {
+                pending.push((at, self.clone()));
+            }
+        }
+    }
+
+    /// Records the queue on `list` (one call, or more where one subresource moves twice).
+    ///
+    /// # Safety
+    /// `list` is the open list the queue belongs to.
+    unsafe fn flush(&self, inner: &mut Inner, list: &ID3D12GraphicsCommandList) {
+        if inner.queue.is_empty() {
+            return;
+        }
+        add_cause(MERGED, u64::from(inner.queue.take_merged()));
+        let calls = inner.queue.calls();
+        crate::barq::check::FLUSHING.set(true);
+        for call in &calls {
+            if on() {
+                count_kinds(call);
+            }
+            add_cause(FLUSHES, 1);
+            // SAFETY: the caller's; `keep` holds every resource named.
+            unsafe { list.ResourceBarrier(call) };
+        }
+        crate::barq::check::FLUSHING.set(false);
+        inner.keep.clear();
+        if self.queued.swap(0, Relaxed) != 0 && check_mode() {
+            crate::barq::check::PENDING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, s)| !std::ptr::eq(&**s, self));
+        }
+    }
+
+    /// Records what is queued on `list` now; how many barriers were waiting (the watch of
+    /// `DARNER_BARRIER_BATCH=check`).
+    pub(crate) fn flush_now(&self, list: &ID3D12GraphicsCommandList) -> usize {
+        let mut inner = self.inner();
+        let n = inner.queue.len();
+        // SAFETY: the watch calls this with the list the method was called on, open.
+        unsafe { self.flush(&mut inner, list) };
+        n
     }
 }
 
@@ -272,15 +368,21 @@ pub(crate) fn home(list: &crate::host::HostList) {
     }
     use windows::core::Interface;
     let raw = list.list.as_raw() as usize;
-    HOME.with_borrow_mut(|home| {
-        if home.as_ref().is_none_or(|h| h.0 != raw || !std::sync::Arc::ptr_eq(&h.1, &list.bars)) {
+    let new = HOME.with_borrow_mut(|home| {
+        let new = home.as_ref().is_none_or(|h| h.0 != raw || !std::sync::Arc::ptr_eq(&h.1, &list.bars));
+        if new {
             *home = Some((raw, list.bars.clone()));
         }
+        new
     });
+    // (A list's method table can change at its close and reset: looked at again with each new home.)
+    if new && check_mode() {
+        crate::barq::check::watch(&list.list);
+    }
 }
 
 /// `f` on the barrier state of `list`, if this thread is homed on it.
-fn homed<R>(list: &impl windows::core::Interface, f: impl FnOnce(&Shared) -> R) -> Option<R> {
+fn homed<R>(list: &impl windows::core::Interface, f: impl FnOnce(&std::sync::Arc<Shared>) -> R) -> Option<R> {
     let raw = list.as_raw() as usize;
     HOME.with_borrow(|home| home.as_ref().filter(|h| h.0 == raw).map(|h| f(&h.1)))
 }
@@ -295,15 +397,27 @@ pub(crate) enum Work {
     Other,
 }
 
-/// Called just before `list` records a piece of work: the barriers since the last are settled.
+/// Called just before `list` records a piece of work: the barriers queued on it are recorded first
+/// (`DARNER_BARRIER_BATCH`), and those since the last piece of work are settled.
 #[inline]
 pub(crate) fn work(list: &impl windows::core::Interface, kind: Work) {
     if !engaged() {
         return;
     }
     homed(list, |s| {
-        if on() {
-            s.inner().tally.settle(kind);
+        let stats = on();
+        if !stats && s.queued.load(Relaxed) == 0 {
+            return;
+        }
+        let mut inner = s.inner();
+        if !inner.queue.is_empty()
+            && let Ok(l) = list.cast::<ID3D12GraphicsCommandList>()
+        {
+            // SAFETY: the list is open: work is about to be recorded into it.
+            unsafe { s.flush(&mut inner, &l) };
+        }
+        if stats {
+            inner.tally.settle(kind);
         }
     });
 }
@@ -454,7 +568,10 @@ const BEFORE_TEXTURES: usize = BEFORE_DISPATCH + KINDS;
 const BEFORE_BUFFERS: usize = BEFORE_TEXTURES + 1;
 const PAIRS: usize = BEFORE_BUFFERS + 1;
 const APART: usize = PAIRS + 1;
-const CAUSE_SLOTS: usize = APART + 1;
+/// `DARNER_BARRIER_BATCH`: barriers asked for and dropped by merging; calls the queue was recorded in.
+const MERGED: usize = APART + 1;
+const FLUSHES: usize = MERGED + 1;
+const CAUSE_SLOTS: usize = FLUSHES + 1;
 
 static CAUSES: [AtomicU64; CAUSE_SLOTS] = [const { AtomicU64::new(0) }; CAUSE_SLOTS];
 
@@ -675,7 +792,9 @@ pub(crate) fn log(frames: f64) {
         "barrier causes per frame (DARNER_BARRIER_STATS=1): the title's dispatches by our ResourceBarrier calls just \
          before them: 0: {:.0}, 1: {:.0}, 2: {:.0}, 3+: {:.0}; barriers before them by cause: {kinds}; by resource: \
          title texture {:.0}, buffer of ours {:.0}; A->B->A pairs within one bind {:.0}; transitions in another call than \
-         a global wait with no work between {:.0}",
+         a global wait with no work between {:.0}; batched (DARNER_BARRIER_BATCH): queue recorded in {:.0} calls, \
+         barriers merged away {:.0}, check misses {:.1} (barriers found queued at a work call or close that did not \
+         record them; must be 0)",
         k[DISPATCHES_AFTER],
         k[DISPATCHES_AFTER + 1],
         k[DISPATCHES_AFTER + 2],
@@ -684,6 +803,9 @@ pub(crate) fn log(frames: f64) {
         k[BEFORE_BUFFERS],
         k[PAIRS],
         k[APART],
+        k[FLUSHES],
+        k[MERGED],
+        crate::barq::check::MISSES.swap(0, Relaxed) as f64 / frames,
     );
 }
 

@@ -295,7 +295,7 @@ pub(crate) mod check {
                 vec![$({
                     // The compiler checks the function's type here.
                     let _ = |v: &mut $vtbl| v.$name = $name;
-                    (slot!($vtbl.$name), $name as usize, stringify!($vtbl) != "ID3D12GraphicsCommandList_Vtbl")
+                    (slot!($vtbl.$name), $name as *const () as usize, stringify!($vtbl) != "ID3D12GraphicsCommandList_Vtbl")
                 }),*]
             }
         };
