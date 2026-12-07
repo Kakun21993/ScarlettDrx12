@@ -55,7 +55,12 @@ use crate::resource::HostTexture;
 pub fn ported_card_only_mips_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_PORTED_CARD_ONLY_MIPS").is_some_and(|v| v == "1");
+        // The full mip streaming port (`DARNER_STREAM_ARENA=1` or `DARNER_PORTED_HOOKS=1`, which
+        // install `crate::mips`) decides the same texture memory's fate: this fallback stays off.
+        let full = ["DARNER_STREAM_ARENA", "DARNER_PORTED_HOOKS"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| v == "1"));
+        let on = !full && std::env::var_os("DARNER_PORTED_CARD_ONLY_MIPS").is_some_and(|v| v == "1");
         if on {
             tracing::info!(
                 "streamed textures: title memory given up at the first upload, kept textures reused by content \

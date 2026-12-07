@@ -31,6 +31,9 @@ pub(crate) const SWITCHES: &[(&str, &str)] = &[
     // on the card only under the port source's kept-mip cap.
     ("DARNER_TEX_DISCARD", "1"),
     ("DARNER_PORTED_CARD_ONLY_MIPS", "1"),
+    // The port source's mip streaming (`crate::mips`, installed with the stream arena): the
+    // title's stream pool committed as handed out; card-only mips above then stays off.
+    ("DARNER_STREAM_ARENA", "1"),
     // Idle windows let go after the port source's 10 s (2-5 s when RAM or the card is short),
     // and no new card copies while the PC has under 768 MB of RAM free.
     ("DARNER_PORTED_WINDOW_IDLE_MS", "10000"),
@@ -320,7 +323,6 @@ mod tests {
         for held in [
             "DARNER_PORTED_HOOKS",
             "DARNER_ALIAS_ON_CARD",
-            "DARNER_STREAM_ARENA",
             "DARNER_INPLACE_VIEW",
             "DARNER_KEPT_MIPS_MB",
             "DARNER_KEEP_FREED",
