@@ -352,6 +352,16 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     darner_hle::modules::lifecycle::wait_for_previous();
+    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
+    // normally or unwinds after startup (ported from larp (larpcity), commit
+    // bb3ce1d).
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            darner_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     let cfg = darner_core::Config::load()?;
     if let Some(dir) = cfg.prepare_page_files()? {
         darner_hle::modules::xmem::use_page_files(dir);

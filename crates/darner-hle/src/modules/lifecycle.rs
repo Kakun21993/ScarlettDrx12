@@ -1289,8 +1289,9 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // A pad left rumbling would run on until it is switched off.
-    crate::modules::gameinput::stop_rumble();
+    // A pad left rumbling, or with a stiff DualSense trigger, would stay so
+    // until it is switched off.
+    crate::modules::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     darner_gpu::pipeline::save_pipeline_cache();

@@ -86,14 +86,45 @@ pub fn playstation_pad_present() -> bool {
     }
 }
 
-/// Stops the motors of the PlayStation pads read over HID, before the
-/// process ends (XInput pads stop by themselves when it does).
-pub(crate) fn stop_rumble() {
+/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on the
+/// PlayStation pads read over HID (XInput pads stop by themselves when the
+/// process ends), and stops USB PadHaptics streaming. Safe to call from any
+/// exit path (`lifecycle::end`, `kernel::exit`, crashes); the pad readers'
+/// release reports are waited for (at most 250 ms). Ported from larp
+/// (larpcity), commit bb3ce1d.
+pub fn shutdown() {
     #[cfg(windows)]
-    if playstation::stop_rumble() {
-        // Their readers send it with their next report.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    {
+        haptics::stop();
+        playstation::stop_rumble();
     }
+}
+
+/// Releases the pads on Ctrl+C or when the console closes (ported from larp
+/// (larpcity), commit bb3ce1d).
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            shutdown();
+        }
+        0 // FALSE: continue to default handler after pads are released.
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
 }
 
 /// The documented errors.
@@ -839,8 +870,11 @@ fn rumble_motors(index: usize) -> u32 {
     if index > FALLBACK {
         return 0;
     }
+    // Also when no PlayStation pad is connected yet, unless adaptive triggers
+    // are disabled: a pad that connects late gets the trigger rumble too
+    // (ported from larp (larpcity), commit bb3ce1d).
     #[cfg(any(windows, test))]
-    if playstation::enabled() {
+    if playstation::hooks_enabled() {
         return 0xF;
     }
     0x3
@@ -2081,6 +2115,8 @@ pub(crate) fn module() -> HleModule {
     playstation::install_hook();
     #[cfg(windows)]
     haptics::install();
+    #[cfg(windows)]
+    install_console_ctrl_handler();
     HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],

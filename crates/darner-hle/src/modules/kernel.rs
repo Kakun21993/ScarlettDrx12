@@ -376,6 +376,9 @@ pub extern "C" fn exit(code: i32) -> ! {
     #[cfg(windows)]
     darner_gpu::touch_audit::report("exit");
     tracing::warn!(code, from = %host::callers(), "title exits");
+    // Pads released on every exit path (ported from larp (larpcity), commit
+    // bb3ce1d).
+    super::gameinput::shutdown();
     host::exit(code)
 }
 
@@ -388,6 +391,7 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
     #[cfg(windows)]
     darner_gpu::touch_audit::report("exit");
     tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
+    super::gameinput::shutdown();
     #[cfg(windows)]
     darner_loader::exit_notices();
     host::exit_process(code)
@@ -396,6 +400,7 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title aborts");
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -403,6 +408,7 @@ pub extern "C" fn abort() -> ! {
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title calls terminate");
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -438,6 +444,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
+        super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
 }
