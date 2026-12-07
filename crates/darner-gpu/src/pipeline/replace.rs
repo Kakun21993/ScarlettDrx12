@@ -442,6 +442,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: vec![4],
             root_indexed_views: Vec::new(),
+            table_cbvs: Vec::new(),
         }
     }
 
