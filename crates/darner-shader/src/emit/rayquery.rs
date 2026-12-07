@@ -5272,8 +5272,8 @@ fn find_attr_loads(
 ) -> Result<(), String> {
     // Expand `inst_ptr_roots` and `tri_ptr_roots` through `v_mov_b32` and PHIs in `sites`.
     let site_blocks: HashSet<usize> = sites.iter().map(|&(b, _)| b).collect();
-    let inst_ptrs = expand_ptr_vals(ir, inst_ptr_roots, &site_blocks);
-    let tri_ptrs = expand_ptr_vals(ir, tri_ptr_roots, &site_blocks);
+    let inst_ptrs = expand_ptr_vals(ir, st, inst_ptr_roots, &site_blocks);
+    let tri_ptrs = expand_ptr_vals(ir, st, tri_ptr_roots, &site_blocks);
     let mut meets = crate::structure::Meets::exact();
 
     // Pass 1: Find all instance-node loads (`tlas_base + ((inst_ptr >> 3) << 6) + offset`).
@@ -6158,7 +6158,12 @@ fn classify_tri_vertex_loads(
     roles
 }
 
-fn expand_ptr_vals(ir: &IrIndex<'_>, roots: &HashSet<Value>, allowed_blocks: &HashSet<usize>) -> HashSet<Value> {
+fn expand_ptr_vals(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    roots: &HashSet<Value>,
+    allowed_blocks: &HashSet<usize>,
+) -> HashSet<Value> {
     let mut set = roots.clone();
     let mut work: Vec<Value> = roots.iter().copied().collect();
     while let Some(v) = work.pop() {
@@ -6168,7 +6173,11 @@ fn expand_ptr_vals(ir: &IrIndex<'_>, roots: &HashSet<Value>, allowed_blocks: &Ha
                     continue;
                 }
                 let ui = ir.inst(u);
+                // (a copy's old destination read: kept only in the lanes a guarded copy skips;
+                // every lane that runs an unguarded one gets the copied value instead)
+                let copied = ui.reads.iter().any(|&(r, rv)| rv == v && is_explicit_read(ui, r));
                 if matches!(ui.name(), "v_mov_b32" | "s_mov_b32")
+                    && (copied || st.guards[u.0][u.1].is_some())
                     && let Some(w) = primary_write(ui)
                     && set.insert(w)
                 {
