@@ -521,12 +521,23 @@ pub(crate) fn holds_any() -> bool {
 /// slot that hold it do). Called for memory the runtime maps anew, and
 /// before the title's own `VirtualFree` (`crate::watch::title_memory_freed`).
 pub fn title_memory_freeing(at: usize, len: usize) {
+    title_memory_letting_go(at, len, false);
+}
+
+/// [`title_memory_freeing`] for the title's `VirtualProtect`: what is in place is let go the
+/// same way, but the bytes stay what they were (page buffers' tiles there are not marked freed,
+/// `crate::shadow::paged_freed`).
+pub fn title_memory_protecting(at: usize, len: usize) {
+    title_memory_letting_go(at, len, true);
+}
+
+fn title_memory_letting_go(at: usize, len: usize, bytes_kept: bool) {
     // Our shared region heaps there: the title's addresses show other pages now.
     forget_regions(at, len);
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
     // `DARNER_PAGE_BUFFERS=2`: tiles of copies held page by page there give their memory back.
-    crate::shadow::paged_freed(at as u64, len as u64);
+    crate::shadow::paged_freed(at as u64, len as u64, bytes_kept);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -1492,7 +1503,7 @@ impl Rig {
 
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
-    fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
+    pub(crate) fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
         const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; then the

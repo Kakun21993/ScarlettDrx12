@@ -1042,7 +1042,11 @@ fn paged_noted(shadow: &Arc<Shadow>) {
 /// runtime maps other pages there (`crate::inplace::title_memory_freeing`). The tiles of copies
 /// held page by page that lie wholly inside and that the card never wrote give their memory back
 /// at the next send ([`Shadow::pages_freed`]).
-pub(crate) fn paged_freed(at: u64, len: u64) {
+///
+/// `bytes_kept`: the title only changes the protection (`VirtualProtect`): the bytes stay, so
+/// mode 3 does not mark the tiles freed (`crate::pagebuf::Paged::freed_kept`, trimmed by
+/// `DARNER_PAGE_BUFFERS_TRIM`).
+pub(crate) fn paged_freed(at: u64, len: u64, bytes_kept: bool) {
     // `DARNER_PAGE_BUFFERS=3`: nothing is unmapped; the bytes under tiles that keep their memory
     // are counted for the report.
     if len != 0 && crate::pagebuf::three() {
@@ -1058,7 +1062,7 @@ pub(crate) fn paged_freed(at: u64, len: u64) {
             if let Some(paged) = shadow.card.as_ref().and_then(|c| c.paged.as_ref()) {
                 let from = at.max(shadow.start) - shadow.start;
                 let to = end.min(shadow.start + shadow.len) - shadow.start;
-                let kept = paged.freed_kept(from as usize, to as usize);
+                let kept = paged.freed_kept(from as usize, to as usize, !bytes_kept);
                 crate::pagebuf::STATS[24].fetch_add(kept, Ordering::Relaxed);
             }
         }
@@ -1088,6 +1092,9 @@ pub(crate) fn paged_freed(at: u64, len: u64) {
 /// asked to move to the card: at most [`paged_move_tiles`] a time. They move at their copy's
 /// next send (`crate::pagebuf::Paged::admit`, `Paged::map`).
 pub(crate) fn paged_sweep(frame: u64) {
+    if frame != 0 && crate::pagebuf::trim_on() && frame.is_multiple_of(crate::pagebuf::trim_frames()) {
+        paged_trim();
+    }
     let every = paged_move_frames();
     if frame == 0 || every == 0 || !crate::pagebuf::two() || !frame.is_multiple_of(every) {
         return;
@@ -1112,6 +1119,32 @@ pub(crate) fn paged_sweep(frame: u64) {
         let (ranges, asked) = paged.want_card(left);
         left -= asked.min(left);
         shadow.card_changed_runs(ranges.into_iter());
+    }
+}
+
+/// `DARNER_PAGE_BUFFERS_TRIM=1` (mode 3), once in `crate::pagebuf::trim_frames` frames: the
+/// windows written straight in give back the tiles whose title memory the title freed and that
+/// no refresh wrote for a whole sweep since (`crate::pagebuf::Paged::trim`); their mappings to
+/// nothing go to the queue with the next submission's sends ([`card_dirty`]).
+fn paged_trim() {
+    let copies: Vec<Arc<Shadow>> =
+        PAGED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect();
+    for shadow in copies {
+        let Some(card) = &shadow.card else {
+            continue;
+        };
+        let Some(paged) = card.paged.as_ref().filter(|p| p.is_direct()) else {
+            continue;
+        };
+        if paged.trim() == 0 {
+            continue;
+        }
+        // On the list of copies the next send looks at, with nothing to send.
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
     }
 }
 
@@ -2202,7 +2235,9 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
                     paged.sent(&ranges);
                     // `DARNER_PAGE_BUFFERS=3`: tiles a refresh wrote straight in, mapped ahead of
                     // this send's list (with no bytes of theirs in it).
-                    plan.direct = paged.take_pending();
+                    // (`DARNER_PAGE_BUFFERS_TRIM`: and the memory of tiles given back, retired
+                    // once their mappings to nothing are on the queue.)
+                    (plan.direct, plan.trimmed) = paged.take_direct();
                     // `DARNER_PAGE_BUFFERS=4`: hot tiles' moves and sends.
                     if crate::pagebuf::four()
                         && let Some(host) = host()

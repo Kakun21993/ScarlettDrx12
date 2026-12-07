@@ -297,6 +297,9 @@ mod hlsl;
 mod mesh_rest;
 #[cfg(windows)]
 mod inplace;
+/// Test only: page buffers' tiles on the title's own memory (refused by the runtime).
+#[cfg(all(windows, test))]
+mod titletiles_probe;
 pub(crate) mod gpu_owned;
 /// The title's alias pool mapped uncommitted (`DARNER_ALIAS_ON_CARD=1`).
 #[cfg(windows)]
@@ -595,7 +598,7 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 }
 
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_committed, title_memory_section_gone};
+pub use inplace::{title_memory_freeing, title_memory_protecting, title_memory_section, title_memory_section_committed, title_memory_section_gone};
 
 /// A view of title memory mapped at `[at, at + len)` from `section` at
 /// `offset`: Darner's `inplace` keeps it, and the port source's `titleviews` (the
