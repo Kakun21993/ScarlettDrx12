@@ -5187,7 +5187,7 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use darner_gpu::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
-    darner_gpu::title_memory_freeing(address as usize, size.max(1));
+    darner_gpu::title_memory_protecting(address as usize, size.max(1));
     materialize_for(address as usize, size, Touch::TitleCall);
     // The console's GPU bits are no host CPU protection: forward the CPU part
     // only (Windows refuses a value with them, and then the GPU change was

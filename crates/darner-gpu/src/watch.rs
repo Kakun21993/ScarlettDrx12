@@ -6339,7 +6339,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // (Its heap goes when the last list and slot that hold it do; until
     // then the title's call fails, as it did.)
     let (need_inplace, need_texture) = (crate::inplace::holds_any(), crate::texture::has_host_written_ranges());
-    if need_inplace || need_texture {
+    // `DARNER_PAGE_BUFFERS_TRIM`: page buffers' tiles over the freed bytes are marked freed (the
+    // trim gives back those no refresh writes again), with nothing in place too.
+    let need_trim = crate::pagebuf::trim_on();
+    if need_inplace || need_texture || need_trim {
         let bytes = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
         if bytes != 0 {
             if need_texture {
@@ -6347,6 +6350,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
             }
             if need_inplace {
                 crate::inplace::title_memory_freeing(at, bytes);
+            } else if need_trim {
+                crate::shadow::paged_freed(at as u64, bytes as u64, false);
             }
         }
     }
