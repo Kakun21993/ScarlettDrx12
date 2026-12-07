@@ -20972,8 +20972,9 @@ impl Meter {
                 let waits = crate::descriptor::LOCK_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
                 let passes = crate::draw::HEAP_TEXTURE_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 let slots = crate::draw::HEAP_TEXTURE_SLOTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
-                // (Empty unless `DARNER_TEXSPK_PASS_MS=auto` chose budgets.)
-                let auto = crate::draw::texspk_auto_line();
+                // (Empty unless `DARNER_TEXSPK_PASS_MS=auto` chose budgets;
+                // the frames' totals against the cap with it set.)
+                let auto = crate::draw::texspk_auto_line() + &crate::draw::texspk_clock_line();
                 if all > 0 {
                     tracing::info!(
                         "the pass over textures picked by index, in the last 5 seconds: {all} ms in all, of them {looks} ms looking \

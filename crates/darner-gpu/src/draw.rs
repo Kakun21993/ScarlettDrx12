@@ -5748,11 +5748,12 @@ impl State {
         // of time or bytes" reached seconds there.
         let pressured = crate::residency::pressured() && !crate::asked_for!("DARNER_TEXTURE_CATCHUP_PRESSURED");
         let vram_budget = memory.map(|[budget, ..]| budget);
-        // With `DARNER_DUE_INDEX=1` and `DARNER_TEXSPK_PASS_MS` set, skip the
-        // queue prep and due snapshot when this frame's pass time ceiling is
-        // already spent (even under catch-up scaling), while still flipping
-        // views whose uploads finished.
-        if crate::descriptor::host::due_index()
+        // With `DARNER_DUE_INDEX=1` (or `DARNER_TEXSPK_SHARED_CLOCK=1`) and
+        // `DARNER_TEXSPK_PASS_MS` set, skip the queue prep and due snapshot
+        // when this frame's pass time ceiling is already spent (even under
+        // catch-up scaling), while still flipping views whose uploads
+        // finished.
+        if (crate::descriptor::host::due_index() || pass_clock::shared())
             && frame_pass
             && let Some(setting) = texspk_pass_setting()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
@@ -5760,6 +5761,7 @@ impl State {
             let catching = catchup && (room || catchup_full) && !pressured;
             let max_cap = texspk_frame_cap_ms(setting, vram_budget, room || catching, pressured, catching);
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
+                pass_clock::AT_CAP.fetch_add(1, Ordering::Relaxed);
                 before(1, || {
                     host.texture_views_remade();
                     host.texture_slots_flip();
@@ -5964,11 +5966,15 @@ impl State {
 
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `DARNER_TEXSPK_PASS_MS` together
-        // ([`texspk_pass_ms`]).
+        // ([`texspk_pass_ms`]); with `DARNER_TEXSPK_SHARED_CLOCK=1` against
+        // the frame's total as the runs go ([`pass_clock`]).
+        let mut clock = None;
         let span = match texspk_pass_setting() {
             Some(setting) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
-                    PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+                    // (The last frame's total into the 5-second line, and
+                    // this frame's from 0.)
+                    pass_clock::frame_ended();
                     // `auto`: the frame's baseline, once a frame
                     // ([`pass_auto`]); a run of this frame on another thread
                     // at this moment may still take the last frame's.
@@ -5979,7 +5985,17 @@ impl State {
                 // (Past the line only with `DARNER_TEXTURE_CATCHUP_FULL=1`: the
                 // catch-up's cap then, not the plain one.)
                 let cap = texspk_frame_cap_ms(setting, vram_budget, room || catchup_active, pressured, catchup_active);
-                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
+                let cap_ns = cap.saturating_mul(1_000_000);
+                pass_clock::FRAME_CAP_NANOS.fetch_max(cap_ns, Ordering::Relaxed);
+                let spent = PASS_FRAME_NANOS.load(Ordering::Relaxed);
+                if spent >= cap_ns {
+                    pass_clock::AT_CAP.fetch_add(1, Ordering::Relaxed);
+                }
+                // (From the run's start: the prep above counts too.)
+                if pass_clock::shared() {
+                    clock = Some(pass_clock::Run::new(frame, cap_ns, entered));
+                }
+                pass_span_left(span, cap, spent)
             }
             _ => span,
         };
@@ -6016,7 +6032,14 @@ impl State {
             };
             let (index, write) = due[pos];
             let knew = known[pos];
-            let at_time = began.elapsed() > span;
+            let at_time = match clock.as_mut() {
+                // The run's own time, and the frame's total against its cap.
+                Some(clock) => {
+                    let now = std::time::Instant::now();
+                    now.duration_since(began) > span || clock.reached(now)
+                }
+                None => began.elapsed() > span,
+            };
             let is_urgent = !urgent.is_empty() && urgent.contains(&index);
             if (at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most) && !is_urgent {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
@@ -6738,7 +6761,10 @@ impl State {
             TEX_PASS[0].fetch_add(before_loop.saturating_add(took), Ordering::Relaxed);
             TEX_PASS[1].fetch_add(1, Ordering::Relaxed);
         }
-        if frame_pass && texspk_pass_ms().is_some() {
+        if let Some(clock) = clock {
+            // (What the loop has not added yet.)
+            clock.end(before_loop.saturating_add(took));
+        } else if frame_pass && texspk_pass_ms().is_some() {
             PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
         }
         served
@@ -11195,6 +11221,133 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
 
+/// `DARNER_TEXSPK_SHARED_CLOCK=1` (off, under test): a frame's runs of the
+/// pass are held to the frame's cap together while they run. Without it the
+/// frame's total ([`PASS_FRAME_NANOS`]) grows only at a run's end, and runs
+/// that start together on several threads each see the whole cap left: the
+/// cap bounds each run, not the frame (on a route at 1440p the pass took
+/// 46.8 ms in slow frames against 5.2 ms in others; 206 of 254 frames over
+/// 40 ms had 15 ms or more of it). With it each run adds its time to the
+/// frame's total as it goes (every [`STEP_NS`] or more, from the run's
+/// start, its prep before the loop included), and the loop stops at the
+/// frame's total; a run that begins with the total at the cap only flips
+/// the slots whose uploads finished. Each run adds only its own time since
+/// its last addition, so the total never counts a run twice and goes down
+/// only at the next frame.
+///
+/// And for the pass's 5-second line, with or without it (frames with
+/// `DARNER_TEXSPK_PASS_MS` set): frames whose total passed their cap, the
+/// largest total, runs begun with the frame's total at the cap.
+mod pass_clock {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    use super::{PASS_FRAME, PASS_FRAME_NANOS};
+
+    /// A run adds its time to the frame's once this much has gathered.
+    pub(super) const STEP_NS: u64 = 250_000;
+
+    pub(super) fn shared() -> bool {
+        crate::asked_for!("DARNER_TEXSPK_SHARED_CLOCK")
+    }
+
+    /// The frame's cap (the largest a run of it used, ns), 0 before its
+    /// first run.
+    pub(super) static FRAME_CAP_NANOS: AtomicU64 = AtomicU64::new(0);
+    /// Runs begun with the frame's total at its cap, since the last line.
+    pub(super) static AT_CAP: AtomicU64 = AtomicU64::new(0);
+    /// Since the last line: frames, those over their cap, the largest total.
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static OVER: AtomicU64 = AtomicU64::new(0);
+    static MOST_NANOS: AtomicU64 = AtomicU64::new(0);
+
+    /// At a frame's first run: the last frame's total into the line, and the
+    /// new frame's from 0.
+    pub(super) fn frame_ended() {
+        let spent = PASS_FRAME_NANOS.swap(0, Relaxed);
+        let cap = FRAME_CAP_NANOS.swap(0, Relaxed);
+        if cap == 0 {
+            return;
+        }
+        FRAMES.fetch_add(1, Relaxed);
+        MOST_NANOS.fetch_max(spent, Relaxed);
+        if spent > cap {
+            OVER.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// One run on the shared clock: its frame, the cap, when it last added
+    /// to the frame's total, and all it has added (or would have, had the
+    /// frame not moved on) since its start.
+    pub(super) struct Run {
+        frame: u64,
+        cap_ns: u64,
+        mark: Instant,
+        accounted: u64,
+    }
+
+    impl Run {
+        pub(super) fn new(frame: u64, cap_ns: u64, from: Instant) -> Run {
+            Run { frame, cap_ns, mark: from, accounted: 0 }
+        }
+
+        /// `ns` more of this run into its frame's total; the total after
+        /// it. A frame moved on gets none of it: then the run's own.
+        fn add(&self, ns: u64) -> u64 {
+            if PASS_FRAME.load(Relaxed) == self.frame {
+                PASS_FRAME_NANOS.fetch_add(ns, Relaxed).saturating_add(ns)
+            } else {
+                self.accounted
+            }
+        }
+
+        /// Whether the frame's runs reached the cap by `now`, this run's time
+        /// not yet added included (added once [`STEP_NS`] gathered).
+        pub(super) fn reached(&mut self, now: Instant) -> bool {
+            let delta = now.saturating_duration_since(self.mark).as_nanos() as u64;
+            let total = if delta >= STEP_NS {
+                self.mark = now;
+                self.accounted = self.accounted.saturating_add(delta);
+                self.add(delta)
+            } else if PASS_FRAME.load(Relaxed) == self.frame {
+                PASS_FRAME_NANOS.load(Relaxed).saturating_add(delta)
+            } else {
+                self.accounted.saturating_add(delta)
+            };
+            total >= self.cap_ns
+        }
+
+        /// At the run's end, `spent` ns from its start: the rest not added.
+        pub(super) fn end(mut self, spent: u64) {
+            let rest = spent.saturating_sub(self.accounted);
+            if rest > 0 {
+                self.accounted = spent;
+                self.add(rest);
+            }
+        }
+    }
+
+    /// The 5-second line's part (empty when no frame had a cap since the
+    /// last), and starts the period again.
+    pub(crate) fn take_line() -> String {
+        let frames = FRAMES.swap(0, Relaxed);
+        let over = OVER.swap(0, Relaxed);
+        let most = MOST_NANOS.swap(0, Relaxed);
+        let at_cap = AT_CAP.swap(0, Relaxed);
+        if frames == 0 && at_cap == 0 {
+            return String::new();
+        }
+        format!(
+            "; frames under DARNER_TEXSPK_PASS_MS {frames}, of them {over} with the pass's total past the cap, the largest total \
+             {:.1} ms; runs begun with the frame's total at the cap {at_cap} (shared clock {})",
+            most as f64 / 1e6,
+            if shared() { "on" } else { "off" }
+        )
+    }
+}
+
+pub(crate) use pass_clock::take_line as texspk_clock_line;
+
 /// The milliseconds a frame's runs of the pass over textures picked by index
 /// take together at most (`DARNER_TEXSPK_PASS_MS=<n>`, 1 to 1000; unset or
 /// 0: each run within `DARNER_TEXTURE_STAGE_MS` alone, as before). The
@@ -11475,6 +11628,47 @@ mod pass_auto_tests {
         assert_eq!(pass_cap_ms(12, false, Some(16 * GIB), true, false, false), 24);
         assert_eq!(pass_cap_ms(12, false, Some(16 * GIB), true, false, true), 36);
         assert_eq!(pass_cap_ms(12, false, Some(8 * GIB), true, false, false), 12);
+    }
+
+    /// The shared clock: two runs of a frame add their own time as they go
+    /// (a step at a time), each sees the other's, and their ends add only
+    /// what they had not; a frame moved on gets nothing of an older run.
+    #[test]
+    fn the_runs_of_a_frame_share_its_clock() {
+        use super::pass_clock::{Run, STEP_NS};
+        use super::{PASS_FRAME, PASS_FRAME_NANOS};
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::{Duration, Instant};
+        // (The only test that touches the frame's clock.)
+        const FRAME: u64 = u64::MAX - 77;
+        PASS_FRAME.store(FRAME, Relaxed);
+        PASS_FRAME_NANOS.store(0, Relaxed);
+        let t0 = Instant::now();
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        let cap = 8_000_000;
+        let mut a = Run::new(FRAME, cap, t0);
+        let mut b = Run::new(FRAME, cap, t0);
+        // Under a step: nothing added yet.
+        assert!(!a.reached(at(100)));
+        assert_eq!(PASS_FRAME_NANOS.load(Relaxed), 0);
+        assert!(!a.reached(at(3_000)));
+        assert!(!b.reached(at(3_000)));
+        assert_eq!(PASS_FRAME_NANOS.load(Relaxed), 6_000_000);
+        // Each alone is under the cap, together they are at it.
+        assert!(a.reached(at(5_000)));
+        assert_eq!(PASS_FRAME_NANOS.load(Relaxed), cap);
+        assert!(b.reached(at(3_000 + STEP_NS / 1000 - 1)));
+        // The ends add only the rest: a ran 5 ms, b 4.5 ms in all.
+        a.end(5_000_000);
+        b.end(4_500_000);
+        assert_eq!(PASS_FRAME_NANOS.load(Relaxed), 9_500_000);
+        // A run of a frame gone by adds nothing to the new one's.
+        let mut old = Run::new(FRAME, cap, t0);
+        PASS_FRAME.store(FRAME + 1, Relaxed);
+        PASS_FRAME_NANOS.store(0, Relaxed);
+        assert!(!old.reached(at(1_000)));
+        old.end(2_000_000);
+        assert_eq!(PASS_FRAME_NANOS.load(Relaxed), 0);
     }
 }
 
