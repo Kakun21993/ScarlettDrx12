@@ -102,6 +102,10 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 own.list.Close()?;
+                // The layer's own work on the direct queue: a compute
+                // submission on the second queue waits for it
+                // (`super::compute_queue`, `WHY_MAIN`).
+                let _cq = super::compute_queue::to_queue(&self.queue);
                 self.queue.ExecuteCommandLists(&[Some(own.list.cast::<ID3D12CommandList>()?)]);
                 Ok(())
             })()

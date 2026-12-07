@@ -7070,6 +7070,14 @@ impl HostHeap {
         // A view of a mip handle (`crate::mips`): its host slot is the
         // texture registry's (`crate::texevents`), never title memory.
         if crate::mips::installed() {
+            // A slot the title freed while it showed a texture of the
+            // registry keeps showing it until `crate::slotfree` gives it
+            // back (`crate::texevents::freed_held`): lists from before the
+            // free may still pick it by index.
+            if crate::texevents::freed_held(handle, record.as_ref().map(|r| &r.0), for_draw) {
+                drop(held);
+                return None;
+            }
             if let Some((view, _)) = &record
                 && is_mip_view(view)
             {

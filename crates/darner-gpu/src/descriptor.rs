@@ -316,13 +316,17 @@ fn with_shader_slot<R>(handle: u64, f: impl FnOnce(&Heap, u32) -> R) -> Option<R
 }
 
 /// The title is about to give the view slot at `handle` back to its pool
-/// of single views (`desc_view_pool_free`). (the port source: what the slot showed of
-/// the texture registry ended here, `crate::texevents::slot_freed`; cut
-/// (merge) with `crate::texevents`, the port source's texture events, not ported. Kept
-/// as an inert entry point for `darner_hle`.)
+/// of single views (`desc_view_pool_free`): what the slot showed of the
+/// texture registry ends here, and a slot that showed a texture of it keeps
+/// showing it until `crate::slotfree` gives the slot back
+/// (`crate::texevents::slot_freed`). Only with the mip streaming
+/// replacements installed (`crate::mips::installed`); otherwise nothing.
+/// (ported)
 #[cfg(windows)]
 pub fn view_slot_freeing(handle: u64) {
-    let _ = handle;
+    if crate::mips::installed() {
+        crate::texevents::slot_freed(handle);
+    }
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -344,6 +348,10 @@ pub fn view_slot_freed(handle: u64) {
 /// making of its descriptor design; here Darner's [`mirror`].)
 #[cfg(windows)]
 pub(crate) fn view_slot_returning(handle: u64) {
+    // A hold of a registry texture ends, the slot made null (ported).
+    if crate::mips::installed() {
+        crate::texevents::slot_returning(handle);
+    }
     let keeps = with_shader_slot(handle, |heap, index| matches!(heap.host.get(), Some(Some(host)) if host.keeps(index)));
     if keeps == Some(true) {
         mirror(handle);
