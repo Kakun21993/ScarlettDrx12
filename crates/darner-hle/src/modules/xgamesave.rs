@@ -242,6 +242,13 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // A version of another container's name is not this container's,
+        // and must not retire its older versions below (ported from larp
+        // (larpcity), commit 4a13f4b).
+        let expected = container_dir(Path::new(""), &name);
+        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+            continue;
+        }
         // Older versions go as far as they can. The newest readable one is
         // the container whatever is left below it, and a file another
         // program holds without letting it be deleted fails the removal:
@@ -1933,6 +1940,26 @@ mod tests {
         assert_eq!(containers(root), [("Slot".into(), slot.clone())]);
         assert!(slot.join("v1").is_dir(), "listing saves removed the last complete version");
         assert_eq!(state(root), old_state());
+
+        assert_eq!(update(root, "three", &[("a", Some("third a"))]), S_OK);
+        assert!(slot.join("v3").is_dir());
+        let blobs = vec![("a".into(), "third a".into()), ("b".into(), "old b".into())];
+        assert_eq!(state(root), Some(("three".into(), blobs)));
+    }
+
+    /// A newer version of another container's name in a slot's folder is
+    /// not the slot's: it neither hides nor removes the slot's save, and the
+    /// next update goes above it (after larp (larpcity), commit 4a13f4b).
+    #[test]
+    fn a_newer_version_of_another_name_keeps_the_slots_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let slot = container_dir(root, "Slot");
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        commit(&slot, 2, "another slot", "", &[("a", Source::Data(b"wrong slot"))]).unwrap();
+
+        assert_eq!(state(root), old_state());
+        assert!(slot.join("v1").is_dir(), "a version of another name removed the slot's save");
 
         assert_eq!(update(root, "three", &[("a", Some("third a"))]), S_OK);
         assert!(slot.join("v3").is_dir());
