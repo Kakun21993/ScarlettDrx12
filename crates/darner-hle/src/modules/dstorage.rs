@@ -1846,14 +1846,15 @@ impl Lane {
 
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// destination, memory sources need none (as on the console). zlib before
+/// BCPack also holds the inflated source beside the input, from a file or
+/// from memory. Ported from larp (larpcity), commit af51f8f (adapted: our
+/// plain file reads have no bounce buffer, so they still count nothing).
 fn staging_bytes(request: &Request) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
-    }
+    let file = buffered && request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(file) * u64::from(request.source_size) + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -3535,6 +3536,23 @@ mod tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+    /// Ported from larp (larpcity), commit af51f8f; a plain file read is
+    /// read straight into its destination here, so it holds nothing.
+    #[test]
+    fn the_staging_gate_charges_the_overlapping_decode_buffers() {
+        let size = |options| {
+            let mut read = request(options, std::ptr::null_mut(), 64 << 20, std::ptr::null(), 0, 8 << 20);
+            read.intermediate_size = 24 << 20;
+            staging_bytes(&read)
+        };
+        assert_eq!(size(0), 0);
+        assert_eq!(size(MEMORY_SOURCE), 0);
+        assert_eq!(size(ZLIB), 8 << 20);
+        assert_eq!(size(ZLIB | 2), STAGING);
+        assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+        assert_eq!(size(PAGE_DESTINATION), 8 << 20);
     }
 
     fn enqueue(queue: *mut c_void, request: &Request) {
