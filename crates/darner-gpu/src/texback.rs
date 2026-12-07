@@ -600,6 +600,12 @@ pub(crate) struct Back {
     ticket: Arc<Ticket>,
     /// Landed by the card: `buffer` holds nothing and [`land`] does nothing.
     card: Option<CardLand>,
+    /// With [`last_only`]: the address of the value of the predicate the copy runs under ([`arm`]'s
+    /// ring), set at submission ([`submitted`]).
+    last: Option<usize>,
+    /// Left out at its submission: a later list of it copies the same texture, so the copy did
+    /// not run and [`land`] does nothing.
+    left_out: bool,
 }
 
 impl Back {
@@ -652,6 +658,8 @@ impl Back {
             layout: tex.planes.into_iter().next().expect("single plane").layout,
             ticket: track(0, at, end),
             card: None,
+            last: None,
+            left_out: false,
         }
     }
 }
@@ -673,7 +681,7 @@ fn record_texture(
         match record_on_card(host, list, texture, &layout, &ticket, &footprints) {
             Some(card) => {
                 crate::rebar_pool::back_card(bytes);
-                let back = Back { buffer: ReadBack(None), footprints, layout, ticket, card: Some(card) };
+                let back = Back { buffer: ReadBack(None), footprints, layout, ticket, card: Some(card), last: None, left_out: false };
                 count(RECORDED, back.texels());
                 return Some(back);
             }
@@ -682,6 +690,14 @@ fn record_texture(
     }
     let buffer = host.read_back(footprints.total)?;
     let raw_dst = buffer.resource();
+    // `DARNER_TEXBACK_LAST=1`: under a predicate of its own, set to run; the submission sets it to
+    // skip if a later list of it copies the same texture ([`submitted`]).
+    let last = if last_only() { crate::texture::predicate_slot() } else { None };
+    if let Some((predicate, offset, _)) = last {
+        // SAFETY: an open list; a live upload buffer (GENERIC_READ holds PREDICATION). The title's
+        // lists set no predicate (the engine does not pass SetPredication on), so none is undone.
+        unsafe { list.SetPredication(predicate, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
+    }
     for (i, (footprint, _)) in footprints.subresources.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -698,7 +714,11 @@ fn record_texture(
         // SAFETY: an open list; the texture is in the copy-source state.
         { crate::texcopy::region(crate::texcopy::Cause::ReadBack, &to, &from, None); let _m = crate::marks::copy(list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
-    let back = Back { buffer, footprints, layout, ticket, card: None };
+    if last.is_some() {
+        // SAFETY: as above.
+        unsafe { list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+    }
+    let back = Back { buffer, footprints, layout, ticket, card: None, last: last.map(|(_, _, value)| value), left_out: false };
     count(RECORDED, back.texels());
     Some(back)
 }
@@ -891,6 +911,10 @@ pub(crate) fn land(back: &Back) {
     // buffer keeps alive). What the guards and the write epochs need is the same as for a CPU
     // landing: the range is declared written to the title's reads (`texture_back_ranges`), and the
     // epoch is recorded.
+    // Left out ([`submitted`]): its copy did not run; a later list's copy lands the same place.
+    if back.left_out {
+        return;
+    }
     if back.card.is_some() {
         count(CARD_LANDED, 0);
         if crate::watch::epochs_on() {
@@ -1002,13 +1026,29 @@ pub(crate) type Key = (usize, usize, usize);
 /// distinct textures copied in a frame (counted at submission), copies a later list of the same
 /// submission copied again ("superseded": their bytes are overwritten before the title can read
 /// them, which it does only once the submission has run), landings by the CPU and by the card
-/// (no texels).
-static STATS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+/// (no texels), copies left out by [`last_only`].
+static STATS: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
 const RECORDED: usize = 0;
 const DISTINCT: usize = 1;
 const SUPERSEDED: usize = 2;
 const LANDED: usize = 3;
 const CARD_LANDED: usize = 4;
+const LEFT_OUT: usize = 5;
+
+/// Whether, within one submission, only the last list that copies a texture back records its
+/// copy (`DARNER_TEXBACK_LAST=1`; off by default).
+///
+/// Why: every list that writes a texture of a kind copied back copies all of it at its close
+/// (23 copies a frame at a standstill, 2.06 megatexels, each with its state changes), and the
+/// title reads its memory only once the submission has run, so of the copies of one texture in a
+/// submission only the last one's bytes can ever be read. The lists close before the submission
+/// is known (on the title's recording threads), so each copy is recorded under a predicate of its
+/// own ([`crate::texture::predicate_slot`], set to run), and the submission, which sees its lists
+/// in their order before any is sent, sets the earlier ones to skip ([`submitted`]). Copies landed
+/// by the card (`DARNER_REBAR_POOLS`) are left as they are: their retile has a predicate already.
+fn last_only() -> bool {
+    crate::asked_for!("DARNER_TEXBACK_LAST")
+}
 
 fn count(what: usize, texels: u64) {
     STATS[what][0].fetch_add(1, Ordering::Relaxed);
@@ -1032,8 +1072,19 @@ pub(crate) fn superseded(lists: &[Vec<Key>]) -> Vec<Vec<bool>> {
 }
 
 /// A copy of a list being submitted, `superseded` if a later one of the submission lands the same
-/// ([`superseded`]): counted.
+/// ([`superseded`]): counted, and, recorded under its predicate ([`last_only`]), left out if
+/// superseded (set to skip, and not landed), else set to run. Before any list of the submission is
+/// sent; the host list runs once (the title's list gets a new one at each submission).
 pub(crate) fn submitted(back: &mut Back, superseded: bool) {
+    if let Some(value) = back.last {
+        back.left_out = superseded;
+        // SAFETY: the predicate's value in the mapped ring, taken when the copy was recorded; the
+        // list naming it is being submitted, not run yet.
+        unsafe { (value as *mut u64).write_volatile(u64::from(superseded)) };
+        if superseded {
+            count(LEFT_OUT, back.texels());
+        }
+    }
     static SEEN: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
     let texels = back.texels();
     let frame = crate::frame::current();
@@ -1063,7 +1114,8 @@ pub(crate) fn line(frames: f64) {
     }
     tracing::info!(
         "textures back per frame (DARNER_TEXTURE_BACK): {:.1} copies recorded ({:.2} megatexels), {:.1} distinct textures ({:.2}), \
-         {:.1} copies superseded by a later one in the same submission ({:.2}); {:.1} landed by the CPU, {:.1} by the card",
+         {:.1} copies superseded by a later one in the same submission ({:.2}); {:.1} landed by the CPU, {:.1} by the card; \
+         {:.1} left out (DARNER_TEXBACK_LAST=1) ({:.2})",
         t[RECORDED][0],
         t[RECORDED][1],
         t[DISTINCT][0],
@@ -1072,6 +1124,8 @@ pub(crate) fn line(frames: f64) {
         t[SUPERSEDED][1],
         t[LANDED][0],
         t[CARD_LANDED][0],
+        t[LEFT_OUT][0],
+        t[LEFT_OUT][1],
     );
 }
 
@@ -1116,6 +1170,17 @@ mod tests {
             let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             String::from_utf16_lossy(&desc.Description[..end])
         }
+    }
+
+    /// `DARNER_TEXBACK_LAST`: of the copies of one texture to one place in a submission, only the
+    /// last list's remains; a texture one list copies, or the same texture to another place, stays.
+    #[test]
+    fn only_the_last_copy_of_a_texture_in_a_submission_remains() {
+        let (a, b, c, a_moved) = ((1, 0x1000, 0x2000), (2, 0x2000, 0x3000), (3, 0x3000, 0x4000), (1, 0x8000, 0x9000));
+        let lists = vec![vec![a, b], vec![], vec![a, c], vec![b, a_moved]];
+        let gone = superseded(&lists);
+        assert_eq!(gone, vec![vec![true, true], vec![], vec![false, false], vec![false, false]]);
+        assert_eq!(superseded(&[vec![a, a]]), vec![vec![true, false]]);
     }
 
     #[test]
