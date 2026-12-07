@@ -791,11 +791,15 @@ pub fn program_loop_limits() -> &'static [(String, u32)] {
     })
 }
 
-/// `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index range
-/// whose loop ran toward the compute cap (4,096 rounds) on a frame of the boat scene; at 1,024
-/// (4 times what the scene needed: 256 drew the same) an RTX 2080 Ti's replayed frame took
-/// 0.88 ms less, picture unchanged (2026-12-02).
-const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "7b2c3c1db2298f44:1024";
+/// None. `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index
+/// range whose loop ran toward the compute cap (4,096 rounds) on a frame of the boat scene; at
+/// 1,024 an RTX 2080 Ti's replayed frame took 0.88 ms less, picture unchanged (2026-12-02), so
+/// it was named here at 1,024. That held for one standstill scene only: the range grows over a
+/// run (it reached the 4,096 cap every frame by 2026-12-04), and CNF-Larp 2026-12-06e saw the
+/// sun shadow in 16 x 16 tile staircases that grew over the run with the cap on, and turned
+/// it off. The stage's 4,096 applies again; `DARNER_SHADER_LOOP_LIMIT_OF=7b2c3c1db2298f44:1024`
+/// brings the cap back.
+const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "";
 
 /// The loop limit of its own `DARNER_SHADER_LOOP_LIMIT_OF` names for the program in `container`.
 pub fn program_loop_limit(container: &[u8]) -> Option<u32> {
@@ -2900,8 +2904,8 @@ mod tests {
             assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
         }
         assert_eq!(parse_program_loop_limits(None), []);
-        // The default names CS_ShadowTileBalanceRTCost at 1,024.
-        assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), [("7b2c3c1db2298f44".to_owned(), 1024)]);
+        // The default names no program (CS_ShadowTileBalanceRTCost's cap is off).
+        assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), []);
     }
     use super::container::SigElement;
     use super::shader::Shader;

@@ -139,8 +139,8 @@ Darner has no `by_hash` module (no `replace_code`, `code_key`, `rules_for`, `Rul
 container-digest lists in `D/emit/mod.rs` (`wide_by_default` :1533-1601, with 19 digests;
 `known_write_only_kernel` :831-841), a code rewrite before IR in `D/emit/water_tile_append.rs`
 (digest, length 2112 and FNV-1a, entered at `D/emit/mod.rs:772`), the postfx strips
-(`D/emit/postfx.rs` `apply`), the loop limit list (`DARNER_SHADER_LOOP_LIMIT_OF`, default
-`7b2c3c1db2298f44:1024`) and the lists in `G/pipeline/make.rs`. About 24 of larp's 191 rule
+(`D/emit/postfx.rs` `apply`), the loop limit list (`DARNER_SHADER_LOOP_LIMIT_OF`, empty by
+default since 2026-12-07; it was `7b2c3c1db2298f44:1024`) and the lists in `G/pipeline/make.rs`. About 24 of larp's 191 rule
 hashes appear in Darner, only in those lists, tests or comments.
 
 **Common port:** a new `D/emit/by_hash.rs` and data files, entered from `D/emit/mod.rs`
