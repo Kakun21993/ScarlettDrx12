@@ -1341,6 +1341,7 @@ mod tests {
             "DARNER_FOLD_DUMP",
             "DARNER_DESC_WHY",
             "DARNER_EMIT_DUMP",
+            "DARNER_HW_RT_TWIN_DUMP",
             "DARNER_SHADER_CENSUS",
             "DARNER_ADAPTER",
             "DARNER_WARP",
