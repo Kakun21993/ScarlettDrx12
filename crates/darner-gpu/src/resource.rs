@@ -10166,7 +10166,7 @@ mod tests {
         // A list in which a shader writes the twin: closing it copies the
         // twin into the stencil plane.
         let list = host.new_list().unwrap();
-        assert!(list.twin_use(depth, true, true));
+        assert!(list.twin_use(depth, true, true, crate::twintrace::Trigger::UnorderedView));
         list.twins_written();
         list.close();
         host.execute(&[&list]);
@@ -10412,7 +10412,7 @@ mod tests {
         // A list in which a shader writes the twins: closing it draws the
         // depth plane's twin into the plane.
         let list = host.new_list().unwrap();
-        assert!(list.twin_use(depth, true, true));
+        assert!(list.twin_use(depth, true, true, crate::twintrace::Trigger::UnorderedView));
         list.twins_written();
         list.close();
         host.execute(&[&list]);

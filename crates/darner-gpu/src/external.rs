@@ -33,7 +33,7 @@ pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
     if !aliased && crate::texture::title_written(texture) {
         crate::texture::upload_from(list, resource, 0);
     }
-    list.twin_use(resource, false, false);
+    list.twin_use(resource, false, false, crate::twintrace::Trigger::External);
     Some(())
 }
 

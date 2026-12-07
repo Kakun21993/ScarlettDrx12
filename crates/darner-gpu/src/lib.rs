@@ -447,6 +447,9 @@ mod texback;
 /// Texture copies we record, counted by site and cause (`DARNER_TEXCOPY_STATS=1`).
 #[cfg(windows)]
 mod texcopy;
+/// Depth twin copies by direction and cause (`DARNER_TWIN_TRACE=1`).
+#[cfg(windows)]
+mod twintrace;
 #[cfg(windows)]
 mod readwatch;
 #[cfg(windows)]

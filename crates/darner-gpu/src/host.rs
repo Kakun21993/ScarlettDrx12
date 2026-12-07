@@ -3920,6 +3920,7 @@ fn record_twin_copy(
     depth: &ID3D12Resource,
     twin: &crate::resource::Twin,
     colour: bool,
+    trigger: crate::twintrace::Trigger,
 ) {
     let (from, to) = if colour {
         (depth, &twin.colour.texture)
@@ -3927,6 +3928,9 @@ fn record_twin_copy(
         (&twin.colour.texture, depth)
     };
     crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
+    if crate::twintrace::on() {
+        crate::twintrace::copied(list, depth, twin, colour, trigger);
+    }
     // shortcut: the depth plane's twin is not given the plane (that is a
     // pass the other way: the plane read by a shader, the twin as its
     // target). The twin then lacks what draws and clears wrote to the
@@ -13852,7 +13856,7 @@ impl HostList {
             self.queries.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
         }
         self.flush_activations();
-        self.twins_to_depth(false);
+        self.twins_to_depth(false, crate::twintrace::Trigger::ListClose);
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
@@ -14666,12 +14670,14 @@ impl HostList {
     /// shortcut: every depth target bound for a draw counts as written
     /// (also when the draw only tests), and every unordered access view a
     /// shader names as written; views a shader picks from the heap by a
-    /// computed index are not seen here at all.
+    /// computed index are not seen here at all. `trigger`: the use, for
+    /// `DARNER_TWIN_TRACE` ([`crate::twintrace`]).
     pub(crate) fn twin_use(
         &self,
         resource: crate::object::This,
         colour: bool,
         write: bool,
+        trigger: crate::twintrace::Trigger,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin. For non-UAV
@@ -14685,6 +14691,9 @@ impl HostList {
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
+        if !colour && crate::twintrace::on() {
+            crate::twintrace::used(std::sync::Arc::as_ptr(&twin) as usize, trigger);
+        }
         let side = usize::from(colour);
         self.has_twins.store(true, Ordering::Relaxed);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
@@ -14729,7 +14738,7 @@ impl HostList {
         }
         drop(twins);
         if copy {
-            self.twin_copy(&depth, &twin, colour);
+            self.twin_copy(&depth, &twin, colour, trigger);
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
@@ -14765,6 +14774,7 @@ impl HostList {
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &crate::resource::Twin,
         colour: bool,
+        trigger: crate::twintrace::Trigger,
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
@@ -14779,18 +14789,18 @@ impl HostList {
         // An aliased depth texture: the copy is a use of it here, in GPU
         // order (`crate::alias_rt::depth_twins`).
         self.alias_use_now(depth, if colour { COPY_SOURCE } else { COPY_DEST });
-        record_twin_copy(&self.list, &depth.texture, twin, colour);
+        record_twin_copy(&self.list, &depth.texture, twin, colour, trigger);
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
 
     /// Publishes dirty twins to their depth textures for same-list or later reads.
     /// Closing a list also covers readers that index descriptors dynamically.
-    fn twins_to_depth(&self, depth_planes_only: bool) {
-        self.twins_to_depth_where(|u| !depth_planes_only || u.twin.plane.is_some());
+    fn twins_to_depth(&self, depth_planes_only: bool, trigger: crate::twintrace::Trigger) {
+        self.twins_to_depth_where(|u| !depth_planes_only || u.twin.plane.is_some(), trigger);
     }
 
     /// As [`Self::twins_to_depth`], for the twins `which` picks.
-    fn twins_to_depth_where(&self, which: impl Fn(&TwinUse) -> bool) {
+    fn twins_to_depth_where(&self, which: impl Fn(&TwinUse) -> bool, trigger: crate::twintrace::Trigger) {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
@@ -14813,7 +14823,7 @@ impl HostList {
         };
         for (depth, twin, copy) in &written {
             if *copy {
-                self.twin_copy(depth, twin, false);
+                self.twin_copy(depth, twin, false, trigger);
             }
             self.pass_plane(depth, twin);
             self.settle(depth, SHADER_RESOURCE);
@@ -14935,7 +14945,10 @@ impl HostList {
             if let Some((run, _)) = self.indirect_run().as_mut() {
                 run.settled = false;
             }
-            self.twins_to_depth_where(|u| u.twin.plane.is_some() || (aliased && u.depth.aliased_rt.is_some()));
+            self.twins_to_depth_where(
+                |u| u.twin.plane.is_some() || (aliased && u.depth.aliased_rt.is_some()),
+                crate::twintrace::Trigger::AfterShaderWrite,
+            );
         }
         depth_planes
     }
@@ -15181,7 +15194,7 @@ impl HostList {
                 if !plan.syncs.is_empty() {
                     let _m = crate::marks::event_n(list, "prelude: twin copies", plan.syncs.len() as u64);
                     for (depth, twin, colour) in &plan.syncs {
-                        record_twin_copy(list, &depth.texture, twin, *colour);
+                        record_twin_copy(list, &depth.texture, twin, *colour, crate::twintrace::Trigger::Prelude);
                     }
                 }
                 if !plan.uploads.is_empty() {
@@ -20459,6 +20472,7 @@ impl Meter {
         }
         self.intervals.push(elapsed_frame.as_secs_f32() * 1000.0);
         crate::hot::presented(elapsed_frame.as_secs_f32() * 1000.0);
+        crate::twintrace::frame();
         self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -21029,6 +21043,7 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            crate::twintrace::line();
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(

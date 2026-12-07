@@ -4038,7 +4038,12 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            let trigger = if self.depth_state == DEPTH_READ {
+                crate::twintrace::Trigger::DepthBindTestOnly
+            } else {
+                crate::twintrace::Trigger::DepthBind
+            };
+            list.twin_use(self.depth as This, false, true, trigger);
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -10598,7 +10603,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.texture", &mut mark);
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            list.twin_use(*resource as This, false, false, crate::twintrace::Trigger::ShaderRead);
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -10649,7 +10654,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             list.texture_written(*resource as This);
             crate::readwatch::written(*resource as This, crate::readwatch::UAV);
             // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, true) {
+            if !list.twin_use(*resource as This, true, true, crate::twintrace::Trigger::UnorderedView) {
                 crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
                     crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
                 });
