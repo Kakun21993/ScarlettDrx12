@@ -508,7 +508,7 @@ fn pipeline_selection() -> &'static PipelineSelection {
     })
 }
 
-fn pipeline_shaders(pipeline: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn pipeline_shaders(pipeline: &str) -> impl Iterator<Item = (&str, &str)> {
     pipeline.trim_matches(['[', ']']).split(", ").filter_map(|part| {
         let (stage, hash) = part.split_once(' ')?;
         Some((stage, hash.trim_end_matches("-mask")))
@@ -614,7 +614,7 @@ static PROGRAMS: Mutex<Option<std::collections::HashMap<String, String>>> = Mute
 /// The title's own name of the program in a shader container: the text
 /// before `_<8 hex digits>_Wrapped` (`CS_ShadowRenderTiledCascades`,
 /// `PS_HeatHaze`, ...), if it holds one.
-fn program_name(bytes: &[u8]) -> Option<String> {
+pub(crate) fn program_name(bytes: &[u8]) -> Option<String> {
     const END: &[u8] = b"_Wrapped";
     let at = bytes.windows(END.len()).position(|w| w == END)?;
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -943,6 +943,9 @@ pub(crate) fn collect() {
                     _ => None,
                 };
                 if let Some(name) = m.names.remove(&pair) {
+                    // `DARNER_HW_RT_CENSUS`: to the programs with walk loops
+                    // the pipeline carries (its lock is taken under ours).
+                    crate::hwrt::census::card_time(&name, us);
                     if let Some((ps, prims)) = counts {
                         let e = m.pixels_by_pipeline.entry(name.clone()).or_insert((0, 0));
                         e.0 += ps;

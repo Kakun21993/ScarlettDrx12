@@ -44,6 +44,8 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+pub(crate) mod census;
+
 /// `DARNER_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The title's `XboxBvhBuilder` calls (`darner-hle`'s `xboxbvh` module, in
 /// place of the title's DLL) become DXR 1.1 structures built by the host, and
@@ -2311,11 +2313,12 @@ fn lift_class(q: &darner_shader::emit::RayQueries) -> Option<usize> {
 /// A compute program's translation is there (`crate::pipeline`): one line
 /// for one with traversal loops, how many of them run on the card's ray
 /// tracing hardware and why the first that does not.
-pub(crate) fn note_program(container: &[u8], q: &darner_shader::emit::RayQueries) {
+pub(crate) fn note_program(container: &[u8], stage: darner_shader::HwStage, q: &darner_shader::emit::RayQueries) {
     if !requested() {
         return;
     }
     let Some(class) = lift_class(q) else { return };
+    census::program(container, stage, q);
     PROGRAMS[class].fetch_add(1, Ordering::Relaxed);
     tracing::info!(
         program = format_args!("{:08x}", darner_shader::emit::program_key(container)),
@@ -2337,9 +2340,32 @@ pub(crate) fn note_dispatch(q: &darner_shader::emit::RayQueries) {
     }
 }
 
+/// The counts the census's totals line is made of ([`census::Totals`]).
+fn census_totals() -> census::Totals {
+    let s = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let waiting = manager().map_or(0, |mgr| mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len());
+    census::Totals {
+        counts: [
+            s(0),
+            s(1),
+            s(2),
+            BUDGET[0].load(Ordering::Relaxed),
+            LRU[0].load(Ordering::Relaxed),
+            LRU[2].load(Ordering::Relaxed),
+            s(7),
+        ],
+        waiting,
+        bytes: s(14),
+    }
+}
+
 /// The lines of the log every five seconds, over `frames` frames.
 pub(crate) fn report_line(frames: f64) {
     if !requested() {
+        if census::on() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("DARNER_HW_RT_CENSUS=1 without DARNER_HW_RT=1: no census"));
+        }
         return;
     }
     let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -2348,6 +2374,9 @@ pub(crate) fn report_line(frames: f64) {
         "ray queries: lifted shaders {whole}, partly {partly}, fell back {none} (software); per frame \
          {dw:.1} dispatches all lifted, {dp:.1} partly, {dn:.1} none"
     );
+    if census::on() {
+        census::period(frames, census_totals());
+    }
     let Some(mgr) = manager() else {
         tracing::info!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;

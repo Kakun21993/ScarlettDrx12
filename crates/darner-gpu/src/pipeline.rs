@@ -283,7 +283,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.table_cbvs);
-    crate::hwrt::note_program(container, &host.ray_queries);
+    crate::hwrt::note_program(container, host.stage, &host.ray_queries);
     let mesh_requires_link = host.stage == HwStage::Ms
         && darner_shader::emit::mesh_link_enabled()
         && darner_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;

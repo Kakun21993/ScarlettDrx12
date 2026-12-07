@@ -3981,6 +3981,7 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        crate::hwrt::census::used(p);
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -6804,6 +6805,7 @@ impl State {
             }
             return;
         }
+        crate::hwrt::census::used(p);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(feature = "diagnostics")]
@@ -9734,6 +9736,7 @@ impl State {
                     let bound = self.bind(list, p, true);
                     if bound {
                         note_defrag(p, None);
+                        crate::hwrt::census::used(p);
                     }
                     bound
                 }
