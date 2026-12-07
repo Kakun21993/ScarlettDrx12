@@ -19,6 +19,9 @@
 //!   (`trace.rs`). Without an entry table, `.rpf` archives are known only
 //!   from a log.
 //!
+//! [`rpf`] reads `.rpf` directories itself, with the keys from the game's
+//! executable (`darner-convert rpf-list`); `scan` does not use it yet.
+//!
 //! Per archive, in `<output>\<folder under input>\<archive file name>.gdeflate\`:
 //! - `streams.bin`: the GDeflate streams, appended one after another.
 //! - `index.tsv`: a header line `darner-gdeflate`, format version, the
@@ -66,6 +69,7 @@
 
 mod codec;
 mod entries;
+pub mod rpf;
 mod store;
 mod table;
 mod trace;

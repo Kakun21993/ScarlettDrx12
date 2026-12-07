@@ -2744,6 +2744,18 @@ impl Replay {
 
 mod inflate_fast;
 
+/// A raw deflate stream (no zlib header or check) inflated into `out` by
+/// libdeflate: the bytes written. For the tools only (`darner-repack`'s
+/// `.rpf` reader, whose unmapped entries are stored this way); nothing on
+/// the game's path calls it.
+pub fn inflate_raw(source: &[u8], out: &mut [u8]) -> Result<usize, String> {
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    DECOMPRESSOR.with_borrow_mut(|d| d.deflate_decompress(source, out)).map_err(|e| format!("deflate: {e:?}"))
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required. `DARNER_INFLATE=libdeflate` tries

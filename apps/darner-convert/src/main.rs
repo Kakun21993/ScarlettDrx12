@@ -15,11 +15,16 @@
 //! a simulated conversion by itself; `--demo-short` gives the fake output volume too little
 //! room; `--exit-after-ms N` closes the window after N ms (cancelling a running
 //! conversion first), for a start-and-exit check.
+//!
+//! `rpf-list <archive> [--game <exe>] [--verify] [--names]` opens no window:
+//! it lists what an `.rpf` archive holds (`rpf_list.rs`).
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod backend;
 #[cfg(windows)]
 mod repack;
+#[cfg(windows)]
+mod rpf_list;
 mod state;
 #[cfg(windows)]
 mod window;
@@ -63,7 +68,11 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 
 #[cfg(windows)]
 fn main() -> ExitCode {
-    let o = match options(std::env::args().skip(1)) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "rpf-list") {
+        return rpf_list::main(&args[1..]);
+    }
+    let o = match options(args) {
         Ok(o) => o,
         Err(why) => {
             window::error_box(&why);

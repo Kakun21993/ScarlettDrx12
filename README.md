@@ -2535,6 +2535,10 @@ A tree of other people's work with a little on top; the history is kept.
     (`crates/darner-shader/src/gfx10/opcodes.rs`, `crates/darner-formats/src/texture.rs`).
   - **Xbox2Windows** (MIT): BC2 format constants
     (`crates/darner-formats/src/bcpack_bc2_tables.rs`).
+  - **gta6-explorer** (HolyRoses, MIT) and **forge9** (nineforge0, MIT): the `.rpf`
+    archive layout and its directory cipher's algorithm, read anew in
+    `crates/darner-repack/src/rpf.rs` (notices in `docs/rpf-third-party.md`). No key
+    material is included; it is found in the user's own executable at run time.
   - **XCL** (github.com/ivall/xcl, GPL-2.0-only): the decoder and emulation of
     console-only CPU instructions (`crates/darner-loader/src/console_insn.rs`,
     `console_insn_decode.rs`). GPL-2.0-only code does not combine with this project's
