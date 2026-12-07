@@ -2465,6 +2465,37 @@ impl Carve {
     }
 }
 
+/// Takes the next entry for a job index from an index-sorted table list.
+#[inline]
+fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize) -> Option<&'a T> {
+    while items.get(*cursor).is_some_and(|(at, _)| *at < index) {
+        *cursor += 1;
+    }
+    let (at, item) = items.get(*cursor)?;
+    if *at != index {
+        return None;
+    }
+    *cursor += 1;
+    Some(item)
+}
+
+#[cfg(test)]
+mod indexed_table_tests {
+    use super::next_indexed;
+
+    #[test]
+    fn sorted_cursor_matches_linear_lookup_for_sparse_indices() {
+        let tables = [(1usize, 10usize), (4, 40), (7, 70)];
+        let mut cursor = 0;
+
+        for index in 0..9 {
+            let expected = tables.iter().find(|(at, _)| *at == index).map(|(_, value)| value);
+            assert_eq!(next_indexed(&tables, &mut cursor, index), expected);
+        }
+        assert_eq!(cursor, tables.len());
+    }
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran (the title's
 /// binding is set again after it).
 fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
@@ -2564,7 +2595,9 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     // Top levels: the instances with host addresses, and (with a pool) each
     // instance's copy in the top level's instance array.
     let copies = ready.copies.as_ref();
-    let mut tables: Vec<(usize, u64, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    // (Entries stay in job-index order for the cursor below.)
+    type InstanceTable = (u64, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was
         // empty binds it, and may run after a build with instances)
@@ -2628,7 +2661,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             pos(X_ARRAYS, 1);
         }
         passes = true;
-        tables.push((k, out_gpu, holds, ranges));
+        tables.push((k, (out_gpu, holds, ranges)));
         written.push(out);
     }
     let readable = |to: bool| -> Vec<D3D12_RESOURCE_BARRIER> {
@@ -2653,8 +2686,9 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     let mut firsts: Vec<(u64, ID3D12Resource)> = Vec::new();
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
+    let mut table_cursor = 0;
     for (k, job) in jobs.iter_mut().enumerate() {
-        let instances = tables.iter().find(|t| t.0 == k);
+        let instances = next_indexed(&tables, &mut table_cursor, k);
         if job.top && job.count > 0 && copies.is_some() && job.array.is_none() {
             // No room for its instance array (counted).
             map().as_mut().and_then(|m| gone(m, job.dest));
@@ -2677,7 +2711,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             add(C_UPDATE_WITHOUT, 1);
             flags &= !0x20;
         }
-        let instance_descs = instances.map_or(0, |t| t.1);
+        let instance_descs = instances.map_or(0, |t| t.0);
         let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
         let info = job.info;
         let updating = flags & 0x20 != 0;
@@ -2726,11 +2760,11 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         if let Some(lease) = &lease {
             l.hold(Box::new(lease.clone()));
         }
-        let holds = instances.map(|t| t.2.clone());
+        let holds = instances.map(|t| t.1.clone());
         if let Some(h) = &holds {
             l.hold(Box::new(h.clone()));
         }
-        let ranges = instances.map(|t| t.3.clone());
+        let ranges = instances.map(|t| t.2.clone());
         if let Some(r) = &ranges {
             l.hold(Box::new(r.clone()));
         }
