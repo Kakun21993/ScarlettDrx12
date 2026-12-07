@@ -5,6 +5,8 @@
 
 #[cfg(windows)]
 mod audio_lock;
+#[cfg(windows)]
+mod bvh_memory;
 mod census;
 #[cfg(windows)]
 mod heap_events;

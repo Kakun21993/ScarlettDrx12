@@ -45,6 +45,7 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
 pub(crate) mod census;
+pub mod larp;
 
 /// `DARNER_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The title's `XboxBvhBuilder` calls (`darner-hle`'s `xboxbvh` module, in
@@ -2592,6 +2593,13 @@ pub(crate) fn report_line(frames: f64) {
         "ray queries: lifted shaders {whole}, partly {partly}, fell back {none} (software); per frame \
          {dw:.1} dispatches all lifted, {dp:.1} partly, {dn:.1} none"
     );
+    if larp::on() {
+        if census::on() {
+            census::period(frames, larp::census_totals());
+        }
+        larp::report_line();
+        return;
+    }
     if census::on() {
         census::period(frames, census_totals());
     }
@@ -5911,10 +5919,23 @@ fn manager() -> Option<&'static HwRtManager> {
 /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`.
 pub fn prebuild_info(
     inputs: *const XboxBuildInputs,
-    _stream_desc: *const u8,
+    stream_desc: *const u8,
     out: *mut XboxPrebuildInfo,
 ) {
     if out.is_null() {
+        return;
+    }
+    // `DARNER_HW_RT_HOST=larp`: the host's sizes of the inputs, scratch too.
+    if larp::on()
+        && let Some([result, scratch, update]) = larp::prebuild(inputs as u64, stream_desc as u64)
+    {
+        let answer = XboxPrebuildInfo {
+            result_data_max_size: result,
+            scratch_data_size: scratch,
+            update_scratch_data_size: update,
+        };
+        // SAFETY: checked non-null out pointer.
+        unsafe { out.write_unaligned(answer) };
         return;
     }
     // SAFETY: checked non-null out pointer.
@@ -6086,6 +6107,10 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
     if list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
+    if larp::on() {
+        larp::built(list, num_descs, descs.cast());
+        return;
+    }
     let mut builds = Vec::with_capacity(num_descs as usize);
     for i in 0..num_descs as usize {
         // SAFETY: title passed `num_descs` descriptors.
@@ -6167,6 +6192,10 @@ pub fn rehydrate_batched2(
     if num_descs == 0 {
         return S_OK;
     }
+    if larp::on() {
+        larp::rehydrated(list, num_descs, descs.cast());
+        return S_OK;
+    }
     if !rehydrate_on() {
         // Never built: the TLAS masks their instances (a BLAS not in the map).
         STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
@@ -6198,6 +6227,10 @@ pub fn rehydrate_batched2(
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure`.
 pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
     if list.is_null() || dest_va == 0 || src_va == 0 {
+        return;
+    }
+    if larp::on() {
+        larp::copied(list, dest_va, src_va, mode);
         return;
     }
     crate::list::record_hwrt(
@@ -6271,6 +6304,9 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
+    if larp::on() {
+        return larp::bind(list, console_tlas_va);
+    }
     let Some(mgr) = manager() else { return 0 };
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
@@ -6289,6 +6325,9 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
 
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
+    if larp::on() {
+        return larp::view(console_tlas_va);
+    }
     let mgr = manager()?;
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
@@ -6351,6 +6390,8 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
     if spans.is_empty() {
         return;
     }
+    // `DARNER_HW_RT_HOST=larp`: the prebuilt structures named there end.
+    larp::released(&spans.iter().map(|&(lo, hi)| (lo, hi - lo)).collect::<Vec<_>>());
     let Some(mgr) = manager() else { return };
     if crate::pagemap::on() {
         for &(lo, hi) in &spans {
