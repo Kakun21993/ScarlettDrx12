@@ -1231,6 +1231,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_NO_SCREEN_OVERLAY",
         "DARNER_NO_LENS_FLARE",
         "DARNER_NO_DOF",
+        "DARNER_WEATHER",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
 }

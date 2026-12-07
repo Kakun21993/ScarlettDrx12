@@ -1208,6 +1208,29 @@ pub fn run(
             }
         }
     }
+    // DARNER_WEATHER=classic (off unless set): the weather walks every
+    // weather type instead of the stuck cycle (`darner_loader::weather`, from
+    // CNF-Larp after ZiZc3's VI-Patch).
+    #[cfg(windows)]
+    if execute {
+        use darner_hle::heap_announce as log;
+        use darner_loader::vi_patch::Patched;
+        match darner_loader::weather::asked() {
+            Ok(false) => {}
+            Err(other) => log::say(true, format_args!("hook: DARNER_WEATHER={other} is not known (off, classic): weather left as the title has it")),
+            Ok(true) => {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped, and nothing of it has run yet.
+                match unsafe { darner_loader::weather::apply_classic(image.base(), size) } {
+                    Patched::Done => log::info(format_args!(
+                        "hook: weather walks every weather type, not the stuck cycle; seasons and story chapters not followed (DARNER_WEATHER=classic, after ZiZc3's VI-Patch)"
+                    )),
+                    Patched::Differs => log::say(true, format_args!("hook: DARNER_WEATHER=classic left out: the title's bytes are not the ones expected (another build?)")),
+                    Patched::Failed(why) => log::say(true, format_args!("hook: DARNER_WEATHER=classic left out: {why}")),
+                }
+            }
+        }
+    }
     // Descriptor heap hooks (DARNER_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
     // slots, so a round of the heaps' records reads those slots and no others

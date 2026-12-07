@@ -75,6 +75,8 @@ pub mod vehicle_notch;
 pub mod write_sites;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod vi_patch;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod weather;
 #[cfg(windows)]
 mod windows;
 

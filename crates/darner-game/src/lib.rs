@@ -638,6 +638,7 @@ mod tests {
         }
         changed.push(("key prompts' hook".to_owned(), build.key_prompts.string_assign.0 as usize, ENTRY));
         changed.extend(darner_loader::frame_rate::SITES.iter().map(|x| ("frame rate site".to_owned(), x.at, x.len)));
+        changed.extend(darner_loader::weather::SITES.iter().map(|x| ("weather fix site".to_owned(), x.at, x.len())));
         changed.extend(darner_loader::heap_sites::sites().iter().map(|x| (format!("heap hook site {}", x.name), x.window, x.len as usize)));
         changed
     }
@@ -750,6 +751,47 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no build has the rain height range");
+    }
+
+    /// The weather fix (`darner_loader::weather`, `DARNER_WEATHER=classic`):
+    /// its six rewrites, apart from every other change to title code the
+    /// tables know (`subrender`'s, the range allocator's, the audio lock's and
+    /// the console instructions' too), and from one another.
+    #[cfg(windows)]
+    #[test]
+    fn weather_touches_no_other_code_change() {
+        let ours: Vec<(String, usize, usize)> =
+            darner_loader::weather::SITES.iter().map(|s| (format!("site {:#x}", s.at), s.at, s.len())).collect();
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let mut changed: Vec<(String, usize, usize)> =
+                other_code_changes(build, hooks).into_iter().filter(|(name, _, _)| !name.starts_with("weather fix")).collect();
+            if let Some(s) = hooks.subrender {
+                changed.extend(subrender_sites(s));
+            }
+            if let Some(a) = hooks.range_allocator {
+                changed.push(("range allocator's slot ensure".to_owned(), a.slot_ensure.rva, a.slot_ensure.entry.len()));
+                changed.push(("range allocator's free-node check".to_owned(), a.is_free_node_head.rva, a.is_free_node_head.old.len()));
+            }
+            if let Some(a) = hooks.audio_mix_unlock {
+                changed.push(("audio mix's return".to_owned(), a.rva, a.bytes.len()));
+                changed.push(("audio mix's no-output hook".to_owned(), a.no_output.rva, a.no_output.entry.len()));
+            }
+            changed.extend(hooks.console_places.iter().map(|p| ("console instruction".to_owned(), p.rva, p.bytes.len())));
+            for (i, (name, rva, len)) in ours.iter().enumerate() {
+                for (other, o_rva, o_len) in &changed {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: weather fix {name} overlaps {other} at {o_rva:#x}", build.label);
+                }
+                for (other, o_rva, o_len) in &ours[i + 1..] {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: weather fix {name} overlaps {other} at {o_rva:#x}", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has hooks to compare the weather fix with");
     }
 
     /// More recording threads (`DARNER_RECORDING_THREADS`, apps/darner

@@ -286,7 +286,7 @@ const PRELOAD_JOBS: &str = "DARNER_PRELOAD_JOBS";
 fn page_of(var: &str) -> &'static str {
     match var {
         X_RES | ASPECT | S_RES | S_OUT | CONSOLE | DLSS | RT | REFLEX | ADAPTER | "DARNER_DLSS_PRESET" | SHARPEN | SHARPENER | MIP_BIAS | "DARNER_MENU_FPS" => "picture",
-        "DARNER_NO_VIGNETTE" | "DARNER_NO_AIM_VIGNETTE" | "DARNER_NO_SCREEN_GRADIENT" | "DARNER_NO_SCREEN_OVERLAY" | "DARNER_NO_LENS_FLARE" | "DARNER_NO_DOF" => "effects",
+        "DARNER_NO_VIGNETTE" | "DARNER_NO_AIM_VIGNETTE" | "DARNER_NO_SCREEN_GRADIENT" | "DARNER_NO_SCREEN_OVERLAY" | "DARNER_NO_LENS_FLARE" | "DARNER_NO_DOF" | "DARNER_WEATHER" => "effects",
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_EXPOSURE" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
@@ -703,6 +703,8 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_NO_SCREEN_OVERLAY", label: "menu.setting.screen_overlay", values: EFFECT, live: false },
     Item { var: "DARNER_NO_LENS_FLARE", label: "menu.setting.lens_flare", values: EFFECT, live: false },
     Item { var: "DARNER_NO_DOF", label: "menu.setting.depth_of_field", values: EFFECT, live: false },
+    // The weather fix of VI-Patch, read at the start (`darner_loader::weather`).
+    Item { var: "DARNER_WEATHER", label: "menu.setting.weather", values: &[("", "menu.option.weather.game"), ("classic", "menu.option.weather.varied")], live: false },
     // TOOLS: where our files are kept (`folder_choices`).
     Item { var: HOME_ROW, label: "menu.setting.data_folder", values: &[("", "menu.option.data_folder.default")], live: false },
     Item { var: CACHE_ROW, label: "menu.setting.shader_cache_folder", values: &[("", "menu.option.shader_cache_folder.default")], live: false },
@@ -1112,6 +1114,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.lens_flare.help.1",
             "menu.setting.lens_flare.help.2",
             "",
+        ],
+        "DARNER_WEATHER" => [
+            "menu.setting.weather.help.1",
+            "menu.setting.weather.help.2",
+            "menu.setting.weather.help.3",
         ],
         MFG => ABOUT_MFG,
         FORCE_MFG => ABOUT_FORCE_MFG,
