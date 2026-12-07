@@ -418,6 +418,27 @@ fn a_copy_of_the_walks_node_in_the_hit_block_is_scratch_and_nothing_else_is() {
     assert!(!rayquery::test_node_copy_scratch(&p, ir::Reg::S(1), ir::Reg::V(5)), "with another node");
 }
 
+/// The copies of a hit's pointer (which ties a load after the walk to the
+/// walk's query) follow a `v_mov_b32` of it and a guarded one that keeps it
+/// for the lanes its guard leaves out, never an unguarded one that takes its
+/// register over for another value (the next query's hit in the same
+/// register: its loads were taken for this query's, which refused it).
+#[test]
+fn a_register_taken_over_for_another_value_is_no_copy_of_the_hit() {
+    use crate::fold::{Asm, int, sgpr, vgpr};
+    let mut a = Asm::default();
+    a.vop1("v_mov_b32", 1, vgpr(0)); // the hit's pointer
+    a.vop1("v_mov_b32", 2, vgpr(1)); // a copy
+    a.vop1("v_mov_b32", 1, vgpr(4)); // v1 taken over, every lane
+    a.vop3("v_cmp_gt_u32", 10, 0, &[int(5), vgpr(0)]);
+    a.sop1("s_and_saveexec_b32", 12, sgpr(10));
+    a.vop1("v_mov_b32", 2, vgpr(4)); // v2 kept where the guard is false
+    a.sopp("s_endpgm", 0);
+    let code: Vec<u8> = a.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 8).expect("ir::build");
+    assert_eq!(rayquery::test_ptr_copies(&p), [true, true, false, true]);
+}
+
 /// `cargo test -p darner-shader --features host rayquery_tests -- --ignored --nocapture`
 /// with `DARNER_KNOWN_SHADERS` the path of a local `known-shaders.bin`.
 #[test]

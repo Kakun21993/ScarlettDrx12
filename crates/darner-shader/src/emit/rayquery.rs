@@ -1389,6 +1389,20 @@ pub(in crate::emit) fn test_node_copy_scratch(p: &Program, node: Reg, out: Reg) 
     is_walk_scratch_with_node_copies(&ir, last, header, &loop_blocks, &HashSet::from([header]), node_phi)
 }
 
+/// Tests: each `v_mov_b32` of `p` (one block) by its written value in
+/// order, and whether the copies of the first one's value
+/// ([`expand_ptr_vals`]) hold it.
+#[cfg(test)]
+pub(in crate::emit) fn test_ptr_copies(p: &Program) -> Vec<bool> {
+    let ir = IrIndex::build(p);
+    let st = crate::structure::structure(p).expect("structure");
+    let moves: Vec<Value> =
+        p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "v_mov_b32").filter_map(primary_write).collect();
+    let blocks: HashSet<usize> = (0..p.blocks.len()).collect();
+    let set = expand_ptr_vals(&ir, &st, &HashSet::from([moves[0]]), &blocks);
+    moves.iter().map(|v| set.contains(v)).collect()
+}
+
 struct SurvivingMeta {
     tlas_shr8_lo_vals: HashSet<Value>,
     tlas_lo_vals: HashSet<Value>,
@@ -5693,8 +5707,8 @@ fn find_attr_loads(
 ) -> Result<(), String> {
     // Expand `inst_ptr_roots` and `tri_ptr_roots` through `v_mov_b32` and PHIs in `sites`.
     let site_blocks: HashSet<usize> = sites.iter().map(|&(b, _)| b).collect();
-    let inst_ptrs = expand_ptr_vals(ir, inst_ptr_roots, &site_blocks);
-    let tri_ptrs = expand_ptr_vals(ir, tri_ptr_roots, &site_blocks);
+    let inst_ptrs = expand_ptr_vals(ir, st, inst_ptr_roots, &site_blocks);
+    let tri_ptrs = expand_ptr_vals(ir, st, tri_ptr_roots, &site_blocks);
     let mut meets = crate::structure::Meets::default();
 
     // Pass 1: Find all instance-node loads (`tlas_base + ((inst_ptr >> 3) << 6) + offset`).
@@ -6579,7 +6593,17 @@ fn classify_tri_vertex_loads(
     roles
 }
 
-fn expand_ptr_vals(ir: &IrIndex<'_>, roots: &HashSet<Value>, allowed_blocks: &HashSet<usize>) -> HashSet<Value> {
+/// `roots` and their copies (`v_mov_b32` / `s_mov_b32` of them) and PHIs in
+/// `allowed_blocks`. A `v_mov_b32` also reads its register's old value, which
+/// it keeps only for lanes its guard leaves out: an unguarded one that takes
+/// the register over for another value (a later query's hit, say) is no copy
+/// of the old one.
+fn expand_ptr_vals(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    roots: &HashSet<Value>,
+    allowed_blocks: &HashSet<usize>,
+) -> HashSet<Value> {
     let mut set = roots.clone();
     let mut work: Vec<Value> = roots.iter().copied().collect();
     while let Some(v) = work.pop() {
@@ -6589,7 +6613,14 @@ fn expand_ptr_vals(ir: &IrIndex<'_>, roots: &HashSet<Value>, allowed_blocks: &Ha
                     continue;
                 }
                 let ui = ir.inst(u);
-                if matches!(ui.name(), "v_mov_b32" | "s_mov_b32")
+                let copies_v = match (ui.name(), &ui.fields) {
+                    ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                        read_op(ui, &val.src[0]) == Some(v) || st.guards[u.0][u.1].is_some()
+                    }
+                    ("s_mov_b32", _) => true,
+                    _ => false,
+                };
+                if copies_v
                     && let Some(w) = primary_write(ui)
                     && set.insert(w)
                 {
