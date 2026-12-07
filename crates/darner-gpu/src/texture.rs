@@ -2854,8 +2854,17 @@ fn give_up_staging(resource: usize, staging: &Arc<Staging>, once: bool) {
     }
     // The guards' asking from which the title's own writes are watched; a
     // write since the last check (seen by the guards) leaves it as it is.
+    // Memory the guards cannot watch is not given up: a write of the
+    // title's there (memory it got back and reused) would go unseen, and a
+    // later read would put the file's bytes over it.
     let asked = if once {
-        crate::watch::writes_since(start, end, true, u64::MAX).map_or(0, |(now, _)| now)
+        match crate::watch::writes_since(start, end, true, u64::MAX) {
+            Some((now, _)) => now,
+            None => {
+                crate::texdiscard::gate(18);
+                return;
+            }
+        }
     } else {
         match crate::watch::writes_since(start, end, true, last.asked) {
             Some((_, true)) => {
@@ -2863,10 +2872,20 @@ fn give_up_staging(resource: usize, staging: &Arc<Staging>, once: bool) {
                 return;
             }
             Some((now, false)) => now,
-            None => last.asked,
+            None => {
+                crate::texdiscard::gate(18);
+                return;
+            }
         }
     };
-    if crate::texdiscard::give_up(start, len).is_none() {
+    // A texture uploaded once had nothing watching its memory since that
+    // upload: it must still be what was uploaded (else the title wrote it,
+    // its own data now).
+    if once && Some(with_title(staging.memory, staging.read, digest)) != last.hash {
+        crate::texdiscard::gate(19);
+        return;
+    }
+    if crate::texdiscard::give_up(start, len, asked).is_none() {
         crate::texdiscard::gate(14);
         return;
     }

@@ -417,7 +417,10 @@ mod tiles;
 mod texdiscard;
 mod memhook;
 #[cfg(windows)]
-pub use texdiscard::{GiveUp as TextureGiveUp, Restore as TextureRestore, texture_discard_on, use_texture_discard};
+pub use texdiscard::{
+    GiveUp as TextureGiveUp, Restore as TextureRestore, texture_discard_on, title_wrote as texture_discard_title_wrote,
+    use_texture_discard,
+};
 #[cfg(windows)]
 mod pagebuf;
 #[cfg(windows)]
