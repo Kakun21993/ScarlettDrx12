@@ -4300,12 +4300,17 @@ mod host {
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
+                // (Pushed straight onto `down`: only the scripted keys, which come
+                // first, can repeat a key found here, as each one is found once.)
+                for vk in 0x08..=0xFE_u8 {
+                    if !(0x10..=0x12).contains(&vk)
+                        && !down[..scripted_keys].contains(&vk)
+                        // SAFETY: a plain query.
+                        && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+                    {
+                        down.push(vk);
+                    }
+                }
             }
             down.into_iter()
                 .enumerate()
