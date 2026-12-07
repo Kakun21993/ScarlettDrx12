@@ -347,14 +347,15 @@ pub fn hw_rt() -> bool {
 }
 
 /// The host side of hardware ray tracing is the in-place one (`darner-gpu`'s
-/// `hwrt/larp.rs`): only with `DARNER_HW_RT_HOST=inplace` (or its old
-/// spelling `larp`); unset or `legacy` is the legacy side, the default (the
-/// in-place side bound the empty top level for every ray in a drive). Read
+/// `hwrt/larp.rs`): the default since 2026-12-07 (it builds and binds on the
+/// route: 339,570 binds answered, 87 empty; the picture at the standstill is
+/// sound); `DARNER_HW_RT_HOST=legacy` (or its old spelling `own`) is the
+/// legacy side. Read
 /// here so the offline compile and the game agree on
 /// [`hw_rt_triangles_only`]; `darner_gpu::hwrt::larp::wanted` reads it too.
 pub fn hw_rt_ported_host() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DARNER_HW_RT_HOST").is_ok_and(|v| matches!(v.trim(), "inplace" | "larp")))
+    *ON.get_or_init(|| std::env::var("DARNER_HW_RT_HOST").map_or(true, |v| !matches!(v.trim(), "legacy" | "own")))
 }
 
 #[cfg(test)]

@@ -713,7 +713,7 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_ASYNC_SUBMIT", label: "menu.setting.async_submit", values: UNSET_ON, live: false },
     // Switches that had no row: each read at the start, its default first (`page_of` puts them
     // on their pages; the three of hardware ray tracing show only with it, `Menu::hidden`).
-    Item { var: "DARNER_HW_RT_HOST", label: "menu.setting.hw_rt_host", values: &[("", "menu.option.hw_rt_host.legacy"), ("inplace", "menu.option.hw_rt_host.inplace")], live: false },
+    Item { var: "DARNER_HW_RT_HOST", label: "menu.setting.hw_rt_host", values: &[("", "menu.option.hw_rt_host.inplace"), ("legacy", "menu.option.hw_rt_host.legacy")], live: false },
     Item { var: "DARNER_HW_RT_POSITIONS", label: "menu.setting.hw_rt_positions", values: &[("", "menu.option.hw_rt_positions.auto"), ("1", "menu.value.on"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_HW_RT_COMPACT", label: "menu.setting.hw_rt_compact", values: UNSET_ON, live: false },
     Item { var: "DARNER_TEARING", label: "menu.setting.tearing", values: ON_UNLESS_0, live: false },

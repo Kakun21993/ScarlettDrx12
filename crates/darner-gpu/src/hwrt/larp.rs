@@ -95,7 +95,7 @@ pub fn wanted() -> bool {
         let set = std::env::var("DARNER_HW_RT_HOST").ok();
         let set = set.as_deref().map(str::trim);
         if set.is_some_and(|v| !["inplace", "legacy", "larp", "own"].contains(&v)) {
-            tracing::warn!("DARNER_HW_RT_HOST={}: not inplace or legacy, legacy is used", set.unwrap_or_default());
+            tracing::warn!("DARNER_HW_RT_HOST={}: not inplace or legacy, in place is used", set.unwrap_or_default());
         }
         if set.is_some_and(|v| v == "inplace" || v == "larp") && !super::requested() {
             tracing::warn!("DARNER_HW_RT_HOST=inplace without DARNER_HW_RT=1: nothing changes");
