@@ -67,6 +67,19 @@
 //! build), and positions of format 6 that are not finite or farther than
 //! 1e10 become NaN (an inactive triangle); the prebuild is told the formats
 //! the build gives, so the sizes stay the host's.
+//!
+//! Larp records its work at the title's call, so what its map holds at a call
+//! is what the card will find. Here the work is the list's external work,
+//! recorded later and maybe on another thread, so with
+//! `DARNER_HW_RT_INPLACE_CHECKS` (on unless `=0`, [`checks`]) what depends on
+//! the map is decided when the list is recorded ([`plan`]): an update is made
+//! only of a structure built with the same flags and geometries ([`Shape`],
+//! DXR's rule for `PERFORM_UPDATE`, as `super`'s refit keys them), else it is
+//! a full build where that fits, or refused; a build's or copy's size is
+//! checked against the range the title gave it then (Larp's span check at
+//! its recording); and a refusal at a call ends the record there in the
+//! list's order ([`forget`]). The flashing lights, water tiles and far clouds
+//! seen with this side and not `super`'s (2026-12-07) were the suspect.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -101,6 +114,18 @@ pub fn wanted() -> bool {
             tracing::warn!("DARNER_HW_RT_HOST=inplace without DARNER_HW_RT=1: nothing changes");
         }
         asked && super::requested()
+    })
+}
+
+/// `DARNER_HW_RT_INPLACE_CHECKS`, on unless `=0`, read once (not through
+/// `DARNER_AB`: a call and its recording must take the same side). `=0`:
+/// updates of whatever updatable structure of the level stands at the
+/// destination, sizes checked at the call, refusals ending records at the
+/// call (as before 2026-12-07).
+fn checks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("DARNER_HW_RT_INPLACE_CHECKS").is_none_or(|v| v.to_str().map_or(v != "0", |t| t.trim() != "0"))
     })
 }
 
@@ -423,7 +448,13 @@ const C_BOUND_UNMAPPED: usize = 57;
 const C_BOUND_UNSHOWN: usize = 58;
 const C_LARGER_COPY: usize = 59;
 const C_POST_COPIED: usize = 60;
-const C_REFUSED: usize = 61;
+/// Updates ([`plan`]) made full builds as the structure there does not match
+/// them ([`Shape`]), refused so (the full build larger than the range the
+/// title gave), refused as their source is another structure.
+const C_MISMATCH_FULL: usize = 61;
+const C_MISMATCH_REFUSED: usize = 62;
+const C_SOURCE_ELSEWHERE: usize = 63;
+const C_REFUSED: usize = 64;
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 const C_COUNT: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
 static C: [AtomicU64; C_COUNT] = [const { AtomicU64::new(0) }; C_COUNT];
@@ -538,6 +569,134 @@ struct Structure {
     /// An updated structure: where the card writes its newest update's
     /// compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// What an update of it must match: its full build's (kept through its
+    /// updates; a copy's is its source's).
+    shape: Arc<Shape>,
+}
+
+/// What DXR asks an update (`PERFORM_UPDATE`) to share with the build it
+/// updates: the build flags (the update bit and `ALLOW_COMPACTION` left out,
+/// as `super`'s refit compares them), a key a geometry, and a top level's
+/// instance count, which an update may not exceed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Shape {
+    flags: u32,
+    geometries: Vec<GeomKey>,
+    instances: u32,
+}
+
+/// A geometry as an update must keep it: its type and flags, the formats and
+/// counts the host builds it from, whether it has a transform, and the
+/// title's index buffer (0 without one: `super`'s `GeomKey` keys the topology
+/// so, as the host's copy of the indices moves at every build).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GeomKey {
+    kind: i32,
+    flags: i32,
+    index_format: i32,
+    index_count: u32,
+    vertex_format: i32,
+    vertex_count: u32,
+    transform: bool,
+    index_buffer: u64,
+}
+
+impl Shape {
+    /// The shape of a build with the title's `flags`.
+    fn of(flags: u32, geometries: Vec<GeomKey>, instances: u32) -> Shape {
+        Shape { flags: flags & !(0x20 | ALLOW_COMPACTION), geometries, instances }
+    }
+
+    /// Whether a structure of this shape can be updated with inputs of shape
+    /// `asked`.
+    fn takes(&self, asked: &Shape) -> bool {
+        self.flags == asked.flags && self.geometries == asked.geometries && asked.instances <= self.instances
+    }
+}
+
+/// What stands at a destination when a build is recorded, for [`plan`].
+#[derive(Clone, Copy)]
+struct Standing<'a> {
+    top: bool,
+    updatable: bool,
+    size: u64,
+    shape: &'a Shape,
+}
+
+/// Why a build asked as an update is a full build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Full {
+    /// No updatable structure of the level stands there.
+    Without,
+    /// The one there was built from other inputs ([`Shape::takes`]).
+    Mismatch,
+}
+
+/// Why a build is refused when it is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// What it writes is larger than the range the title gave it.
+    Larger,
+    /// An update made a full build for [`Full::Mismatch`], larger so.
+    Mismatch,
+    /// An update whose source is another structure than its destination.
+    SourceElsewhere,
+}
+
+/// What a build of the title's becomes when it is recorded ([`plan`]), with
+/// the bytes it writes at its destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// An update in place of the structure there.
+    Update(u64),
+    /// A full build; why, where the title asked an update.
+    Full(u64, Option<Full>),
+    Refused(Refused, u64),
+}
+
+/// What a build of level `top` (`update`: asked as an update, of a source
+/// elsewhere or not; `shape` its inputs') becomes where `standing` stands,
+/// its full build writing `full` bytes and the title having given it `range`
+/// bytes (`None`: a range of ours, a rehydrate's). `checks` off
+/// ([`checks`]): an update of any updatable structure of the level there, no
+/// size checked. Pure, for testing.
+#[allow(clippy::too_many_arguments)]
+fn plan(
+    checks: bool,
+    top: bool,
+    update: bool,
+    shape: &Shape,
+    source_elsewhere: bool,
+    standing: Option<Standing<'_>>,
+    full: u64,
+    range: Option<u64>,
+) -> Plan {
+    let fits = |writes: u64| !checks || range.is_none_or(|r| writes <= r);
+    let built = |why: Option<Full>| {
+        if fits(full) {
+            Plan::Full(full, why)
+        } else if why == Some(Full::Mismatch) {
+            Plan::Refused(Refused::Mismatch, full)
+        } else {
+            Plan::Refused(Refused::Larger, full)
+        }
+    };
+    if !update {
+        return built(None);
+    }
+    if checks && source_elsewhere {
+        return Plan::Refused(Refused::SourceElsewhere, full);
+    }
+    let Some(s) = standing.filter(|s| s.top == top && s.updatable) else {
+        return built(Some(Full::Without));
+    };
+    if !checks {
+        return Plan::Update(s.size);
+    }
+    if !s.shape.takes(shape) {
+        return built(Some(Full::Mismatch));
+    }
+    if fits(s.size) { Plan::Update(s.size) } else { Plan::Refused(Refused::Larger, s.size) }
 }
 
 impl Structure {
@@ -1544,36 +1703,70 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64)> {
     Some((block.resource.clone(), range))
 }
 
-/// Where a build or copy of the title's at `dest` goes: its block's buffer,
-/// when the host's size `need` fits the range the title gave it
-/// ([`range_at`]). Else refused, counted, and the record at `dest` ends.
-/// `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<ID3D12Resource> {
-    let refuse = |why: usize| {
-        add(why, 1);
-        map().as_mut().and_then(|m| gone(m, dest));
-        None
-    };
+/// Where a build or copy of the title's at `dest` (a call of the title's list
+/// `list`) goes: its block's buffer and the range the title gave it
+/// ([`range_at`]), when it has one and the host's size `need` fits it (no
+/// size given: decided when the list is recorded, [`checks`]). Else refused,
+/// counted, and the record at `dest` ends ([`forget`]). `what`: the kind of
+/// call, for the line.
+fn placed(list: crate::object::This, dest: u64, need: Option<u64>, what: &'static str) -> Option<(ID3D12Resource, u64)> {
     match range_at(dest) {
-        None | Some((_, 0)) => refuse(C_UNPLACED),
-        Some((_, range)) if need > range => {
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::warn!(
-                    at = format_args!("{dest:#x}"),
-                    host = need,
-                    range,
-                    what,
-                    "hardware ray tracing, in place:a structure's host size is larger than the range the title gave it; refused \
-                     (the first 8 are said)"
-                );
-            }
-            if what.ends_with("copy") {
-                add(C_LARGER_COPY, 1);
-            }
-            refuse(C_LARGER)
+        None | Some((_, 0)) => {
+            add(C_UNPLACED, 1);
+            forget(list, dest);
+            None
         }
-        Some((block, _)) => Some(block),
+        Some((_, range)) if need.is_some_and(|need| need > range) => {
+            larger(dest, need.unwrap_or(0), range, what);
+            forget(list, dest);
+            None
+        }
+        Some((block, range)) => Some((block, range)),
+    }
+}
+
+/// A build or copy at `dest` refused as its host size `need` is larger than
+/// the range the title gave it: counted (a copy also as one), the first 8
+/// said. `what`: the kind of call.
+fn larger(dest: u64, need: u64, range: u64, what: &'static str) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::warn!(
+            at = format_args!("{dest:#x}"),
+            host = need,
+            range,
+            what,
+            "hardware ray tracing, in place:a structure's host size is larger than the range the title gave it; refused \
+             (the first 8 are said)"
+        );
+    }
+    if what.ends_with("copy") {
+        add(C_LARGER_COPY, 1);
+    }
+    add(C_LARGER, 1);
+}
+
+/// The record at `dest` ends for a refusal at a call of the title's list
+/// `list`: with [`checks`], as work of the list, so in the order of the
+/// list's calls whose work reads and writes the map when it is recorded;
+/// else (or with no list to record it on) now.
+fn forget(list: crate::object::This, dest: u64) {
+    let now = move || {
+        map().as_mut().and_then(|m| gone(m, dest));
+    };
+    if !checks() {
+        now();
+        return;
+    }
+    let queued = crate::list::external(
+        list,
+        Box::new(move |_: &HostList| {
+            now();
+            false
+        }),
+    );
+    if !queued {
+        now();
     }
 }
 
@@ -1628,6 +1821,23 @@ struct Job {
     scratch: Option<(u64, u64)>,
     /// Where the title asks for the structure's compacted size.
     posts: Vec<u64>,
+    /// What an update of it must match, and what an update of the structure
+    /// built must ([`Shape`]).
+    shape: Shape,
+    /// A build's: the description's source address (+0x20; 0 or `dest` for
+    /// an update in place).
+    source: u64,
+    /// A build's: the bytes of the range the title gave `dest` at the call
+    /// ([`placed`]); `None` for a rehydrate's.
+    range: Option<u64>,
+}
+
+impl Job {
+    /// An update whose source is another structure than its destination
+    /// (the name the title moved to window B of `dest` is `dest`).
+    fn source_elsewhere(&self) -> bool {
+        self.source != 0 && self.source != self.dest && b_to_a(self.source, windows()) != Some(self.dest)
+    }
 }
 
 /// Host copies the jobs being made read, with the title range: brought up to
@@ -1653,23 +1863,33 @@ pub(crate) fn built(list: crate::object::This, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8, &mut copies) {
+        if let Some(mut job) = job(list, dest, d + 8, &mut copies) {
             job.posts = posts;
+            job.source = read::<u64>(d + 0x20).unwrap_or(0);
             size_job(mgr, &mut job);
             // An update writes where its source stands and needs the
             // source's bytes, not a full build's. An update with no
             // structure to update is made a full build ([`record_jobs`]).
-            let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
-                .flatten();
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+            // With the checks, what stands there is known only when the
+            // list is recorded, and the size is decided then ([`plan`]).
+            let (need, what) = if checks() {
+                (None, "a build")
+            } else {
+                let standing = (job.flags & 0x20 != 0)
+                    .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                    .flatten();
+                match standing {
+                    Some(size) => (Some(size), "an update"),
+                    None if job.flags & 0x20 != 0 => {
+                        (Some(job.info.ResultDataMaxSizeInBytes), "an update with no structure, a full build")
+                    }
+                    None => (Some(job.info.ResultDataMaxSizeInBytes), "a build"),
+                }
             };
-            let Some(block) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches, &mut copies) else { continue };
+            let Some((block, range)) = placed(list, dest, need, what) else { continue };
+            let Some(scratch) = title_scratch(list, dest, scratches[i as usize], &scratches, &mut copies) else { continue };
             job.block = Some(block);
+            job.range = Some(range);
             job.scratch = scratch;
             jobs.push(job);
         }
@@ -1687,10 +1907,16 @@ pub(crate) fn built(list: crate::object::This, count: u32, descs: *const u8) {
 /// record at `dest` ends, counted): no scratch named, or its host address is
 /// not on 256 bytes.
 #[allow(clippy::option_option)]
-fn title_scratch(dest: u64, at: u64, all: &[u64], copies: &mut Copies) -> Option<Option<(u64, u64)>> {
+fn title_scratch(
+    list: crate::object::This,
+    dest: u64,
+    at: u64,
+    all: &[u64],
+    copies: &mut Copies,
+) -> Option<Option<(u64, u64)>> {
     let refuse = |why: usize| {
         add(why, 1);
-        map().as_mut().and_then(|m| gone(m, dest));
+        forget(list, dest);
         None
     };
     if at == 0 {
@@ -1762,7 +1988,7 @@ pub(crate) fn rehydrated(list: crate::object::This, count: u32, descs: *const u8
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.1)).count());
     add(C_REHYDRATE_OVER, over as u64);
     for (d, dest) in dests {
-        if let Some(mut job) = job(dest, d + 8, &mut copies) {
+        if let Some(mut job) = job(list, dest, d + 8, &mut copies) {
             job.flags &= !0x20;
             size_job(mgr, &mut job);
             jobs.push(job);
@@ -1797,29 +2023,24 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
     }
     // The compacted size when this copy compacts, read once (the card
     // writes it), and the bytes the copy needs: the map is not held over the
-    // title's arena entries ([`placed`]).
-    let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
-        let compact = (mode == COMPACT)
-            .then(|| {
-                if !from.compactable {
-                    add(C_COMPACT_UNFLAGGED, 1);
-                    return None;
-                }
-                let n = from.compacted_size();
-                if n.is_none() {
-                    add(C_COMPACT_UNREAD, 1);
-                }
-                n
-            })
-            .flatten();
-        (compact, compact.unwrap_or(from.size))
-    });
+    // title's arena entries ([`placed`]). With the checks the source is read
+    // when the list is recorded (a build of it earlier on the list is mapped
+    // only then), and the size is decided there.
+    let checked = checks();
+    let sized = if checked {
+        Some((None, None))
+    } else {
+        map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
+            let (compact, size) = compaction(from, mode == COMPACT);
+            (compact, Some(size))
+        })
+    };
     let Some((compact, size)) = sized else {
         add(C_COPY_WITHOUT, 1);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
     };
-    let Some(block) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((block, given)) = placed(list, dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
     let block = Carried(block);
@@ -1834,7 +2055,18 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
                 gone(m, dest);
                 return false;
             };
-            let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+            // (the source as it stands now, with the checks: what the copy
+            // writes is decided here against the range the title gave)
+            let (compact, size) = match size {
+                Some(size) => (compact, size),
+                None => compaction(from, mode == COMPACT),
+            };
+            if checked && size > given {
+                larger(dest, size, given, if compact.is_some() { "a compaction copy" } else { "a copy" });
+                gone(m, dest);
+                return false;
+            }
+            let (from_gpu, top, holds, shape) = (from.gpu, from.top, from.holds.clone(), from.shape.clone());
             // A compacted structure takes updates as its source did (the title
             // updates it in place, in the range of the compacted size) and is
             // not compacted again; a clone keeps the source's flags and
@@ -1926,6 +2158,7 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
                     compactable,
                     compacted,
                     updated,
+                    shape,
                 },
             );
             add(C_COPIES, 1);
@@ -1940,12 +2173,33 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
     }
 }
 
-/// The host form of the D3D12 inputs at `inputs` for a structure at `dest`;
-/// `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64, copies: &mut Copies) -> Option<Job> {
+/// A copy of `from` (`compact`: in the compacting mode): the size it
+/// compacts it to, where it does (else a clone, counted by why), and the
+/// bytes the copy writes.
+fn compaction(from: &Structure, compact: bool) -> (Option<u64>, u64) {
+    let n = compact
+        .then(|| {
+            if !from.compactable {
+                add(C_COMPACT_UNFLAGGED, 1);
+                return None;
+            }
+            let n = from.compacted_size();
+            if n.is_none() {
+                add(C_COMPACT_UNREAD, 1);
+            }
+            n
+        })
+        .flatten();
+    (n, n.unwrap_or(from.size))
+}
+
+/// The host form of the D3D12 inputs at `inputs` for a structure at `dest`
+/// (a call of the title's list `list`); `None` (the structure loses any host
+/// structure it had, [`forget`]) when refused.
+fn job(list: crate::object::This, dest: u64, inputs: u64, copies: &mut Copies) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
-        map().as_mut().and_then(|m| gone(m, dest));
+        forget(list, dest);
         None
     };
     let Header { top, flags, count, descs: at } = match header(inputs) {
@@ -1969,6 +2223,9 @@ fn job(dest: u64, inputs: u64, copies: &mut Copies) -> Option<Job> {
         block: None,
         scratch: None,
         posts: Vec::new(),
+        shape: Shape::of(flags, Vec::new(), if top { count } else { 0 }),
+        source: 0,
+        range: None,
     };
     if count == 0 {
         return Some(job);
@@ -2011,6 +2268,7 @@ fn job(dest: u64, inputs: u64, copies: &mut Copies) -> Option<Job> {
                 if let Some((at, bytes)) = g.transform {
                     job.transforms.push((k, at, bytes));
                 }
+                job.shape.geometries.push(g.key);
                 job.geometries.push(g.desc);
             }
             Err(r) => return refuse(r),
@@ -2267,6 +2525,8 @@ struct Made {
     sane: Option<(u64, u32, u32)>,
     /// Its transform (title address, the 48 bytes there now).
     transform: Option<(u64, [u32; 12])>,
+    /// What an update of it must keep.
+    key: GeomKey,
 }
 
 /// A geometry description (56 bytes) at `g` in host form ([`describe`], with
@@ -2353,13 +2613,23 @@ fn geometry(g: u64, copies: &mut Copies) -> Result<Made, Refusal> {
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
-    unsafe {
+    let key = unsafe {
         let t = &mut desc.Anonymous.Triangles;
         t.Transform3x4 = 0;
         t.IndexBuffer = 0;
         t.VertexBuffer.StartAddress = vertex_gpu;
-    }
-    Ok(Made { desc, decode, positions, clamp, sane, transform: transform_bytes })
+        GeomKey {
+            kind: desc.Type.0,
+            flags: desc.Flags.0,
+            index_format: t.IndexFormat.0,
+            index_count: t.IndexCount,
+            vertex_format: t.VertexFormat.0,
+            vertex_count: t.VertexCount,
+            transform: transform != 0,
+            index_buffer: if index_format != 0 { ib } else { 0 },
+        }
+    };
+    Ok(Made { desc, decode, positions, clamp, sane, transform: transform_bytes, key })
 }
 
 /// The bytes of an index buffer in the console's packed format (DXGI format
@@ -2699,17 +2969,49 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             map().as_mut().and_then(|m| gone(m, job.dest));
             continue;
         }
-        // The structure mapped there now: the map is not locked over the
-        // host's calls below.
-        let mapped = map_read()
-            .as_ref()
-            .and_then(|m| m.get(&job.dest))
-            .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+        // The structure mapped there now, and what the build becomes over it
+        // ([`plan`]): the map is not locked over the host's calls below.
+        let update = job.flags & 0x20 != 0;
+        let elsewhere = update && job.source_elsewhere();
+        let (mapped, plan) = {
+            let m = map_read();
+            let s = m.as_ref().and_then(|m| m.get(&job.dest));
+            let standing = s.map(|s| Standing { top: s.top, updatable: s.updatable, size: s.size, shape: &s.shape });
+            let full = job.info.ResultDataMaxSizeInBytes;
+            let plan = plan(checks(), job.top, update, &job.shape, elsewhere, standing, full, job.range);
+            (s.map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone())), plan)
+        };
         let mut flags = job.flags;
-        let update = flags & 0x20 != 0;
-        if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
-            add(C_UPDATE_WITHOUT, 1);
-            flags &= !0x20;
+        match plan {
+            Plan::Update(_) => {}
+            Plan::Full(_, why) => {
+                flags &= !0x20;
+                match why {
+                    Some(Full::Without) => add(C_UPDATE_WITHOUT, 1),
+                    Some(Full::Mismatch) => add(C_MISMATCH_FULL, 1),
+                    None => {}
+                }
+            }
+            Plan::Refused(why, writes) => {
+                let what = match why {
+                    Refused::SourceElsewhere => {
+                        add(C_SOURCE_ELSEWHERE, 1);
+                        ""
+                    }
+                    Refused::Mismatch => {
+                        add(C_MISMATCH_REFUSED, 1);
+                        "an update that does not match, a full build"
+                    }
+                    Refused::Larger if !update => "a build",
+                    Refused::Larger if mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) => "an update",
+                    Refused::Larger => "an update with no structure, a full build",
+                };
+                if why != Refused::SourceElsewhere {
+                    larger(job.dest, writes, job.range.unwrap_or(0), what);
+                }
+                map().as_mut().and_then(|m| gone(m, job.dest));
+                continue;
+            }
         }
         let instance_descs = instances.map_or(0, |t| t.0);
         let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
@@ -2735,6 +3037,19 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             gone(m, job.dest);
             continue;
         };
+        // (with the checks: the structure an update was planned over still
+        // stands, as it was, now the map is written: another list recorded
+        // meanwhile, or a free of the title's, may have changed it)
+        if updating
+            && checks()
+            && !m.get(&job.dest).is_some_and(|s| {
+                s.top == job.top && s.updatable && s.shape.takes(&job.shape) && job.range.is_none_or(|r| s.size <= r)
+            })
+        {
+            add(C_UPDATE_WITHOUT, 1);
+            gone(m, job.dest);
+            continue;
+        }
         let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
         match job.scratch {
             // (an update made a full build needs the full build's scratch,
@@ -2811,6 +3126,11 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         }
         let (compacted, updated) =
             if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+        // (an update keeps what its full build was made of)
+        let shape = match m.get(&job.dest).filter(|_| updating) {
+            Some(s) => s.shape.clone(),
+            None => Arc::new(std::mem::take(&mut job.shape)),
+        };
         put(
             m,
             job.dest,
@@ -2827,6 +3147,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
                 compactable,
                 compacted,
                 updated,
+                shape,
             },
         );
         descs.push((
@@ -3564,7 +3885,8 @@ pub(crate) fn report_line() {
     let structures = map_read().as_ref().map_or((0, 0), |m| m.values().fold((0, 0), |(b, t), s| if s.top { (b, t + 1) } else { (b + 1, t) }));
     tracing::info!(
         "hardware ray tracing, in place:calls build {} rehydrate {} copy {}; built {} updated {} rehydrated {} top levels {} \
-         copies {}; live {} bottom {} top; updates without a structure {}; rehydrates over a structure {}; prebuilds \
+         copies {}; live {} bottom {} top; updates without a structure {}; updates made full builds by mismatch {}, \
+         refused by mismatch {}, source elsewhere {} (checks {}); rehydrates over a structure {}; prebuilds \
          bottom {} top {} (with a stream {}); bound host {} (through window B {}) empty {} (no name {}, naming no top \
          level {}, first build not submitted {}); instances naming no host structure {}; tables {}",
         got(C_CALL_BUILDS),
@@ -3578,6 +3900,10 @@ pub(crate) fn report_line() {
         structures.0,
         structures.1,
         got(C_UPDATE_WITHOUT),
+        got(C_MISMATCH_FULL),
+        got(C_MISMATCH_REFUSED),
+        got(C_SOURCE_ELSEWHERE),
+        if checks() { "on" } else { "off" },
         got(C_REHYDRATE_OVER),
         got(C_PREBUILD_BOTTOM),
         got(C_PREBUILD_TOP),
@@ -3690,8 +4016,112 @@ pub(crate) fn report_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{TRIANGLES, a_to_b, b_to_a, live_parts, moved, named};
+    use super::{
+        ALLOW_COMPACTION, Full, GeomKey, Plan, Refused, Shape, Standing, TRIANGLES, a_to_b, b_to_a, live_parts, moved,
+        named, plan,
+    };
     use std::collections::BTreeMap;
+
+    /// A geometry of 300 indexed triangles over 200 vertices.
+    fn geometry() -> GeomKey {
+        GeomKey {
+            kind: 0,
+            flags: 1,
+            index_format: 42,
+            index_count: 900,
+            vertex_format: 6,
+            vertex_count: 200,
+            transform: false,
+            index_buffer: 0x4_0000_1000,
+        }
+    }
+
+    /// A bottom level of two geometries built with ALLOW_UPDATE.
+    fn bottom() -> Shape {
+        Shape::of(0x1, vec![geometry(), GeomKey { index_buffer: 0x4_0000_2000, ..geometry() }], 0)
+    }
+
+    /// An update takes a structure of its own flags (the update bit and
+    /// ALLOW_COMPACTION aside) and geometries; any geometry field changed, a
+    /// geometry more or less, or other flags, it does not. A top level takes
+    /// no more instances than it was built with.
+    #[test]
+    fn an_update_takes_only_the_shape_it_was_built_with() {
+        let built = bottom();
+        assert!(built.takes(&Shape::of(0x1 | 0x20, built.geometries.clone(), 0)));
+        assert!(built.takes(&Shape::of(0x1 | 0x20 | ALLOW_COMPACTION, built.geometries.clone(), 0)));
+        assert!(!built.takes(&Shape::of(0x1 | 0x4, built.geometries.clone(), 0)));
+        let changed: [fn(&mut GeomKey); 8] = [
+            |g| g.kind = 1,
+            |g| g.flags = 2,
+            |g| g.index_format = 57,
+            |g| g.index_count = 897,
+            |g| g.vertex_format = 10,
+            |g| g.vertex_count = 201,
+            |g| g.transform = true,
+            |g| g.index_buffer += 0x100,
+        ];
+        for change in changed {
+            let mut geometries = built.geometries.clone();
+            change(&mut geometries[1]);
+            assert!(!built.takes(&Shape::of(0x21, geometries, 0)));
+        }
+        assert!(!built.takes(&Shape::of(0x21, built.geometries[..1].to_vec(), 0)));
+        let top = Shape::of(0x1, Vec::new(), 64);
+        assert!(top.takes(&Shape::of(0x21, Vec::new(), 64)));
+        assert!(top.takes(&Shape::of(0x21, Vec::new(), 10)));
+        assert!(!top.takes(&Shape::of(0x21, Vec::new(), 65)));
+    }
+
+    /// With the checks an update stays one only over a structure of its
+    /// level that is updatable, of its shape and within the range; otherwise
+    /// a full build where that fits, else refused; a source elsewhere is
+    /// refused; a build is refused when larger than its range. Without them,
+    /// as before: any updatable structure of the level is updated, no size
+    /// checked.
+    #[test]
+    fn a_build_is_decided_against_what_stands_and_the_range_when_recorded() {
+        let built = bottom();
+        let asked = Shape::of(0x21, built.geometries.clone(), 0);
+        let mut other = asked.clone();
+        other.geometries[0].vertex_count = 199;
+        let stood = Standing { top: false, updatable: true, size: 4096, shape: &built };
+        let stands = Some(stood);
+        let (full, range) = (6144, Some(8192));
+        // a plain build: fits, or larger than the range; a rehydrate's has no range
+        assert_eq!(plan(true, false, false, &built, false, None, full, range), Plan::Full(full, None));
+        assert_eq!(plan(true, false, false, &built, false, None, full, Some(6000)), Plan::Refused(Refused::Larger, full));
+        assert_eq!(plan(true, false, false, &built, false, None, full, None), Plan::Full(full, None));
+        // an update of a matching structure, writing the structure's bytes
+        assert_eq!(plan(true, false, true, &asked, false, stands, full, range), Plan::Update(4096));
+        assert_eq!(plan(true, false, true, &asked, false, stands, full, Some(4096)), Plan::Update(4096));
+        assert_eq!(plan(true, false, true, &asked, false, stands, full, Some(4000)), Plan::Refused(Refused::Larger, 4096));
+        // the source at another structure
+        assert_eq!(
+            plan(true, false, true, &asked, true, stands, full, range),
+            Plan::Refused(Refused::SourceElsewhere, full)
+        );
+        // not matching: a full build where it fits, else refused
+        assert_eq!(plan(true, false, true, &other, false, stands, full, range), Plan::Full(full, Some(Full::Mismatch)));
+        assert_eq!(
+            plan(true, false, true, &other, false, stands, full, Some(5000)),
+            Plan::Refused(Refused::Mismatch, full)
+        );
+        // nothing updatable of the level there
+        let unupdatable = Some(Standing { updatable: false, ..stood });
+        let other_level = Some(Standing { top: true, ..stood });
+        for standing in [None, unupdatable, other_level] {
+            assert_eq!(plan(true, false, true, &asked, false, standing, full, range), Plan::Full(full, Some(Full::Without)));
+            assert_eq!(
+                plan(true, false, true, &asked, false, standing, full, Some(10)),
+                Plan::Refused(Refused::Larger, full)
+            );
+        }
+        // without the checks
+        assert_eq!(plan(false, false, true, &other, true, stands, full, Some(10)), Plan::Update(4096));
+        assert_eq!(plan(false, false, true, &asked, false, None, full, Some(10)), Plan::Full(full, Some(Full::Without)));
+        assert_eq!(plan(false, false, false, &built, false, None, full, Some(10)), Plan::Full(full, None));
+    }
 
     /// The title's windows of a run with its own pager (A, size, B).
     const W: Option<(u64, u64, u64)> = Some((0x1_8027_0000, 0x6_0000_0000, 0x7_8027_0000));
