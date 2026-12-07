@@ -275,9 +275,30 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
+/// The breakable glass's alpha prepass pixel shader, which crashes AMD's
+/// `amdxc64` shader compiler (RX 9060 XT / 9070 XT, RDNA 3/4). Left out on
+/// AMD cards only, unless `DARNER_AMD_GLASS_PREPASS=1`. Ported from larp
+/// (larpcity), commit dfb445b.
+const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
+    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
+        return false;
+    }
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("DARNER_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    static IS_AMD: OnceLock<bool> = OnceLock::new();
+    *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| crate::indirect::amd(&h.device)))
+}
+
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in DARNER_LEAVE_OUT, left out");
+    }
+    if amd_glass_left_out(shaders) {
+        return Some("AMD amdxc64 breakable-glass prepass crash workaround (DARNER_AMD_GLASS_PREPASS=1 keeps it), left out");
     }
     if water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves (dark blocks; DARNER_WATER_LIGHT=1 runs it), left out");
