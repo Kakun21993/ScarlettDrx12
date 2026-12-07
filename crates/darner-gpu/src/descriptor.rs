@@ -219,8 +219,9 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// `again`: the title's create of a placed view (`host::slot_remake_same`).
 #[cfg(windows)]
-fn mirror_in_heaps(heaps: &[(u64, u64, usize)], handle: u64) {
+fn mirror_in_heaps(heaps: &[(u64, u64, usize)], handle: u64, again: bool) {
     let Some(&(_, _, at)) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))
@@ -236,7 +237,7 @@ fn mirror_in_heaps(heaps: &[(u64, u64, usize)], handle: u64) {
     if !heap.samplers() {
         note_write_chunk(index, 1);
     }
-    mirror_slots(heap, [(index, handle)]);
+    mirror_slots(heap, [(index, handle)], again);
 }
 
 /// Slots of shader-visible view heaps the title wrote (views made, descriptors
@@ -266,8 +267,10 @@ fn note_write_chunk(first: u32, count: u32) {
     }
 }
 
+/// `again`: as [`mirror_in_heaps`]. A slot the host heap is not made for
+/// yet waits as any other: it is made from its record when it is.
 #[cfg(windows)]
-fn mirror_slots(heap: &Heap, slots: impl IntoIterator<Item = (u32, u64)>) {
+fn mirror_slots(heap: &Heap, slots: impl IntoIterator<Item = (u32, u64)>, again: bool) {
     let host = match heap.host.get() {
         Some(host) => host,
         None => {
@@ -283,7 +286,7 @@ fn mirror_slots(heap: &Heap, slots: impl IntoIterator<Item = (u32, u64)>) {
         // One batch of the texture queue's writes for all of them (`QueueFlusher`).
         let mut batch = host::QueueFlusher::new(host);
         for (index, handle) in slots {
-            batch.mirror(index, handle, false);
+            batch.mirror_written(index, handle, again);
         }
     }
 }
@@ -293,8 +296,14 @@ fn mirror_slots(heap: &Heap, slots: impl IntoIterator<Item = (u32, u64)>) {
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    mirror_by(handle, false);
+}
+
+/// [`mirror`]; `again`: as [`mirror_in_heaps`].
+#[cfg(windows)]
+fn mirror_by(handle: u64, again: bool) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    mirror_in_heaps(&heaps, handle);
+    mirror_in_heaps(&heaps, handle, again);
 }
 
 /// Mirrors a sequence of `(dst, count)` ranges of stride `step`, hoisting
@@ -396,7 +405,7 @@ fn mirror_ranges(step: u64, ranges: impl Iterator<Item = (u64, u32)>) {
         };
         if dst < start || range_end > end || overlaps.next().is_some() {
             for i in 0..u64::from(count) {
-                mirror_in_heaps(&heaps, dst + i * step);
+                mirror_in_heaps(&heaps, dst + i * step, false);
             }
             continue;
         }
@@ -411,7 +420,7 @@ fn mirror_ranges(step: u64, ranges: impl Iterator<Item = (u64, u32)>) {
         };
         if heap_step != step || dst - start != u64::from(first) * step {
             for i in 0..u64::from(count) {
-                mirror_in_heaps(&heaps, dst + i * step);
+                mirror_in_heaps(&heaps, dst + i * step, false);
             }
             continue;
         }
@@ -471,7 +480,7 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
         return;
     }
     let count = heap.desc.count.saturating_sub(first).min(count);
-    mirror_slots(heap, (0..count).map(|i| (first + i, dst + u64::from(i) * step)));
+    mirror_slots(heap, (0..count).map(|i| (first + i, dst + u64::from(i) * step)), false);
 }
 
 /// Whether [`sync_heaps`] is done (`DARNER_HEAP_SYNC=0`: not).
@@ -2979,6 +2988,22 @@ pub(crate) fn sampled_again(at: usize, index: u32) {
 }
 
 fn record(handle: u64, view: View) {
+    record_by(handle, view, false);
+}
+
+/// The title's create of a view of placed memory: its slot is made again
+/// although the record is the one it shows (`DARNER_SLOT_REMAKE_SAME`,
+/// `host::remake_same`; ported from larp (larpcity), commit a398502).
+fn placed_record(handle: u64, view: View) {
+    #[cfg(windows)]
+    let again = host::slot_remake_same();
+    #[cfg(not(windows))]
+    let again = false;
+    record_by(handle, view, again);
+}
+
+/// [`record`]; `again`: as [`mirror_in_heaps`].
+fn record_by(handle: u64, view: View, again: bool) {
     if handle == 0 {
         return;
     }
@@ -3001,7 +3026,9 @@ fn record(handle: u64, view: View) {
         unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     }
     #[cfg(windows)]
-    mirror(handle);
+    mirror_by(handle, again);
+    #[cfg(not(windows))]
+    let _ = again;
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -3283,7 +3310,7 @@ pub(crate) extern "system" fn create_placed_srv(
         #[cfg(feature = "diagnostics")]
         off16::placed(false, &resource, &desc);
         let (resource, desc) = normal_placed(false, resource, desc);
-        record(handle, View::Placed(false, resource, desc));
+        placed_record(handle, View::Placed(false, resource, desc));
     }
 }
 
@@ -3297,7 +3324,7 @@ pub(crate) extern "system" fn create_placed_uav(
         #[cfg(feature = "diagnostics")]
         off16::placed(true, &resource, &desc);
         let (resource, desc) = normal_placed(true, resource, desc);
-        record(handle, View::Placed(true, resource, desc));
+        placed_record(handle, View::Placed(true, resource, desc));
     }
 }
 

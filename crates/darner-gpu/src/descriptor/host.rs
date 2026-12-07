@@ -3387,7 +3387,14 @@ impl<'a> QueueFlusher<'a> {
     }
 
     pub(crate) fn mirror(&mut self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        self.host.mirror_batched(index, handle, for_draw, &mut self.batch)
+        self.host.mirror_batched(index, handle, for_draw, &mut self.batch, false)
+    }
+
+    /// [`QueueFlusher::mirror`] of the title's write of slot `index`, made
+    /// again although its record is the one it shows when `again`
+    /// ([`remake_same`]).
+    pub(crate) fn mirror_written(&mut self, index: u32, handle: u64, again: bool) -> Option<View> {
+        self.host.mirror_batched(index, handle, false, &mut self.batch, again)
     }
 
     pub(crate) fn mirror_tabled(&mut self, index: u32, handle: u64) -> Option<(View, bool)> {
@@ -7745,19 +7752,22 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        self.mirror_inner(index, handle, for_draw, false, None).map(|(v, _)| v)
+        self.mirror_inner(index, handle, for_draw, false, None, false).map(|(v, _)| v)
     }
 
     /// As [`HostHeap::mirror`], buffering [`TextureQueue`] `WRITE` updates into
     /// `batch` to reduce lock contention across bulk descriptor loops.
+    /// `again`: the title's create of a placed view, whose slot is made
+    /// again although its record is the one it shows ([`remake_same`]).
     pub(crate) fn mirror_batched(
         &self,
         index: u32,
         handle: u64,
         for_draw: bool,
         batch: &mut QueueBatch,
+        again: bool,
     ) -> Option<View> {
-        self.mirror_inner(index, handle, for_draw, false, Some(batch)).map(|(v, _)| v)
+        self.mirror_inner(index, handle, for_draw, false, Some(batch), again).map(|(v, _)| v)
     }
 
     /// As [`HostHeap::mirror_batched`] for a draw reading slot `index` through a
@@ -7770,7 +7780,7 @@ impl HostHeap {
         handle: u64,
         batch: &mut QueueBatch,
     ) -> Option<(View, bool)> {
-        self.mirror_inner(index, handle, true, true, Some(batch))
+        self.mirror_inner(index, handle, true, true, Some(batch), false)
     }
 
     fn stamp_tabled_atomic(&self, index: u32, read: bool, frame: u64) {
@@ -7793,6 +7803,7 @@ impl HostHeap {
         for_draw: bool,
         tabled_read: bool,
         batch: Option<&mut QueueBatch>,
+        again: bool,
     ) -> Option<(View, bool)> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
@@ -7811,8 +7822,10 @@ impl HostHeap {
         // Made from this record, and nothing has changed it: most of the
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
-        // the opening, profile cpu-1).
-        if quick_mirror()
+        // the opening, profile cpu-1). (Not for a making `again`: that one
+        // is made whether its record changed or not.)
+        if !again
+            && quick_mirror()
             && let Some([_, i, generation]) = super::record_at(handle)
             && self.quick.get(index as usize).is_some_and(|k| {
                 k.load(Ordering::Acquire) == (u64::from(generation) << 32 | u64::from(i))
@@ -7826,7 +7839,7 @@ impl HostHeap {
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         let key = u64::from(generation) << 32 | u64::from(i);
-        let shown = self.made.get(index).unwrap_or(0);
+        let mut shown = self.made.get(index).unwrap_or(0);
         let record = (tag == VIEW_TAG).then(|| super::with_view_at(i, generation, |v| {
             (v.clone(), view_address(v).unwrap_or(0))
         })).flatten();
@@ -7855,6 +7868,16 @@ impl HostHeap {
         }
         let mut already_tabled = false;
         note_highest_slot(index, self.count);
+        // The title's create of a placed view whose record is the one the
+        // slot shows (`DARNER_SLOT_REMAKE_SAME`, [`remake_same`]): made as
+        // if new, as [`HostHeap::make_again`] and a mirror would, under the
+        // lock held already. (Ported from larp (larpcity), commit a398502.)
+        if remake_same(again, shown, key) {
+            REMADE_SAME.fetch_add(1, Ordering::Relaxed);
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            shown = 0;
+        }
         if shown != key {
             let frame = crate::frame::current();
             if tabled_read {
@@ -9640,6 +9663,31 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, levels: u32)
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether the title's create of a placed view makes its slot again
+/// although the record is the one the slot shows ([`remake_same`]);
+/// `DARNER_SLOT_REMAKE_SAME=0`: left as it is, as before. Ported from larp
+/// (larpcity), commit a398502, where it is always on.
+pub(crate) fn slot_remake_same() -> bool {
+    crate::toggled!("DARNER_SLOT_REMAKE_SAME")
+}
+
+/// Slots made again at the title's create of a placed view although their
+/// record was the one they showed ([`remake_same`]), since the start.
+pub(crate) static REMADE_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a making of a slot that shows the view of record `shown` takes
+/// record `key` for new although it is the same: when it is the title's
+/// create of a placed view (`again`, [`slot_remake_same`]). With the
+/// padding of placed views cleared (`super::normal_placed`), a texture
+/// placed where one of the same shape was gets the record that one's view
+/// had, and the slot kept the old texture's host copy (black squares at
+/// load-in in larp once the old texture was released, until something made
+/// the slot again). Each create made the slot when the padding made every
+/// record new. (Ported from larp (larpcity), commit a398502.)
+fn remake_same(again: bool, shown: u64, key: u64) -> bool {
+    again && key != 0 && shown == key
+}
+
 /// Whether a slot written with another view of the placed texture it
 /// shows keeps showing the old one until the new is made;
 /// `DARNER_KEEP_VIEWS=0` makes it null at once, as before.
@@ -10572,6 +10620,19 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the title's create of a placed view (`again`) makes a slot whose
+    /// record is the one it shows; a changed record is made as before, and
+    /// a slot made from nothing is no remaking.
+    #[test]
+    fn a_placed_create_remakes_only_an_unchanged_record() {
+        let key = 7u64 << 32 | 42;
+        assert!(remake_same(true, key, key), "the create, record unchanged");
+        assert!(!remake_same(false, key, key), "any other making, record unchanged");
+        assert!(!remake_same(true, 3u64 << 32 | 42, key), "a changed record is made anyway");
+        assert!(!remake_same(true, 0, key), "a slot made from nothing is made anyway");
+        assert!(!remake_same(true, 0, 0), "no record");
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);

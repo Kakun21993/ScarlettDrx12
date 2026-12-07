@@ -21083,8 +21083,12 @@ impl Meter {
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
             tracing::info!(
-                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
-                crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); \
+                 {} slots made again at the title's create of a placed view although their record was unchanged \
+                 (DARNER_SLOT_REMAKE_SAME{})",
+                crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed),
+                crate::descriptor::host::REMADE_SAME.load(Ordering::Relaxed),
+                if crate::descriptor::host::slot_remake_same() { "" } else { "=0" }
             );
             crate::texture::hoist::line();
             heap_order::line();
