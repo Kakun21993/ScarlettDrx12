@@ -394,12 +394,13 @@ fn maybe_summary() {
     }
     tracing::info!(
         "makes in 5 s (DARNER_MAKE_STALLS): {}; {} more lines not said; copy table lock: longest hold {:.1} ms, longest wait {:.1} ms; \
-         card copies from the store/made on the spot by KiB: {}",
+         card copies from the store/made on the spot by KiB: {}{}",
         by_kind,
         unsaid,
         LOCK_MOST[0].swap(0, Ordering::Relaxed) as f64 / 1e3,
         LOCK_MOST[1].swap(0, Ordering::Relaxed) as f64 / 1e3,
-        stock
+        stock,
+        crate::ahead::classes_said()
     );
 }
 

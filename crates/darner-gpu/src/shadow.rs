@@ -1384,7 +1384,15 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
-    let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
+    // (`DARNER_AHEAD_CLASSES`: one of the first size class the copy fits in, up to 960 KiB; it
+    // can be larger than the copy, which counts `size` all the same)
+    let ahead = if crate::ahead::classes_on() {
+        crate::ahead::card_class(size)
+    } else if size == crate::ahead::SIZE {
+        crate::ahead::card()
+    } else {
+        None
+    };
     crate::makestall::stock(size, ahead.is_some());
     let buffer = ahead.or_else(|| host.uav_buffer(size));
     match &buffer {
