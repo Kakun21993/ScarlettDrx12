@@ -5754,11 +5754,11 @@ impl State {
         // views whose uploads finished.
         if crate::descriptor::host::due_index()
             && frame_pass
-            && let Some(cap) = texspk_pass_ms()
+            && let Some(setting) = texspk_pass_setting()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
             let catching = catchup && (room || catchup_full) && !pressured;
-            let max_cap = texspk_cap_ms(cap, vram_budget, room || catching, pressured, catching);
+            let max_cap = texspk_frame_cap_ms(setting, vram_budget, room || catching, pressured, catching);
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
                 before(1, || {
                     host.texture_views_remade();
@@ -5976,10 +5976,9 @@ impl State {
                         pass_auto::frame();
                     }
                 }
-                let cap = setting.ms();
                 // (Past the line only with `DARNER_TEXTURE_CATCHUP_FULL=1`: the
                 // catch-up's cap then, not the plain one.)
-                let cap = texspk_cap_ms(cap, vram_budget, room || catchup_active, pressured, catchup_active);
+                let cap = texspk_frame_cap_ms(setting, vram_budget, room || catchup_active, pressured, catchup_active);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -11463,6 +11462,20 @@ mod pass_auto_tests {
         assert_eq!(parse_pass_ms(None), None);
         assert_eq!(PassMs::Fixed(12).ms(), 12);
     }
+
+    /// `DARNER_TEXSPK_AUTO_FLAT=1`: the auto budget is the cap, on any card
+    /// and in a catch-up; without it the doubling and tripling as before.
+    #[test]
+    fn the_flat_auto_cap_is_the_budget() {
+        use super::pass_cap_ms;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(pass_cap_ms(12, true, Some(16 * GIB), true, false, false), 12);
+        assert_eq!(pass_cap_ms(12, true, Some(16 * GIB), true, false, true), 12);
+        assert_eq!(pass_cap_ms(16, true, Some(8 * GIB), false, true, true), 16);
+        assert_eq!(pass_cap_ms(12, false, Some(16 * GIB), true, false, false), 24);
+        assert_eq!(pass_cap_ms(12, false, Some(16 * GIB), true, false, true), 36);
+        assert_eq!(pass_cap_ms(12, false, Some(8 * GIB), true, false, false), 12);
+    }
 }
 
 /// A run's time within the frame's cap of `cap_ms` milliseconds when the
@@ -11470,6 +11483,22 @@ mod pass_auto_tests {
 fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
     let cap = std::time::Duration::from_millis(cap_ms);
     span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
+}
+
+/// The frame's cap of the pass ([`texspk_cap_ms`] on the setting's
+/// baseline); with `DARNER_TEXSPK_AUTO_FLAT=1` (off) under `auto` the auto
+/// budget itself ([`pass_cap_ms`]).
+fn texspk_frame_cap_ms(setting: PassMs, vram_budget: Option<u64>, room: bool, pressured: bool, catchup_active: bool) -> u64 {
+    let flat = setting == PassMs::Auto && crate::asked_for!("DARNER_TEXSPK_AUTO_FLAT");
+    pass_cap_ms(setting.ms(), flat, vram_budget, room, pressured, catchup_active)
+}
+
+/// `flat`: the baseline as it is. The auto budget already follows the
+/// frame's slack (8-16 ms); doubled on a card over 12 GiB and tripled in a
+/// catch-up it was 16-48 ms, past the slack it was chosen from. A number
+/// (and `auto` without the switch) keeps [`texspk_cap_ms`].
+fn pass_cap_ms(base_ms: u64, flat: bool, vram_budget: Option<u64>, room: bool, pressured: bool, catchup_active: bool) -> u64 {
+    if flat { base_ms } else { texspk_cap_ms(base_ms, vram_budget, room, pressured, catchup_active) }
 }
 
 /// Effective per-frame texture pass cap in milliseconds from the configured
