@@ -1990,7 +1990,11 @@ mod tests {
         voice.ended = false;
         voice.pcm = (1..=(4 * SAMPLES_PER_BLOCK + 50) as i16).collect();
         let mut blocks = 0;
-        while let Some(write) = fill_block(&context.snapshot(&lock(&ring)), &mut voice) {
+        let words = || context.snapshot(&lock(&ring));
+        loop {
+            // (the snapshot's guard ends here, before `publish` takes the ring's lock)
+            let now = words();
+            let Some(write) = fill_block(&now, &mut voice) else { break };
             publish(context, 4, write, &ring);
             blocks += 1;
         }
@@ -2001,9 +2005,9 @@ mod tests {
         // The title takes two blocks: 50 samples are not a block until the input ended.
         context.set_field(9, 0, 5, 0);
         context.set_field(1, 31, 1, 1);
-        assert_eq!(fill_block(&context.snapshot(&lock(&ring)), &mut voice), None);
+        assert_eq!(fill_block(&words(), &mut voice), None);
         voice.ended = true;
-        let write = fill_block(&context.snapshot(&lock(&ring)), &mut voice).expect("the padded tail");
+        let write = fill_block(&words(), &mut voice).expect("the padded tail");
         publish(context, 4, write, &ring);
         assert_eq!((write, context.field(1, 31, 1), voice.pcm.len()), (3, 1, 0));
         ApuFree(output);
