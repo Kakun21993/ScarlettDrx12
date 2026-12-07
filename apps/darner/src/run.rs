@@ -927,10 +927,13 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { darner_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
     }
-    // `DARNER_STREAM_ARENA=unsafe` (experimental, off by default; `=1` is
-    // refused, `darner_hle::pager::refused` says why): the known build's
-    // streaming pager replaced by an arena committed as it is handed out
-    // (`darner_hle::pager`), in place of the title's physical pool.
+    // `DARNER_STREAM_ARENA=1` (experimental, off by default): the known
+    // build's streaming pager replaced by an arena committed as it is handed
+    // out (`darner_hle::pager`), in place of the title's physical pool, and
+    // right after it the title's mip streaming functions by the port
+    // source's (`crate::mips::install`), as the port source runs its arena:
+    // without them the title's mip streaming reads the pool's page table the
+    // arena never builds. Neither is placed unless both can be.
     // `DARNER_STREAM_BUDGET_MB=n` (off by default): the title's stream pool
     // and its category budgets lowered to n MB at the pager's init.
     #[cfg(windows)]
@@ -952,22 +955,14 @@ pub fn run(
         }
     }
     #[cfg(windows)]
-    if execute && darner_hle::pager::refused() {
-        println!(
-            "stream arena   refused: the title's mip streaming reads the pool's page table the arena never \
-             builds (needs the mip streaming port); the title's pager stays (DARNER_STREAM_ARENA=1; =unsafe \
-             places it anyway)"
-        );
-        tracing::warn!(
-            "stream arena: refused, the title's pager stays: without a port of the mip streaming replacements \
-             the first mip residency job reads the pool's page table (title+0x71bfb08), null with the arena \
-             (DARNER_STREAM_ARENA=1; =unsafe places it anyway)"
-        );
-    }
-    #[cfg(windows)]
     if execute && darner_hle::pager::wanted() {
+        let mips = crate::mips::check(hash.as_str(), image.base());
         match build.and_then(|b| b.stream_pager) {
-            None => println!("stream arena   not for this build: the title's pager stays (DARNER_STREAM_ARENA=unsafe)"),
+            None => println!("stream arena   not for this build: the title's pager stays (DARNER_STREAM_ARENA=1)"),
+            Some(_) if mips.is_err() => {
+                let e = mips.as_ref().err().map_or("", String::as_str);
+                println!("stream arena   not placed: the mip streaming replacements cannot be: {e} (DARNER_STREAM_ARENA=1)");
+            }
             Some(p) => {
                 let base = image.base();
                 let f = |t: darner_game::TitleFn| (base + t.rva as usize, t.entry);
@@ -1007,7 +1002,15 @@ pub fn run(
                 // SAFETY: the original executable's hash matched this build;
                 // the image stays mapped and nothing of it has run yet.
                 match unsafe { darner_hle::pager::replace(hooks) } {
-                    Ok(()) => println!("stream arena   the title's pager is replaced: streamed memory committed as handed out (DARNER_STREAM_ARENA=unsafe)"),
+                    Ok(()) => {
+                        println!("stream arena   the title's pager is replaced: streamed memory committed as handed out (DARNER_STREAM_ARENA=1)");
+                        // Right after the pager, as the port source orders
+                        // them (its `run`: `stream_pager`, then `mips::install`).
+                        if let Err(e) = crate::mips::install(hash.as_str(), image.base()) {
+                            // (Checked above: the replacements matched.)
+                            anyhow::bail!("the mip streaming replacements could not be placed after the stream arena: {e}");
+                        }
+                    }
                     Err(e) => println!("stream arena   not placed: {e}"),
                 }
             }
@@ -2717,7 +2720,7 @@ fn ported_title_hooks(
     crate::hooks::capacities(hash, image.base());
     crate::pieces::install(hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
-    // (the port source's `crate::mips::install` was cut in the merge.)
+    crate::mips::install(hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(hash, image.base());
     crate::hooks::render_phases(hash, image.base());
     crate::hooks::render_phases_create(hash, image.base());

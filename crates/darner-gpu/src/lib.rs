@@ -106,9 +106,8 @@ pub mod heapfeed;
 mod passes;
 pub mod pager;
 pub mod pieces;
-// cut (merge): `mod mips` (streamed mip levels on the card under handles;
-// file kept) needs the port source's texture events (`crate::texevents`) and host
-// texture queue, not ported.
+/// Streamed mip levels on the card, under handles (in the title's memory's place).
+pub mod mips;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -154,11 +153,11 @@ mod staging;
 // `descriptor::stage`, the port source's staged views, not ported.
 #[cfg(feature = "diagnostics")]
 mod skinstat;
-// cut (merge): `mod texevents` (the port source's texture events for placed textures;
-// file kept) needs the port source's descriptor design (decision 0007, `host::By`
-// makings, slot lists), resource registry (`resource::object_at`,
-// `textures_at`, `evented`, `AtAddress`, `host_copy_stated`) and
-// enhanced-barrier layouts, none ported.
+/// The port source's texture events and its texture registry. In Darner the registry serves the
+/// mip handles only (`mips`): its events of placed memory and of texture objects are not fed
+/// (Darner's own placed textures stay), so those parts are unused.
+#[allow(dead_code)]
+pub mod texevents;
 // cut (merge): `mod pickwatch` (diagnostics, `DARNER_WATCH_PICKS`; file
 // kept) needs the port source's host heap `pick_key`/`describe_pick`, not ported.
 #[cfg(feature = "diagnostics")]

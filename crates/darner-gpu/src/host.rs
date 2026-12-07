@@ -9842,6 +9842,8 @@ pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
 mod heapfeed;
+/// The mip handles' copies ahead of a submission (`crate::mips`, from the port source).
+mod mipsend;
 pub(crate) mod watch_pipe;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -13132,6 +13134,12 @@ impl Host {
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        // The mip handles' textures (`crate::mips`, with the mip streaming
+        // replacements placed): their copies ahead of this submission's
+        // lists, then the slots that show them made again.
+        if crate::mips::installed() {
+            self.texture_send(this_submission);
+        }
         let started = std::time::Instant::now();
         if crate::bench::on() {
             let before = started.saturating_duration_since(called).as_micros() as u64;

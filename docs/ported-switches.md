@@ -28,7 +28,7 @@ with the port. The branch is not public, so where the ROADMAP says nothing, the 
 | `DARNER_RECORD_THREADS` | The title records its render phases on 6 to 8 threads instead of its own 5. | `apps/*/src/subrender.rs`. On in the port source: 8 threads unless `*_SUBRENDER_WORKERS` says otherwise (`subrender.rs:622-627`). | `apps/darner/src/subrender.rs`, `crates/darner-game/src/subrender.rs`, `crates/darner-loader/src/subthreads/mod.rs`, `apps/darner/src/run.rs` | Off (unset, empty or `5`). `6`, `7` or `8` (`subrender.rs:635-647`). | None recorded. With it on, the title's async compute is turned off (`subrender.rs:41-44`); known build only (`subrender.rs:658-660`). | Replaced: rebar brings `DARNER_RECORDING_THREADS` (the port source's subrender) (D6c). |
 | `DARNER_COMPUTE_QUEUE` | Plain submissions of the title's compute queues run on a second direct queue, beside the first queue's earlier work. | `crates/*-gpu/src/queues.rs`. On in the port source: two host queues unless `*_ONE_QUEUE=1` (`queues.rs:87-102`). | `crates/darner-gpu/src/host/compute_queue.rs`, `host.rs` | Off. `1` turns it on (`compute_queue.rs:68`). | None recorded. A cut-down port (note 6). | Removed: rebar deletes `host/compute_queue.rs` (D6b). |
 | `DARNER_STREAM_BUDGET_MB` | The title's stream pool and its category budgets are lowered to the given size at the pager's start. | `--stream-budget` and the menu's stream budget (`crates/*-hle/src/settings/extra.rs:71-76`), passed to `crates/*-gpu/src/pager.rs` (`install`, line 162). Off in the port source unless chosen. | `crates/darner-hle/src/pager.rs` (lines 920-990), `apps/darner/src/run.rs` | Off (unset or `0`). A size in MB; only lowers (`pager.rs:940`). | Not applied when `DARNER_STREAM_ARENA=1` (`run.rs:900`); known build only (`run.rs:902`). | Removed with the file: rebar deletes `crates/darner-hle/src/pager.rs` and brings `crates/darner-gpu/src/pager.rs` and `apps/darner/src/stream_pager.rs` (A9). |
-| `DARNER_STREAM_ARENA` | The title's streaming pager is replaced by an arena of ours, committed as it is handed out, in place of its physical pool. | `crates/*-gpu/src/pager.rs`, `apps/*/src/hooks.rs` (`stream_pager`). Always on in the port source (`apps/*/src/run.rs:213`), always with its mip streaming replacements (`apps/*/src/mips.rs` `install`, `run.rs:227`). | `crates/darner-hle/src/pager.rs`, `apps/darner/src/run.rs` | Off. `1` is **refused** at the start with a log line (`pager.rs` `refused`); `unsafe` places it anyway. | Crashes without the mip streaming port (note 8). | Removed with the file, as `DARNER_STREAM_BUDGET_MB` (A9). |
+| `DARNER_STREAM_ARENA` | The title's streaming pager is replaced by an arena of ours, committed as it is handed out, in place of its physical pool. | `crates/*-gpu/src/pager.rs`, `apps/*/src/hooks.rs` (`stream_pager`). Always on in the port source (`apps/*/src/run.rs:213`), always with its mip streaming replacements (`apps/*/src/mips.rs` `install`, `run.rs:227`). | `crates/darner-hle/src/pager.rs`, `apps/darner/src/run.rs`, `apps/darner/src/mips.rs`, `crates/darner-gpu/src/mips.rs`, `crates/darner-gpu/src/texevents.rs` | Off. `1` places the arena together with the mip streaming replacements (`mips::install` right after the pager), or neither if the replacements do not match the build. | Not measured in game yet (note 8). | Removed with the file, as `DARNER_STREAM_BUDGET_MB` (A9). |
 | `DARNER_PORTED_WINDOW_IDLE_MS` | Idle windows of title memory (no list, no slot, 4 frames) are let go after the port source's times instead of Darner's five minutes with 12 GiB free. | `crates/*-gpu/src/shadow.rs:1594-1640` (`let_go_idle`), `crates/*-gpu/src/host.rs:702-720` (`ram_idle_ms`). Always on in the port source. | `crates/darner-gpu/src/host.rs` (`ported_window_idle_ms`, `ported_idle_for`), `crates/darner-gpu/src/shadow.rs` (`let_go_idle`, `ported_line`) | Off (unset or `0`). The port source's value: `10000` (ms); 5,000 under 4 GiB free RAM, 2,000 under 2 GiB, 2,000 for a window on the card while the card is at its target. | Not measured yet. A window let go is copied again at its next read. | Not stated (rebar not public). |
 | `DARNER_PORTED_RAM_FLOOR_MB` | No new card copy (a second side) of a title buffer or window is made while the PC has less free physical RAM than this; the copy stays one buffer in the PC's memory. | `crates/*-gpu/src/shadow.rs:289-316` (`card_for`), `crates/*-gpu/src/host.rs:722-750` (`host_ram_ok`, its `*_HOST_RAM_FLOOR_MB`, default 768). Always on in the port source. | `crates/darner-gpu/src/host.rs` (`ported_ram_floor_refuses`), `crates/darner-gpu/src/shadow.rs` (`card_for`, `window_card_for`) | Off (unset or `0`). The port source's value: `768` (MiB). | Not measured yet. The port source gates title buffers' copies only; Darner also gates windows' card sides. | Not stated (rebar not public). |
 | `DARNER_PIPELINE_RELEASE` | A graphics pipeline made ahead that no draw has asked for is let go once made; a draw that needs it later loads it from the pipeline library. | `crates/*-gpu/src/pipeline/make.rs` (`Pending::make`, lines 174-190). Always on in the port source (no switch found). | `crates/darner-gpu/src/pipeline/make.rs` (lines 493-511) | **On.** `0` turns it off (`make.rs:509-510`). | The doc comment still ends "Off by default until measured" (`make.rs:503`); the code is on (note 7). | Not stated (rebar not public). |
@@ -92,16 +92,23 @@ replacement on the host GPU; neither the programs nor the replacements are in th
    [make.rs:493-495](../crates/darner-gpu/src/pipeline/make.rs#L493)). Compute pipelines are
    always kept.
 8. **Stream arena.** With the arena placed, the title's own `xmem_pager_init` never runs, so the
-   pool's page table it builds (its pointer at title+0x71bfb08, 0x30 bytes past the pager's lock)
-   stays null. The title's mip streaming maps pool pages for texture levels through that table,
-   not through the replaced entry points: the first such job reads through the null pointer (log
-   darner-play-20261207-163805: read of 0x0 at title+0x523885b, about 10 s after the arena
-   opened, under the mip functions at title+0x43c4839). The port source replaces those functions
-   whole (`apps/*/src/mips.rs`, 15 functions and 8 view fills, levels held under handles of
-   `crates/*-gpu/src/mips.rs`). Darner has `apps/darner/src/mips.rs` in the tree but not compiled
-   (`main.rs`: cut with `darner_gpu::mips`), so `DARNER_STREAM_ARENA=1` is refused, and
-   `DARNER_PORTED_HOOKS=1`, which places the port source's pager without its mips
-   (`run.rs`, "`crate::mips::install` was cut in the merge"), has the same hole.
+   pool's page table it builds (its pointer at title+0x71bfb08) stays null, and the title's mip
+   streaming reads pool pages through it (log darner-play-20261207-163805: read of 0x0 at
+   title+0x523885b under the mip functions at title+0x43c4839). The port source never runs that
+   code: its `apps/*/src/mips.rs` `install` replaces 15 functions and 8 view fills, and mip levels
+   and loaded textures are held under handles of `crates/*-gpu/src/mips.rs`. Darner now compiles
+   both (`apps/darner/src/mips.rs`, `crates/darner-gpu/src/mips.rs`) and the texture registry they
+   need (`crates/darner-gpu/src/texevents.rs`, serving the handles only; Darner's own placed
+   textures stay). `DARNER_STREAM_ARENA=1` checks the replacements first and places the arena,
+   then the replacements; `DARNER_PORTED_HOOKS=1` installs them right after the port source's
+   pager. The arena is reserved with the port source's XMem flags (0x21, `PAGE_READWRITE`).
+   Darner's links for the handles: MIP view records and their host slots from the registry
+   (`descriptor.rs` `write_mip_view`, `descriptor/host.rs` `mirror_mip`, `make_mip`), the
+   handles' copies on a list of their own ahead of each submission (`host/mipsend.rs`), objects
+   at loaded handles (`resource.rs` `at_handle`), storage reads into the handles' buffers
+   (`dstorage.rs`), the loaded textures' pages given up at a place (`streamed.rs`). All of it is
+   inert until the replacements are installed. Every 10 s the log says the arena's MB committed
+   of reserved and the handles alive and their MB (`darner stream memory` thread).
 
 ## Where each port came from
 
