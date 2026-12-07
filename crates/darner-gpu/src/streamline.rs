@@ -474,6 +474,34 @@ static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+/// The title's upscale dispatches so far, those DLSS did not take included
+/// ([`upscale`]), and DLSS's history ([`History`]).
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static HISTORY: History = History::new();
+
+/// Only the dispatch following a successful evaluation can reproject from
+/// DLSS's history: the title's motion vectors span one frame. After a
+/// dispatch DLSS skipped (the title's own upscaling ran) or an evaluation
+/// that failed, the next one restarts it. Ported from larp (larpcity),
+/// commit 61ad5b8.
+struct History {
+    /// Dispatches are counted from one. Zero means there is no history.
+    next_dispatch: AtomicU64,
+}
+
+impl History {
+    const fn new() -> History {
+        History { next_dispatch: AtomicU64::new(0) }
+    }
+
+    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
+        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+    }
+
+    fn evaluated(&self, dispatch: u64, succeeded: bool) {
+        self.next_dispatch.store(if succeeded { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+    }
+}
 /// [`check`] presents from its one thread, with nothing else submitting.
 static CHECKING: AtomicBool = AtomicBool::new(false);
 /// MFG Unlocker is in this process: [`load_mfg`] loaded it. Its wrapping of NVIDIA's frame
@@ -1889,6 +1917,8 @@ pub fn upscale(up: &Upscale) -> Taken {
     if DLSS_GIVEN_UP.load(Relaxed) {
         return Taken::No("the driver refused DLSS's upscalings (DLSS and frame generation are off for the run)");
     }
+    // Counted before anything can refuse it: a dispatch DLSS does not take breaks its history.
+    let dispatch = DISPATCHES.fetch_add(1, Relaxed).wrapping_add(1);
     let plan = PLAN.get();
     let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
     // (FSR 3 frame generation reads the same inputs at the present.)
@@ -1924,7 +1954,7 @@ pub fn upscale(up: &Upscale) -> Taken {
             if framegen && !snapshot {
                 note(host, &up, id, false);
             }
-            let evaluated = dlss && evaluate(host, &up, id);
+            let evaluated = dlss && evaluate(host, &up, id, dispatch);
             if snapshot && (evaluated || !dlss) {
                 note(host, &up, id, true);
             }
@@ -2517,11 +2547,14 @@ pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
 }
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
-/// title's list is now). Whether it recorded anything.
-fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
+/// title's list is now). Whether it recorded anything. `dispatch` is the
+/// title's dispatch's number ([`History`]).
+fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, dispatch: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
-    let camera = up.camera;
+    let mut camera = up.camera;
+    camera.reset = HISTORY.needs_reset(dispatch, camera.reset);
     let fail = |why: &str| {
+        HISTORY.evaluated(dispatch, false);
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
         false
@@ -2568,6 +2601,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    HISTORY.evaluated(dispatch, true);
     // DARNER_SHARPEN (crate::sharpen): NIS sharpening of what DLSS just wrote, before the
     // title tone-maps it and draws its interface. Off (0, the default): one atomic load.
     if let Some((output, state)) = textures[OUTPUT].as_ref() {
@@ -4457,6 +4491,38 @@ mod card_tests {
         assert!(!dlss_framegen_card("NVIDIA RTX A6000"));
         assert!(dlss_framegen_card("NVIDIA RTX 2000 Ada Generation"));
         assert!(dlss_framegen_card("NVIDIA RTX PRO 4000 Blackwell SFF Edition"));
+    }
+}
+
+/// Ported from larp (larpcity), commit 61ad5b8.
+#[cfg(test)]
+mod history_tests {
+    use super::History;
+
+    #[test]
+    fn a_missed_dispatch_resets_history_once() {
+        let history = History::new();
+        assert!(history.needs_reset(1, false));
+        history.evaluated(1, true);
+        assert!(!history.needs_reset(2, false));
+        // Dispatch 2 has no host list or input, so DLSS never sees it.
+        assert!(history.needs_reset(3, false));
+        history.evaluated(3, true);
+        assert!(!history.needs_reset(4, false));
+    }
+
+    #[test]
+    fn a_failed_camera_cut_is_retried_on_the_next_evaluation() {
+        let history = History::new();
+        history.evaluated(1, true);
+        assert!(history.needs_reset(2, true));
+        history.evaluated(2, false);
+        assert!(history.needs_reset(3, false));
+        history.evaluated(3, false);
+        assert!(history.needs_reset(4, false));
+        history.evaluated(4, true);
+        assert!(!history.needs_reset(5, false));
+        assert!(History::new().needs_reset(5, false));
     }
 }
 
