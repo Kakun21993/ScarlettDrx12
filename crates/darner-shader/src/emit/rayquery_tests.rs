@@ -76,6 +76,12 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
     assert_eq!(rq.found, [1, 0], "the one bvh64 site is found");
     assert_eq!(rq.lifted, [0, 0], "and not lifted");
     assert!(rq.tlas_srvs.is_empty());
+    assert_eq!(
+        rq.loops,
+        [super::WalkLoop { bvh32: false, refused: Some(super::WalkRefusal::LoopShape) }],
+        "the loop is recorded with its reason"
+    );
+    assert_eq!(rq.refusals(), [(super::WalkRefusal::LoopShape, 1)]);
     let why = rq.why.expect("a reason");
     assert!(why.contains("not inside a natural loop"), "{why}");
     let missed = {
@@ -163,6 +169,29 @@ fn a_node_test_of_the_32_bit_form_alone_is_not_lifted_either() {
     assert_eq!(rq.found, [0, 1]);
     assert_eq!(rq.lifted, [0, 0]);
     assert!(rq.why.is_some());
+    assert_eq!(rq.loops, [super::WalkLoop { bvh32: true, refused: Some(super::WalkRefusal::Unpaired) }]);
+}
+
+/// Every refusal keeps its number (the shader cache stores it) and its code.
+#[test]
+fn walk_refusals_keep_their_numbers_and_codes() {
+    use super::WalkRefusal as R;
+    let mut codes = std::collections::HashSet::new();
+    for (i, r) in R::ALL.into_iter().enumerate() {
+        assert_eq!(r as u8, i as u8 + 1, "{r:?}");
+        assert_eq!(R::from_u8(r as u8), Some(r));
+        assert!(codes.insert(r.code()), "{} twice", r.code());
+        assert!(!r.text().is_empty());
+    }
+    assert_eq!(R::from_u8(0), None);
+    assert_eq!(R::from_u8(R::ALL.len() as u8 + 1), None);
+    // The counts, the most frequent first.
+    let l = |refused| super::WalkLoop { bvh32: false, refused };
+    let rq = super::RayQueries {
+        loops: vec![l(Some(R::LiveOut)), l(None), l(Some(R::Callback)), l(Some(R::LiveOut))],
+        ..Default::default()
+    };
+    assert_eq!(rq.refusals(), [(R::LiveOut, 2), (R::Callback, 1)]);
 }
 
 /// A compute program as `emit_ray_query` builds one: the handle allocated in
@@ -227,6 +256,8 @@ fn ray_query_program() -> HostShader {
             found: [1, 0],
             lifted: [1, 0],
             why: None,
+            loops: vec![super::WalkLoop { bvh32: false, refused: None }],
+            loops_more: 0,
         },
         table_cbvs: Vec::new(),
     }
@@ -289,6 +320,7 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     let (mut programs, mut whole, mut partly, mut none, mut failed, mut invalid) = (0, 0, 0, 0, 0, 0);
     let (mut found, mut lifted) = ([0u32; 2], [0u32; 2]);
     let mut reasons: std::collections::BTreeMap<String, u32> = Default::default();
+    let mut codes: std::collections::BTreeMap<&str, u32> = Default::default();
     let mut pos = 0;
     while pos + 37 <= bytes.len() {
         let hash = &bytes[pos + 1..pos + 9];
@@ -321,6 +353,9 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
                 if let Some(why) = &rq.why {
                     *reasons.entry(why.clone()).or_default() += 1;
                 }
+                for (r, n) in rq.refusals() {
+                    *codes.entry(r.code()).or_default() += n;
+                }
                 let (n, m) = (rq.lifted(), rq.found());
                 match (n, m) {
                     (0, _) => none += 1,
@@ -348,6 +383,10 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     );
     for (why, n) in &reasons {
         eprintln!("  {n:5} {why}");
+    }
+    eprintln!("refused loops by reason (the first 16 of each program):");
+    for (code, n) in &codes {
+        eprintln!("  {n:5} {code}");
     }
     assert_eq!(invalid, 0, "every lifted program validates");
 }

@@ -217,9 +217,20 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Resu
         }
         Err(e) => {
             let mut l = lower_with(parts, counted, knee, rayquery::Plan::default())?;
+            // The loops it had lifted are refused by the lowering.
+            let loops = counts
+                .loops
+                .iter()
+                .map(|l| super::WalkLoop {
+                    refused: l.refused.or(Some(super::WalkRefusal::Lowering)),
+                    ..*l
+                })
+                .collect();
             l.ray_queries = super::RayQueries {
                 found: counts.found,
                 why: Some(rayquery::lowering_refused(&e)),
+                loops,
+                loops_more: counts.loops_more,
                 ..Default::default()
             };
             Ok(l)

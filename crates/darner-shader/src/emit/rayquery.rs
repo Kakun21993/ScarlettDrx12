@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
+use super::super::{WalkLoop, WalkRefusal};
 use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
@@ -329,6 +330,8 @@ pub(super) struct Plan {
     pub lifted: [u16; 2],
     /// Why the first loop left in software was.
     pub first_skip: Option<String>,
+    /// Every loop found, in the order found, and why it was not lifted.
+    pub loops: Vec<WalkLoop>,
 }
 
 /// Why a program whose lifted form the lowering refused keeps its software
@@ -346,12 +349,21 @@ impl Plan {
 
     /// The counters of this plan.
     pub(super) fn counts(&self) -> super::super::RayQueries {
+        let kept = self.loops.len().min(super::super::WALK_LOOPS_KEPT);
         super::super::RayQueries {
             tlas_srvs: Vec::new(),
             found: self.found,
             lifted: self.lifted,
             why: self.first_skip.clone(),
+            loops: self.loops[..kept].to_vec(),
+            loops_more: u16::try_from(self.loops.len() - kept).unwrap_or(u16::MAX),
         }
+    }
+
+    /// A loop found: its index in [`Self::loops`].
+    fn found_loop(&mut self, bvh32: bool, refused: Option<WalkRefusal>) -> usize {
+        self.loops.push(WalkLoop { bvh32, refused });
+        self.loops.len() - 1
     }
 
     fn skipped(&mut self, tag: &str, reason: &str) {
@@ -737,14 +749,19 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // Phase 1: Run structural analysis (Steps 1..7) on every `bvh64` site AND
     // every outer `bvh32` loop pair to collect all non-overlapping candidate loops!
     let mut candidates: Vec<LoopCandidate> = Vec::new();
+    // Each candidate's index in `plan.loops`.
+    let mut records: Vec<usize> = Vec::new();
     let mut claimed_blocks: HashSet<usize> = HashSet::new();
     for bvh_site in bvh64_sites {
-        match analyze_bvh64_structure(parts, &ir, bvh_site, &claimed_blocks) {
+        let mut stage = WalkRefusal::LoopShape;
+        match analyze_bvh64_structure(parts, &ir, bvh_site, &claimed_blocks, &mut stage) {
             Ok(cand) => {
                 claimed_blocks.extend(cand.loop_blocks.iter().copied());
                 candidates.push(cand);
+                records.push(plan.found_loop(false, None));
             }
             Err(reason) => {
+                plan.found_loop(false, Some(stage));
                 plan.skipped("bvh64", &reason);
                 if why {
                     let off = parts.p.blocks[bvh_site.0].insts[bvh_site.1].machine.offset;
@@ -777,6 +794,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     }
     plan.found[1] = u16::try_from(bvh32_outer_candidates.len()).unwrap_or(u16::MAX);
     for (outer_bvh, outer_header, outer_blocks) in bvh32_outer_candidates {
+        let mut stage = WalkRefusal::LoopShape;
         match analyze_bvh32_structure(
             parts,
             &ir,
@@ -784,12 +802,15 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             outer_header,
             outer_blocks,
             &claimed_blocks,
+            &mut stage,
         ) {
             Ok(cand) => {
                 claimed_blocks.extend(cand.loop_blocks.iter().copied());
                 candidates.push(cand);
+                records.push(plan.found_loop(true, None));
             }
             Err(reason) => {
+                plan.found_loop(true, Some(stage));
                 plan.skipped("bvh32", &reason);
                 if why {
                     let off = parts.p.blocks[outer_bvh.0].insts[outer_bvh.1].machine.offset;
@@ -804,6 +825,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     for bvh_site in bvh32_other {
         if !claimed_blocks.contains(&bvh_site.0) {
             plan.found[1] = plan.found[1].saturating_add(1);
+            plan.found_loop(true, Some(WalkRefusal::Unpaired));
             plan.skipped("bvh32", "orphan inner/unpaired bvh32");
             if why {
                 let off = parts.p.blocks[bvh_site.0].insts[bvh_site.1].machine.offset;
@@ -820,6 +842,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // with hardware ray tracing (`intersect::bvh_miss`).
     if !super::super::hw_rt_lift() {
         plan.first_skip = Some("DARNER_HW_RT_LIFT=0: no loop lifted".to_owned());
+        for &r in &records {
+            plan.loops[r].refused = Some(WalkRefusal::LiftOff);
+        }
         return plan;
     }
 
@@ -833,7 +858,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // AND lift multi-query shaders completely!
     let mut active: Vec<bool> = vec![true; candidates.len()];
     let mut final_results: Vec<Option<FinalizedCandidate>> = (0..candidates.len()).map(|_| None).collect();
-    let mut skip_reasons: Vec<Option<String>> = vec![None; candidates.len()];
+    let mut skip_reasons: Vec<Option<(WalkRefusal, String)>> = vec![None; candidates.len()];
 
     loop {
         let mut dropped_any = false;
@@ -989,10 +1014,14 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     for (idx, cand) in candidates.into_iter().enumerate() {
         let tag = if cand.is_bvh32 { "bvh32" } else { "bvh64" };
         let Some(mut fin) = final_results[idx].take() else {
-            plan.skipped(tag, skip_reasons[idx].as_deref().unwrap_or("skipped"));
+            let (code, reason) = match &skip_reasons[idx] {
+                Some((code, reason)) => (*code, reason.as_str()),
+                None => (WalkRefusal::LiveOut, "skipped"),
+            };
+            plan.loops[records[idx]].refused = Some(code);
+            plan.skipped(tag, reason);
             if why {
                 let off = parts.p.blocks[cand.bvh_site.0].insts[cand.bvh_site.1].machine.offset;
-                let reason = skip_reasons[idx].as_deref().unwrap_or("skipped");
                 eprintln!(
                     "HWRT-SKIP {tag} at B{}:{} ({off:#x}): {reason}",
                     cand.bvh_site.0, cand.bvh_site.1
@@ -1007,6 +1036,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                     slot
                 } else {
                     if next_tlas_slot > SLOT_TLAS_MAX {
+                        plan.loops[records[idx]].refused = Some(WalkRefusal::TlasSlots);
                         plan.skipped(tag, "more than 12 TLAS root SRV slots");
                         if why {
                             let off = parts.p.blocks[cand.bvh_site.0].insts[cand.bvh_site.1].machine.offset;
@@ -1189,15 +1219,18 @@ fn analyze_bvh64_structure(
     ir: &IrIndex<'_>,
     bvh_site: Site,
     claimed_blocks: &HashSet<usize>,
+    stage: &mut WalkRefusal,
 ) -> Result<LoopCandidate, String> {
     let p = parts.p;
     let st = parts.st;
 
     // 1. Find innermost natural loop containing `bvh_site.0`.
+    *stage = WalkRefusal::LoopShape;
     let (header, loop_blocks) = ir
         .innermost_loop_containing(bvh_site.0)
         .ok_or_else(|| "not inside a natural loop".to_owned())?;
     if loop_blocks.iter().any(|b| claimed_blocks.contains(b)) {
+        *stage = WalkRefusal::Overlap;
         return Err("overlaps an already-lifted loop".to_owned());
     }
     // Verify no second `image_bvh*_intersect_ray` inside this same loop.
@@ -1255,6 +1288,7 @@ fn analyze_bvh64_structure(
     }
 
     // 3. Extract `image_bvh64_intersect_ray` operands & results.
+    *stage = WalkRefusal::RayInputs;
     let bvh_inst = ir.inst(bvh_site);
     let Fields::Image { data, addr, .. } = &bvh_inst.fields else {
         return Err("not an image instruction".to_owned());
@@ -1302,17 +1336,21 @@ fn analyze_bvh64_structure(
     }
 
     // 4. Trace TLAS table descriptor `(table_root_slot, table_dword)` & `(s_tlas_lo, s_tlas_hi)`.
+    *stage = WalkRefusal::TlasSource;
     let tlas_info = trace_tlas_source(parts, ir, bvh_addr[0], header, &loop_blocks)?;
 
     // 5. Find leaf/instance-fetch block (`global_load_dwordx4` right after `bvh_inst`)
     //    to identify `v_inst48`, `cur_inst`, `cur_tri`.
+    *stage = WalkRefusal::LeafFetch;
     let leaf_info = find_leaf_fetch_info(ir, bvh_site, header, &loop_blocks)?;
 
     // 6. Find instance block (`kind == 6`): extract `instance_mask` & `cull/opacity flags`.
+    *stage = WalkRefusal::Instance;
     let inst_block_info = find_instance_block_info(ir, &leaf_info, &loop_blocks)?;
 
     // 7. Find triangle-hit block (`v_rcp_f32` of `bvh_res[1]`): extract `tmin`,
     //    `accept_first_hit`, committed hit PHIs, and optional non-opaque `Callback`.
+    *stage = WalkRefusal::Triangle;
     let tri_info = find_triangle_hit_info(
         parts,
         ir,
@@ -1323,6 +1361,7 @@ fn analyze_bvh64_structure(
         tmax_phi,
         &leaf_info,
         &inst_block_info,
+        stage,
     )?;
 
     // Combine constant ray flags.
@@ -1375,6 +1414,7 @@ fn analyze_bvh32_structure(
     outer_header: usize,
     outer_blocks: HashSet<usize>,
     claimed_blocks: &HashSet<usize>,
+    stage: &mut WalkRefusal,
 ) -> Result<LoopCandidate, String> {
     let p = parts.p;
     let st = parts.st;
@@ -1382,8 +1422,10 @@ fn analyze_bvh32_structure(
     // 1. Verify no overlap with previously claimed loops and find the unique
     //    inner `image_bvh_intersect_ray` loop nested strictly inside `outer_blocks`.
     if outer_blocks.iter().any(|b| claimed_blocks.contains(b)) {
+        *stage = WalkRefusal::Overlap;
         return Err("overlaps an already-lifted loop".to_owned());
     }
+    *stage = WalkRefusal::LoopShape;
     let mut inner_bvh_opt = None;
     for &b in &outer_blocks {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
@@ -1481,6 +1523,7 @@ fn analyze_bvh32_structure(
         .unwrap();
 
     // 3. Extract outer (11 addr VGPRs + 4 rsrc SGPRs) and inner `image_bvh_intersect_ray` operands.
+    *stage = WalkRefusal::RayInputs;
     let outer_inst = ir.inst(outer_bvh);
     let Fields::Image { addr: outer_addr_ops, rsrc: outer_rsrc, .. } = &outer_inst.fields else {
         return Err("outer bvh32 not an image instruction".to_owned());
@@ -1558,6 +1601,7 @@ fn analyze_bvh32_structure(
         find_bvh32_active_mask_and_preloop(ir, st, outer_header, &outer_blocks);
 
     // 4. Trace TLAS source & pre-loop `s_load_dword s_root, [TLAS + 48]`!
+    *stage = WalkRefusal::TlasSource;
     let (tlas_info, tlas_root_load) =
         trace_tlas_source_bvh32(parts, ir, outer_rsrc_lo, s_node_phi, outer_header, &outer_blocks)?;
 
@@ -1599,6 +1643,7 @@ fn analyze_bvh32_structure(
     }
 
     // 5. Collect outer instance `dw0_vals`, scalar `cur_inst_vals`, and inner `cur_tri_vals`!
+    *stage = WalkRefusal::LeafFetch;
     let leaf_info = find_leaf_fetch_info_bvh32(
         ir,
         inner_bvh,
@@ -1610,10 +1655,12 @@ fn analyze_bvh32_structure(
     )?;
 
     // 6. Extract scalar instance mask (in `outer_blocks \ inner_blocks`) & `v_bfi_b32 ..., 60, ...` flags!
+    *stage = WalkRefusal::Instance;
     let inst_block_info = find_instance_block_info_bvh32(ir, &leaf_info, &outer_blocks, &inner_blocks)?;
 
     // 7. Find triangle-hit block & optional non-opaque callback inside `inner_blocks`
     //    (tracing PHIs all the way back to `outer_header`!).
+    *stage = WalkRefusal::Triangle;
     let tri_info = find_triangle_hit_info(
         parts,
         ir,
@@ -1624,6 +1671,7 @@ fn analyze_bvh32_structure(
         tmax_phi,
         &leaf_info,
         &inst_block_info,
+        stage,
     )?;
 
     // Combine constant ray flags.
@@ -1677,9 +1725,10 @@ fn finalize_candidate(
     other_skipped: &HashSet<usize>,
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
-) -> Result<FinalizedCandidate, String> {
+) -> Result<FinalizedCandidate, (WalkRefusal, String)> {
     let p = parts.p;
     let st = parts.st;
+    let node_load = |e: String| (WalkRefusal::NodeLoad, e);
 
     // 8. Identify EVERY genuinely live-out SSA value defined in `loop_blocks` and
     //    used outside `loop_blocks`, and verify every single one is accounted for!
@@ -1695,7 +1744,8 @@ fn finalize_candidate(
         other_seeds,
         cand.tmax_phi,
         &cand.tri_info,
-    )?;
+    )
+    .map_err(|e| (WalkRefusal::LiveOut, e))?;
 
     // 9. Identify ALL `global_load_dword*` attribute loads (both candidate loads
     //    inside `callback` and committed loads outside `loop_blocks`), and verify
@@ -1719,7 +1769,8 @@ fn finalize_candidate(
             true,
             &mut attr_loads,
             &mut dead_sites_raw,
-        )?;
+        )
+        .map_err(node_load)?;
     }
 
     // 9b. Committed attribute loads outside `loop_blocks` (ignoring other skipped loops).
@@ -1737,7 +1788,8 @@ fn finalize_candidate(
         false,
         &mut attr_loads,
         &mut dead_sites_raw,
-    )?;
+    )
+    .map_err(node_load)?;
 
     // 10. Find dead pre-loop setup instructions (TLAS+48 root load, LDS stack init `ds_write_b32` + `v_mbcnt`).
     if !cand.is_bvh32 {
@@ -2902,6 +2954,7 @@ fn find_triangle_hit_info(
     tmax_phi: Option<Value>,
     leaf: &LeafFetchInfo,
     inst_info: &InstanceBlockInfo,
+    stage: &mut WalkRefusal,
 ) -> Result<TriHitInfo, String> {
     let p = parts.p;
     let st = parts.st;
@@ -3242,6 +3295,7 @@ fn find_triangle_hit_info(
 
     // 7e. Non-opaque callback exists at `(search_blk, ni)`!
     let ni = nonop_idx.unwrap();
+    *stage = WalkRefusal::Callback;
     let (cb_kind, tri_merge_block, cb_inst_sites) =
         extract_callback_region(p, st, ir, search_blk, ni, loop_blocks)?;
 

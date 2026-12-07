@@ -20,7 +20,8 @@ use darner_shader::{HwStage, RootType};
 /// The form of an entry. This file is not part of the translator's
 /// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
 /// entries do not read back right must raise it.
-pub(crate) const FORMAT: u32 = 1;
+/// 2: the ray queries' record holds every traversal loop's refusal.
+pub(crate) const FORMAT: u32 = 2;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -665,7 +666,7 @@ fn ray_queries_len(s: &HostShader) -> usize {
     if *q == darner_shader::emit::RayQueries::default() && s.table_cbvs.is_empty() {
         return 0;
     }
-    16 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len)
+    20 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len) + 4 * q.loops.len()
 }
 
 /// With `DARNER_TABLE_CBV_ROOT=1`: the record of tables' constant buffers read
@@ -748,6 +749,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         let why = q.why.as_deref().unwrap_or("");
         word(&mut out, why.len() as u32);
         out.extend(why.as_bytes());
+        // The loops kept, then those only counted; a word a loop: bit 0 the
+        // pair form, bits 8-15 the refusal's number (0: lifted).
+        word(&mut out, q.loops.len() as u32 | u32::from(q.loops_more) << 16);
+        for l in &q.loops {
+            word(&mut out, u32::from(l.bvh32) | u32::from(l.refused.map_or(0, |r| r as u8)) << 8);
+        }
     }
     if table_cbvs_len(s) > 0 {
         word(&mut out, s.table_cbvs.len() as u32);
@@ -848,6 +855,20 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         if !why.is_empty() {
             ray_queries.why = Some(String::from_utf8(why).ok()?);
         }
+        let loops = r.word()?;
+        let kept = (loops & 0xffff) as usize;
+        if kept > darner_shader::emit::WALK_LOOPS_KEPT {
+            return None;
+        }
+        ray_queries.loops_more = (loops >> 16) as u16;
+        for _ in 0..kept {
+            let w = r.word()?;
+            let refused = match (w >> 8) as u8 {
+                0 => None,
+                n => Some(darner_shader::emit::WalkRefusal::from_u8(n)?),
+            };
+            ray_queries.loops.push(darner_shader::emit::WalkLoop { bvh32: w & 1 != 0, refused });
+        }
     }
     let mut table_cbvs = Vec::new();
     if !r.0.is_empty() {
@@ -922,6 +943,16 @@ mod tests {
             found: [3, 1],
             lifted: [2, 0],
             why: Some("bvh32: orphan inner/unpaired bvh32".to_owned()),
+            loops: {
+                use darner_shader::emit::{WalkLoop, WalkRefusal};
+                vec![
+                    WalkLoop { bvh32: false, refused: None },
+                    WalkLoop { bvh32: false, refused: Some(WalkRefusal::LiveOut) },
+                    WalkLoop { bvh32: false, refused: None },
+                    WalkLoop { bvh32: true, refused: Some(WalkRefusal::Unpaired) },
+                ]
+            },
+            loops_more: 2,
         };
         let bytes = encode(&lifted);
         assert_eq!(bytes.len(), encoded_len(&lifted));

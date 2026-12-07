@@ -381,6 +381,110 @@ pub struct RayQueries {
     pub lifted: [u16; 2],
     /// Why the first loop not lifted was not (short).
     pub why: Option<String>,
+    /// Every traversal loop found, in the order found (the per-lane ones
+    /// first): whether it was lifted, and why not. At most [`WALK_LOOPS_KEPT`];
+    /// the rest only counted in `loops_more`.
+    pub loops: Vec<WalkLoop>,
+    /// Loops found past the first [`WALK_LOOPS_KEPT`].
+    pub loops_more: u16,
+}
+
+/// The most traversal loops a [`RayQueries`] keeps one by one.
+pub const WALK_LOOPS_KEPT: usize = 16;
+
+/// One traversal loop of a program ([`RayQueries::loops`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkLoop {
+    /// The wave-shared pair form (`image_bvh_intersect_ray`), not the
+    /// per-lane one (`image_bvh64_intersect_ray`).
+    pub bvh32: bool,
+    /// `None`: lifted to a host ray query.
+    pub refused: Option<WalkRefusal>,
+}
+
+/// Why a traversal loop keeps the software walk: where its recognition
+/// stopped. The numbers are stored in the shader cache: never renumber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum WalkRefusal {
+    LoopShape = 1,
+    Overlap = 2,
+    RayInputs = 3,
+    TlasSource = 4,
+    LeafFetch = 5,
+    Instance = 6,
+    Triangle = 7,
+    Callback = 8,
+    LiveOut = 9,
+    NodeLoad = 10,
+    Unpaired = 11,
+    TlasSlots = 12,
+    LiftOff = 13,
+    Lowering = 14,
+}
+
+impl WalkRefusal {
+    pub const ALL: [WalkRefusal; 14] = [
+        Self::LoopShape,
+        Self::Overlap,
+        Self::RayInputs,
+        Self::TlasSource,
+        Self::LeafFetch,
+        Self::Instance,
+        Self::Triangle,
+        Self::Callback,
+        Self::LiveOut,
+        Self::NodeLoad,
+        Self::Unpaired,
+        Self::TlasSlots,
+        Self::LiftOff,
+        Self::Lowering,
+    ];
+
+    /// Short and stable, for logs and counts.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::LoopShape => "loop-shape",
+            Self::Overlap => "overlap",
+            Self::RayInputs => "ray-inputs",
+            Self::TlasSource => "tlas-source",
+            Self::LeafFetch => "leaf-fetch",
+            Self::Instance => "instance",
+            Self::Triangle => "triangle",
+            Self::Callback => "callback",
+            Self::LiveOut => "live-out",
+            Self::NodeLoad => "node-load",
+            Self::Unpaired => "unpaired",
+            Self::TlasSlots => "tlas-slots",
+            Self::LiftOff => "lift-off",
+            Self::Lowering => "lowering",
+        }
+    }
+
+    /// What the code means.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::LoopShape => "the loop's blocks, exits or latch are not the walk's form",
+            Self::Overlap => "the loop shares blocks with one already taken",
+            Self::RayInputs => "the node test's operands or the ray are not traced to the loop's entry",
+            Self::TlasSource => "where the top-level structure comes from is not recognised",
+            Self::LeafFetch => "the leaf or instance node fetch is not recognised",
+            Self::Instance => "the instance mask or the cull and opacity flags are not recognised",
+            Self::Triangle => "the triangle hit (distance, minimum distance) is not recognised",
+            Self::Callback => "the non-opaque candidate code is not a region that can be lifted",
+            Self::LiveOut => "a value of the loop read after it is not one a ray query gives",
+            Self::NodeLoad => "a load of node memory (vertex positions, say) has no ray query getter",
+            Self::Unpaired => "a 32-bit node test outside the paired loop form",
+            Self::TlasSlots => "more than 12 top-level structures in one program",
+            Self::LiftOff => "DARNER_HW_RT_LIFT=0: no loop lifted",
+            Self::Lowering => "the program's lifted form did not lower: every loop kept the software walk",
+        }
+    }
+
+    /// The refusal of number `n` (`self as u8`).
+    pub fn from_u8(n: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|&r| r as u8 == n)
+    }
 }
 
 impl RayQueries {
@@ -392,6 +496,20 @@ impl RayQueries {
     /// Of those, lifted.
     pub fn lifted(&self) -> u32 {
         u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
+
+    /// The refusals of the loops kept ([`Self::loops`]) by count, the most
+    /// frequent first (ties in code order).
+    pub fn refusals(&self) -> Vec<(WalkRefusal, u32)> {
+        let mut counts: Vec<(WalkRefusal, u32)> = Vec::new();
+        for r in self.loops.iter().filter_map(|l| l.refused) {
+            match counts.iter_mut().find(|(c, _)| *c == r) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((r, 1)),
+            }
+        }
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        counts
     }
 }
 
