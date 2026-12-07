@@ -72,6 +72,9 @@ mod stadia;
 #[cfg(any(windows, test))]
 mod menu_pad;
 
+// Short taps kept until the title reads them (DARNER_KEY_TAPS=1), from CNF-Larp.
+mod taps;
+
 /// Whether a PlayStation pad is connected now (DualSense, DualSense Edge or
 /// DualShock 4, on USB or Bluetooth), for the runner's prompt choice
 /// (unless `DARNER_PROMPTS` names a family). False with `DARNER_DUALSENSE=0`.
@@ -1021,6 +1024,9 @@ struct State {
     /// not a device the title can use, and counting it as one would take the
     /// keyboard's stand-in pad away.
     shown_input: [bool; PADS],
+    /// Key and mouse-button taps kept until the title reads the keys' pad
+    /// ([`taps`], `DARNER_KEY_TAPS=1`).
+    taps: taps::Taps,
 }
 
 pub struct Hub {
@@ -1075,6 +1081,7 @@ impl Hub {
                 running: Vec::new(),
                 look: MouseLook::default(),
                 shown_input: [false; PADS],
+                taps: Default::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -1213,6 +1220,8 @@ impl State {
         self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
+        // A tap shorter than a title frame stays pressed until the title reads it (`taps`).
+        let base_fallback = self.taps.poll(base_fallback, taps::on() && !routing.menu_open && !routing.scripted, now);
         if routing.one_pad {
             let pad = pads
                 .into_iter()
@@ -1498,7 +1507,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1523,7 +1532,16 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    // The taps a reading of the keys' pad showed are done (`taps`).
+    let seen = found.filter(|r| taps::on() && hub.index(r.device) == Some(FALLBACK)).and_then(|r| match r.value {
+        Value::Pad(p) => Some(p),
+        _ => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK && let Some(pad) = seen {
+        state.taps.read(pad);
+    }
+    result
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
