@@ -720,6 +720,8 @@ fn record_clamp(
         // Earlier shader writes to the argument, count, and budget buffers first.
         if first_len > 0 {
             crate::barstat::rb_for(crate::barstat::Cause::ClampBefore, l, &first[..first_len]);
+        } else if records > 0 {
+            crate::barstat::clamp_ahead(l);
         }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);

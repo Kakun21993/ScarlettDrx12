@@ -174,11 +174,51 @@ pub(crate) fn unqueued() -> Scope {
 }
 
 /// `DARNER_BARRIER_BATCH`'s own counts (any setting, with or without the statistics): barrier
-/// calls asked for, calls recorded, barriers merged away.
+/// calls asked for, calls recorded, barriers merged away; the title's dispatches whose queue was
+/// recorded before them, by what it held ([`boundary`]); clamps that needed nothing before them
+/// while the title's wait waited in the queue ([`clamp_ahead`]).
 const ASKED: usize = 0;
 const RECORDED: usize = 1;
 const BATCH_MERGED: usize = 2;
-static BATCH: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const BEFORE_TITLE: usize = 3;
+const BEFORE_CLAMP: usize = 4;
+const BEFORE_OURS: usize = 5;
+const CLAMP_AHEAD: usize = 6;
+static BATCH: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The class of a queue recorded just before a title dispatch, from the bits of its causes: with a
+/// wait or barrier of the title's ([`BEFORE_TITLE`]: the card waits there for the title anyway),
+/// else with the clamp's ([`BEFORE_CLAMP`]: a wait the clamp pass adds), else only ours (a bind's
+/// moves, the twins': [`BEFORE_OURS`]).
+fn boundary(causes: u16) -> usize {
+    let has = |c: Cause| causes & (1 << c as u8) != 0;
+    if has(Cause::TitleWait) || has(Cause::TitleBarrier) {
+        BEFORE_TITLE
+    } else if has(Cause::ClampBefore) || has(Cause::ClampAfter) {
+        BEFORE_CLAMP
+    } else {
+        BEFORE_OURS
+    }
+}
+
+/// A clamp pass that needs no barrier before it is about to be recorded into `list`: counted if a
+/// wait or barrier of the title's waits in the queue now (`DARNER_BARRIER_BATCH`). Such a pass could
+/// run ahead of that wait, its own wait then going in the title's call (not done: a count for the
+/// next step).
+pub(crate) fn clamp_ahead(list: &ID3D12GraphicsCommandList) {
+    if !engaged() || !batch_asked() {
+        return;
+    }
+    homed(list, |s| {
+        if s.queued.load(Relaxed) == 0 {
+            return;
+        }
+        let inner = s.inner();
+        if !inner.queue.is_empty() && boundary(inner.causes) == BEFORE_TITLE {
+            BATCH[CLAMP_AHEAD].fetch_add(1, Relaxed);
+        }
+    });
+}
 
 /// Whether `DARNER_BARRIER_BATCH` queues barriers now (`1`, or `check`; `DARNER_AB` may flip `1`).
 fn batching() -> bool {
@@ -213,6 +253,9 @@ unsafe fn record(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BA
             }
             for b in barriers {
                 inner.push(b);
+            }
+            if !barriers.is_empty() {
+                inner.causes |= 1 << cause as u8;
             }
             if queue {
                 s.queued_now(&inner, list);
@@ -348,6 +391,9 @@ struct Inner {
     queue: crate::barq::Queue,
     /// The resources they name, held until they are recorded.
     keep: Vec<ID3D12Resource>,
+    /// Why they were asked for: a bit per [`Cause`] (`1 << cause as u8`), for the classes of the
+    /// batching's line.
+    causes: u16,
 }
 
 impl Inner {
@@ -388,6 +434,7 @@ impl Shared {
             inner.tally = Tally::default();
             inner.queue.clear();
             inner.keep.clear();
+            inner.causes = 0;
             self.queued.store(0, Relaxed);
             drop(inner);
             if check_mode() {
@@ -437,6 +484,7 @@ impl Shared {
         }
         crate::barq::check::FLUSHING.set(false);
         inner.keep.clear();
+        inner.causes = 0;
         if self.queued.swap(0, Relaxed) != 0 && check_mode() {
             crate::barq::check::PENDING
                 .lock()
@@ -507,6 +555,9 @@ pub(crate) fn work(list: &impl windows::core::Interface, kind: Work) {
             return;
         }
         let mut inner = s.inner();
+        if kind == Work::Dispatch && !inner.queue.is_empty() && batch_asked() {
+            BATCH[boundary(inner.causes)].fetch_add(1, Relaxed);
+        }
         if !inner.queue.is_empty()
             && let Ok(l) = list.cast::<ID3D12GraphicsCommandList>()
         {
@@ -853,13 +904,19 @@ pub(crate) fn log(frames: f64) {
         tracing::info!(
             "barrier batching per frame (DARNER_BARRIER_BATCH, now {}): ResourceBarrier calls asked for {:.0}, \
              recorded {:.0} (saved {:.0}), barriers merged away {:.0}, check misses {:.1} (barriers found queued at a \
-             work call or close that did not record them; must be 0)",
+             work call or close that did not record them; must be 0); the title's dispatches with barriers recorded \
+             just before them (while batching): with a title wait {:.0}, with the clamp's and no title wait {:.0}, with \
+             only a bind's or twin's {:.0}; clamp passes needing nothing before them while a title wait waited {:.0}",
             if batching() { "on" } else { "off" },
             b[ASKED],
             b[RECORDED],
             b[ASKED] - b[RECORDED],
             b[BATCH_MERGED],
             misses,
+            b[BEFORE_TITLE],
+            b[BEFORE_CLAMP],
+            b[BEFORE_OURS],
+            b[CLAMP_AHEAD],
         );
     }
     if !on() {
@@ -950,6 +1007,16 @@ mod tests {
         // The layer's own work in the title's list, even inside a draw's scope.
         assert!(!may_wait(Ask::Title, 0, 1));
         assert!(!may_wait(Ask::Scoped, 1, 1));
+    }
+
+    #[test]
+    fn a_queue_before_a_dispatch_is_classed_by_the_title_first_then_the_clamp() {
+        let bits = |cs: &[Cause]| cs.iter().fold(0u16, |m, &c| m | 1 << c as u8);
+        assert_eq!(boundary(bits(&[Cause::Bind, Cause::TitleWait, Cause::ClampAfter])), BEFORE_TITLE);
+        assert_eq!(boundary(bits(&[Cause::TitleBarrier])), BEFORE_TITLE);
+        assert_eq!(boundary(bits(&[Cause::Bind, Cause::ClampAfter])), BEFORE_CLAMP);
+        assert_eq!(boundary(bits(&[Cause::Bind, Cause::Twin])), BEFORE_OURS);
+        assert_eq!(boundary(0), BEFORE_OURS);
     }
 
     #[test]
