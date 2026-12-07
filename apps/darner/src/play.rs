@@ -1250,6 +1250,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_DARK_TITLE",
         "DARNER_DSP_GAIN",
         "DARNER_DS_TRIGGERS",
+        "DARNER_DS_TRIGGER_STRENGTH",
         "DARNER_DS_HAPTICS",
         "DARNER_HID_PADS",
         "DARNER_AMBIENT_CHROMA_SCRUB",

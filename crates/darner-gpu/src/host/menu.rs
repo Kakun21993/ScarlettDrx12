@@ -302,7 +302,7 @@ fn page_of(var: &str) -> &'static str {
         "DARNER_TEARING" | "DARNER_PACE" | "DARNER_KEEP_AWAKE" | "DARNER_PAUSE_IDLE_SECS" | "DARNER_DARK_TITLE"
         | "DARNER_SKIP_START" | "DARNER_DSP_GAIN" => "display",
         "DARNER_MOUSE_INVERT_Y" | "DARNER_WHEEL_SCROLL_INVERT" | "DARNER_MAP_DRAG_INVERT" | "DARNER_NATIVE_MOUSE"
-        | "DARNER_PROMPTS" | "DARNER_DUALSENSE" | "DARNER_DS_TRIGGERS" | "DARNER_DS_HAPTICS" | "DARNER_GENERIC_PADS"
+        | "DARNER_PROMPTS" | "DARNER_DUALSENSE" | "DARNER_DS_TRIGGERS" | "DARNER_DS_TRIGGER_STRENGTH" | "DARNER_DS_HAPTICS" | "DARNER_GENERIC_PADS"
         | "DARNER_HID_PADS" => "controls",
         "DARNER_AMBIENT_CHROMA_SCRUB" | "DARNER_MIRROR_AMBIENT" => "lighting",
         "DARNER_RAM_TRIM" | "DARNER_PIPELINE_RELEASE" | "DARNER_TEXSPK_PASS_MS" | "DARNER_AUDIO_HEAP_LOCK" => "memory",
@@ -730,6 +730,7 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_PROMPTS", label: "menu.setting.prompts", values: &[("", "menu.value.auto"), ("playstation", "menu.option.prompts.playstation"), ("xbox", "menu.option.prompts.xbox")], live: false },
     Item { var: "DARNER_DUALSENSE", label: "menu.setting.dualsense", values: &[("", "menu.value.auto"), ("1", "menu.option.dualsense.1"), ("0", "menu.value.off")], live: false },
     Item { var: "DARNER_DS_TRIGGERS", label: "menu.setting.ds_triggers", values: AUTO_UNLESS_0, live: false },
+    Item { var: "DARNER_DS_TRIGGER_STRENGTH", label: "menu.setting.ds_trigger_strength", values: &[("", "menu.option.ds_trigger_strength.strong"), ("medium", "menu.option.ds_trigger_strength.medium"), ("weak", "menu.option.ds_trigger_strength.weak"), ("off", "menu.value.off")], live: false },
     Item { var: "DARNER_DS_HAPTICS", label: "menu.setting.ds_haptics", values: AUTO_UNLESS_0, live: false },
     Item { var: "DARNER_GENERIC_PADS", label: "menu.setting.generic_pads", values: ON_UNLESS_0, live: false },
     Item { var: "DARNER_HID_PADS", label: "menu.setting.hid_pads", values: ON_UNLESS_0, live: false },
@@ -1206,6 +1207,7 @@ fn about_item(var: &str) -> [&'static str; 3] {
         "DARNER_PROMPTS" => ["menu.setting.prompts.help.1", "menu.setting.prompts.help.2", ""],
         "DARNER_DUALSENSE" => ["menu.setting.dualsense.help.1", "menu.setting.dualsense.help.2", ""],
         "DARNER_DS_TRIGGERS" => ["menu.setting.ds_triggers.help.1", "menu.setting.ds_triggers.help.2", ""],
+        "DARNER_DS_TRIGGER_STRENGTH" => ["menu.setting.ds_trigger_strength.help.1", "menu.setting.ds_trigger_strength.help.2", ""],
         "DARNER_DS_HAPTICS" => ["menu.setting.ds_haptics.help.1", "menu.setting.ds_haptics.help.2", ""],
         "DARNER_GENERIC_PADS" => ["menu.setting.generic_pads.help.1", "menu.setting.generic_pads.help.2", ""],
         "DARNER_HID_PADS" => ["menu.setting.hid_pads.help.1", "menu.setting.hid_pads.help.2", ""],

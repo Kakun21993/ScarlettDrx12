@@ -358,9 +358,26 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// `DARNER_DS_TRIGGER_STRENGTH=strong|medium|weak|off` (unset: `strong`, the
+/// effects as the title builds them), read once; another word is said and
+/// taken as `strong`. Ported from larpcity 018661f, without its live control.
+fn trigger_intensity() -> super::ps5_trigger::Intensity {
+    use super::ps5_trigger::Intensity;
+    static INTENSITY: std::sync::LazyLock<Intensity> = std::sync::LazyLock::new(|| {
+        let value = std::env::var("DARNER_DS_TRIGGER_STRENGTH").ok();
+        Intensity::parse(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(value = value.as_deref().unwrap_or_default(), "DARNER_DS_TRIGGER_STRENGTH: not strong, medium, weak or off; strong is used");
+            Intensity::Strong
+        })
+    });
+    *INTENSITY
+}
+
 /// The effects to send: per trigger, the title's own effect (from the hook)
 /// when it has one, otherwise the trigger level GameInput's `SetRumble`
-/// carries.
+/// carries, scaled by [`trigger_intensity`]. The test and demo effects
+/// (`DARNER_DS_TRIGGERS=2`, `3`) are not scaled, so a check of the pad stays
+/// the same at any strength.
 pub(super) fn triggers() -> Triggers {
     if RELEASING.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
         return Triggers::default();
@@ -370,7 +387,17 @@ pub(super) fn triggers() -> Triggers {
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
-    per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
+    scaled(per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS)), trigger_intensity())
+}
+
+/// Both triggers' effects scaled by `intensity` (`Off`: none, which the pad
+/// loop sends as a release of an active trigger).
+fn scaled(effects: Triggers, intensity: super::ps5_trigger::Intensity) -> Triggers {
+    use super::ps5_trigger::{Intensity, scale_encoded};
+    if intensity == Intensity::Off {
+        return Triggers::default();
+    }
+    Triggers { left: scale_encoded(effects.left, intensity), right: scale_encoded(effects.right, intensity) }
 }
 
 /// Each trigger's effect: the title's own (from the hook) when it has one on
@@ -1802,6 +1829,24 @@ mod tests {
         assert_eq!(per_trigger(built, levels), Triggers { left: level, right: weapon });
         assert_eq!(per_trigger(Triggers::default(), levels), levels, "no effect: the levels");
         assert_eq!(per_trigger(built, Triggers::default()), built, "no level: the effects");
+    }
+
+    /// The strength scales both triggers' effects, and `off` releases an
+    /// active one. After larpcity 018661f
+    /// (`live_trigger_intensity_scales_and_releases_active_effects`), without
+    /// its live control.
+    #[test]
+    fn the_trigger_strength_scales_and_off_releases_active_effects() {
+        use super::super::ps5_trigger::{Intensity, Trigger, encode};
+        use super::{Triggers, effect_off, resolve_trigger_transition, scaled};
+        let weapon = encode(Trigger::Weapon { start: 2, end: 6, strength: 8 });
+        let active = Triggers { left: [0; 11], right: weapon };
+        assert_eq!(scaled(active, Intensity::Strong), active);
+        assert_eq!(scaled(active, Intensity::Medium).right[3], 4);
+        assert_eq!(scaled(active, Intensity::Weak).right[3], 2);
+        assert_eq!(scaled(active, Intensity::Weak).left, [0; 11], "no effect stays none");
+        assert_eq!(scaled(active, Intensity::Off), Triggers::default());
+        assert_eq!(resolve_trigger_transition(active, scaled(active, Intensity::Off)).right, effect_off());
     }
 
     #[test]
