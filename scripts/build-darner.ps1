@@ -181,9 +181,8 @@ $settings = @{
     DARNER_AMBIENT = '0.8'
     # Pixel programs keep the console's early depth test
     DARNER_EARLY_DEPTH = '1'
-    # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
-    # Left out: the face-relocation compute and the heat-haze pass
-    DARNER_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+    # Left out: the triangle clip's heap defragmentation (the heat-haze pass runs: play.rs)
+    DARNER_LEAVE_OUT = '02384a60fda6f2d0'
     # Pipelines the title makes are written down, so `darner warm` can make them ahead
     DARNER_PIPELINE_BOOK = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.

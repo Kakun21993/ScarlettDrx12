@@ -189,9 +189,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("DARNER_EARLY_DEPTH", "1"),
-    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
-    // Left out: the face-relocation compute and the heat-haze pass
-    ("DARNER_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // Left out: the triangle clip's heap defragmentation (02384a60fda6f2d0, which earlier notes
+    // call face relocation). The heat-haze and in-scattering pass (731a39171b568298) runs again:
+    // it was left out for smeared blocks on character outlines (2026-11-26), whose cause was the
+    // glass's depth and motion written behind characters without the early depth test
+    // (DARNER_EARLY_DEPTH, on above since 2026-11-27); its own code needs no wave of 64 (three
+    // first-lane reads of values the same in every lane, no LDS).
+    ("DARNER_LEAVE_OUT", "02384a60fda6f2d0"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
