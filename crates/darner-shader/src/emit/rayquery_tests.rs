@@ -569,7 +569,7 @@ fn a_running_minimum_of_hit_distances_keeps_only_those_before_the_hit() {
 }
 
 /// Ray queries skip procedural primitives only where the host says its
-/// structures hold triangles alone (`DARNER_HW_RT_HOST=larp`), never beside
+/// structures hold triangles alone (`DARNER_HW_RT_HOST=inplace`), never beside
 /// `RAY_FLAG_SKIP_TRIANGLES`, and the host's word for it is in the shader
 /// cache's key ([`super::host_settings`]). (Ported from larp (larpcity),
 /// commit 7e0a7f0.)

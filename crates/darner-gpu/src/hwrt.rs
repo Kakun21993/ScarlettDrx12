@@ -5940,7 +5940,7 @@ pub fn prebuild_info(
     if out.is_null() {
         return;
     }
-    // `DARNER_HW_RT_HOST=larp`: the host's sizes of the inputs, scratch too.
+    // `DARNER_HW_RT_HOST=inplace`: the host's sizes of the inputs, scratch too.
     if larp::on()
         && let Some([result, scratch, update]) = larp::prebuild(inputs as u64, stream_desc as u64)
     {
@@ -6430,7 +6430,7 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
     if spans.is_empty() {
         return;
     }
-    // `DARNER_HW_RT_HOST=larp`: the prebuilt structures named there end.
+    // `DARNER_HW_RT_HOST=inplace`: the prebuilt structures named there end.
     larp::released(&spans.iter().map(|&(lo, hi)| (lo, hi - lo)).collect::<Vec<_>>());
     let Some(mgr) = manager() else { return };
     if crate::pagemap::on() {

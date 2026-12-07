@@ -1,5 +1,7 @@
-//! `DARNER_HW_RT_HOST=larp` (off unless set; `DARNER_HW_RT=1` still
-//! required): the host side of hardware ray tracing as CNF-Larp has it.
+//! `DARNER_HW_RT_HOST=inplace` (the default; `legacy` is the earlier side,
+//! `hwrt.rs`; `DARNER_HW_RT=1` still required): the host side of hardware ray
+//! tracing as CNF-Larp has it, structures built inside the title's own
+//! structure memory.
 //! Ported from CNF-Larp (recklessfish, GPL-3.0-or-later),
 //! `crates/larp-gpu/src/rt.rs` and `bvh.rs`, with `apps/larp/src/hooks.rs`'s
 //! two detours (`apps/darner` `bvh_memory.rs`). Adapted to this tree: the
@@ -76,7 +78,7 @@ use windows::core::{Interface, s};
 
 use crate::host::{HostList, transition};
 
-/// `DARNER_HW_RT_HOST=larp` with `DARNER_HW_RT=1`: the two detours of the
+/// `DARNER_HW_RT_HOST=inplace` (the default) with `DARNER_HW_RT=1`: the two detours of the
 /// title's structure memory are to be placed (`apps/darner`), and with them
 /// in place the builder's calls are answered here.
 pub fn wanted() -> bool {
@@ -84,12 +86,18 @@ pub fn wanted() -> bool {
     *ON.get_or_init(|| {
         // The default host side of hardware ray tracing since 2026-12-07 (standstill at
         // 2560x1440: the submitting thread 9.0 ms against 10.2, frame 24.4 against 25.6);
-        // `DARNER_HW_RT_HOST=own` keeps the earlier one.
+        // `DARNER_HW_RT_HOST=legacy` keeps the earlier one (`inplace` is this one; the
+        // old spellings `larp` and `own` are taken silently).
         // (The translator reads the same switch: its ray queries skip procedural
         // primitives with this side, `darner_shader::emit::hw_rt_ported_host`.)
         let asked = darner_shader::emit::hw_rt_ported_host();
-        if std::env::var("DARNER_HW_RT_HOST").is_ok_and(|v| v.trim() == "larp") && !super::requested() {
-            tracing::warn!("DARNER_HW_RT_HOST=larp without DARNER_HW_RT=1: nothing changes");
+        let set = std::env::var("DARNER_HW_RT_HOST").ok();
+        let set = set.as_deref().map(str::trim);
+        if set.is_some_and(|v| !["inplace", "legacy", "larp", "own"].contains(&v)) {
+            tracing::warn!("DARNER_HW_RT_HOST={}: not inplace or legacy, inplace is used", set.unwrap_or_default());
+        }
+        if set.is_some_and(|v| v == "inplace" || v == "larp") && !super::requested() {
+            tracing::warn!("DARNER_HW_RT_HOST=inplace without DARNER_HW_RT=1: nothing changes");
         }
         asked && super::requested()
     })
@@ -103,7 +111,7 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 pub fn memory_hooked() {
     HOOKED.store(true, Ordering::Release);
     tracing::info!(
-        "host ray tracing (DARNER_HW_RT_HOST=larp): the title's structure memory (a block, a free) is the layer's; \
+        "hardware ray tracing, in place (DARNER_HW_RT_HOST=inplace): the title's structure memory (a block, a free) is the layer's; \
          prebuild, build, rehydrate and copy are answered with host structures built in it"
     );
 }
@@ -126,8 +134,8 @@ pub(crate) fn refused() -> bool {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         tracing::error!(
-            "hardware ray tracing is off for this run: the ported host side's memory detours were not placed, \
-             and the translated ray queries skip procedural primitives (DARNER_HW_RT_HOST=own keeps the earlier side)"
+            "hardware ray tracing is off for this run: the in-place host side's memory detours were not placed, \
+             and the translated ray queries skip procedural primitives (DARNER_HW_RT_HOST=legacy uses the legacy side)"
         );
     });
     true
@@ -1110,7 +1118,7 @@ impl Lease {
             None => {
                 let whole = if len > SLAB_OWN { len } else { SLAB };
                 let resource = structure_buffer(whole, "ray tracing prebuilt structures")?;
-                crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
+                crate::host::name(&resource, || "hardware ray tracing, in place:prebuilt structures".into());
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
                 let mut free = Runs::new(whole);
@@ -1225,7 +1233,7 @@ fn structure_buffer(size: u64, what: &'static str) -> Option<ID3D12Resource> {
             Ok(made) => made,
             Err(e) => {
                 add(C_NO_MEMORY, 1);
-                tracing::warn!(error = %e, size, what, "host ray tracing: no buffer");
+                tracing::warn!(error = %e, size, what, "hardware ray tracing, in place:no buffer");
                 return None;
             }
         };
@@ -1240,7 +1248,7 @@ fn structure_buffer(size: u64, what: &'static str) -> Option<ID3D12Resource> {
             tracing::warn!(
                 tries = ASIDE_MOST + 1,
                 size,
-                "host ray tracing: every structure buffer made met streamed memory's address range; none is made"
+                "hardware ray tracing, in place:every structure buffer made met streamed memory's address range; none is made"
             );
             return None;
         }
@@ -1265,7 +1273,7 @@ pub fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
         SAID.call_once(|| {
             tracing::warn!(
                 size,
-                "host ray tracing: no buffer for a block of the title's structure memory; the title's function makes it \
+                "hardware ray tracing, in place:no buffer for a block of the title's structure memory; the title's function makes it \
                  in title memory, and no structure is built in it"
             );
         });
@@ -1275,12 +1283,12 @@ pub fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
         }
         return at;
     };
-    crate::host::name(&resource, || format!("host ray tracing: structure memory, {size} bytes"));
+    crate::host::name(&resource, || format!("hardware ray tracing, in place:structure memory, {size} bytes"));
     // SAFETY: a live buffer.
     let (gpu, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
     blocks().by_gpu.insert(gpu, Block { resource, len: size, width, arena: false });
     add(C_BLOCKS_MADE, 1);
-    tracing::trace!(at = format_args!("{gpu:#x}"), size, "host ray tracing: a block of the title's structure memory made");
+    tracing::trace!(at = format_args!("{gpu:#x}"), size, "hardware ray tracing, in place:a block of the title's structure memory made");
     gpu
 }
 
@@ -1339,7 +1347,7 @@ pub fn freed(at: u64) -> bool {
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::warn!(
                 at = format_args!("{at:#x}"),
-                "host ray tracing: the title frees structure memory at an address that is neither a range its arena \
+                "hardware ray tracing, in place:the title frees structure memory at an address that is neither a range its arena \
                  handed out nor a block; the title's function frees it (the first 8 are said)"
             );
         }
@@ -1394,7 +1402,7 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<ID3D12Resource> {
                     host = need,
                     range,
                     what,
-                    "host ray tracing: a structure's host size is larger than the range the title gave it; refused \
+                    "hardware ray tracing, in place:a structure's host size is larger than the range the title gave it; refused \
                      (the first 8 are said)"
                 );
             }
@@ -1562,7 +1570,7 @@ fn post_asks(d: u64) -> Vec<u64> {
             tracing::warn!(
                 kind,
                 dest = format_args!("{dest:#x}"),
-                "host ray tracing: the title asks for post-build information of a type other than the compacted size; \
+                "hardware ray tracing, in place:the title asks for post-build information of a type other than the compacted size; \
                  not answered"
             );
         }
@@ -1618,7 +1626,7 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             said.push(mode);
             tracing::warn!(
                 mode,
-                "host ray tracing: a structure copy of a mode other than clone and compact; made as a clone"
+                "hardware ray tracing, in place:a structure copy of a mode other than clone and compact; made as a clone"
             );
         }
     }
@@ -2035,7 +2043,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         SAID.call_once(|| {
             tracing::warn!(
                 stream = format_args!("{stream:#x}"),
-                "host ray tracing: a prebuild with a stream description; answered with the host's sizes of its \
+                "hardware ray tracing, in place:a prebuild with a stream description; answered with the host's sizes of its \
                  inputs, the description not read"
             );
         });
@@ -2729,7 +2737,7 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
         add(C_NO_MEMORY, 1);
         return None;
     };
-    crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
+    crate::host::name(&resource, || "hardware ray tracing, in place:compacted sizes".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
     Some(Arc::new(PostBuild { resource, data }))
@@ -2894,7 +2902,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str) -> Option<Pass> {
     let code = match crate::host::compile(source, s!("main"), s!("cs_5_1")) {
         Ok(code) => code,
         Err(e) => {
-            tracing::warn!(what, error = %e, "host ray tracing: a pass of ours does not compile");
+            tracing::warn!(what, error = %e, "hardware ray tracing, in place:a pass of ours does not compile");
             return None;
         }
     };
@@ -2913,7 +2921,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str) -> Option<Pass> {
     match made {
         Ok(p) => Some(p),
         Err(e) => {
-            tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");
+            tracing::warn!(what, error = %e, "hardware ray tracing, in place:a pass of ours has no pipeline");
             None
         }
     }
@@ -2963,17 +2971,17 @@ fn make_positions(mgr: &super::HwRtManager, size: u64) -> Option<Positions> {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )
         .ok()?;
-        crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
+        crate::host::name(&pool, || "hardware ray tracing, in place:the positions' pool".into());
         // SAFETY: a live buffer.
         let gpu = unsafe { pool.GetGPUVirtualAddress() };
         *ranges() = Some(Pool::new(size));
         Some(Positions { _pool: pool, gpu, triangles, copy })
     })();
     match &made {
-        Some(_) => tracing::info!(mb = size >> 20, "host ray tracing: the triangles' positions are copied into a pool"),
+        Some(_) => tracing::info!(mb = size >> 20, "hardware ray tracing, in place:the triangles' positions are copied into a pool"),
         None => tracing::warn!(
             mb = size >> 20,
-            "host ray tracing: the positions' pool or passes could not be made (its size: DARNER_HW_RT_POSITIONS_MB)"
+            "hardware ray tracing, in place:the positions' pool or passes could not be made (its size: DARNER_HW_RT_POSITIONS_MB)"
         ),
     }
     made
@@ -2997,7 +3005,7 @@ fn passes() -> Option<&'static Passes> {
             let positions = pass(&mgr.device, "quantised positions", POSITIONS)?;
             let instances = pass(&mgr.device, "instances", INSTANCES)?;
             let (counts, data) = crate::host::host()?.shared_buffer_own(COUNTS_DWORDS as u64 * 4)?;
-            crate::host::name(&counts, || "host ray tracing counts".into());
+            crate::host::name(&counts, || "hardware ray tracing, in place: counts".into());
             // SAFETY: the mapping of a buffer of that many bytes.
             unsafe { std::ptr::write_bytes(data, 0, COUNTS_DWORDS * 4) };
             let copies = pool_bytes().and_then(|size| make_positions(mgr, size));
@@ -3317,7 +3325,7 @@ pub(crate) fn report_line() {
     let (leases, leased, slab_n, slab_bytes) = slab_counts();
     let structures = map_read().as_ref().map_or((0, 0), |m| m.values().fold((0, 0), |(b, t), s| if s.top { (b, t + 1) } else { (b + 1, t) }));
     tracing::info!(
-        "host ray tracing (larp): calls build {} rehydrate {} copy {}; built {} updated {} rehydrated {} top levels {} \
+        "hardware ray tracing, in place:calls build {} rehydrate {} copy {}; built {} updated {} rehydrated {} top levels {} \
          copies {}; live {} bottom {} top; updates without a structure {}; rehydrates over a structure {}; prebuilds \
          bottom {} top {} (with a stream {}); bound host {} empty {}; instances naming no host structure {}; tables {}",
         got(C_CALL_BUILDS),
@@ -3341,7 +3349,7 @@ pub(crate) fn report_line() {
         TABLES.load(Ordering::Relaxed),
     );
     tracing::info!(
-        "host ray tracing (larp) memory: blocks made {} released {} (title's own {}), arena {arena_n} ({} MB), others \
+        "hardware ray tracing, in place,memory: blocks made {} released {} (title's own {}), arena {arena_n} ({} MB), others \
          {other_n} ({} MB); slabs {slab_n} ({} MB) made {} released {}, {leases} ranges ({} MB); set aside {}; the \
          title's failed allocations {}; refused larger {} unplaced {}; frees: ended {} none there {} neither {}; ended \
          with streamed memory {} (unleased {}); scratch none {} ours {} short {} unaligned {}, ours most {} MB; \
@@ -3379,7 +3387,7 @@ pub(crate) fn report_line() {
         got(C_SANITISED),
     );
     tracing::info!(
-        "host ray tracing (larp) decoded on the card: packed index buffers {}, quantised position buffers {} ({} \
+        "hardware ray tracing, in place,decoded on the card: packed index buffers {}, quantised position buffers {} ({} \
          vertices)",
         got(C_DECODED),
         got(C_POSITIONS),
@@ -3391,7 +3399,7 @@ pub(crate) fn report_line() {
     {
         let x = |i: usize| POS[i].load(Ordering::Relaxed);
         tracing::info!(
-            "host ray tracing (larp) positions' pool: {} MB, {} MB used (most {} MB); copies {copies} ({} MB, \
+            "hardware ray tracing, in place,positions' pool: {} MB, {} MB used (most {} MB); copies {copies} ({} MB, \
              {triangles} triangles), arrays {arrays} ({} MB); written {} (in place {}, {} triangles), refused {}, \
              copied {}; arrays written {}, refused {}, moved {}",
             size >> 20,
@@ -3410,7 +3418,7 @@ pub(crate) fn report_line() {
         );
     }
     tracing::info!(
-        "host ray tracing (larp) compaction: copies {} ({} MB to {} MB), of a structure without ALLOW_COMPACTION {}, \
+        "hardware ray tracing, in place,compaction: copies {} ({} MB to {} MB), of a structure without ALLOW_COMPACTION {}, \
          before the card wrote its size {} (both cloned); updates whose compacted size moved {}; sizes asked of a \
          structure without ALLOW_COMPACTION {}, without a post-build buffer {}",
         got(C_COMPACTED),
@@ -3430,7 +3438,7 @@ pub(crate) fn report_line() {
         })
         .collect();
     if !refused.is_empty() {
-        tracing::info!("host ray tracing (larp) refused (builds/prebuilds answered 0): {}", refused.join(", "));
+        tracing::info!("hardware ray tracing, in place,refused (builds/prebuilds answered 0): {}", refused.join(", "));
     }
 }
 
