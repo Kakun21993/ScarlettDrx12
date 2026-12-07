@@ -885,11 +885,13 @@ extern "system" fn window_proc(
         && !super::gameinput::native_mouse_enabled()
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
-        // Answer for controller play too so the launcher cursor clears.
-        // Show the system arrow only while the settings menu is open.
+        // Hide the pointer only while keyboard and mouse play (`DARNER_MNK=1`) or mouse
+        // capture (`DARNER_MOUSE_CAPTURE=1`) is on and F1 is closed; otherwise (controller
+        // only, F1 open) the system arrow stays, so the mouse is never lost over the window.
         let menu = darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        let hide = !menu && (super::gameinput::mnk::enabled() || mouse_capture_enabled());
         unsafe {
-            wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
+            wm::SetCursor(if hide { std::ptr::null_mut() } else { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) })
         };
         return 1;
     }
