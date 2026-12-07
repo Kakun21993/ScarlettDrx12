@@ -95,6 +95,10 @@ pub use darner_gpu::heap_announce;
 /// gives the pool's globals, and its `heap_events` detours the pages enqueued).
 #[cfg(windows)]
 pub use darner_gpu::transient_census;
+/// The view heap page census (`DARNER_REF_STATS`; `apps/darner` tells it the
+/// title's heap size when `DARNER_TRANSIENT_PAGES` shrinks it).
+#[cfg(windows)]
+pub use darner_gpu::viewpages;
 /// Streamed chunks' final ranges (`DARNER_STREAMED_FINAL`; `apps/darner`'s
 /// `stream_pager` detours tell it).
 #[cfg(windows)]

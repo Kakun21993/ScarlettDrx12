@@ -5982,7 +5982,7 @@ impl State {
         let mut slot_claims = (frame_pass && crate::texture::claim::on())
             .then(|| crate::texture::claim::RunClaims::new(&crate::texture::claim::CLAIMS, std::ptr::from_ref(host) as usize));
         // `DARNER_REF_STATS`: the pages of the title's view heap the pass takes slots of (`crate::viewpages`).
-        let page_census = ref_stats() && heap.handle(crate::viewpages::SLOTS - 1).is_some();
+        let page_census = ref_stats() && heap.handle(crate::viewpages::title_slots() - 1).is_some();
         for pos in 0..due.len() {
             let cached_claim = if claim_cache.front().is_some_and(|&(p, _)| p == pos) {
                 claim_cache.pop_front().map(|(_, c)| c)
@@ -7881,16 +7881,17 @@ impl State {
             // the slots picked by index (`crate::viewpages`).
             if let Some(heap) = self.heap_of(table)
                 && !heap.samplers()
-                && heap.handle(crate::viewpages::SLOTS - 1).is_some()
+                && heap.handle(crate::viewpages::title_slots() - 1).is_some()
                 && let Some(first) = heap.index(table)
             {
                 let frame = crate::queue::presented();
+                let slots = crate::viewpages::title_slots();
                 let mut most = group.max_dword / 8;
                 for index in &group.indexed {
                     let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
                     let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
                     // (A pick past the heap: `tables_inner` makes no table of it.)
-                    if first.checked_add(k).is_some_and(|slot| slot < crate::viewpages::SLOTS) {
+                    if first.checked_add(k).is_some_and(|slot| slot < slots) {
                         most = most.max(k);
                         crate::viewpages::note(crate::viewpages::PICKS, frame, first + k, 1);
                     }

@@ -723,6 +723,30 @@ pub fn run(
         },
         None => images,
     };
+    // A smaller transient view pool (`DARNER_TRANSIENT_PAGES`, off without it):
+    // the title's view heap shrinks with it, and the page census follows.
+    let mut transient_pages = None;
+    let images = match heap_budget::transient_pages_asked() {
+        Some(pages) => match heap_budget::prepare_transient_pages(&mut prepared, pages) {
+            Ok(()) => {
+                transient_pages = Some(pages);
+                let slots = heap_budget::title_view_slots(pages);
+                println!(
+                    "memory         transient view pool {pages} pages (stock {} pages of 128 KiB found at its size's load); the title's view heap 360,448 + 4,096 x {pages} = {slots} slots (stock {})",
+                    heap_budget::STOCK_TRANSIENT_PAGES,
+                    heap_budget::title_view_slots(heap_budget::STOCK_TRANSIENT_PAGES)
+                );
+                #[cfg(windows)]
+                darner_hle::viewpages::set_title_slots(slots);
+                image_folder_with(&images, &format!("transpages{pages}"))?
+            }
+            Err(e) => {
+                println!("memory         the transient view pool was not made smaller: {e:#}");
+                images
+            }
+        },
+        None => images,
+    };
     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // DARNER_DSTORAGE_CACHE=1: decoded BCPack results kept in cache\dstorage.
     if darner_hle::modules::dstorage::cache_on() {
@@ -953,6 +977,18 @@ pub fn run(
                 println!("transient pool census on (DARNER_TRANSIENT_CENSUS=1): a line every 5 s");
             }
             None => println!("transient pool census: no hook table for this build (DARNER_TRANSIENT_CENSUS)"),
+        }
+    }
+    // `DARNER_TRANSIENT_PAGES` (off by default): whether the title made the
+    // pool it was patched for, told once `transient_pool_init` has run.
+    #[cfg(windows)]
+    if execute && let Some(pages) = transient_pages {
+        match build.and_then(|b| b.hooks()).and_then(|h| h.heap_events) {
+            Some(events) => {
+                let tp = events.transient;
+                heap_budget::check_transient_pages(image.base() + tp.page_count, image.base() + tp.page_size, pages);
+            }
+            None => println!("transient pool: no hook table for this build; the page count is not checked"),
         }
     }
     // `DARNER_HEAP_ANNOUNCE=check|replace` with `DARNER_HEAP_TWIN=1` (both off by

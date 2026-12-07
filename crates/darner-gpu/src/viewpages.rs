@@ -22,12 +22,25 @@
 //! for a frame still count.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Slots of a page.
 const PAGE: u32 = 1024;
-/// The title's view heap: only a heap at least this large is counted.
+/// The title's stock view heap; the bitmaps are sized for it.
 pub(crate) const SLOTS: u32 = 1_245_184;
+/// The title's view heap as made: only a heap at least this large is
+/// counted. Smaller with `DARNER_TRANSIENT_PAGES` (`apps/darner`'s
+/// `heap_budget` tells it before the title runs).
+static TITLE_SLOTS: AtomicU32 = AtomicU32::new(SLOTS);
+
+/// The title's view heap has `slots` slots (at most [`SLOTS`]).
+pub fn set_title_slots(slots: u32) {
+    TITLE_SLOTS.store(slots.min(SLOTS), Ordering::Relaxed);
+}
+
+pub(crate) fn title_slots() -> u32 {
+    TITLE_SLOTS.load(Ordering::Relaxed)
+}
 /// Words of 64 pages: one a 64K-slot chunk.
 const WORDS: usize = 19;
 const PAGES: usize = WORDS * 64;
@@ -219,10 +232,11 @@ pub(crate) fn line() {
     let all: [u64; WORDS] = std::array::from_fn(|w| since.iter().fold(0, |a, k| a | k[w]));
     let distinct: u32 = all.iter().map(|w| w.count_ones()).sum();
     tracing::info!(
-        "view heap pages tables, picks or the pass touched since the start (DARNER_REF_STATS): {distinct} of {PAGES} pages; slots a host heap would need: {} at 1,024-slot pages, {} at 4,096, {} at 16,384 (of {SLOTS}); pages touched in at least half of {frames} frames: {steady}",
+        "view heap pages tables, picks or the pass touched since the start (DARNER_REF_STATS): {distinct} of {PAGES} pages; slots a host heap would need: {} at 1,024-slot pages, {} at 4,096, {} at 16,384 (of {}); pages touched in at least half of {frames} frames: {steady}",
         grain_slots(&all, 1),
         grain_slots(&all, 4),
-        grain_slots(&all, 16)
+        grain_slots(&all, 16),
+        title_slots()
     );
 }
 
