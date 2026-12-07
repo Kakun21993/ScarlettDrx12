@@ -5691,7 +5691,12 @@ impl State {
         static CATCHUP_FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup_full =
             *CATCHUP_FULL.get_or_init(|| std::env::var_os("DARNER_TEXTURE_CATCHUP_FULL").is_some_and(|v| v == "1"));
-        let pressured = crate::residency::pressured();
+        // `DARNER_TEXTURE_CATCHUP_PRESSURED=1` (off): host memory pressure
+        // does not hold the pass at its plain budget (a backlog then still
+        // gets the larger cap and the catch-up bytes). Pressure was on in
+        // 60-83 % of a route's periods at 1440p on 32 GB, and the waits "out
+        // of time or bytes" reached seconds there.
+        let pressured = crate::residency::pressured() && !crate::asked_for!("DARNER_TEXTURE_CATCHUP_PRESSURED");
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `DARNER_DUE_INDEX=1` and `DARNER_TEXSPK_PASS_MS` set, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is
