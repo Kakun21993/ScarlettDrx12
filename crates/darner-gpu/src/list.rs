@@ -1515,6 +1515,8 @@ extern "system" fn copy_buffer_region(
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
+        // (a compacted size the host answered, into the title's readback)
+        && !crate::hwrt::larp::size_copied(list, to as u64, from as u64, len)
     {
         buffer_copy(this, list, to, from, len as usize);
     }
