@@ -149,6 +149,12 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
             std::io::Error::last_os_error()
         );
     }
+    // The block now holds code: flushed before the first call. Ported from
+    // larp (larpcity), commit 3112ac5.
+    // SAFETY: as above.
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), block as _, 4096);
+    }
     Ok(block as usize)
 }
 
