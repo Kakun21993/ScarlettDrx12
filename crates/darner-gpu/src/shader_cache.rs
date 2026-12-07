@@ -21,7 +21,8 @@ use darner_shader::{HwStage, RootType};
 /// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
 /// entries do not read back right must raise it.
 /// 2: the ray queries' record holds every traversal loop's refusal.
-pub(crate) const FORMAT: u32 = 2;
+/// 3: the record of table reads (`DARNER_TABLE_BUFFERS=shader`) after the rest.
+pub(crate) const FORMAT: u32 = 3;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -661,6 +662,7 @@ fn encoded_len(s: &HostShader) -> usize {
         + 20 * s.root_indexed_views.len()
         + ray_queries_len(s)
         + table_cbvs_len(s)
+        + table_reads_len(s)
 }
 
 /// With `DARNER_HW_RT=1`: the ray queries' record after the rest, none for
@@ -668,19 +670,31 @@ fn encoded_len(s: &HostShader) -> usize {
 /// unless the record of tables' constant buffers follows.
 fn ray_queries_len(s: &HostShader) -> usize {
     let q = &s.ray_queries;
-    if *q == darner_shader::emit::RayQueries::default() && s.table_cbvs.is_empty() {
+    if *q == darner_shader::emit::RayQueries::default() && table_cbvs_len(s) == 0 {
         return 0;
     }
     20 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len) + 4 * q.loops.len()
 }
 
 /// With `DARNER_TABLE_CBV_ROOT=1`: the record of tables' constant buffers read
-/// as root SRVs after the ray queries', none for a program without any.
+/// as root SRVs after the ray queries', none for a program without any
+/// (unless the record of table reads follows).
 fn table_cbvs_len(s: &HostShader) -> usize {
-    if s.table_cbvs.is_empty() {
+    if s.table_cbvs.is_empty() && s.table_reads.is_empty() {
         return 0;
     }
     4 + 16 * s.table_cbvs.len()
+}
+
+/// With `DARNER_TABLE_BUFFERS=shader`: the record of how the program reads
+/// its tables' entries after the constant buffers', none for a program
+/// without any. Per table: its slot and whether an entry is computed, the
+/// entries resolved only, the entries read through host views.
+fn table_reads_len(s: &HostShader) -> usize {
+    if s.table_reads.is_empty() {
+        return 0;
+    }
+    4 + s.table_reads.iter().map(|t| 12 + 4 * (t.resolved.len() + t.host.len())).sum::<usize>()
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -766,6 +780,18 @@ fn encode(s: &HostShader) -> Vec<u8> {
         for c in &s.table_cbvs {
             for v in [u32::from(c.register), u32::from(c.slot), c.dword, c.reach] {
                 word(&mut out, v);
+            }
+        }
+    }
+    if table_reads_len(s) > 0 {
+        word(&mut out, s.table_reads.len() as u32);
+        for t in &s.table_reads {
+            word(&mut out, u32::from(t.slot) | u32::from(t.computed) << 8);
+            for list in [&t.resolved, &t.host] {
+                word(&mut out, list.len() as u32);
+                for &k in list {
+                    word(&mut out, k);
+                }
             }
         }
     }
@@ -887,6 +913,26 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             });
         }
     }
+    let mut table_reads = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.count(12)?;
+        for _ in 0..n {
+            let head = r.word()?;
+            let (slot, computed) = (u8::try_from(head & 0xff).ok()?, head >> 8 == 1);
+            if head >> 9 != 0 {
+                return None;
+            }
+            let mut lists = [Vec::new(), Vec::new()];
+            for list in &mut lists {
+                let n = r.count(4)?;
+                for _ in 0..n {
+                    list.push(r.word()?);
+                }
+            }
+            let [resolved, host] = lists;
+            table_reads.push(darner_shader::emit::TableReads { slot, resolved, host, computed });
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -899,6 +945,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_indexed_views,
         ray_queries,
         table_cbvs,
+        table_reads,
     })
 }
 
@@ -910,6 +957,7 @@ mod tests {
         HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {
@@ -936,6 +984,27 @@ mod tests {
                 shift: 5,
             }],
         }
+    }
+
+    /// `DARNER_TABLE_BUFFERS=shader`: what a program reads of its tables comes
+    /// back (after the other records, which it makes present); none, as before.
+    #[test]
+    fn a_program_with_table_reads_comes_back_with_them() {
+        use darner_shader::emit::TableReads;
+        let mut s = shader();
+        s.table_reads = vec![
+            TableReads { slot: 1, resolved: vec![0, 3], host: vec![1], computed: false },
+            TableReads { slot: 4, resolved: Vec::new(), host: Vec::new(), computed: true },
+        ];
+        let bytes = encode(&s);
+        assert_eq!(bytes.len(), encoded_len(&s));
+        let back = decode(&bytes).expect("decodes");
+        assert_eq!(back.table_reads, s.table_reads);
+        assert_eq!(back.table_cbvs, s.table_cbvs);
+        assert_eq!(back.ray_queries, s.ray_queries);
+        let plain = shader();
+        assert!(decode(&encode(&plain)).expect("decodes").table_reads.is_empty());
+        assert_eq!(encode(&plain).len(), encoded_len(&plain));
     }
 
     #[test]

@@ -45,8 +45,44 @@ const PROGRAM: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// [`PROGRAM`] with a byte load of entry 1 as well (bytes 4..5 into v7,
+/// stored at byte 8 of the UAV): entry 1 then needs the host's view.
+const PROGRAM_WITH_BYTE: &[u32] = &[
+    0xBE82_0300, // s_mov_b32 s2, s0
+    0xBE83_0380, // s_mov_b32 s3, 0
+    0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 64
+    0xFA00_0040,
+    0xF408_0201, // s_load_dwordx4 s[8:11], s[2:3], 0
+    0xFA00_0000,
+    0xF408_0301, // s_load_dwordx4 s[12:15], s[2:3], 32
+    0xFA00_0020,
+    0x7E06_0281, // v_mov_b32 v3, 1
+    0xE030_2004, // buffer_load_dword v5, v3, s[8:11], 0 idxen offset:4
+    0x8002_0503,
+    0xE030_0004, // buffer_load_dword v6, off, s[12:15], 0 offset:4
+    0x8003_0600,
+    0xE020_0004, // buffer_load_ubyte v7, off, s[12:15], 0 offset:4
+    0x8003_0700,
+    0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+    0x7E08_0506, // v_readfirstlane_b32 s4, v6
+    0x7E08_0204, // v_mov_b32 v4, s4
+    0x7E0A_0205, // v_mov_b32 v5, s5
+    0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
+    0x8005_0400,
+    0xE070_0004, // buffer_store_dword v5, off, s[20:23], 0 offset:4
+    0x8005_0500,
+    0xE070_0008, // buffer_store_dword v7, off, s[20:23], 0 offset:8
+    0x8005_0700,
+    0xBF81_0000, // s_endpgm
+];
+
 /// [`PROGRAM`] lowered with table buffers at null slot `null` (`None`: off).
 fn build(null: Option<u32>) -> (HostShader, TableBufferSites) {
+    build_of(PROGRAM, null)
+}
+
+/// `program` lowered with table buffers at null slot `null` (`None`: off).
+fn build_of(program: &[u32], null: Option<u32>) -> (HostShader, TableBufferSites) {
     let range = |kind, table_offset_dwords, stride| UsedResource {
         kind,
         root: RootType::Table,
@@ -64,7 +100,7 @@ fn build(null: Option<u32>) -> (HostShader, TableBufferSites) {
         layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
         used: vec![range(ResourceType::Srv, 0, 8), range(ResourceType::Srv, 8, 0), range(ResourceType::Uav, 16, 0)],
         io: StageIo::Cs(ComputeIo { rsrc2: 1 << 1, threads: [1, 1, 1] }),
-        code: PROGRAM.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        code: program.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("builds");
     let st = structure::structure(&p).expect("structures");
@@ -87,6 +123,7 @@ fn build(null: Option<u32>) -> (HostShader, TableBufferSites) {
     let shader = HostShader {
         ray_queries: Default::default(),
         table_cbvs: Vec::new(),
+        table_reads: lowered.table_reads,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -134,7 +171,8 @@ fn run(shader: &HostShader, index: u32, (entry_row, shape_row): ([u32; 4], [u32;
     let piece: Vec<u32> = (0..128).map(|i| 0xc000 + i).collect();
     let pool: Vec<u32> = (0..128).map(|i| 0xd000 + i).collect();
     // The twin from title address 0x1000: the table's records at 0x1040.
-    let mut twin = [0u32; 32];
+    // Its first 64 bytes 0xe000 + their dword (what a view of the twin reads).
+    let mut twin: [u32; 32] = std::array::from_fn(|i| if i < 16 { 0xe000 + i as u32 } else { 0 });
     twin[16..19].copy_from_slice(&[u32::from_le_bytes(*b"vVIE"), 5, 7]);
     // A placed record: shape 3, address 2^33 + 0xc0 (the pool from 2^33).
     twin[24..27].copy_from_slice(&[u32::from_le_bytes(*b"vVIE"), 0xc0, 2 << 30 | 3 << 8 | 2]);
@@ -200,6 +238,21 @@ fn table_buffer_sites_are_counted_only_with_the_setting() {
     assert!(on.user_data.iter().any(|u| u.root == RootType::Other(USER_TABLE_INDEX)));
 }
 
+/// What the host may leave out: off, nothing said; on, entries 0 and 1
+/// resolved only, the UAV at entry 2 on the host's path. A byte load of
+/// entry 1 beside its resolved dword load puts entry 1 on the host's path.
+#[test]
+fn table_reads_say_which_entries_need_the_hosts_view() {
+    use super::TableReads;
+    let (off, _) = build(None);
+    assert!(off.table_reads.is_empty(), "{:?}", off.table_reads);
+    let (on, _) = build(Some(NULL));
+    assert_eq!(on.table_reads, vec![TableReads { slot: 0, resolved: vec![0, 1], host: vec![2], computed: false }]);
+    let (mixed, sites) = build_of(PROGRAM_WITH_BYTE, Some(NULL));
+    assert_eq!(sites, TableBufferSites { resolved: 2, unordered: 3, other: 1, ..Default::default() });
+    assert_eq!(mixed.table_reads, vec![TableReads { slot: 0, resolved: vec![0], host: vec![1, 2], computed: false }]);
+}
+
 /// (a) The title index not known: the host's views, as with the setting off.
 #[test]
 fn an_unknown_title_index_reads_the_hosts_views() {
@@ -220,6 +273,22 @@ fn direct_rows_read_the_piece_and_pool_views() {
     let (on, _) = build(Some(NULL));
     for (label, got) in run(&on, INDEX, rows(7, 32, true, 16)) {
         assert_eq!(got, [0xd000 + 0x104 / 4, 0xc000 + 7], "{label}");
+    }
+}
+
+/// (b2) An entry row on the heap twin's view (slot 112, host slot `N - 3`):
+/// the structured view's element 1 at bytes 4..8 from its first byte 0 of the
+/// twin (byte 12).
+#[test]
+fn a_row_on_the_twin_reads_the_twin() {
+    let (on, _) = build(Some(NULL));
+    let twin_row = row(true, 7, 112, 8, 0xfff, 0, 32);
+    for (label, got) in run(&on, INDEX, (twin_row, row(true, 0, 0, 0, 0, 0x40, 16))) {
+        assert_eq!(got, [0xd000 + 0x104 / 4, 0xe000 + 3], "{label}");
+    }
+    // Past the twin row's length: zeros.
+    for (label, got) in run(&on, INDEX, (row(true, 7, 112, 8, 0xfff, 0, 8), row(true, 0, 0, 0, 0, 0x40, 16))) {
+        assert_eq!(got[1], 0, "{label}");
     }
 }
 

@@ -284,6 +284,7 @@ fn ray_query_program_with(cap: Option<(u32, u32)>) -> HostShader {
             loops_more: 0,
         },
         table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     }
 }
 

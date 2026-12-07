@@ -156,6 +156,12 @@ impl TablePlan {
         }
         Self { groups, direct }
     }
+
+    /// Whether the table at root parameter `slot` has a declared entry at
+    /// record `k` (its descriptor's dword over 8).
+    pub(crate) fn declares(&self, slot: u8, k: u32) -> bool {
+        self.groups.iter().any(|g| g.slot == slot && g.entry(k).is_some())
+    }
 }
 
 impl TableGroup {
@@ -4232,7 +4238,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let made = self.tables(list, &t.tables, compute, &p.stages);
             STORES.set(true);
             CARD_TABLE.set(false);
             #[cfg(feature = "diagnostics")]
@@ -8134,7 +8140,14 @@ impl State {
     /// (every entry DIRECT or null: bound with its index alone). DIRECT
     /// entries' piece or pool buffers are kept with the list. Nothing is
     /// skipped with `DARNER_TABLE_BUFFERS_VERIFY=1`. Empty with the switch off.
-    fn table_binds(&mut self, list: &HostList, plan: &TablePlan, compute: bool) -> Few<(u8, u64, bool), 16> {
+    ///
+    /// A DIRECT entry is skipped only if every stage of the bound pipeline
+    /// (`stages`) reads it resolved only (`bind::resolved_only`): a byte or
+    /// 16-bit load, a typed load or a load at an entry the code computes
+    /// reads the host view, which the host then makes as before. A null entry
+    /// counts toward a table bound by its index alone only if the host slot
+    /// at its place shows no view (a shader reads that slot for it).
+    fn table_binds(&mut self, list: &HostList, plan: &TablePlan, compute: bool, stages: &[crate::pipeline::host::Stage]) -> Few<(u8, u64, bool), 16> {
         use crate::table_buffers::bind::{self, Decision, HostWhy};
         let mut out = Few::default();
         let Some(scope) = bind::scope() else {
@@ -8191,9 +8204,19 @@ impl State {
                             at.push(e);
                             decisions.push(Decision::Host);
                         }
+                        // (A null record has no row: the shader reads the host slot at
+                        // the table's place for it, which must then show none.)
                         None if crate::descriptor::view(handle).is_none() => {
-                            bind::count(bind::NULL, 1);
-                            decisions.push(Decision::Null);
+                            let shown_none = self.heap_of(table).is_some_and(|heap| {
+                                heap.host().zip(heap.index(handle)).is_some_and(|(host, i)| i < host.count() && host.shows_none(i))
+                            });
+                            if shown_none {
+                                bind::count(bind::NULL, 1);
+                                decisions.push(Decision::Null);
+                            } else {
+                                bind::host(HostWhy::NullNotShown);
+                                decisions.push(Decision::Host);
+                            }
                         }
                         None => {
                             bind::host(HostWhy::Row(crate::table_buffers::rows::Reason::NotSrv));
@@ -8208,8 +8231,20 @@ impl State {
                 }
                 for (&e, r) in at.iter().zip(resolved.drain(..)) {
                     match r {
-                        Ok((buffer, by_pool)) => {
-                            bind::count(if by_pool { bind::BY_POOL } else { bind::BY_PIECE }, 1);
+                        Ok((buffer, view)) => {
+                            bind::count(bind::by_slot(view), 1);
+                            // (Every stage's loads of it resolved by the shader.)
+                            let k = group.entries[e].table_offset_dwords / 8;
+                            let root = group.slot;
+                            let read = stages.iter().map(|s| {
+                                let t = s.translated();
+                                (t.host.table_reads.iter().find(|r| r.slot == root), t.tables.declares(root, k))
+                            });
+                            if !bind::resolved_only(k, read) {
+                                bind::count(bind::KEPT_FOR_LOAD, 1);
+                                continue;
+                            }
+                            bind::count(bind::RESOLVED_ONLY, 1);
                             // What the shader reads lives as long as the list, as a
                             // refresh keeps a piece's buffer (`crate::shadow`).
                             if list.first_use(windows::core::Interface::as_raw(&buffer) as usize | 4) {
@@ -8351,6 +8386,7 @@ impl State {
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
+        stages: &[crate::pipeline::host::Stage],
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
         {
@@ -8359,13 +8395,13 @@ impl State {
             let _counts = crate::copystat::Batch::open();
             // (Timed with `DARNER_CALL_STATS=1` only, `copystat::timer`; counted always.)
             let started = crate::copystat::timer();
-            let made = self.tables_inner(list, plan, compute);
+            let made = self.tables_inner(list, plan, compute, stages);
             crate::copystat::add(crate::copystat::C::TablesCalls, 1);
             crate::copystat::add_since(crate::copystat::C::TablesNs, started);
             made
         }
         #[cfg(not(feature = "diagnostics"))]
-        self.tables_inner(list, plan, compute)
+        self.tables_inner(list, plan, compute, stages)
     }
 
     fn tables_inner(
@@ -8373,6 +8409,7 @@ impl State {
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
+        stages: &[crate::pipeline::host::Stage],
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
@@ -8424,7 +8461,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.check", &mut mark);
         // `DARNER_TABLE_BUFFERS=shader`: the entries shaders resolve themselves.
-        let binds = self.table_binds(list, plan, compute);
+        let binds = self.table_binds(list, plan, compute, stages);
         if crate::tablefill::active() && table_same() {
             self.direct_described(list, plan, compute, &fresh, &binds);
         } else {
@@ -10762,7 +10799,7 @@ type BindLists = (
     Vec<crate::table_buffers::bind::Decision>,
     Vec<(u64, [u32; 3], bool)>,
     Vec<usize>,
-    Vec<Result<(ID3D12Resource, bool), crate::table_buffers::bind::HostWhy>>,
+    Vec<Result<(ID3D12Resource, u32), crate::table_buffers::bind::HostWhy>>,
 );
 
 thread_local! {

@@ -135,6 +135,7 @@ fn build(op: Operation, width: u8, active: bool) -> HostShader {
     HostShader {
         ray_queries: Default::default(),
         table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

@@ -833,6 +833,31 @@ pub struct HostShader {
     /// With [`table_cbv_root`]: the constant buffers it reads through tables
     /// as root SRVs (each register also in `root_srvs`); empty otherwise.
     pub table_cbvs: Vec<TableCbv>,
+    /// With [`shader::table_buffers`]: per table parameter it reads, which
+    /// entries the shader resolves itself and which it reads through the
+    /// host's views (sorted by slot); empty otherwise.
+    pub table_reads: Vec<TableReads>,
+}
+
+/// How a program reads the entries of one descriptor table with table
+/// buffers on (`docs/table-buffers.md`, "Bind"): what the host may leave out
+/// of its per-entry work. An entry is a record offset from the table, in
+/// 32-byte records (its descriptor's dword over 8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableReads {
+    /// Root parameter of the table in the title's root signature.
+    pub slot: u8,
+    /// Entries every access of which the shader resolves from the card rows
+    /// (it reads the host's view only when the rows say HOST); sorted.
+    pub resolved: Vec<u32>,
+    /// Entries at least one access of which reads the host's view at the
+    /// table's slot (byte and 16-bit loads, typed and unordered accesses,
+    /// textures, constant buffers, ray-tracing structures); sorted, none of
+    /// them in `resolved`.
+    pub host: Vec<u32>,
+    /// Some access reads an entry the code computes (per lane or by a
+    /// register): any entry may be read through the host's view.
+    pub computed: bool,
 }
 
 /// A constant buffer a shader reads through a descriptor table, read from a
@@ -2337,6 +2362,7 @@ fn emit_program_plain(
         root_indexed_views: res.root_indexed_views.clone(),
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
         table_cbvs: l.table_cbvs,
+        table_reads: l.table_reads,
     };
     Ok((shader, wave_size))
 }
@@ -3431,6 +3457,7 @@ mod tests {
         let ps = super::HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -3445,6 +3472,7 @@ mod tests {
             std::env::var(var).ok().map(|p| super::HostShader {
                 ray_queries: Default::default(),
                 table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -4476,6 +4504,7 @@ mod tests {
         let cs = super::HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4619,6 +4648,7 @@ mod tests {
         let cs = super::HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4769,6 +4799,7 @@ mod tests {
             let cs = super::HostShader {
                 ray_queries: Default::default(),
                 table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4933,6 +4964,7 @@ mod tests {
             let cs = super::HostShader {
                 ray_queries: Default::default(),
                 table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -5108,6 +5140,7 @@ mod tests {
         let cs = super::HostShader {
             ray_queries: Default::default(),
             table_cbvs: l.table_cbvs,
+            table_reads: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -5245,6 +5278,7 @@ mod tests {
             let cs = super::HostShader {
                 ray_queries: Default::default(),
                 table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -5691,6 +5725,7 @@ mod barycentric_tests {
         let vs = HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

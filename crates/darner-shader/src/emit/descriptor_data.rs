@@ -390,7 +390,14 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.size_view_handle(site, first, &src, props, image.is_none())?; // amd.rs (DexNom PR 62)
+        // (Table buffers: the host view is read only if the code reads a size; else the
+        // query is cleaned up, `note_table_host_read`.)
+        let counted = (0..count).any(|k| inst.write(Reg::S(code + k as u8)).is_some_and(|v| self.read_as_number(v)));
+        let quiet = self.table_fallback;
+        self.table_fallback = quiet || !counted;
+        let h = self.size_view_handle(site, first, &src, props, image.is_none()); // amd.rs (DexNom PR 62)
+        self.table_fallback = quiet;
+        let h = h?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);

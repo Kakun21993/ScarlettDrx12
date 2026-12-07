@@ -25,6 +25,7 @@ fn probe() {
         let shader = HostShader {
             ray_queries: Default::default(),
             table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Cs,
             dxil: std::fs::read(&file).expect("the file"),
             user_data: (0..4)

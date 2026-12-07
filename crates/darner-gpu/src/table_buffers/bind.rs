@@ -33,13 +33,37 @@
 //! buffers always take the host's path: their rows are HOST or they have
 //! none, or the shader does not name them as a buffer shader view.
 //!
-//! Not known on the CPU: whether every load a shader makes of an entry is one
-//! the translator resolves (byte and 16-bit loads, loads at an entry the code
-//! computes per lane, typed loads keep the host's view). Such a load of a
-//! DIRECT entry skipped here reads a host view not made for the draw.
+//! Every load of an entry resolved: the translation says per table which
+//! entries all its programs' loads resolve and which some access reads
+//! through the host's view (`darner_shader::emit::TableReads`: byte and 16-bit
+//! loads, typed and unordered accesses, an entry the code computes). A DIRECT
+//! entry is skipped only if every stage of the bound pipeline that declares
+//! it reads it resolved only, and none reads it through the host's view
+//! ([`resolved_only`]); else the host's path makes its view as before.
+//!
+//! Null entries: a null record has no row, and a shader reads the host slot
+//! at the table's place for it. Such an entry counts toward a table bound by
+//! its index alone only if that slot lies in the host heap and shows no view
+//! (`HostHeap::shows_none`); else the table is made as before.
+//!
+//! A holder leaving between the bind and the run: a row DIRECT at the bind
+//! turns HOST at the next send once its piece is released or its pool freed;
+//! a list bound before and sent after that would read a host view the bind
+//! did not make. Every such release is the title's (an object ended or made
+//! again, memory given back to its allocator), which it may do only once the
+//! lists that read the bytes have finished, so a list bound before the
+//! release has been sent and run before it. Lists already sent read the rows
+//! as they were (the rows go up on the queue ahead of later submissions) and
+//! the piece's space rests until they finish (`crate::pieces`); a pool's
+//! buffer is kept with every list that bound it. With
+//! `DARNER_TABLE_BUFFERS_VERIFY=1` the line counts entries found DIRECT by a
+//! bind whose holder left within two sends of it (`rows::LEFT_UNDER_BIND`):
+//! a title that broke this would show there.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
+
+use darner_shader::emit::TableReads;
 
 use super::rows::Reason;
 
@@ -128,6 +152,32 @@ pub(crate) fn no_host_work(entries: &[Decision]) -> bool {
     entries.iter().all(|d| *d != Decision::Host) && entries.contains(&Decision::Direct)
 }
 
+/// Whether entry `k` of a table may skip the host's per-entry work as far as
+/// the bound pipeline's programs read it: per stage, its translation's
+/// [`TableReads`] of that table (none: it said nothing) and whether its
+/// table plan declares the entry. Every stage that declares it must read it
+/// resolved only; no stage may read it through the host's view or read the
+/// table at an entry its code computes; a stage that says nothing of a
+/// table it declares the entry of (translated before the setting, or the
+/// entry read some way not noted) keeps the host's path. One stage at least
+/// declares it.
+pub(crate) fn resolved_only<'a>(k: u32, stages: impl IntoIterator<Item = (Option<&'a TableReads>, bool)>) -> bool {
+    let mut declared = false;
+    for (reads, declares) in stages {
+        declared |= declares;
+        let ok = match reads {
+            None => !declares,
+            Some(r) => {
+                !r.computed && r.host.binary_search(&k).is_err() && (!declares || r.resolved.binary_search(&k).is_ok())
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    declared
+}
+
 /// Why an entry of a table with its index passed takes the host's path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HostWhy {
@@ -144,10 +194,14 @@ pub(crate) enum HostWhy {
     Picked,
     /// The rows are not ready (no card buffers, twin or host heap yet).
     NotReady,
+    /// A null entry whose slot at the table's place in the host heap is past
+    /// its end or may show a view: a shader reads that slot for it (a null
+    /// record has no row), so the table is not bound by its index alone.
+    NullNotShown,
 }
 
 const ROW_REASONS: usize = 8;
-const WHY: usize = ROW_REASONS + 5;
+const WHY: usize = ROW_REASONS + 6;
 const WHY_NAMES: [&str; WHY] = [
     "row unwritten",
     "row not SRV",
@@ -162,6 +216,7 @@ const WHY_NAMES: [&str; WHY] = [
     "not a buffer SRV on 32 bytes",
     "table picked by index",
     "rows not ready",
+    "null not shown at its place",
 ];
 
 impl HostWhy {
@@ -173,14 +228,17 @@ impl HostWhy {
             HostWhy::NotRead => ROW_REASONS + 2,
             HostWhy::Picked => ROW_REASONS + 3,
             HostWhy::NotReady => ROW_REASONS + 4,
+            HostWhy::NullNotShown => ROW_REASONS + 5,
         }
     }
 }
 
 /// Counts since the last [`line`]: tables bound, with their index passed;
 /// entries DIRECT by piece, by pool; null entries; tables with no host work;
-/// host per-entry calls skipped.
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// host per-entry calls skipped; DIRECT entries skipped as every stage reads
+/// them resolved only ([`resolved_only`]); DIRECT entries kept on the host's
+/// path as a load needs the host's view.
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 pub(crate) const TABLES: usize = 0;
 pub(crate) const INDEXED: usize = 1;
 pub(crate) const BY_PIECE: usize = 2;
@@ -188,6 +246,21 @@ pub(crate) const BY_POOL: usize = 3;
 pub(crate) const NULL: usize = 4;
 pub(crate) const NO_HOST_WORK: usize = 5;
 pub(crate) const SKIPPED: usize = 6;
+pub(crate) const RESOLVED_ONLY: usize = 7;
+pub(crate) const KEPT_FOR_LOAD: usize = 8;
+pub(crate) const BY_TWIN: usize = 9;
+
+/// The count of a DIRECT entry by the view slot it resolves to: a piece's,
+/// a pool's or the heap twin's (`rows::TWIN_SLOT`).
+pub(crate) fn by_slot(view: u32) -> usize {
+    if view == super::rows::TWIN_SLOT {
+        BY_TWIN
+    } else if view >= super::rows::POOL_SLOT0 {
+        BY_POOL
+    } else {
+        BY_PIECE
+    }
+}
 static HOST: [AtomicU64; WHY] = [const { AtomicU64::new(0) }; WHY];
 
 /// Adds `n` to count `at` ([`COUNTS`]).
@@ -210,7 +283,7 @@ pub(crate) fn line(frames: f64) {
     let h = HOST.each_ref().map(per);
     let why: Vec<String> = WHY_NAMES.iter().zip(h).map(|(name, n)| format!("{name} {n:.0}")).collect();
     tracing::info!(
-        "table buffers bind (DARNER_TABLE_BUFFERS=shader{}) per frame: {:.0} tables bound, {:.0} with their index passed; entries DIRECT {:.0} (by piece {:.0}, by pool {:.0}), null {:.0}, on the host path {:.0} by reason ({}); tables with no host work {:.0}; host per-entry calls skipped {:.0}{}",
+        "table buffers bind (DARNER_TABLE_BUFFERS=shader{}) per frame: {:.0} tables bound, {:.0} with their index passed; entries DIRECT {:.0} (by piece {:.0}, by pool {:.0}, by twin {:.0}; skipped as read resolved only {:.0}, kept as a load needs the host view {:.0}), null {:.0}, on the host path {:.0} by reason ({}); tables with no host work {:.0}; host per-entry calls skipped {:.0}{}",
         match scope() {
             Some(Scope::Compute) => ":compute",
             Some(Scope::Transient) => ":transient",
@@ -218,15 +291,25 @@ pub(crate) fn line(frames: f64) {
         },
         c[TABLES],
         c[INDEXED],
-        c[BY_PIECE] + c[BY_POOL],
+        c[BY_PIECE] + c[BY_POOL] + c[BY_TWIN],
         c[BY_PIECE],
         c[BY_POOL],
+        c[BY_TWIN],
+        c[RESOLVED_ONLY],
+        c[KEPT_FOR_LOAD],
         c[NULL],
         h.iter().sum::<f64>(),
         why.join(", "),
         c[NO_HOST_WORK],
         c[SKIPPED],
-        if verify() { "; VERIFY on: the host's work done for DIRECT entries as well" } else { "" },
+        if verify() {
+            format!(
+                "; VERIFY on: the host's work done for DIRECT entries as well; DIRECT entries whose piece or pool left within two sends of their bind {} (must be 0)",
+                super::rows::LEFT_UNDER_BIND.swap(0, Relaxed)
+            )
+        } else {
+            String::new()
+        },
     );
 }
 
@@ -263,10 +346,40 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_is_skipped_only_if_every_stage_reads_it_resolved_only() {
+        let reads = |resolved: &[u32], host: &[u32], computed| TableReads { slot: 3, resolved: resolved.to_vec(), host: host.to_vec(), computed };
+        let pixel = reads(&[0, 1], &[2], false);
+        // One stage: resolved only, read through the host's view, not read.
+        assert!(resolved_only(0, [(Some(&pixel), true)]));
+        assert!(!resolved_only(2, [(Some(&pixel), true)]));
+        assert!(!resolved_only(4, [(Some(&pixel), true)]), "declared, never noted as read");
+        assert!(!resolved_only(0, [(Some(&pixel), false)]), "no stage declares it");
+        // A stage translated without the setting says nothing of a table it reads.
+        assert!(!resolved_only(0, [(Some(&pixel), true), (None, true)]));
+        assert!(resolved_only(0, [(Some(&pixel), true), (None, false)]));
+        // Another stage reads it with a byte load (host), or the table at a computed entry.
+        let vertex = reads(&[1], &[0], false);
+        assert!(!resolved_only(0, [(Some(&pixel), true), (Some(&vertex), false)]));
+        assert!(resolved_only(1, [(Some(&pixel), true), (Some(&vertex), true)]));
+        let computed = reads(&[1], &[], true);
+        assert!(!resolved_only(1, [(Some(&pixel), true), (Some(&computed), true)]));
+    }
+
+    #[test]
+    fn direct_entries_are_counted_by_their_view() {
+        use super::super::rows::{POOL_SLOT0, TWIN_SLOT};
+        assert_eq!(by_slot(0), BY_PIECE);
+        assert_eq!(by_slot(POOL_SLOT0 - 1), BY_PIECE);
+        assert_eq!(by_slot(POOL_SLOT0), BY_POOL);
+        assert_eq!(by_slot(TWIN_SLOT - 1), BY_POOL);
+        assert_eq!(by_slot(TWIN_SLOT), BY_TWIN);
+    }
+
+    #[test]
     fn every_reason_has_its_own_count() {
         let mut seen = [false; WHY];
         let reasons = (0..ROW_REASONS as u32).map(|r| HostWhy::Row(Reason::from_code(r)));
-        let others = [HostWhy::OutsideTwin, HostWhy::NotStructured, HostWhy::NotRead, HostWhy::Picked, HostWhy::NotReady];
+        let others = [HostWhy::OutsideTwin, HostWhy::NotStructured, HostWhy::NotRead, HostWhy::Picked, HostWhy::NotReady, HostWhy::NullNotShown];
         for why in reasons.chain(others) {
             assert!(!seen[why.at()], "{why:?}");
             seen[why.at()] = true;

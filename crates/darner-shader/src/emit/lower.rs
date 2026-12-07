@@ -87,6 +87,8 @@ pub(crate) struct Lowered {
     pub tlas_srvs: Vec<(u8, u8, u32)>,
     /// See [`super::HostShader::table_cbvs`].
     pub table_cbvs: Vec<super::TableCbv>,
+    /// See [`super::HostShader::table_reads`].
+    pub table_reads: Vec<super::TableReads>,
     /// Ray queries lifted to `RayQuery`, of the traversal loops found
     /// ([`rayquery::Plan::counts`]), and why the first one left was not.
     pub ray_queries: super::RayQueries,
@@ -568,6 +570,12 @@ struct Lower<'a> {
     table_heads: HashMap<usize, tablebuf::Head>,
     table_direct: HashMap<(usize, u32), tablebuf::Direct>,
     table_sites: TableBufferSites,
+    /// Per table slot: the entries read resolved, those read through the host's
+    /// view, and whether one is read at an entry the code computes
+    /// ([`super::TableReads`]); and whether the host view being made is the
+    /// fallback of a resolved load, or a size query no code reads (not noted).
+    table_reads: std::collections::BTreeMap<u8, tablebuf::Reads>,
+    table_fallback: bool,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2024,6 +2032,8 @@ impl<'a> Lower<'a> {
             table_heads: HashMap::new(),
             table_direct: HashMap::new(),
             table_sites: TableBufferSites::default(),
+            table_reads: std::collections::BTreeMap::new(),
+            table_fallback: false,
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -2948,6 +2958,7 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let table_cbvs = std::mem::take(&mut self.table_cbvs);
+        let table_reads = self.table_reads(&tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         if let Some(what) = self.meet_refuse {
@@ -3021,6 +3032,7 @@ impl<'a> Lower<'a> {
             samplers: self.samplers,
             tlas_srvs,
             table_cbvs,
+            table_reads,
             ray_queries: super::RayQueries::default(),
         })
     }
@@ -9864,6 +9876,10 @@ impl<'a> Lower<'a> {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
+        // (Table buffers: a host view at an entry each lane computes.)
+        if !sampler {
+            self.note_table_host_read(a.param, None);
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Flat {
             addr: Some(Operand::Vector { reg, .. }),
@@ -9917,6 +9933,15 @@ impl<'a> Lower<'a> {
         let Operand::Scalar { code, .. } = *base else {
             return Err("a descriptor load");
         };
+        // (Table buffers: a host view of the table's entry is read.)
+        if !sampler {
+            let computed = a.dynamic.is_some()
+                || a.dynamic2.is_some()
+                || !matches!(soffset, Operand::Scalar { code: NULL, .. })
+                || self.x.res.waterfall.loads.contains(&load);
+            let k = (*offset as u32).wrapping_add(4 * u32::from(first)) / 32;
+            self.note_table_host_read(a.param, (!computed).then_some(k));
+        }
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
         let mut addr = self.i32_of(base)?;

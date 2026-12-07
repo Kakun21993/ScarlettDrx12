@@ -15,8 +15,10 @@
 //! and length, the pools' places). Once per parameter and entry `k`: the
 //! record of entry `k` read from the heap twin (bounds-checked against the
 //! header), then its entry row (kind entry: DIRECT and of the record's
-//! generation) or its shape row (kind placed: DIRECT, and the address in a
-//! pool by arithmetic first, else in the pieces' first 64 slots): view slot,
+//! generation; its view slot a piece's, a pool's or the heap twin's, 112) or
+//! its shape row (kind placed: DIRECT, and the address in a pool by
+//! arithmetic first, else in the heap twin, else in the pieces' first 64
+//! slots): view slot,
 //! first byte, length, stride, form. Three loads,
 //! each on the one before (header, record, row); all uniform. Anything not
 //! known reads the null slot `N`, which gives zeros, never a fixed slot.
@@ -29,6 +31,7 @@
 //! keep the host path (counted in [`TableBufferSites`]).
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::{Attr, Bin, Cast, Lower, RootType, Site, Source, Tag, Term, V, pred};
@@ -44,9 +47,10 @@ const ENTRY_ROWS: u32 = 1 << 21;
 const HEADER: u32 = 96;
 /// Slots of the pieces' range with a piece view (view slots 0-63, host slot
 /// `N - 67 + s`); pool views after them (view slots 64-111, host slot
-/// `N - 115 + v - 64`), of [`POOLS`] pool places.
+/// `N - 115 + v - 64`), of [`POOLS`] pool places; the heap twin's view
+/// (view slot 112, host slot `N - 3`, as the records' twin).
 const PIECE_VIEWS: u32 = 64;
-const VIEWS: u32 = 112;
+const TWIN: u32 = 112;
 const POOLS: usize = 4;
 /// Bytes of a pool's window, and the most one view reaches.
 const WINDOW: u32 = 1 << 28;
@@ -113,6 +117,16 @@ pub(super) fn note(sites: TableBufferSites) {
             total.fetch_add(u64::from(n), Relaxed);
         }
     }
+}
+
+/// How one table's entries are read, as lowering goes ([`super::super::TableReads`]):
+/// the entries read resolved, those read through the host's view, and
+/// whether one is read at an entry the code computes.
+#[derive(Default)]
+pub(super) struct Reads {
+    resolved: BTreeSet<u32>,
+    host: BTreeSet<u32>,
+    computed: bool,
 }
 
 /// What a table parameter's records are read against (at entry).
@@ -211,7 +225,50 @@ impl Lower<'_> {
             return None;
         }
         sites.resolved += 1;
+        self.table_reads.entry(slot).or_default().resolved.insert(k);
         Some(self.table_entry_resolved(a.param, slot, k, null))
+    }
+
+    /// With table buffers on: a host view of the table of parameter `param`
+    /// is read at entry `k` (`None`: at an entry the code computes), unless
+    /// it is the fallback of a resolved load ([`Self::table_buffer_load`]).
+    /// Parameters other than tables are not noted.
+    pub(super) fn note_table_host_read(&mut self, param: usize, k: Option<u32>) {
+        if self.table_fallback || table_buffers_null().is_none() {
+            return;
+        }
+        let Some(p) = self.x.native.layout.get(param).filter(|p| p.root == RootType::Table) else {
+            return;
+        };
+        let reads = self.table_reads.entry(p.slot).or_default();
+        match k {
+            Some(k) => {
+                reads.host.insert(k);
+            }
+            None => reads.computed = true,
+        }
+    }
+
+    /// The program's [`super::super::TableReads`] by slot: an entry also read
+    /// through the host's view is not resolved only. The lifted ray queries'
+    /// structures (`tlas_srvs`: root slot, table slot, dword) are found by
+    /// the host from their table entries: kept on the host's path.
+    pub(super) fn table_reads(&mut self, tlas_srvs: &[(u8, u8, u32)]) -> Vec<super::super::TableReads> {
+        if table_buffers_null().is_none() {
+            return Vec::new();
+        }
+        for &(_, slot, dword) in tlas_srvs {
+            self.table_reads.entry(slot).or_default().host.insert(dword / 8);
+        }
+        std::mem::take(&mut self.table_reads)
+            .into_iter()
+            .map(|(slot, r)| super::super::TableReads {
+                slot,
+                resolved: r.resolved.difference(&r.host).copied().collect(),
+                host: r.host.into_iter().collect(),
+                computed: r.computed,
+            })
+            .collect()
     }
 
     /// The table parameter's [`Head`], made at entry once.
@@ -343,11 +400,30 @@ impl Lower<'_> {
         let upper = m.bin(e, Bin::LShr, low, twenty_eight);
         let mut placed_slot = m.bin(e, Bin::Or, placed_slot, upper);
         let mut placed_base = m.bin(e, Bin::And, low, within);
+        // The heap twin before the pieces (the pools, below, before it): `t`
+        // in `[w4, w4 + R)`, `R = min(w6, 2^29)` the bytes its view shows,
+        // reads view slot `TWIN` at `t - w4` if `L` fits before `R`.
+        let most = m.i32(VIEW_MOST);
+        let short = m.cmp(e, pred::IULT, w6, most);
+        let reach = m.select(e, short, w6, most);
+        let d = m.bin(e, Bin::Sub, t, w4);
+        let low_twin = m.cmp(e, pred::EQ, w5, zero);
+        let low_t = m.cmp(e, pred::EQ, t_high, zero);
+        let after = m.cmp(e, pred::IUGE, t, w4);
+        let below = m.cmp(e, pred::IULT, d, reach);
+        let in_twin = m.bin(e, Bin::And, low_twin, low_t);
+        let in_twin = m.bin(e, Bin::And, in_twin, after);
+        let in_twin = m.bin(e, Bin::And, in_twin, below);
+        let room = m.bin(e, Bin::Sub, reach, d);
+        let fits = m.cmp(e, pred::IULE, q3, room);
+        let twin_slot = m.i32(TWIN);
+        placed = m.select(e, in_twin, fits, placed);
+        placed_slot = m.select(e, in_twin, twin_slot, placed_slot);
+        placed_base = m.select(e, in_twin, d, placed_base);
         // The pools first, by arithmetic alone: `t` in pool `p` (`d = t - P`
         // below its bytes `B`) reads view `first_p + (d >> 28)` at
         // `d & (2^28 - 1)`, if `L` (the row's length) fits the pool and that
         // view; else the host path.
-        let most = m.i32(VIEW_MOST);
         for [pool_low, pool_high, pool_bytes, pool_first] in head.pools {
             let (d, d_high) = sub64(m, e, (t, t_high), (pool_low, pool_high));
             let same_high = m.cmp(e, pred::EQ, d_high, zero);
@@ -374,18 +450,21 @@ impl Lower<'_> {
         let view_slot = m.select(e, is_entry, entry_slot, placed_slot);
         let base = m.select(e, is_entry, q2, placed_base);
         let matches = m.select(e, is_entry, same, placed);
-        let views = m.i32(VIEWS);
-        let viewed = m.cmp(e, pred::IULT, view_slot, views);
+        let views = m.i32(TWIN);
+        let viewed = m.cmp(e, pred::IULE, view_slot, views);
         let direct = m.bin(e, Bin::And, direct, form);
         let direct = m.bin(e, Bin::And, direct, matches);
         let direct = m.bin(e, Bin::And, direct, viewed);
         // Its host slot: a piece view `s` at `N - 67 + s`, a pool view
-        // `64 + v` at `N - 115 + v`.
+        // `64 + v` at `N - 115 + v`, the twin's (`TWIN`) at `N - 3`.
         let pieces = m.i32(PIECE_VIEWS);
         let piece = m.cmp(e, pred::IULT, view_slot, pieces);
         let (piece_first, pool_first) = (m.i32(null - 67), m.i32((null - TABLE_BUFFER_SLOTS).wrapping_sub(PIECE_VIEWS)));
         let first = m.select(e, piece, piece_first, pool_first);
         let slot = m.bin(e, Bin::Add, view_slot, first);
+        let is_twin = m.cmp(e, pred::EQ, view_slot, views);
+        let twin_host = m.i32(null - 3);
+        let slot = m.select(e, is_twin, twin_host, slot);
         let d = Direct { direct, structured, stride, slot, base, len: q3 };
         self.table_direct.insert((param, k), d);
         d
@@ -438,10 +517,14 @@ impl Lower<'_> {
         let from_piece = self.dwords_of(r, count);
         let piece_end = self.cur;
         self.s.m.terminate(piece_end, Term::Br(join));
-        // From the host's view, as without the setting.
+        // From the host's view, as without the setting (only when the rows
+        // say HOST: not a host read of the entry, `note_table_host_read`).
         self.cur = host;
-        let h = self.handle(site, src, false, (11 | u, 0))?;
-        let at = self.buffer_byte(h, src, byte, 4 * count);
+        self.table_fallback = true;
+        let h = self.handle(site, src, false, (11 | u, 0));
+        let at = h.map(|h| (h, self.buffer_byte(h, src, byte, 4 * count)));
+        self.table_fallback = false;
+        let (h, at) = at?;
         let r = self.s.op(self.cur, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, at, iu, mask, align]);
         let from_host = self.dwords_of(r, count);
         let host_end = self.cur;

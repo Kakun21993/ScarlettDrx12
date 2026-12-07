@@ -2083,6 +2083,7 @@ mod tests {
             host: darner_shader::emit::HostShader {
                 ray_queries: Default::default(),
                 table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: hw,
                 dxil,
                 user_data,

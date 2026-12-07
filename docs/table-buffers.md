@@ -17,7 +17,7 @@ against `N - 115`); all are raw views (`R32_TYPELESS`):
 |---|---|---|
 | `N - 115 + v`, `v` < 48 | `64 + v` | pool view `v`: pool place `p = v / 12`, window `k = v % 12` (a null view while no pool is there) |
 | `N - 67 + s`, `s` < 64 | `s` | piece view `s`: slot `s` of the pieces' range (a null view while no buffer is there) |
-| `N - 3` | | the heap twin (the title's graphics heap after its first parts), whole, at most 2^29 bytes |
+| `N - 3` | `112` | the heap twin (the title's graphics heap after its first parts), whole, at most 2^29 bytes: the records' twin, and the view of buffer views over the heap |
 | `N - 2` | | the entry rows buffer |
 | `N - 1` | | the shape rows buffer |
 
@@ -58,7 +58,7 @@ of views) at byte `96 + 16 * i`. An index past them has no row (host path).
 |---|---|---|
 | w0 | 0-29 | generation (entry rows; 0 in shape rows and rows never written) |
 | w0 | 30-31 | mode: 0 HOST, 1 DIRECT |
-| w1 | 0-7 | DIRECT entry row: view slot (below 64 a piece view, from 64 a pool view); shape row: 0; HOST: reason (0 never written, 1 not a buffer SRV, 2 typed or whole, 3 not in one piece, 4 window-backed, 5 released, 6 no view, 7 across a pool's end) |
+| w1 | 0-7 | DIRECT entry row: view slot (below 64 a piece view, 64-111 a pool view, 112 the heap twin's view); shape row: 0; HOST: reason (0 never written, 1 not a buffer SRV, 2 typed or whole, 3 not in one piece, 4 window-backed, 5 released, 6 no view, 7 across a pool's end) |
 | w1 | 8-19 | stride (structured; else 0) |
 | w1 | 20-31 | format code: 0 raw, 0xfff structured, else the host's typed DXGI format |
 | w2 | | DIRECT entry row: first byte's offset in the view; DIRECT shape row: bytes added to the record's address; HOST: 0 |
@@ -70,7 +70,21 @@ and on a pool when they lie wholly in one live pool (any title buffer object
 or window there: the pool holds the title's own bytes where the card reads
 them, never moved while it lives). A pool that is freed has its views nulled,
 its header place cleared and its entry rows turned HOST before the next
-submission.
+submission. Outside the pieces and the pools, an entry row is DIRECT on the
+heap twin (view slot 112, offset `at - w4`) when its bytes lie wholly in the
+twin as its view shows it (`[w4, w4 + min(w6, 2^29))`, below 4 GiB): the
+title's graphics heap, mostly constants of the transient pool read as buffers.
+The twin lives as long as the process; its chunks are marked read by the card
+when the row is decided, so that the sync before each submission keeps them.
+
+The twin's bytes are the host path's: a buffer the host path makes for such a
+view is placed in the twin itself (`heap_twin::place`) and is not refreshed at
+a bind, so both read the twin as the sync before the submission left it, and a
+draw recorded earlier in a submission reads the same bytes either way (the
+twin's first assumption: the title does not rewrite bytes a submitted list
+still reads). Only a placement the twin refused gives the host path a copy
+refreshed at the bind; the self-check counts such views ("the host path reading
+another copy").
 
 ## Resolving a record `[tag, w1, w2]`
 
@@ -85,6 +99,9 @@ submission.
     with `d = t - P`, `k = d >> 28`, `o = d & (2^28 - 1)`, DIRECT if
     `d + L <= B` and `o + L <= min(2^29, B - k * 2^28)`: view slot
     `first_p + k`, offset `o`, `L` bytes. Otherwise the host path.
+  - Else if w5 = 0, `t < 2^32` and `w4 <= t < w4 + R` (`R = min(w6, 2^29)`):
+    with `d = t - w4`, DIRECT if `d + L <= R`: view slot 112, offset `d`, `L`
+    bytes. Otherwise the host path.
   - Else `d = t - base` (base: header w2-w3) below `64 * 2^28`: slot
     `d >> 28`, offset `d & (2^28 - 1)`, `L` bytes.
 - Anything else: the host path.
@@ -111,10 +128,11 @@ shader reads, in order:
    entry row `w1` (byte `96 + 16 * w1` of `N - 2`); kind 2: shape row
    `(w2 >> 8) & (2^22 - 1)` (byte `16 n` of `N - 1`); else `N` (zeros, HOST).
 4. DIRECT when the row's mode is DIRECT, its format code raw or structured, the
-   view slot below 112 and, for an entry row, its generation equals the
+   view slot at most 112 and, for an entry row, its generation equals the
    record's (`w2 & (2^30 - 1)`); for a placed record by the arithmetic above
-   (pools first). The view's host slot: `N - 67 + s` for a piece view `s` <
-   64, `N - 115 + (s - 64)` for a pool view.
+   (pools first, then the twin). The view's host slot: `N - 67 + s` for a
+   piece view `s` < 64, `N - 115 + (s - 64)` for a pool view, `N - 3` for the
+   twin's (112).
 5. Per load: a uniform branch. DIRECT (and, for a load of an element of a
    structured buffer, a structured row: its own stride), the dwords at
    `offset + byte` of that view if `byte + 4 * count <= length`, else zeros;
@@ -128,7 +146,22 @@ twin, on 32 bytes, below 4 GiB, and is in the roll-out scope (`shader` all,
 title's transient pool only); else `u32::MAX`. Per entry it decides as the
 shader would from the rows as they stand at the bind (`rows::resolve_bound`,
 the rows' own `resolve_entry` / `resolve_placed`, the twin's reach, a
-structured row for structured loads). DIRECT entries skip `table_entry`'s host
-work; their piece or pool buffer is kept with the list. A table all DIRECT or
-null is bound with its index alone. `DARNER_TABLE_BUFFERS_VERIFY=1` does the
-host work for every entry as well.
+structured row for structured loads). A DIRECT entry (piece, pool or twin)
+skips `table_entry`'s host work only if every stage of the bound pipeline that
+declares it reads it resolved only: the translation carries per table
+parameter the entries all of whose loads the shader resolves and those some
+access reads through the host's view (`HostShader::table_reads`: byte and
+16-bit loads, typed and unordered accesses, textures, constant buffers,
+ray-tracing structures), and whether an entry is read at a place the code
+computes (then none is skipped); a stage translated without it keeps the
+host's path. The piece, pool or twin buffer of a skipped entry is kept with
+the list. A table all such DIRECT or null is bound with its index alone; a
+null entry counts only if the host slot at its place lies in the host heap and
+shows no view (a null record has no row: the shader reads that slot).
+`DARNER_TABLE_BUFFERS_VERIFY=1` does the host work for every entry as well and
+counts DIRECT entries whose piece or pool left within two sends of their bind
+(the window a title that releases memory still read would open; must be 0).
+
+The bind line counts per frame the DIRECT entries by piece, pool and twin, of
+them those skipped as read resolved only and those kept on the host's path as
+a load needs the host view, and the host path's reasons.
