@@ -126,11 +126,8 @@ pub(crate) const SWITCHES: &[(&str, &str)] = &[
     ("DARNER_PORTED_XMA_SCHEDULE", "1"),
     ("DARNER_PORTED_DSP_CONVOLVE", "1"),
     // ---- Input
-    ("DARNER_PORTED_INPUT", "1"),
-    ("DARNER_PORTED_RUMBLE", "1"),
-    ("DARNER_PORTED_SDL", "1"),
-    ("DARNER_PORTED_XINPUT_SLOTS", "1"),
-    ("DARNER_PORTED_DS_DECODE", "1"),
+    // The ported input switches (DARNER_PORTED_INPUT, _RUMBLE, _SDL, _XINPUT_SLOTS,
+    // _DS_DECODE) are left out: with them on, the controller did not work in play.
     // ---- Start
     ("DARNER_PORTED_MODS", "1"),
     ("DARNER_PORTED_ADVISOR", "1"),
@@ -300,14 +297,14 @@ mod tests {
 
     #[test]
     fn every_switch_set_unless_the_player_set_it() {
-        let menu = vec![("DARNER_PORTED_INPUT".to_owned(), "0".to_owned())];
+        let menu = vec![("DARNER_PORTED_HOLD".to_owned(), "0".to_owned())];
         let more = vec!["DARNER_WINDOWS_BAR_MB=0".to_owned()];
         let mut s = BTreeMap::new();
-        s.insert("DARNER_PORTED_INPUT".to_owned(), "0".to_owned());
+        s.insert("DARNER_PORTED_HOLD".to_owned(), "0".to_owned());
         s.insert("DARNER_WINDOWS_BAR_MB".to_owned(), "0".to_owned());
         let kept = apply(&mut s, &menu, &more, false, false, None, &pc());
-        assert_eq!(kept, ["DARNER_WINDOWS_BAR_MB", "DARNER_PORTED_INPUT"]);
-        assert_eq!(s["DARNER_PORTED_INPUT"], "0");
+        assert_eq!(kept, ["DARNER_WINDOWS_BAR_MB", "DARNER_PORTED_HOLD"]);
+        assert_eq!(s["DARNER_PORTED_HOLD"], "0");
         assert_eq!(s["DARNER_WINDOWS_BAR_MB"], "0");
         assert_eq!(s["DARNER_PORTED_SHADERS"], "1");
         assert_eq!(s["DARNER_TITLE_WATCHDOG"], "1");
