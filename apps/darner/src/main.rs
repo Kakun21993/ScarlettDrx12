@@ -46,7 +46,7 @@ mod warm;
 // From the port source (`apps/*`): title hooks and replaced title functions (`DARNER_PORTED_HOOKS=1`),
 // the mods' host name, the startup advisor and the port source's log zip.
 #[cfg(windows)]
-// cut (merge): `mod mips` (the port source's mip streaming hooks need darner_gpu::mips, which was cut).
+mod mips;
 #[cfg(windows)]
 mod pieces;
 #[cfg(windows)]

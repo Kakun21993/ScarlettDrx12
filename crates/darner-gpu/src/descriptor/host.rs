@@ -7067,6 +7067,24 @@ impl HostHeap {
         let record = (tag == VIEW_TAG).then(|| super::with_view_at(i, generation, |v| {
             (v.clone(), view_address(v).unwrap_or(0))
         })).flatten();
+        // A view of a mip handle (`crate::mips`): its host slot is the
+        // texture registry's (`crate::texevents`), never title memory.
+        if crate::mips::installed() {
+            if let Some((view, _)) = &record
+                && is_mip_view(view)
+            {
+                self.write_view_address(index, 0);
+                let view = view.clone();
+                let made = self.mirror_mip(index, handle, key, shown, &view, for_draw);
+                drop(held);
+                return made.then_some((view, false));
+            }
+            // Anything else written over a slot that showed one: it shows
+            // no texture of the registry from here on.
+            if shown != key {
+                crate::texevents::not_shown(handle);
+            }
+        }
         self.write_view_address(index, record.as_ref().map_or(0, |r| r.1));
         let Some((view, _)) = record else {
             // Not a view of ours (never written, or of a resource the
@@ -7287,6 +7305,77 @@ impl HostHeap {
             self.unmake_stale(index, stale);
         }
         Some((view, already_tabled))
+    }
+
+    /// [`HostHeap::mirror_inner`] for a view of a mip handle (the port
+    /// source's making of a record of the texture registry): the slot keeps
+    /// what it shows while its new texture's copies may not have run before
+    /// a list that reads it (`crate::texevents::hold`), else it is made of
+    /// the registry's texture for the handle, noted under that texture in
+    /// the same step, or null. Under the slot's lock. Whether a view stands
+    /// in the slot's record.
+    fn mirror_mip(&self, index: u32, handle: u64, key: u64, shown: u64, view: &View, for_draw: bool) -> bool {
+        if shown == key {
+            if !for_draw {
+                crate::texevents::record_as_made(handle);
+            }
+            return true;
+        }
+        let (making, found) = match crate::texevents::hold(handle, key, view, for_draw) {
+            crate::texevents::Hold::Keep => return true,
+            crate::texevents::Hold::Make(m, found) => (m, found),
+        };
+        self.quick_is(index, 0);
+        let at = self.at(index);
+        match make_mip(at, found.take()) {
+            Some(texture) => {
+                self.made.set(index, key);
+                self.put(index);
+                self.clear_twin(index);
+                if darner_shader::emit::view_start_remainder() {
+                    self.write_stride(index, view_stride_word(view));
+                }
+                self.keep(index, Some(texture));
+                self.note_tlas_slot(index, None);
+                self.quick_is(index, key);
+                if let Some(m) = making {
+                    crate::texevents::slot_made(m);
+                }
+            }
+            None => {
+                // No texture for it yet (its first levels' copies not
+                // queued) or one the host refuses: null, and not counted
+                // made, so the handle's next exchange or the record's next
+                // write makes it.
+                self.made.set(index, 0);
+                null_view(at);
+                self.put(index);
+                self.clear_twin(index);
+                self.write_stride(index, 0);
+                self.keep(index, None);
+                crate::texevents::unshown(handle);
+            }
+        }
+        true
+    }
+
+    /// The slot shows `texture`, a released texture of the registry that no
+    /// list reads any more: made null (the port source's `unmake_shown`).
+    /// Whether it was.
+    pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
+        use windows::core::Interface;
+        if index >= self.count {
+            return false;
+        }
+        let _held = self.made.lock(index);
+        if self.kept_in(index).is_none_or(|kept| kept.as_raw() != texture.as_raw()) {
+            return false;
+        }
+        if !crate::texevents::linger_over(handle) {
+            return false;
+        }
+        self.unmake(index);
+        true
     }
 
     /// Notes (or forgets) a slot holding a ray-tracing structure's view, for
@@ -8677,6 +8766,34 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None, None)
 }
 
+/// Whether `view` is a shader view of a texture at a mip handle
+/// (`crate::mips`): its host view is the texture registry's.
+pub(crate) fn is_mip_view(view: &View) -> bool {
+    matches!(view, View::Placed(false, r, d) if r[0] != 1
+        && crate::mips::is_handle(u64::from(d[10]) | u64::from(d[11]) << 32))
+}
+
+/// The host view of a mip handle's texture, from what the registry has
+/// for the view (`crate::texevents::lookup` or `hold`; the port source's
+/// `make_event_found`): of its texture, with the view's levels moved to
+/// those it holds. `None` (a null view): no texture yet, or a view the
+/// host refuses.
+fn make_mip(
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+) -> Option<ID3D12Resource> {
+    let host = host()?;
+    let (hosted, words) = found.ok()?;
+    let texture = hosted.texture(crate::texevents::Maker::Slot)?;
+    let mut desc = srv_desc(&words);
+    if !fits(texture, Some(&mut desc.Format), false) || !in_texture(texture, &view_words(&desc), 4, false) {
+        return None;
+    }
+    // SAFETY: a live texture and a slot of our heap.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    Some(texture.clone())
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -8940,6 +9057,12 @@ fn make_twinned(
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
+            // A mip handle's view made outside a title slot's making (a
+            // list's own descriptors, a pass): the registry's texture as it
+            // stands, never title memory at the handle.
+            if is_mip_view(view) {
+                return make_mip(at, crate::texevents::lookup(view)).map(Some);
+            }
             if let Some(view) = placed_texture(view) {
                 return make(&view, at);
             }

@@ -124,7 +124,8 @@ pub use darner_gpu::title_wc_heap;
 pub use darner_gpu::descriptor::view_slot_freed;
 pub use darner_gpu::descriptor::view_slot_freeing;
 pub use darner_gpu::heapfeed;
-// (the port source's `darner_gpu::mips` and `texevents` were cut in the merge.)
+pub use darner_gpu::mips;
+pub use darner_gpu::texevents;
 pub use darner_gpu::slotfree;
 #[cfg(feature = "diagnostics")]
 pub use darner_gpu::tableslots;

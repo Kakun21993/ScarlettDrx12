@@ -238,6 +238,24 @@ use crate::texevents::{Hosted, Shape};
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
 
+/// Whether the title's mip streaming functions are replaced by the
+/// application's (`apps/*/src/mips.rs` `install`; Darner: only with
+/// `DARNER_STREAM_ARENA=1` or `DARNER_PORTED_HOOKS=1`). Until then no handle
+/// is handed out, and Darner's descriptor and submission paths leave the
+/// texture registry alone.
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the mip streaming replacements are placed ([`INSTALLED`]).
+#[inline]
+pub fn installed() -> bool {
+    INSTALLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The mip streaming replacements are placed ([`INSTALLED`]).
+pub fn set_installed() {
+    INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether `value`, read where the title keeps a texture's memory, is a
 /// handle (of this module's making or not: [`view`] and the others count one
 /// they do not know).

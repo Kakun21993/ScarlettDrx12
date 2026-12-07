@@ -1029,11 +1029,11 @@ fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
+            let (buffer, data) = host.upload_buffer(len)?;
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data) = host.upload_buffer(ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
@@ -3108,7 +3108,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
                 mode,
                 host_copy = %host.as_ref().map_or_else(
                     || "none yet (its making fills it)".to_string(),
-                    |h| format!("made, in host layouts {:?}", h.layouts())
+                    |_| "made".to_string()
                 ),
                 seen = %seen,
                 "texture events: the first lock that writes a texture the host writes or wrote: its lock writes go into \

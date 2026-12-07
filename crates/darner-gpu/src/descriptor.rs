@@ -1717,6 +1717,11 @@ const KIND_SHIFT: u32 = 30;
 const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
+/// A view of a mip handle (`crate::mips`, from the port source): its shape
+/// number as a placed view's, and the handle's [`crate::mips::RECORD_BITS`]
+/// bits where a placed view has its address. Written only by
+/// [`write_mip_view`], so only with the mip streaming replacements placed.
+const MIP: u32 = 3;
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
@@ -2948,10 +2953,107 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
-// cut (merge): the port source's `write_words`, `write_mip_view`, `event_record` and
-// `ported_placed_record` (records carrying staged views, texture events)
-// need `descriptor::stage`, `crate::texevents`, `crate::mips` and the port source's
-// host heap makings, not ported.
+// cut (merge): the port source's `write_words`, `event_record` and
+// `ported_placed_record` (records carrying staged views, texture events of
+// placed memory) need `descriptor::stage` and the port source's host heap
+// makings, not ported. `write_mip_view` is ported below (mip handles only).
+
+/// The record of `view`, a view of a mip handle (`crate::mips`), written at
+/// the title slot `handle` (the port source's `write_mip_view`): a [`MIP`]
+/// record, noted as the slot's own (`crate::texevents::slot_writing`), and
+/// the slot made from it. Its host slot is made from the texture registry
+/// (`host::HostHeap::mirror_mip`). With the shapes full the view is a table
+/// entry, which names the handle as its address all the same.
+pub(crate) fn write_mip_view(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
+    let View::Placed(unordered, resource, desc) = &view else {
+        record(handle, view);
+        return;
+    };
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let (shape, _) = shape_of(*unordered, resource, desc);
+    let known = if shape_cache() { cached_shape_id(&shape) } else { shapes_read().shape_index.get(&shape).copied() };
+    let [i, generation] = match known.or_else(|| shapes_write().shape(shape)) {
+        Some(number) => mip_words(number, address),
+        None => words_for(view),
+    };
+    let words = [VIEW_TAG, i, generation];
+    crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+    {
+        let _writing = ported_record_stripes().then(|| writing(handle));
+        #[cfg(windows)]
+        let hooked = {
+            let mut bytes = [0u8; 12];
+            for (k, word) in words.iter().enumerate() {
+                bytes[4 * k..4 * k + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            crate::heap_hooks::write(handle, &bytes)
+        };
+        #[cfg(not(windows))]
+        let hooked = false;
+        if !hooked {
+            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+            unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+        }
+    }
+    crate::texevents::slot_written(handle);
+    #[cfg(windows)]
+    mirror(handle);
+}
+
+/// The slot at `handle` made again from its record now (the port source's
+/// `mirror_now`, by a drain of the texture registry): what it showed is
+/// judged again (`crate::texevents::hold`).
+#[cfg(windows)]
+pub(crate) fn mirror_now(handle: u64) {
+    remake(handle);
+}
+
+/// The slot at `handle` made again from its record (the port source's
+/// `remake`): a mip handle's texture was exchanged.
+#[cfg(windows)]
+pub(crate) fn remake(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else { return };
+    // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is held.
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(index) = heap.index(handle) else { return };
+    if let Some(Some(host)) = heap.host.get() {
+        host.make_again(index);
+        host.mirror(index, handle, false);
+    }
+}
+
+/// The slot at `handle` made null if it still shows `texture` (a released
+/// texture of the registry no list reads any more; the port source's
+/// `unmake_shown`). Whether it did.
+#[cfg(windows)]
+pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else { return false };
+    // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is held.
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(index) = heap.index(handle) else { return false };
+    match heap.host.get() {
+        Some(Some(host)) => host.unmake_shown(index, handle, texture),
+        _ => false,
+    }
+}
+
+/// The port source's staged views (`descriptor::stage`) are not ported: no
+/// staged view of a placed texture is kept, so none is made again.
+pub(crate) mod stage {
+    /// What lay in `[start, end)` lies there no more.
+    pub(crate) fn left(start: u64, end: u64) {
+        let _ = (start, end);
+    }
+    /// The answer for `[start, end)` may be another from now on.
+    pub(crate) fn changed(start: u64, end: u64) {
+        let _ = (start, end);
+    }
+}
 
 /// A slot's record is read by threads other than the one that writes it,
 /// and a read that met a write half done would take the index of one
@@ -3152,8 +3254,28 @@ fn with_view_at<R>(i: u32, generation: u32, read: impl FnOnce(&View) -> R) -> Op
             Some(read(&placed_from(&shape, payload)))
         }
         PLACED => shapes_read().placed_of(i, generation).as_ref().map(read),
+        MIP => mip_of(i, generation).as_ref().map(read),
         _ => None,
     }
+}
+
+/// The record words that name the view of the mip handle `handle` with
+/// shape number `shape` (the port source's `mip_words`).
+fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
+    const _: () = assert!(crate::mips::RECORD_BITS == PLACED_ADDRESS_BITS);
+    kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
+}
+
+/// The view of a mip handle [`mip_words`] named: a placed view whose
+/// address is the handle.
+fn mip_of(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let number = (payload >> PLACED_ADDRESS_BITS) as u32;
+    let shape = if shape_cache() { cached_shape(number)? } else { *shapes_read().shapes.get(number as usize)? };
+    let handle = crate::mips::from_record(payload & ((1 << PLACED_ADDRESS_BITS) - 1));
+    let View::Placed(unordered, resource, mut desc) = placed_from(&shape, 0) else { return None };
+    (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
+    Some(View::Placed(unordered, resource, desc))
 }
 
 /// The words of the record at `handle`, if they are a view's.

@@ -12242,3 +12242,76 @@ mod alias_share_tests {
         assert!(super::plausible_object(0x0000_0258_aae7_2b00));
     }
 }
+
+// ---- The port source's texture registry links (`crate::texevents`) ----------------------------
+//
+// The port source's texture events also serve placed views of title memory and the texture
+// objects the title fills, from a registry its resource objects feed (`object_at`,
+// `textures_at`, `evented`, `host_copy_stated`). Darner keeps its own path for those
+// (`crate::texture`, the host heap's placed textures); the registry here serves the mip handles
+// only (`crate::mips`). So no object of Darner's is evented, none lies in the registry's table
+// of addresses, and no host copy waits for a statement: the answers below say so.
+
+/// Whether `this` takes its contents from the title's texture events: never in Darner.
+#[cfg(windows)]
+pub(crate) fn evented(this: This) -> bool {
+    let _ = this;
+    false
+}
+
+/// A title texture whose memory starts at an address (the port source's `textures_at`).
+#[cfg(windows)]
+pub(crate) struct AtAddress {
+    pub(crate) resource: This,
+    pub(crate) placed: bool,
+    pub(crate) desc: ResourceDesc,
+    pub(crate) host: Option<std::sync::Arc<HostTexture>>,
+}
+
+/// The textures the title fills whose memory starts at `address` in the registry's table:
+/// none in Darner (see above).
+#[cfg(windows)]
+pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
+    let _ = address;
+    Vec::new()
+}
+
+/// Whether a statement of `resource`'s contents made its host copy now: never in Darner.
+#[cfg(windows)]
+pub(crate) fn host_copy_stated(resource: This) -> bool {
+    let _ = resource;
+    false
+}
+
+/// The kind of texture object [`object_at`] found.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectAt {
+    /// One the host writes.
+    #[allow(dead_code)]
+    HostWritten,
+    /// One the title created at that address.
+    #[allow(dead_code)]
+    Created,
+}
+
+/// What title texture object the registry knows at `address`: none in Darner (its own
+/// placed textures are not the registry's).
+#[cfg(windows)]
+pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
+    let _ = address;
+    None
+}
+
+/// The port source's feed state of a title texture's host copy (`crate::texevents` `feed`,
+/// for textures filled from the title's events). No host copy of Darner's is fed by the
+/// registry (see above): never fed, and a feed is never asked for.
+#[cfg(windows)]
+impl HostTexture {
+    pub(crate) fn fed(&self) -> bool {
+        false
+    }
+    pub(crate) fn feed(&self) -> bool {
+        false
+    }
+}
