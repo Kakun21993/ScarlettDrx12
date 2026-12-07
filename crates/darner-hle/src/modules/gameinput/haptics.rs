@@ -307,12 +307,28 @@ fn start_player() {
 }
 
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
+/// Safe and idempotent when called repeatedly or when haptics was never
+/// started (ported from larp (larpcity), commit b563284).
 #[cfg(windows)]
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
     // The player waits between looks for the controller; it ends at once.
     wake_player();
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn player_started_for_test() -> bool {
+    PLAYER_STARTED.load(Ordering::Acquire)
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn reset_for_test() {
+    STOPPING.store(false, Ordering::Release);
+    ACTIVE.store(false, Ordering::Release);
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
