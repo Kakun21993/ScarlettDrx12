@@ -9,11 +9,16 @@
 //! The shader cache still holds the translation. A replacement keeps the
 //! translation's bindings and can add acceleration structures named in a
 //! sibling `<hash>.<stage>.views` file. The loader checks the replacement's
-//! `PSV0` against those bindings before it changes the shader.
+//! `PSV0` against those bindings before it changes the shader. The `heap`
+//! declaration describes acceleration structures the shader selects through
+//! Darner's existing hardware RT descriptor heap.
 //!
 //! A sibling `<hash>.<stage>.interface` builds the bindings from the console
 //! layout when the program does not translate. Invalid companions are refused
-//! when the folder is read.
+//! when the folder is read. All five larp `.interface` files declare
+//! `group-base` and need dispatch support before they can be used here.
+//! The fallback uses Darner's descriptor-table layout, so the `PSV0` check
+//! rejects bindings to larp's table-list and shift SRVs.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -183,14 +188,9 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
-        return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil".to_owned(),
-        );
+        return Err("not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil".to_owned());
     };
     let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let bindings = check(&bytes, stage, kind)?;
@@ -851,16 +851,7 @@ mod tests {
         let bindings = check(&bytes, "compute", ShaderKind::Compute).expect("a usable container");
         let mut files = Files::new();
         let path = PathBuf::from("x.compute.dxil");
-        files.insert(
-            (HASH.to_owned(), "compute"),
-            File {
-                path,
-                bytes,
-                bindings,
-                views: Views::default(),
-                interface: None,
-            },
-        );
+        files.insert((HASH.to_owned(), "compute"), File { path, bytes, bindings, views: Views::default(), interface: None });
         files
     }
 
@@ -956,8 +947,7 @@ mod tests {
     #[test]
     fn the_folder_keeps_only_usable_files() {
         let dir = tempfile::tempdir().unwrap();
-        let write =
-            |name: &str, bytes: &[u8]| std::fs::write(dir.path().join(name), bytes).unwrap();
+        let write = |name: &str, bytes: &[u8]| std::fs::write(dir.path().join(name), bytes).unwrap();
         let good = compute(&[[7, 1, 4, 4, 11]]);
         write("002e93a6cc2aa355.compute.dxil", &good);
         // Misnamed.
@@ -971,10 +961,7 @@ mod tests {
         write("3333333333333333.compute.interface", b"user 7 group-base\n");
         // Not a container file at all.
         write("README.md", b"notes");
-        write(
-            "002e93a6cc2aa355.compute.hlsl",
-            b"[numthreads(1, 1, 1)] void main() {}",
-        );
+        write("002e93a6cc2aa355.compute.hlsl", b"[numthreads(1, 1, 1)] void main() {}");
         let files = read(dir.path()).unwrap();
         let keys: Vec<_> = files.keys().cloned().collect();
         assert_eq!(keys, [(HASH.to_owned(), "compute")]);
