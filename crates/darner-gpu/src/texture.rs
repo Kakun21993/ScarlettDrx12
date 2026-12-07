@@ -2882,7 +2882,7 @@ fn from_kept(list: &HostList, resource: This, copy: &Arc<crate::resource::HostTe
     // On the card only from here: its title memory goes, the copy is kept.
     let end = start + len;
     let asked = crate::watch::writes_since(start, end, true, u64::MAX).map_or(0, |(now, _)| now);
-    let _ = crate::texdiscard::give_up(start, len);
+    let _ = crate::texdiscard::give_up(start, len, asked);
     crate::texdiscard::keep(resource as usize, copy.serial, first, start, end, asked);
     crate::ported_mips::named(resource as usize, copy.serial, name, layout);
     true
