@@ -10,7 +10,9 @@ tables) were learned from gta6-explorer's `gta6x/rpf9.py`,
 reader (commit `4381033b41de3bcddb2ef2c267ceaa14a5ccf5e6`). Both are under
 the licences below. The texture descriptor fields that `rpf/textures.rs`
 reads (the census of texture dictionaries) were learned from
-gta6-explorer's `gta6x/embedded.py`.
+gta6-explorer's `gta6x/embedded.py`, and the `0DRP` marker that
+`rpf/graphics.rs` recognises from its `gta6x/anim.py`; the other layouts
+there were measured on samples of the archives.
 
 Neither project's key material is used or included, and neither is this
 repository's: the tables and keys are found in the user's own executable at

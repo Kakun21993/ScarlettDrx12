@@ -16,6 +16,12 @@
 //! The reference also asks for a readable name; a census has no use for
 //! names, so instead every descriptor's pixels must lie inside the
 //! resource's graphics part, whose size the archive's record gives.
+//!
+//! Shape byte 0 is not a texture: such a record (word `0x982` at `+0x10`,
+//! height 1, one mip, nearly always format 29) is a typed buffer whose
+//! width counts its elements; its allocation is exactly width x 4 bytes and
+//! lies apart from its neighbours'. Those are what the first census counted
+//! as 134,000 tiny format-29 textures (`graphics.rs` classes them).
 
 /// One texture of a dictionary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +33,11 @@ pub struct Texture {
     /// Depth, or layers of an array.
     pub depth: u16,
     pub mips: u8,
+    /// Shape byte (`+0x3e`): 0 a typed buffer, 1 a 2D texture or array, 3 a
+    /// volume (as the reference reads them).
+    pub shape: u8,
+    /// Where its allocation starts in the graphics part.
+    pub offset: u64,
     /// Bytes of its allocation in the graphics part.
     pub bytes: u64,
 }
@@ -37,7 +48,7 @@ pub const DESCRIPTOR: usize = 0x70;
 /// for formats without a fixed element. The same table as
 /// `darner_formats::texture::format`, kept here so the converter's crate
 /// does not take the formats crate (and its lock entry) for nine lines.
-fn element_bytes(dxgi: u8) -> Option<u64> {
+pub(super) fn element_bytes(dxgi: u8) -> Option<u64> {
     Some(match dxgi {
         1..=4 => 16,
         9..=18 => 8,
@@ -56,7 +67,7 @@ fn u16_at(b: &[u8], at: usize) -> u16 {
 
 /// The descriptor at `at` of `system`, if it is one whose pixels lie in
 /// `graphics` bytes.
-fn descriptor(system: &[u8], at: usize, graphics: u64) -> Option<Texture> {
+pub(super) fn descriptor(system: &[u8], at: usize, graphics: u64) -> Option<Texture> {
     let d = system.get(at..at + DESCRIPTOR)?;
     let pointer = u64::from_le_bytes(d[0x18..0x20].try_into().unwrap());
     if u16_at(d, 0x0e) != 8 || pointer >> 28 != 6 {
@@ -68,7 +79,7 @@ fn descriptor(system: &[u8], at: usize, graphics: u64) -> Option<Texture> {
     let bytes = elements * element_bytes(format)?;
     let offset = pointer & 0x0fff_ffff;
     let shaped = width > 0 && height > 0 && (1..=256).contains(&depth) && (1..=15).contains(&mips);
-    (shaped && bytes > 0 && offset + bytes <= graphics).then_some(Texture { format, width, height, depth, mips, bytes })
+    (shaped && bytes > 0 && offset + bytes <= graphics).then_some(Texture { format, width, height, depth, mips, shape: d[0x3e], offset, bytes })
 }
 
 /// Every texture descriptor in a resource's system part whose pixels lie in
@@ -114,7 +125,11 @@ mod tests {
         put(&mut system, 0xb0, 98, (64, 64), 7, 512, 0x6000);
         let found = scan(&system, 0x8000);
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0], Texture { format: 71, width: 256, height: 128, depth: 1, mips: 9, bytes: 2816 * 8 });
+        assert_eq!(
+            found[0],
+            Texture { format: 71, width: 256, height: 128, depth: 1, mips: 9, shape: 1, offset: 0, bytes: 2816 * 8 }
+        );
+        assert_eq!(found[1].offset, 0x6000);
         assert_eq!(found[1].bytes, 512 * 16);
         // A graphics part too small for the second: only the first is taken.
         assert_eq!(scan(&system, 0x6000).len(), 1);

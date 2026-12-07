@@ -39,6 +39,7 @@
 
 mod cipher;
 mod exe;
+pub mod graphics;
 #[cfg(test)]
 mod tests;
 pub mod textures;
