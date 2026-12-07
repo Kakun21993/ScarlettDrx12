@@ -317,7 +317,13 @@ pub(crate) fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
 }
 
 pub(crate) fn buffer_resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
-    if wait_resident_buffers() { resident(device, object) } else { Ok(()) }
+    if wait_resident_buffers() {
+        resident(device, object)
+    } else {
+        // (Its residency priority all the same.)
+        prioritise(device, object);
+        Ok(())
+    }
 }
 
 pub(crate) fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
@@ -581,56 +587,136 @@ pub(crate) fn with_copy_queue_sync(
 ///
 /// A hint only: nothing reads or writes differently, and a card under its
 /// budget pages nothing.
+///
+/// Tiers after larpcity 6308c71 (its `residency.rs`), under the same switch:
+/// low ([`D3D12_RESIDENCY_PRIORITY_LOW`]) for the PC's memory (upload,
+/// read-back and shared staging, committed or heaps of buffers), high for
+/// heaps of buffers in the card's own memory, and [`PRIORITY_ELEVATED`]
+/// (between normal and high) for card memory the CPU maps (`GPU_UPLOAD`, or a
+/// custom heap in the card's pool with CPU pages), committed or heaps of
+/// buffers. Textures the title fills and their blocks stay normal.
 fn residency_priority_on() -> bool {
     let on = crate::asked_for!("DARNER_RESIDENCY_PRIORITY");
     static SAID: std::sync::Once = std::sync::Once::new();
     if on {
-        SAID.call_once(|| tracing::info!("DARNER_RESIDENCY_PRIORITY=1: render targets, depth and memory shaders write get a high residency priority"));
+        SAID.call_once(|| {
+            tracing::info!(
+                "DARNER_RESIDENCY_PRIORITY=1: render targets, depth, memory shaders write and the card's heaps of buffers get a \
+                 high residency priority, card memory the CPU maps a raised one, staging in the PC's memory a low one"
+            )
+        });
     }
     on
 }
 
-/// The residency priority [`residency_priority_on`] gives a resource of
-/// `flags` in a heap of `kind` and memory pool `pool`, if not normal: high
-/// for render targets, depth and unordered access in the card's own memory.
+/// Between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and `_HIGH`
+/// (`0xA001_0000`): card memory the CPU maps (larpcity 6308c71's `Elevated`).
+const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
+
+/// Where memory of heap type `kind`, pool `pool` and CPU pages `page` lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryPlace {
+    /// The PC's memory: upload, read-back, custom heaps in `L0`.
+    Pc,
+    /// The card's, which the CPU does not map.
+    Card,
+    /// The card's, which the CPU maps (`GPU_UPLOAD`, custom `L1` with CPU pages).
+    CardMapped,
+}
+
+fn memory_place(kind: D3D12_HEAP_TYPE, pool: D3D12_MEMORY_POOL, page: D3D12_CPU_PAGE_PROPERTY) -> Option<MemoryPlace> {
+    match kind {
+        D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK => Some(MemoryPlace::Pc),
+        D3D12_HEAP_TYPE_DEFAULT => Some(MemoryPlace::Card),
+        D3D12_HEAP_TYPE_GPU_UPLOAD => Some(MemoryPlace::CardMapped),
+        D3D12_HEAP_TYPE_CUSTOM if pool == D3D12_MEMORY_POOL_L0 => Some(MemoryPlace::Pc),
+        D3D12_HEAP_TYPE_CUSTOM if pool == D3D12_MEMORY_POOL_L1 => Some(if page == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE {
+            MemoryPlace::Card
+        } else {
+            MemoryPlace::CardMapped
+        }),
+        _ => None,
+    }
+}
+
+/// The residency priority [`residency_priority_on`] gives a committed
+/// resource of `flags` in a heap of `kind`, memory pool `pool` and CPU pages
+/// `page`, if not normal: high for render targets, depth and unordered
+/// access in the card's own memory, raised for card memory the CPU maps, low
+/// for the PC's memory.
 fn residency_priority(
     flags: D3D12_RESOURCE_FLAGS,
     kind: D3D12_HEAP_TYPE,
     pool: D3D12_MEMORY_POOL,
+    page: D3D12_CPU_PAGE_PROPERTY,
 ) -> Option<D3D12_RESIDENCY_PRIORITY> {
     let written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
         | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    let on_card = kind == D3D12_HEAP_TYPE_DEFAULT || (kind == D3D12_HEAP_TYPE_CUSTOM && pool == D3D12_MEMORY_POOL_L1);
-    (on_card && (flags & written).0 != 0).then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
+    match memory_place(kind, pool, page)? {
+        MemoryPlace::Pc => Some(D3D12_RESIDENCY_PRIORITY_LOW),
+        MemoryPlace::Card => ((flags & written).0 != 0).then_some(D3D12_RESIDENCY_PRIORITY_HIGH),
+        MemoryPlace::CardMapped => Some(PRIORITY_ELEVATED),
+    }
 }
 
-/// Gives new memory its residency priority ([`residency_priority`]): only
-/// committed resources (a heap's pieces share its priority, and blocks of
-/// textures stay normal). Failures change nothing and are not errors.
-fn prioritise(device: &ID3D12Device, object: &impl Interface) {
-    static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The residency priority of a heap of `flags` and `properties`: of heaps
+/// that hold buffers only (a heap of texture blocks or of aliased render
+/// targets has its own rule, or none), low in the PC's memory, high in the
+/// card's, raised in card memory the CPU maps (larpcity 6308c71).
+fn heap_priority(flags: D3D12_HEAP_FLAGS, properties: &D3D12_HEAP_PROPERTIES) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    if (flags & D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS) != D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS {
+        return None;
+    }
+    Some(match memory_place(properties.Type, properties.MemoryPoolPreference, properties.CPUPageProperty)? {
+        MemoryPlace::Pc => D3D12_RESIDENCY_PRIORITY_LOW,
+        MemoryPlace::Card => D3D12_RESIDENCY_PRIORITY_HIGH,
+        MemoryPlace::CardMapped => PRIORITY_ELEVATED,
+    })
+}
+
+/// Gives new memory its residency priority ([`residency_priority`] for a
+/// committed resource, [`heap_priority`] for a heap of buffers; a heap's
+/// pieces share its priority, and blocks of textures stay normal). Failures
+/// change nothing and are not errors.
+pub(crate) fn prioritise(device: &ID3D12Device, object: &impl Interface) {
+    // Given, by tier: high, raised, low.
+    static GIVEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
     if !residency_priority_on() {
         return;
     }
-    let Ok(resource) = object.cast::<ID3D12Resource>() else { return };
-    let mut heap = D3D12_HEAP_PROPERTIES::default();
-    // SAFETY: a live resource; fails for placed and reserved ones.
-    if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
+    let priority = if let Ok(resource) = object.cast::<ID3D12Resource>() {
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: a live resource; fails for placed and reserved ones.
+        if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
+            return;
+        }
+        // SAFETY: a live resource.
+        let flags = unsafe { resource.GetDesc() }.Flags;
+        residency_priority(flags, heap.Type, heap.MemoryPoolPreference, heap.CPUPageProperty)
+    } else if let Ok(heap) = object.cast::<ID3D12Heap>() {
+        // SAFETY: a live heap.
+        let desc = unsafe { heap.GetDesc() };
+        heap_priority(desc.Flags, &desc.Properties)
+    } else {
         return;
-    }
-    // SAFETY: a live resource.
-    let flags = unsafe { resource.GetDesc() }.Flags;
-    let Some(priority) = residency_priority(flags, heap.Type, heap.MemoryPoolPreference) else { return };
-    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else {
+    };
+    let Some(priority) = priority else { return };
+    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
         return;
     };
     let objects = [Some(pageable)];
     // SAFETY: one live object and one priority.
-    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
-        && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
-    {
-        tracing::info!("render targets, depth and memory shaders write: high residency priority");
+    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_err() {
+        return;
+    }
+    let (tier, what) = match priority {
+        D3D12_RESIDENCY_PRIORITY_HIGH => (0, "render targets, depth, memory shaders write and the card's heaps of buffers: high"),
+        D3D12_RESIDENCY_PRIORITY_LOW => (2, "staging in the PC's memory: low"),
+        _ => (1, "card memory the CPU maps: raised"),
+    };
+    if GIVEN[tier].fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!("residency priority given, the first: {what}");
     }
 }
 
@@ -757,6 +843,8 @@ static LATER_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atom
 /// and mapped too with `map`; with [`resident_later`], asked to be.
 pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map: bool) -> windows::core::Result<()> {
     if !wait_resident() {
+        // (Its residency priority all the same.)
+        prioritise(device, object);
         return Ok(());
     }
     if resident_later()
@@ -770,6 +858,7 @@ pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map:
     {
         static ASKING: Mutex<()> = Mutex::new(());
         let started = std::time::Instant::now();
+        prioritise(device, object);
         let object: ID3D12Pageable = object.cast()?;
         let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
         let value = ASKED.load(Ordering::Relaxed) + 1;
@@ -2721,6 +2810,7 @@ mod tests {
     fn memory_the_card_writes_is_kept_first() {
         use windows::Win32::Graphics::Direct3D12::*;
         let high = Some(D3D12_RESIDENCY_PRIORITY_HIGH);
+        let none = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
         let own = (D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_UNKNOWN);
         for flags in [
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
@@ -2728,16 +2818,51 @@ mod tests {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
         ] {
-            assert_eq!(super::residency_priority(flags, own.0, own.1), high);
+            assert_eq!(super::residency_priority(flags, own.0, own.1, none), high);
         }
         // A texture the title fills: read only.
-        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, own.0, own.1), None);
-        // The PC's memory, shared with the card or for uploads.
-        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0), None);
-        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN), None);
+        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, own.0, own.1, none), None);
         // The card's own memory named as a custom heap.
-        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1), high);
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let card = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1, card), high);
+        assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1, card), None);
+    }
+
+    /// The tiers after larpcity 6308c71: low for the PC's memory, raised for
+    /// card memory the CPU maps, high for the card's heaps of buffers.
+    #[test]
+    fn staging_is_let_go_first_and_mapped_card_memory_kept_above_textures() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let low = Some(D3D12_RESIDENCY_PRIORITY_LOW);
+        let raised = Some(super::PRIORITY_ELEVATED);
+        let unknown = (D3D12_MEMORY_POOL_UNKNOWN, D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let plain = D3D12_RESOURCE_FLAG_NONE;
+        // The PC's memory: uploads, read-backs, shared with the card.
+        for kind in [D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_READBACK] {
+            assert_eq!(super::residency_priority(plain, kind, unknown.0, unknown.1), low);
+        }
+        let wb = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, wb), low);
+        // Card memory the CPU maps, written or not.
+        assert_eq!(super::residency_priority(plain, D3D12_HEAP_TYPE_GPU_UPLOAD, unknown.0, unknown.1), raised);
+        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_GPU_UPLOAD, unknown.0, unknown.1), raised);
+        let wc = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+        assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1, wc), raised);
+        // Heaps: of buffers only, by where they lie; others keep their own rule.
+        let props = |kind, pool, page| D3D12_HEAP_PROPERTIES { Type: kind, MemoryPoolPreference: pool, CPUPageProperty: page, ..Default::default() };
+        let buffers = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        assert_eq!(super::heap_priority(buffers, &props(D3D12_HEAP_TYPE_DEFAULT, unknown.0, unknown.1)), Some(D3D12_RESIDENCY_PRIORITY_HIGH));
+        assert_eq!(super::heap_priority(buffers, &props(D3D12_HEAP_TYPE_UPLOAD, unknown.0, unknown.1)), low);
+        assert_eq!(super::heap_priority(buffers, &props(D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, wb)), low);
+        assert_eq!(super::heap_priority(buffers, &props(D3D12_HEAP_TYPE_GPU_UPLOAD, unknown.0, unknown.1)), raised);
+        let textures = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        assert_eq!(super::heap_priority(textures, &props(D3D12_HEAP_TYPE_DEFAULT, unknown.0, unknown.1)), None);
+        assert_eq!(super::heap_priority(D3D12_HEAP_FLAG_NONE, &props(D3D12_HEAP_TYPE_DEFAULT, unknown.0, unknown.1)), None);
+        // Within D3D12's range, in order (from the reference's test).
+        let order = [D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_NORMAL, super::PRIORITY_ELEVATED, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MAXIMUM];
+        assert!(order.windows(2).all(|w| (w[0].0 as u32) < (w[1].0 as u32)), "{order:?}");
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
@@ -19385,6 +19510,8 @@ impl Host {
                 if let Some(buffer) = &buffer {
                     crate::residency::placed(buffer, size);
                     crate::cardledger::made(&self.device, buffer, crate::cardledger::Kind::Shared);
+                    // (`DARNER_RESIDENCY_PRIORITY`: low, the PC's memory.)
+                    prioritise(&self.device, buffer);
                 }
                 if pooled && let Some(buffer) = &buffer {
                     let full = |pool: &Vec<(u64, ID3D12Resource)>| {

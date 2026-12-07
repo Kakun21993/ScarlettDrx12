@@ -479,6 +479,8 @@ fn make_heap(device: &ID3D12Device, card: bool) -> Option<ID3D12Heap> {
     }
     let heap = made?;
     crate::cardledger::heap(&heap, crate::cardledger::Kind::PagedSpare);
+    // (`DARNER_RESIDENCY_PRIORITY`: high on the card, low in the PC's memory.)
+    crate::host::prioritise(device, &heap);
     STATS[if card { 4 } else { 5 }].fetch_add(HEAP_BYTES, Ordering::Relaxed);
     Some(heap)
 }

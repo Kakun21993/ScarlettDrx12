@@ -355,6 +355,8 @@ fn build(device: &ID3D12Device, len: usize) -> Option<(usize, Built)> {
         return None;
     }
     let heap = heap?;
+    // (`DARNER_RESIDENCY_PRIORITY`: card memory the CPU maps.)
+    crate::host::prioritise(device, &heap);
     let buffer = match crate::heap_twin::place_plain(device, &heap, 0, len as u64) {
         Ok(buffer) => buffer,
         Err(e) => {

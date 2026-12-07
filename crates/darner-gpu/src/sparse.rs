@@ -730,6 +730,8 @@ fn make_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
     }
     let heap = made?;
     crate::cardledger::heap(&heap, crate::cardledger::Kind::PieceSpare);
+    // (`DARNER_RESIDENCY_PRIORITY`: the card's heaps of buffers, high.)
+    crate::host::prioritise(device, &heap);
     crate::host::name(&heap, || "the chunks of streamed buffers' pieces".into());
     Some(heap)
 }

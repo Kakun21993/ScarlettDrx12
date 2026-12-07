@@ -206,6 +206,8 @@ fn make(start: usize, end: usize) -> Result<(), String> {
     // SAFETY: plain creation.
     unsafe { host.device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("no GPU upload heap of {} MB: {e}", len >> 20))?;
     let heap = heap.ok_or("no heap")?;
+    // (`DARNER_RESIDENCY_PRIORITY`: card memory the CPU maps.)
+    crate::host::prioritise(&host.device, &heap);
     let buffer = place_plain(&host.device, &heap, 0, len as u64).map_err(|e| format!("no buffer: {e}"))?;
     let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
     let none = D3D12_RANGE { Begin: 0, End: 0 };
