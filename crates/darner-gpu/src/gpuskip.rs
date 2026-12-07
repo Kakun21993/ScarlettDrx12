@@ -9,6 +9,12 @@
 //!   per frame in the title's lists (the frame CSV's `card_lists_ms`, `crate::cardmeter`), the
 //!   first second after the change left out, with the calls left out and the stages' calls a frame.
 //!
+//! - `=drop[:<secs>]` (10 s): everything runs, then one class of [`DROP`] is left out for a step,
+//!   then everything runs again, then the next class is left out (20 steps a pass). A class whose
+//!   output others read leaves them its last frame's output (stale, of a real frame), so its own
+//!   cost shows without the others running on nothing (the ladder's producers come back last).
+//!   The clamps are not dropped alone: their indirect commands would go with them.
+//!
 //! Both start at the world's first frame (`crate::world_since`): the loading screens run whole.
 //!
 //! The classes are checked where the layer calls the host method ([`skip`]): our copies (preludes,
@@ -101,6 +107,20 @@ const LADDER: [Class; 11] = [
     Class::OtherCompute,
 ];
 
+/// `=drop`'s classes, each left out alone for a step between two steps with everything on.
+const DROP: [Class; 10] = [
+    Class::Depth,
+    Class::Shadows,
+    Class::Gbuffer,
+    Class::OtherDraws,
+    Class::Lighting,
+    Class::Post,
+    Class::OtherCompute,
+    Class::TitleCopies,
+    Class::OursCopies,
+    Class::Barriers,
+];
+
 /// The render stages, whose calls a frame the step lines give.
 const STAGE_CLASSES: [Class; 7] = [
     Class::Depth,
@@ -185,6 +205,8 @@ enum Mode {
     Fixed(u32),
     /// The ladder, a step every so many seconds.
     Ladder(u64),
+    /// One class left out at a time, a step every so many seconds.
+    Drop(u64),
 }
 
 fn parse(text: &str) -> Option<Mode> {
@@ -194,6 +216,12 @@ fn parse(text: &str) -> Option<Mode> {
     }
     if let Some(secs) = text.strip_prefix("ladder:") {
         return secs.parse().ok().filter(|&s| s > 0).map(Mode::Ladder);
+    }
+    if text == "drop" {
+        return Some(Mode::Drop(10));
+    }
+    if let Some(secs) = text.strip_prefix("drop:") {
+        return secs.parse().ok().filter(|&s| s > 0).map(Mode::Drop);
     }
     let mut mask = 0;
     for part in text.split('+') {
@@ -208,7 +236,7 @@ fn mode() -> Option<Mode> {
         let text = std::env::var("DARNER_GPU_SKIP").ok()?;
         let mode = parse(&text);
         if mode.is_none() && !text.is_empty() && text != "0" {
-            tracing::warn!(value = %text, "DARNER_GPU_SKIP not understood: <class>[+<class>...] or ladder[:<secs>]; off");
+            tracing::warn!(value = %text, "DARNER_GPU_SKIP not understood: <class>[+<class>...], ladder[:<secs>] or drop[:<secs>]; off");
         }
         mode
     })
@@ -222,6 +250,33 @@ pub(crate) fn on() -> bool {
 /// The classes left out at ladder step `step` (0 to [`LADDER`]'s length).
 fn ladder_mask(step: usize) -> u32 {
     LADDER.iter().skip(step).fold(0, |m, c| m | c.bit())
+}
+
+/// `=drop`'s step of `number`: even steps run everything, step 2k+1 leaves out [`DROP`]`[k]`.
+fn drop_step(number: u64) -> usize {
+    (number % (2 * DROP.len() as u64)) as usize
+}
+
+/// The classes left out at `=drop`'s step `step`.
+fn drop_mask(step: usize) -> u32 {
+    if step % 2 == 0 { 0 } else { DROP[step / 2].bit() }
+}
+
+/// What a step of `mode` numbered `number` leaves out, and its name in the lines.
+fn step_of(mode: Mode, number: u64) -> (u32, String) {
+    match mode {
+        Mode::Fixed(mask) => (mask, format!("{} left out", names(mask))),
+        Mode::Ladder(_) => {
+            let i = ladder_step(number);
+            (ladder_mask(i), format!("ladder: step {i}/{} running {}", LADDER.len(), running(i)))
+        }
+        Mode::Drop(_) => {
+            let i = drop_step(number);
+            let mask = drop_mask(i);
+            let what = if mask == 0 { "all on".to_owned() } else { format!("{} left out", names(mask)) };
+            (mask, format!("drop: step {i}/{} {what}", 2 * DROP.len() - 1))
+        }
+    }
 }
 
 /// The ladder step of `number`, the steps counted from the start.
@@ -429,7 +484,7 @@ pub(crate) fn wants_card() -> bool {
 }
 
 /// The step's line, once its lists were read.
-fn report(step: &Step, ladder: bool) {
+fn report(step: &Step, mode: Mode) {
     let (mean, median, frames) = step_stats(&step.title, step.counted, step.end);
     let (ours, _, _) = step_stats(&step.ours, step.counted, step.end);
     let all_frames = step.end.saturating_sub(step.first) + 1;
@@ -445,20 +500,16 @@ fn report(step: &Step, ladder: bool) {
         "card not measured (DARNER_CARD_METER=0)".to_owned()
     };
     let skipped = if skipped.is_empty() { "none".to_owned() } else { skipped.join(", ") };
-    if ladder {
-        let index = ladder_step(step.number);
-        tracing::info!(
-            "gpu skip ladder: step {index} {}: {card}; skipped: {skipped}; calls a frame: {}",
-            running(index),
-            calls.join(", ")
-        );
-    } else {
-        tracing::info!(
-            "gpu skip: {} left out: {card}; skipped: {skipped}; calls a frame: {}",
-            names(step.mask),
-            calls.join(", ")
-        );
-    }
+    // (The ladder's line keeps its earlier shape: "gpu skip ladder: step N <running>: ...".)
+    let label = match mode {
+        Mode::Ladder(_) => {
+            let index = ladder_step(step.number);
+            format!(" ladder: step {index} {}", running(index))
+        }
+        Mode::Fixed(_) => format!(" {} left out", names(step.mask)),
+        Mode::Drop(_) => format!(" {}", step_of(mode, step.number).1),
+    };
+    tracing::info!("gpu skip{label}: {card}; skipped: {skipped}; calls a frame: {}", calls.join(", "));
 }
 
 /// The title's present is over on this thread: the mode moves on here, and the steps the card
@@ -469,10 +520,12 @@ pub(crate) fn presented() {
     if crate::world_since().is_none() {
         return;
     }
-    let (secs, ladder, first_mask) = match mode {
-        Mode::Fixed(mask) => (FIXED_SECS, false, mask),
-        Mode::Ladder(secs) => (secs, true, ladder_mask(0)),
+    let secs = match mode {
+        Mode::Fixed(_) => FIXED_SECS,
+        Mode::Ladder(secs) | Mode::Drop(secs) => secs,
     };
+    let stepped = !matches!(mode, Mode::Fixed(_));
+    let (first_mask, first_label) = step_of(mode, 0);
     let now = Instant::now();
     let present = crate::queue::presented();
     let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
@@ -483,13 +536,11 @@ pub(crate) fn presented() {
             calls.store(0, Relaxed);
             skips.store(0, Relaxed);
         }
-        if ladder {
+        if stepped {
             tracing::info!(
-                "gpu skip ladder: a step every {secs} s, {} steps, from the world's first frame (DARNER_GPU_SKIP; \
-                 the picture is wrong)",
-                LADDER.len() + 1
+                "gpu skip: a step every {secs} s from the world's first frame (DARNER_GPU_SKIP; the picture is wrong)"
             );
-            tracing::info!("gpu skip ladder: step 0/{} from here: running {}", LADDER.len(), running(0));
+            tracing::info!("gpu skip {first_label} from here");
         } else {
             tracing::info!(
                 "gpu skip: {} left out from the world's first frame to the run's end (DARNER_GPU_SKIP; the picture is \
@@ -509,11 +560,10 @@ pub(crate) fn presented() {
         current.ended = Some(now);
         current.calls = std::array::from_fn(|i| CALLS[i].swap(0, Relaxed));
         current.skips = std::array::from_fn(|i| SKIPS[i].swap(0, Relaxed));
-        let mask = if ladder { ladder_mask(ladder_step(number)) } else { first_mask };
+        let (mask, label) = step_of(mode, number);
         STATE.store(ON | mask, Relaxed);
-        if ladder {
-            let index = ladder_step(number);
-            tracing::info!("gpu skip ladder: step {index}/{} from here: running {}", LADDER.len(), running(index));
+        if stepped {
+            tracing::info!("gpu skip {label} from here");
         }
         book.steps.push_back(Step::new(number, mask, present + 1, now));
     }
@@ -526,7 +576,7 @@ pub(crate) fn presented() {
             break;
         }
         if let Some(step) = book.steps.pop_front() {
-            report(&step, ladder);
+            report(&step, mode);
         }
     }
 }
@@ -548,6 +598,20 @@ mod tests {
         assert_eq!(parse(""), None);
         assert_eq!(parse("ours-copies+rt"), None);
         assert_eq!(parse(" ladder "), Some(Mode::Ladder(10)));
+        assert_eq!(parse("drop"), Some(Mode::Drop(10)));
+        assert_eq!(parse("drop:6"), Some(Mode::Drop(6)));
+        assert_eq!(parse("drop:0"), None);
+    }
+
+    #[test]
+    fn drop_leaves_out_one_class_between_steps_with_all_on() {
+        assert_eq!(drop_mask(drop_step(0)), 0);
+        assert_eq!(drop_mask(drop_step(1)), Class::Depth.bit());
+        assert_eq!(drop_mask(drop_step(2)), 0);
+        assert_eq!(drop_mask(drop_step(19)), Class::Barriers.bit());
+        assert_eq!(drop_step(20), 0);
+        // Never the clamps alone: their indirect commands would go with them.
+        assert!(!DROP.contains(&Class::Clamps));
     }
 
     #[test]
