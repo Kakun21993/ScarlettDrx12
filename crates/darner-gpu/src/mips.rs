@@ -2082,8 +2082,9 @@ pub(crate) enum AtHandle {
     /// A mip handle, or one not known: success with no object, as before.
     Mip,
     /// A loaded handle: an object whose texture is this one, in this
-    /// resting state (a host resource state).
-    Loaded(ID3D12Resource, u32),
+    /// resting state (a host resource state), of this registry texture
+    /// (whose drain state, `ready`, says where the card has it now).
+    Loaded(ID3D12Resource, u32, std::sync::Arc<crate::texevents::Hosted>),
     /// Refused (said).
     Refused,
 }
@@ -2168,7 +2169,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                 }
             });
             add(OBJECTS_MADE, 1);
-            AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
+            AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32, hosted.clone())
         }
         None => {
             premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));

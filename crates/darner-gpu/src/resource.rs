@@ -7077,6 +7077,8 @@ impl Drop for HostTexture {
         if self.cut_saved > 0 {
             quality::gone(self.cut_saved);
         }
+        #[cfg(windows)]
+        handle_copy_gone(&self.texture, self.state.load(Relaxed));
     }
 }
 
@@ -8033,7 +8035,6 @@ impl Drop for Resource {
         // texture, was retired above with the lists that hold it).
         #[cfg(windows)]
         if let Backing::Handle(handle) = self.backing {
-            handle_objects_forget(handle);
             crate::mips::object_gone(handle);
         }
     }
@@ -12385,7 +12386,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, clear: *const c_void, iid: *const 
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
     // (The title's initial layout: Darner's objects at addresses are made in the common state.)
-    let (texture, rest) = match crate::mips::object_asked(handle, &words, 0) {
+    let (texture, rest, hosted) = match crate::mips::object_asked(handle, &words, 0) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -12394,7 +12395,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, clear: *const c_void, iid: *const 
             return S_OK;
         }
         crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
-        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+        crate::mips::AtHandle::Loaded(texture, rest, hosted) => (texture, rest, hosted),
     };
     const DEFAULT: HeapProperties = HeapProperties {
         kind: 1,
@@ -12403,11 +12404,24 @@ fn at_handle(handle: u64, desc: ResourceDesc, clear: *const c_void, iid: *const 
         creation_nodes: 1,
         visible_nodes: 1,
     };
-    let host = std::sync::Arc::new(HostTexture::new(texture, rest));
-    HANDLE_OBJECTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle, std::sync::Arc::downgrade(&host));
+    // One host copy per texture, whatever objects name it, so the card's
+    // state of the texture is tracked once; a new one starts where the card
+    // has it now (`HandleStates`).
+    let host = {
+        use windows::core::Interface;
+        let mut states = handle_states();
+        let raw = texture.as_raw() as usize;
+        match states.objects.get(&raw).and_then(std::sync::Weak::upgrade) {
+            Some(host) => host,
+            None => {
+                const COPY_DEST: u32 = 0x400;
+                let now = states.left.remove(&raw).unwrap_or(if hosted.ready() { rest } else { COPY_DEST });
+                let host = std::sync::Arc::new(HostTexture::new(texture, now));
+                states.objects.insert(raw, std::sync::Arc::downgrade(&host));
+                host
+            }
+        }
+    };
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -12422,29 +12436,179 @@ fn at_handle(handle: u64, desc: ResourceDesc, clear: *const c_void, iid: *const 
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
-/// The host copies of the objects at loaded handles, by handle ([`at_handle`]).
+/// Where the card has each loaded handle's texture between submissions,
+/// for the mip handles' drain (`crate::host` `mips_send`), which moves it
+/// to the copy states and back ahead of a submission's lists, and for
+/// Darner's preludes, which move an object's host copy by the title's
+/// barriers from the state kept in it (`HostTexture::state`).
+///
+/// - `objects`: the host copy (one per texture) of the objects at loaded
+///   handles ([`at_handle`]), by the texture's pointer: while it lives its
+///   `state` is the texture's.
+/// - `left`: the state the last such host copy left the texture in, once
+///   it went: the drain moves it from there (to its resting state).
+/// - Neither: the drain's own, the resting state once a drain has sent the
+///   texture's first copies (`Hosted::ready`), else the copy destination.
+///
+/// The drain holds the lock from its first look to the texture's
+/// `drained`, so a host copy made meanwhile starts where the drain leaves
+/// the card. Never drop a `HostTexture` under it (its drop takes it).
 #[cfg(windows)]
-static HANDLE_OBJECTS: std::sync::Mutex<BTreeMap<u64, std::sync::Weak<HostTexture>>> =
-    std::sync::Mutex::new(BTreeMap::new());
-
-#[cfg(windows)]
-fn handle_objects_forget(handle: u64) {
-    HANDLE_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+#[derive(Default)]
+pub(crate) struct HandleStates {
+    objects: std::collections::HashMap<usize, std::sync::Weak<HostTexture>>,
+    left: std::collections::HashMap<usize, u32>,
 }
 
-/// The host state the lists submitted so far left `texture` in, if it is the host copy of an
-/// object at a loaded handle ([`at_handle`]): the mip handles' drain moves it from there and
-/// back to it.
 #[cfg(windows)]
-pub(crate) fn handle_object_state(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Option<u32> {
+static HANDLE_STATES: std::sync::LazyLock<std::sync::Mutex<HandleStates>> = std::sync::LazyLock::new(Default::default);
+
+/// [`HandleStates`], locked. A host copy dropped on this thread while it is
+/// held (a texture made under it letting another go) is noted when the
+/// guard goes, not under it ([`handle_copy_gone`]).
+#[cfg(windows)]
+pub(crate) fn handle_states() -> HandleStatesGuard {
+    let guard = HANDLE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    HANDLE_HOLDING.with(|h| h.set(true));
+    HandleStatesGuard(guard)
+}
+
+#[cfg(windows)]
+pub(crate) struct HandleStatesGuard(std::sync::MutexGuard<'static, HandleStates>);
+
+#[cfg(windows)]
+impl std::ops::Deref for HandleStatesGuard {
+    type Target = HandleStates;
+    fn deref(&self) -> &HandleStates {
+        &self.0
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::DerefMut for HandleStatesGuard {
+    fn deref_mut(&mut self) -> &mut HandleStates {
+        &mut self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HandleStatesGuard {
+    fn drop(&mut self) {
+        HANDLE_HOLDING.with(|h| h.set(false));
+        let gone = HANDLE_GONE.with(|g| std::mem::take(&mut *g.borrow_mut()));
+        for (raw, state) in gone {
+            self.0.note_gone(raw, state);
+        }
+    }
+}
+
+/// In [`HANDLE_GONE`]: the texture itself went ([`handle_texture_gone`]).
+#[cfg(windows)]
+const TEXTURE_GONE: u32 = u32::MAX;
+
+#[cfg(windows)]
+thread_local! {
+    /// Whether this thread holds [`HANDLE_STATES`].
+    static HANDLE_HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Host copies that went while it did: (texture pointer, state).
+    static HANDLE_GONE: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+impl HandleStates {
+    /// Where the card has `texture` (a registry texture, `ready` its
+    /// drain state, `rest` its resting state) now, and where the drain
+    /// leaves it: an object's host copy's state both times, else the drain's
+    /// own (from where the last host copy left it, if one did, to the
+    /// resting state).
+    /// The third: whether an object's host copy tracks it.
+    pub(crate) fn drain_states(&self, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, ready: bool, rest: u32) -> (u32, u32, bool) {
+        use windows::core::Interface;
+        const COPY_DEST: u32 = 0x400;
+        let raw = texture.as_raw() as usize;
+        if let Some(host) = self.objects.get(&raw).and_then(std::sync::Weak::upgrade) {
+            let state = host.state.load(std::sync::atomic::Ordering::Relaxed);
+            // (Dropped while the lock is held: a host copy still named in
+            // `objects` by a live object or list, so not its last reference
+            // unless that went meanwhile, which a drop's lock waits out: so
+            // it is let go after the lock.)
+            HANDLE_DEFER.with(|d| d.borrow_mut().push(host));
+            return (state, state, true);
+        }
+        let now = self.left.get(&raw).copied().unwrap_or(if ready { rest } else { COPY_DEST });
+        (now, rest, false)
+    }
+
+    /// The last host copy of the texture at `raw` went, leaving it in `state`.
+    fn note_gone(&mut self, raw: usize, state: u32) {
+        if state == TEXTURE_GONE {
+            self.left.remove(&raw);
+            if self.objects.get(&raw).is_some_and(|w| w.strong_count() == 0) {
+                self.objects.remove(&raw);
+            }
+            return;
+        }
+        if self.objects.get(&raw).is_some_and(|w| w.strong_count() == 0) {
+            self.objects.remove(&raw);
+            self.left.insert(raw, state);
+        }
+    }
+
+    /// The drain left `texture` in its resting state (no object's host copy
+    /// tracks it).
+    pub(crate) fn drained_to_rest(&mut self, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+        use windows::core::Interface;
+        self.left.remove(&(texture.as_raw() as usize));
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// Host copies upgraded under [`HANDLE_STATES`], let go after it
+    /// ([`handle_states_release`]).
+    static HANDLE_DEFER: std::cell::RefCell<Vec<std::sync::Arc<HostTexture>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lets go of what [`HandleStates::drain_states`] held: call with the lock
+/// released.
+#[cfg(windows)]
+pub(crate) fn handle_states_release() {
+    let held = HANDLE_DEFER.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    drop(held);
+}
+
+/// A host copy goes: if it was a loaded handle's texture's, the state it
+/// leaves the texture in is kept ([`HandleStates`]).
+#[cfg(windows)]
+fn handle_copy_gone(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) {
     use windows::core::Interface;
     if !crate::mips::installed() {
-        return None;
+        return;
     }
-    let objects = HANDLE_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    objects
-        .values()
-        .filter_map(std::sync::Weak::upgrade)
-        .find(|h| h.texture.as_raw() == texture.as_raw())
-        .map(|h| h.state.load(std::sync::atomic::Ordering::Relaxed))
+    let raw = texture.as_raw() as usize;
+    if HANDLE_HOLDING.with(std::cell::Cell::get) {
+        HANDLE_GONE.with(|g| g.borrow_mut().push((raw, state)));
+        return;
+    }
+    handle_states().note_gone(raw, state);
+}
+
+/// A registry texture is let go (`crate::texevents::Hosted`): nothing is
+/// kept of where the card had it.
+#[cfg(windows)]
+pub(crate) fn handle_texture_gone(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    use windows::core::Interface;
+    if !crate::mips::installed() {
+        return;
+    }
+    let raw = texture.as_raw() as usize;
+    if HANDLE_HOLDING.with(std::cell::Cell::get) {
+        HANDLE_GONE.with(|g| g.borrow_mut().push((raw, TEXTURE_GONE)));
+        return;
+    }
+    let mut states = handle_states();
+    states.left.remove(&raw);
+    if states.objects.get(&raw).is_some_and(|w| w.strong_count() == 0) {
+        states.objects.remove(&raw);
+    }
 }
