@@ -203,6 +203,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // showed flickering shadows here and there (the user; with it left out, and with all three
     // restored passes left out, none; with only the defragmentation left out, still there).
     ("DARNER_LEAVE_OUT", "731a39171b568298"),
+    // Hardware ray tracing (itself off unless asked) takes the legacy host side: on the user's
+    // drive of 2026-12-07 the in-place side made lights, water tiles, far clouds and once the sky
+    // flash; the legacy side did not. `DARNER_HW_RT_HOST=inplace` still picks it. Set here, not
+    // in the translator's own default, so no shader is keyed anew.
+    ("DARNER_HW_RT_HOST", "legacy"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators

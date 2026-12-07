@@ -181,8 +181,10 @@ $settings = @{
     DARNER_AMBIENT = '0.8'
     # Pixel programs keep the console's early depth test
     DARNER_EARLY_DEPTH = '1'
-    # Nothing left out: the heap defragmentation and the heat-haze pass run (play.rs)
-    DARNER_LEAVE_OUT = ''
+    # The heat-haze pass is left out (flickering shadows, 2026-12-07); the heap defragmentation runs (play.rs)
+    DARNER_LEAVE_OUT = '731a39171b568298'
+    # Hardware ray tracing, when asked, takes the legacy host side (play.rs)
+    DARNER_HW_RT_HOST = 'legacy'
     # Pipelines the title makes are written down, so `darner warm` can make them ahead
     DARNER_PIPELINE_BOOK = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
