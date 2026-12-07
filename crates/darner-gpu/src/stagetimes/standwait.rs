@@ -19,6 +19,10 @@
 //! ends ([`ready`]) and is given one cause ([`Cause`], the first that
 //! applies), with the newest streaming write over its memory
 //! ([`super::newest_mark`]) to tell bytes streamed after the slot's write.
+//! "Pass out of time or bytes" is given only where that word held the wait
+//! longer than any other ([`budget_held_longest`]): most waits it is said of
+//! are put off a frame and then held by something else. The count the sticky
+//! bit alone would give is printed beside it.
 //!
 //! Every 5 s, after the stage line, four lines: `stand-ins
 //! (DARNER_STREAM_STAGES)`, `stand-in waits by cause`, `stand-in long
@@ -242,7 +246,10 @@ const CAUSE_NAMES: [&str; CAUSES] = [
     "other",
 ];
 
-fn cause_of(began: Began, saw: u16, streamed: bool) -> Cause {
+/// `budget_held`: the pass's "out of time or bytes" is the word that held
+/// the wait longest ([`budget_held_longest`]); with `true` for any wait it
+/// was said of, the sticky bit alone decides, as before.
+fn cause_of(began: Began, saw: u16, streamed: bool, budget_held: bool) -> Cause {
     if streamed {
         Cause::Streamed
     } else if saw & (UNMAPPED | PARTLY) != 0 {
@@ -251,7 +258,7 @@ fn cause_of(began: Began, saw: u16, streamed: bool) -> Cause {
         Cause::NoRoom
     } else if saw & STAGING != 0 {
         Cause::Staging
-    } else if saw & BUDGET != 0 {
+    } else if saw & BUDGET != 0 && budget_held {
         Cause::Budget
     } else if saw & HANDED != 0 || began == Began::Upload {
         Cause::Upload
@@ -268,13 +275,24 @@ fn cause_of(began: Began, saw: u16, streamed: bool) -> Cause {
     }
 }
 
+/// Whether the pass's "out of time or bytes" held the wait longer than any
+/// other word ([`Wait::held`]; a tie counts for it). Most waits it was said
+/// of were put off a frame and then held by another word.
+fn budget_held_longest(held: &[u32; LASTS]) -> bool {
+    let budget = held[usize::from(last_of(BUDGET))];
+    budget > 0 && held.iter().all(|&ms| ms <= budget)
+}
+
 /// A slot noted: its record, when (ms), when its upload was handed off,
 /// the pass's last word ([`last_of`]), draws' reads this period, its view.
 /// For the long waits ([`Long`]), all in ms: when the pass first took it
 /// and how often, its first word and when, when its last word came and how
 /// many words, when the list with its flip was submitted (or its upload
 /// sent ahead ran) and when a flip of it was not made (the newest, and how
-/// many), draws' reads of the whole wait, pressure at the write.
+/// many), draws' reads of the whole wait, pressure at the write. `held`: ms
+/// under each of the pass's words ([`LAST_NAMES`]): the time between two
+/// words belongs to the earlier one ([`Wait::hold`]); `state_at` when the
+/// current word began.
 #[derive(Clone, Copy, Debug)]
 struct Wait {
     key: u64,
@@ -295,9 +313,20 @@ struct Wait {
     misses: u16,
     reads_all: u32,
     pressure_at_write: bool,
+    held: [u32; LASTS],
+    state_at: u32,
 }
 
 impl Wait {
+    /// The time since the current word began to it; `last` the word from
+    /// `now` (a clock that steps back adds nothing).
+    fn hold(&mut self, now: u32, last: u8) {
+        let word = usize::from(self.last).min(LASTS - 1);
+        self.held[word] = self.held[word].saturating_add(now.saturating_sub(self.state_at));
+        self.state_at = self.state_at.max(now);
+        self.last = last;
+    }
+
     fn new(key: u64, at: u32, began: Began, saw: u16, what: What) -> Wait {
         // (Shown after its upload: the pass listed it.)
         let last = if began == Began::Upload { last_of(HANDED) } else { 0 };
@@ -320,6 +349,8 @@ impl Wait {
             misses: 0,
             reads_all: 0,
             pressure_at_write: saw & PRESSURE != 0,
+            held: [0; LASTS],
+            state_at: at,
         }
     }
 }
@@ -393,16 +424,19 @@ fn class_of(noted: u64, state: Option<&SlotState>) -> usize {
     }
 }
 
-/// A wait that ended: its cause, ms, the part to the hand-off and after it.
+/// A wait that ended: its cause, ms, the part to the hand-off and after it;
+/// `sticky_budget`: the cause by the sticky bit (as before) would be "pass
+/// out of time or bytes".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Done {
     cause: Cause,
     wait: u32,
     handed: Option<(u32, u32)>,
     pressure: bool,
+    sticky_budget: bool,
 }
 
-/// Slots noted at most ([`SHARDS`] of a sixteenth each; about 150 bytes a
+/// Slots noted at most ([`SHARDS`] of a sixteenth each; about 190 bytes a
 /// slot).
 const MOST_WAITING: usize = 1 << 16;
 /// Ended waits kept a period at most (each shard a sixteenth).
@@ -498,7 +532,7 @@ impl Book {
                 w.saw |= pressure;
                 if began == Began::Upload {
                     w.saw |= HANDED;
-                    w.last = last_of(HANDED);
+                    w.hold(now, last_of(HANDED));
                     w.handed.get_or_insert(now);
                 }
                 return;
@@ -543,7 +577,7 @@ impl Book {
         }
         if let Some(w) = self.shard(p).waiting.get_mut(&(heap, index)) {
             w.saw |= what | if pressure { PRESSURE } else { 0 };
-            w.last = last_of(what);
+            w.hold(now, last_of(what));
             w.first.get_or_insert((now, w.last));
             w.last_at = now;
             w.looks = w.looks.saturating_add(1);
@@ -596,7 +630,7 @@ impl Book {
             return;
         }
         let mut shard = self.shard(p);
-        let Some(w) = shard.waiting.remove(&(heap, index)) else {
+        let Some(mut w) = shard.waiting.remove(&(heap, index)) else {
             return;
         };
         self.hints[p].fetch_sub(1, Relaxed);
@@ -606,11 +640,14 @@ impl Book {
         self.routes[route as usize].fetch_add(1, Relaxed);
         let mark = mark();
         let streamed = mark.is_some_and(|ms| ms > w.at);
+        // (The last word's time up to now.)
+        w.hold(now, w.last);
         let done = Done {
-            cause: cause_of(w.began, w.saw, streamed),
+            cause: cause_of(w.began, w.saw, streamed, budget_held_longest(&w.held)),
             wait: now.saturating_sub(w.at),
             handed: w.handed.map(|h| (h.saturating_sub(w.at), now.saturating_sub(h))),
             pressure: pressure || w.saw & PRESSURE != 0,
+            sticky_budget: cause_of(w.began, w.saw, streamed, true) == Cause::Budget,
         };
         if done.wait > LONG_MS {
             let since = |ms: u32| ms.saturating_sub(w.at);
@@ -777,6 +814,7 @@ impl Book {
             to_hand: spread(to_hand.len() as u64, &mut to_hand, 0),
             after_hand: spread(after_hand.len() as u64, &mut after_hand, 0),
             pressured: done.iter().filter(|d| d.pressure).count() as u64,
+            budget_sticky: done.iter().filter(|d| d.sticky_budget).count() as u64,
             stuck,
             long,
         }
@@ -931,6 +969,8 @@ struct Report {
     to_hand: Spread,
     after_hand: Spread,
     pressured: u64,
+    /// Waits the sticky bit alone would give "pass out of time or bytes".
+    budget_sticky: u64,
     stuck: Stuck,
     long: Longs,
 }
@@ -972,8 +1012,13 @@ impl Report {
             if pressure { "on" } else { "off" },
         );
         let mut second = format!("stand-in waits by cause (DARNER_STREAM_STAGES): last {secs:.1} s;");
-        for (name, s) in CAUSE_NAMES.iter().zip(&self.by_cause) {
+        for (c, (name, s)) in CAUSE_NAMES.iter().zip(&self.by_cause).enumerate() {
             let _ = write!(second, " {name} {} (median {} ms, p90 {}, longest {});", s.n, s.p50, s.p90, s.most);
+            // (The word that held the wait longest decides it; the sticky
+            // bit's count beside it, for comparison.)
+            if c == Cause::Budget as usize {
+                let _ = write!(second, " pass out of time or bytes by the sticky bit (as before) {};", self.budget_sticky);
+            }
         }
         let _ = write!(
             second,
@@ -1468,13 +1513,62 @@ mod tests {
 
     #[test]
     fn the_causes_follow_their_order() {
-        assert_eq!(cause_of(Began::Upload, UNMAPPED | HANDED, false), Cause::Unmapped);
-        assert_eq!(cause_of(Began::Placed, BUDGET | HANDED, false), Cause::Budget);
-        assert_eq!(cause_of(Began::Placed, HANDED, false), Cause::Upload);
-        assert_eq!(cause_of(Began::PlacedNotMade, 0, false), Cause::Refused);
-        assert_eq!(cause_of(Began::NotAllowed, SAME, false), Cause::Look);
-        assert_eq!(cause_of(Began::NotAllowed, PRESSURE, false), Cause::Other);
-        assert_eq!(cause_of(Began::NotAllowed, 0, true), Cause::Streamed);
+        assert_eq!(cause_of(Began::Upload, UNMAPPED | HANDED, false, true), Cause::Unmapped);
+        assert_eq!(cause_of(Began::Placed, BUDGET | HANDED, false, true), Cause::Budget);
+        // Out of time or bytes, but another word held it longer.
+        assert_eq!(cause_of(Began::Placed, BUDGET | HANDED, false, false), Cause::Upload);
+        assert_eq!(cause_of(Began::Placed, BUDGET, false, false), Cause::Look);
+        assert_eq!(cause_of(Began::Placed, HANDED, false, true), Cause::Upload);
+        assert_eq!(cause_of(Began::PlacedNotMade, 0, false, true), Cause::Refused);
+        assert_eq!(cause_of(Began::NotAllowed, SAME, false, true), Cause::Look);
+        assert_eq!(cause_of(Began::NotAllowed, PRESSURE, false, true), Cause::Other);
+        assert_eq!(cause_of(Began::NotAllowed, 0, true, true), Cause::Streamed);
+    }
+
+    /// The time between two words belongs to the earlier one; the last word
+    /// holds until the wait ends; out of time or bytes decides only where it
+    /// held longest.
+    #[test]
+    fn each_word_holds_the_time_until_the_next() {
+        let what = What::default();
+        let mut w = Wait::new(1, 1_000, Began::Placed, 0, what);
+        w.hold(1_100, last_of(BUDGET));
+        w.hold(1_150, last_of(UNMAPPED));
+        w.hold(1_400, last_of(BUDGET));
+        // A clock behind the last word adds nothing.
+        w.hold(1_300, last_of(BUDGET));
+        w.hold(2_000, w.last);
+        assert_eq!(w.held, [100, 250, 0, 0, 0, 650, 0, 0]);
+        assert_eq!(w.held.iter().sum::<u32>(), 1_000);
+        assert!(budget_held_longest(&w.held));
+        assert!(!budget_held_longest(&[100, 0, 0, 0, 0, 99, 0, 0]));
+        assert!(budget_held_longest(&[100, 0, 0, 0, 0, 100, 0, 0]));
+        assert!(!budget_held_longest(&[0; LASTS]));
+
+        // In the book: a one-frame deferral, then held for room, is not
+        // out of time; one put off over and over is. The sticky count has both.
+        let book = Book::new();
+        book.note(HEAP, 1, 1, Began::Placed, 1_000, false);
+        book.saw(HEAP, 1, BUDGET, 1_000, false);
+        book.saw(HEAP, 1, HANDED, 1_016, false);
+        book.ready(HEAP, 1, 1, Route::Flip, 1_500, false, || None);
+        book.note(HEAP, 2, 2, Began::Placed, 1_000, false);
+        for at in [1_010, 1_026, 1_042, 1_058] {
+            book.saw(HEAP, 2, BUDGET, at, false);
+        }
+        book.saw(HEAP, 2, HANDED, 1_400, false);
+        book.ready(HEAP, 2, 2, Route::Flip, 1_420, false, || None);
+        let r = book.taken(2_000);
+        assert_eq!(r.by_cause[Cause::Budget as usize].n, 1);
+        assert_eq!(r.by_cause[Cause::Upload as usize].n, 1);
+        assert_eq!(r.budget_sticky, 2);
+        let second = &r.lines(5.0, 0, false)[1];
+        assert!(
+            second.contains(
+                " pass out of time or bytes 1 (median 420 ms, p90 420, longest 420); pass out of time or bytes by the sticky bit (as before) 2;"
+            ),
+            "{second}"
+        );
     }
 
     #[test]
@@ -1559,15 +1653,16 @@ mod tests {
         book.ready(HEAP, 100, 7, Route::Flip, 61_000, true, || None);
         let long = book.taken(62_000).long;
         assert_eq!(long.causes[Cause::Look as usize], 10);
-        assert_eq!(long.causes[Cause::Budget as usize], 1);
+        // (Out of time or bytes for 1.9 s, its upload listed for 58 s.)
+        assert_eq!(long.causes[Cause::Upload as usize], 1);
         assert_eq!(long.read, 1);
         let named: Vec<u32> = long.examples.iter().map(|l| l.index).collect();
         assert_eq!(named, [100, 9, 8, 7, 6, 5, 4, 3]);
         let line = long.line();
         assert!(
             line.starts_with(
-                "stand-in long waits (DARNER_STREAM_STAGES): 11 over 1 s this period; by cause: \"pass out of time or bytes\" 1, \"not looked at\" 10; \
-                 1 read by a draw while waiting; examples (longest first, ms from the write): slot 100 \"pass out of time or bytes\" waited 60000, \
+                "stand-in long waits (DARNER_STREAM_STAGES): 11 over 1 s this period; by cause: \"upload listed, until it ran\" 1, \"not looked at\" 10; \
+                 1 read by a draw while waiting; examples (longest first, ms from the write): slot 100 \"upload listed, until it ran\" waited 60000, \
                  made by after upload; pass took it first 100 (1 times), first word 100 \"out of time or bytes\", last word 2000 \"upload listed\" (2 words); \
                  stream mark none; upload listed 2000, list submitted 2010, flip not made 2500 (1 times), made ready 60000; \
                  placed without host copy 4.19 MB 1024x1024 levels 11; 1 draw reads; pressure at write off, at end on | slot 9 \"not looked at\" waited 2000, \
