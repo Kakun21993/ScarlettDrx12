@@ -238,6 +238,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"DARNER_SAMPLED_MARKS=1");
             bytes.push(0);
         }
+        // And table buffers (`DARNER_TABLE_BUFFERS=shader` and its roll-out values, one
+        // translation for all): only while on, as above. A translation made without them
+        // must never be served with them on: the bind then makes no host view for the
+        // entries it takes such a shader to resolve.
+        if crate::table_buffers::rows::shader() {
+            bytes.extend_from_slice(b"DARNER_TABLE_BUFFERS=shader\0");
+        }
         // (Programs with loop limits of their own are keyed apart, `host_shader`.)
         let named = darner_shader::emit::program_loop_limits();
         if !named.is_empty() {

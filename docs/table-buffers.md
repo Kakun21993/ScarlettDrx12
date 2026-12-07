@@ -120,5 +120,15 @@ shader reads, in order:
    `offset + byte` of that view if `byte + 4 * count <= length`, else zeros;
    otherwise the load through the host's view at the table's slot.
 
-The host keeps the rows and passes `USER_TABLE_INDEX` (`u32::MAX` until the
-bind slice).
+## Bind (host, `crates/darner-gpu/src/table_buffers/bind.rs`)
+
+The host passes `USER_TABLE_INDEX` for a table whose first record lies in the
+twin, on 32 bytes, below 4 GiB, and is in the roll-out scope (`shader` all,
+`shader:compute` compute dispatches only, `shader:transient` tables in the
+title's transient pool only); else `u32::MAX`. Per entry it decides as the
+shader would from the rows as they stand at the bind (`rows::resolve_bound`,
+the rows' own `resolve_entry` / `resolve_placed`, the twin's reach, a
+structured row for structured loads). DIRECT entries skip `table_entry`'s host
+work; their piece or pool buffer is kept with the list. A table all DIRECT or
+null is bound with its index alone. `DARNER_TABLE_BUFFERS_VERIFY=1` does the
+host work for every entry as well.

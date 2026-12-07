@@ -124,10 +124,12 @@ use crate::descriptor::View;
 use crate::pieces::{CopyUp, LARGE};
 
 /// Whether translated shaders read the rows (`DARNER_TABLE_BUFFERS=shader`,
-/// which keeps them as `rows` does; read once: translations are made by it).
+/// or a roll-out value `shader:compute`, `shader:transient`, which change
+/// only what the bind passes, `super::bind`; it keeps them as `rows` does;
+/// read once: translations are made by it).
 pub(crate) fn shader() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DARNER_TABLE_BUFFERS").is_ok_and(|v| v.trim() == "shader"))
+    *ON.get_or_init(|| super::bind::parse_scope(std::env::var("DARNER_TABLE_BUFFERS").ok().as_deref()).is_some())
 }
 
 /// Whether the rows are kept (`DARNER_TABLE_BUFFERS=rows` or `shader`, read
@@ -277,7 +279,7 @@ const REASON_NAMES: [&str; REASONS] =
     ["unwritten", "not SRV", "typed", "not in one piece", "window-backed", "released", "no view", "across a pool's end"];
 
 impl Reason {
-    fn from_code(code: u32) -> Reason {
+    pub(super) fn from_code(code: u32) -> Reason {
         match code {
             1 => Reason::NotSrv,
             2 => Reason::Typed,
@@ -793,6 +795,42 @@ impl Rows {
         }
     }
 
+    /// What a shader resolves the record `[tag, w1, w2]` to through the rows
+    /// as they stand ([`resolve_entry`], [`resolve_placed`]); none for a
+    /// record kind with no row (a constant view named whole).
+    fn resolve(&self, record: [u32; 3]) -> Option<Result<(u32, u64, u32), Reason>> {
+        let kind = crate::descriptor::record_kind(record);
+        if kind == 0 {
+            let row = self.entries.get(record[1] as usize).copied().unwrap_or([0; 4]);
+            return Some(resolve_entry(Row::decode(row), record[2]));
+        }
+        if kind != crate::descriptor::RECORD_PLACED {
+            return None;
+        }
+        let (n, address) = crate::descriptor::placed_parts(record)?;
+        let row = self.shapes.get(n as usize).copied().unwrap_or([0; 4]);
+        Some(resolve_placed(Row::decode(row), address, crate::pieces::base(), &self.pool_ats()))
+    }
+
+    /// The row a record resolves through, decoded ([`Self::resolve`]'s).
+    fn row_of(&self, record: [u32; 3]) -> Row {
+        let words = if crate::descriptor::record_kind(record) == 0 {
+            self.entries.get(record[1] as usize)
+        } else {
+            crate::descriptor::placed_parts(record).and_then(|(n, _)| self.shapes.get(n as usize))
+        };
+        Row::decode(words.copied().unwrap_or([0; 4]))
+    }
+
+    /// The buffer view slot `slot` shows (a piece view's or a pool view's).
+    fn view_buffer(&self, slot: u32) -> Option<&ID3D12Resource> {
+        if slot < POOL_SLOT0 {
+            return self.slots.get(slot as usize)?.as_ref().map(|v| &v.resource);
+        }
+        let p = (slot - POOL_SLOT0) / POOL_WINDOWS;
+        self.pools.get(p as usize)?.as_ref().map(|v| &v.resource)
+    }
+
     /// The live pools' places, by their place in the header.
     fn pool_ats(&self) -> [Option<PoolAt>; POOLS as usize] {
         std::array::from_fn(|p| self.pools[p].as_ref().map(|v| v.at))
@@ -1133,6 +1171,59 @@ pub(crate) fn take(number: u64) -> Vec<CopyUp> {
     copies
 }
 
+/// The bind (`DARNER_TABLE_BUFFERS=shader`, `super::bind`): what a shader
+/// resolves each of a table's entries to through the rows as they stand now
+/// (the events queued so far applied), under one hold of the rows' lock.
+/// Each entry is its record's title address, its record, and whether the
+/// shader's loads of it are of structured elements (they then read the piece
+/// or pool view only through a structured row). `out` gets per entry the
+/// buffer the view slot shows (kept with the list, as a refresh keeps a
+/// piece's) and whether it is a pool's, or why the shader takes the host
+/// path. False, with `out` untouched: the rows are not ready (no card
+/// buffers, no twin or no host heap with fixed slots yet): every shader
+/// then reads its host views.
+pub(crate) fn resolve_bound(
+    entries: &[(u64, [u32; 3], bool)],
+    out: &mut Vec<Result<(ID3D12Resource, bool), super::bind::HostWhy>>,
+) -> bool {
+    use super::bind::HostWhy;
+    let mut g = ROWS.lock().unwrap_or_else(PoisonError::into_inner);
+    let rows = g.get_or_insert_with(Rows::new);
+    rows.apply();
+    // (The twin the header names at the next send: `ready` takes it then if not yet.)
+    let Some((_, start, bytes)) = rows.twin.as_ref().filter(|_| rows.card.is_some() && !rows.heaps.is_empty()) else {
+        return false;
+    };
+    let reach = twin_reach(*start, *bytes);
+    for &(at, record, structured) in entries {
+        // (Its index, the address over 32, below 2^27 as the shader asks.)
+        out.push(if !reach.is_some_and(|(from, to)| at >= from && at + 12 <= to && at >> 32 == 0) {
+            Err(HostWhy::OutsideTwin)
+        } else {
+            match rows.resolve(record) {
+                None => Err(HostWhy::Row(Reason::NotSrv)),
+                Some(Err(reason)) => Err(HostWhy::Row(reason)),
+                Some(Ok((slot, _, _))) => {
+                    let row_structured = matches!(rows.row_of(record), Row::Direct { format: FORMAT_STRUCTURED, .. });
+                    match rows.view_buffer(slot) {
+                        _ if structured && !row_structured => Err(HostWhy::NotStructured),
+                        Some(buffer) => Ok((buffer.clone(), slot >= POOL_SLOT0)),
+                        None => Err(HostWhy::Row(Reason::NoView)),
+                    }
+                }
+            }
+        });
+    }
+    true
+}
+
+/// The title addresses whose records a shader reads from the twin: from the
+/// twin's start to its end or the most its view reaches, and only below 4
+/// GiB (the header's start is one word there, `docs/table-buffers.md`).
+fn twin_reach(start: u64, bytes: u64) -> Option<(u64, u64)> {
+    (bytes > 0 && start >> 32 == 0).then(|| (start, start + bytes.min(VIEW_MOST)))
+}
+
 /// Checks; DIRECT by piece view, by pool view; mismatches; DIRECT by pool
 /// whose title buffer object's host copy is not in the pool. HOST by reason.
 static CHECKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -1202,16 +1293,7 @@ pub(crate) fn check(record: Option<[u32; 3]>, view: Option<&View>) {
         let mut g = ROWS.lock().unwrap_or_else(PoisonError::into_inner);
         let rows = g.get_or_insert_with(Rows::new);
         rows.apply();
-        let resolved = if kind == 0 {
-            let row = rows.entries.get(record[1] as usize).copied().unwrap_or([0; 4]);
-            resolve_entry(Row::decode(row), record[2])
-        } else if kind == crate::descriptor::RECORD_PLACED {
-            let Some((n, address)) = crate::descriptor::placed_parts(record) else { return };
-            let row = rows.shapes.get(n as usize).copied().unwrap_or([0; 4]);
-            resolve_placed(Row::decode(row), address, crate::pieces::base(), &rows.pool_ats())
-        } else {
-            return;
-        };
+        let Some(resolved) = rows.resolve(record) else { return };
         resolved.map(|(slot, offset, length)| (slot, rows.view_gpu(slot).map(|gpu| gpu + offset), length))
     };
     CHECKS[C_ALL].fetch_add(1, Relaxed);
