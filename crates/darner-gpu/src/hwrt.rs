@@ -50,10 +50,42 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 /// `DARNER_BVH_BUILDER=1`: the DLL is replaced, so its builder never runs;
 /// with both set hardware ray tracing is kept and `DARNER_BVH_BUILDER` is
 /// made `0` here, at load, before anything reads it.
+///
+/// (ported) `DARNER_PORTED_SHADERS=1` asks for it too ([`ported_builder`]): the programs that switch
+/// translates with ray queries trace host structures, which this module builds; not with
+/// `DARNER_PORTED_HOOKS=1` (the port source's builder hooks, `crate::rt`, build them then) nor with
+/// `DARNER_HW_RT` set to anything else than `1`. The translator's own lift
+/// (`darner_shader::emit::hw_rt`) still reads `DARNER_HW_RT` alone.
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_HW_RT").is_some_and(|v| v == "1");
+        let asked = std::env::var_os("DARNER_HW_RT");
+        let explicit = asked.as_ref().is_some_and(|v| v == "1");
+        let ported_hooks = std::env::var_os("DARNER_PORTED_HOOKS");
+        let on = match ported_builder(asked.as_deref(), darner_shader::emit::ported_shaders(), ported_hooks.as_deref()) {
+            PortedBuilder::NotAsked => explicit,
+            PortedBuilder::Ours => {
+                tracing::info!(
+                    "DARNER_PORTED_SHADERS=1: hardware ray tracing on (as DARNER_HW_RT=1): the title's structures are \
+                     built as host DXR 1.1 structures for the programs translated with ray queries"
+                );
+                true
+            }
+            PortedBuilder::PortedHooks => {
+                tracing::info!(
+                    "DARNER_PORTED_SHADERS=1 with DARNER_PORTED_HOOKS=1: the port source's structure builder hooks build the \
+                     structures the programs translated with ray queries trace; this module stays off"
+                );
+                false
+            }
+            PortedBuilder::RefusedByHwRt => {
+                tracing::warn!(
+                    "DARNER_PORTED_SHADERS=1 with DARNER_HW_RT set but not 1: no host structures are built, so the \
+                     programs translated with ray queries trace an empty structure (every ray misses)"
+                );
+                false
+            }
+        };
         if on && std::env::var_os("DARNER_BVH_BUILDER").is_some_and(|v| v == "1") {
             tracing::warn!(
                 "DARNER_HW_RT=1 with DARNER_BVH_BUILDER=1: hardware ray tracing kept, the title's structure builder off"
@@ -62,7 +94,8 @@ pub fn requested() -> bool {
             // threads that read the builder's switch run.
             unsafe { std::env::set_var("DARNER_BVH_BUILDER", "0") };
         }
-        if on && std::env::var_os("DARNER_BVH_MISS").is_some_and(|v| v != "1") {
+        // (the translator's `bvh_miss` follows `DARNER_HW_RT=1` itself, not the ported switch)
+        if explicit && std::env::var_os("DARNER_BVH_MISS").is_some_and(|v| v != "1") {
             tracing::warn!(
                 "DARNER_BVH_MISS=0 overridden: with DARNER_HW_RT=1 the console structures are never written, so loops left on the software walk miss every node"
             );
@@ -74,6 +107,38 @@ pub fn requested() -> bool {
         }
         on
     })
+}
+
+/// Who builds the host structures that `DARNER_PORTED_SHADERS=1`'s ray queries trace (the port source's
+/// replacement shaders made at run time: some 65 programs' structure walks become queries, in
+/// Darner's form `t230..` and in the port source's sites form `t242..`; `draw.rs` binds both from
+/// whichever builder runs, `crate::rt::top_level`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortedBuilder {
+    /// The switch is off, or `DARNER_HW_RT=1` asks for this module anyway: as before.
+    NotAsked,
+    /// This module (the title's `XboxBvhBuilder.dll` is ours), as with `DARNER_HW_RT=1`.
+    Ours,
+    /// The port source's builder hooks (`DARNER_PORTED_HOOKS=1`: `apps/darner` `ported_bvh_builder`,
+    /// `crate::bvh`, `crate::rt`) take the same calls: this module stays off, so the two never
+    /// split them.
+    PortedHooks,
+    /// `DARNER_HW_RT` set to something else than `1` (`0`: the player's "in shaders"): kept.
+    RefusedByHwRt,
+}
+
+/// [`requested`]'s decision for `DARNER_PORTED_SHADERS`, from the variables' values.
+fn ported_builder(hw_rt: Option<&std::ffi::OsStr>, ported_shaders: bool, ported_hooks: Option<&std::ffi::OsStr>) -> PortedBuilder {
+    if !ported_shaders || hw_rt.is_some_and(|v| v == "1") {
+        return PortedBuilder::NotAsked;
+    }
+    if hw_rt.is_some() {
+        return PortedBuilder::RefusedByHwRt;
+    }
+    if ported_hooks.and_then(std::ffi::OsStr::to_str).is_some_and(|v| v.trim() == "1") {
+        return PortedBuilder::PortedHooks;
+    }
+    PortedBuilder::Ours
 }
 
 /// Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled
@@ -5964,6 +6029,29 @@ mod tests {
     use darner_shader::emit::RayQueries;
 
     const SMALL: Caps = Caps { builds: 2, bytes: 100, refits: 3 };
+
+    /// (ported) `DARNER_PORTED_SHADERS=1` turns this builder on unless the port source's own builder hooks
+    /// take the calls or `DARNER_HW_RT` says otherwise; off, nothing changes.
+    #[test]
+    fn ported_shaders_ask_for_this_builder_unless_ported_hooks_or_hw_rt_say_otherwise() {
+        use super::{PortedBuilder, ported_builder};
+        use std::ffi::OsStr;
+        let s = |v: &'static str| Some(OsStr::new(v));
+        // Off: as before, whatever else is set.
+        for hw in [None, s("1"), s("0")] {
+            for hooks in [None, s("1")] {
+                assert_eq!(ported_builder(hw, false, hooks), PortedBuilder::NotAsked);
+            }
+        }
+        // `DARNER_HW_RT=1` asks for it anyway.
+        assert_eq!(ported_builder(s("1"), true, None), PortedBuilder::NotAsked);
+        assert_eq!(ported_builder(s("1"), true, s("1")), PortedBuilder::NotAsked);
+        assert_eq!(ported_builder(None, true, None), PortedBuilder::Ours);
+        assert_eq!(ported_builder(None, true, s("0")), PortedBuilder::Ours);
+        assert_eq!(ported_builder(None, true, s(" 1 ")), PortedBuilder::PortedHooks);
+        assert_eq!(ported_builder(s("0"), true, None), PortedBuilder::RefusedByHwRt);
+        assert_eq!(ported_builder(s(""), true, s("1")), PortedBuilder::RefusedByHwRt);
+    }
 
     /// #3706: every size the title is told, at prebuild and after a build,
     /// is a multiple of 256, so what the title places after a structure

@@ -50,6 +50,9 @@ pub(crate) mod lds_batch;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
+/// (the port source, `DARNER_PORTED_SHADERS=1`) the projected-decal and tile programs, a child module likewise.
+#[path = "ported_misc.rs"]
+pub(super) mod ported_misc;
 
 type Why = &'static str;
 
@@ -1076,6 +1079,14 @@ pub(super) const DIVERGENT_MASK_EXCHANGE: Why = "a lane mask exchanged where not
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+
+/// Whether a value taken for a mask that holds lanes elsewhere may be made of its scalars
+/// when they are numbers (`Lower::scalar_number`): only for the programs whose walks are
+/// lifted (`DARNER_HW_RT=1`, or a program `ported_rt` lifts), whose translation stopped there
+/// before; every other program is translated as it was.
+fn rt_numbers() -> bool {
+    super::hw_rt() || super::ported_rt::lift_here()
+}
 
 // Instructions that read a lane mask (not EXEC implicitly, not a lane's
 // bit) as a number.
@@ -4423,7 +4434,11 @@ impl<'a> Lower<'a> {
         let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
         match self.vals.get(&v) {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
-                return self.mask_dword(v).map(Val::I32);
+                return match self.mask_dword(v) {
+                    // (ray-tracing lift) a "mask" that is the scalar arithmetic of numbers
+                    Err(w) if w == MASK_ELSEWHERE && rt_numbers() => self.scalar_number(v).map(Val::I32).ok_or(w),
+                    r => r.map(Val::I32),
+                };
             }
             Some(&Val::Missing(w)) => return Err(w),
             Some(&val) => return Ok(val),
@@ -5543,6 +5558,78 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// (with a ray-tracing lift, [`rt_numbers`]) A wave32 value the structure takes for a lane
+    /// mask ([`Structured::masks`]) that holds lanes elsewhere and is read as data, made by a
+    /// scalar bitwise operation of operands that are numbers: the operation on those numbers,
+    /// where it stands. A register that held a mask on some paths and a loaded number on others
+    /// (a traversal's lane stack, then a constant's bit fields) joins as a mask; what is built
+    /// from it with literals is then no mask, and the scalars give it exactly. `None` when an
+    /// operand is no number here (a mask of lanes, EXEC).
+    fn scalar_number(&mut self, v: Value) -> Option<V> {
+        thread_local! {
+            static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        if self.x.p.wave64 || DEPTH.get() > 16 {
+            return None;
+        }
+        let b = *self.def_block.get(&v)?;
+        let inst = self.x.p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v))?;
+        let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &inst.fields else {
+            return None;
+        };
+        if inst.write(Reg::S(*code)) != Some(v) || inst.write(Reg::S(EXEC)).is_some() {
+            return None;
+        }
+        let op = inst.name();
+        let arity = match op {
+            "s_mov_b32" | "s_not_b32" => 1,
+            "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32" => 2,
+            _ => return None,
+        };
+        if src.len() < arity {
+            return None;
+        }
+        let at = if b == self.cur_ir { self.cur } else { self.tail[b]? };
+        let mut args = Vec::with_capacity(arity);
+        for o in &src[..arity] {
+            let x = match *o {
+                Operand::Scalar { code, .. } if code != NULL && code != EXEC && code != EXEC + 1 => {
+                    let rv = inst.read(Reg::S(code))?;
+                    DEPTH.set(DEPTH.get() + 1);
+                    let r = self.get(rv);
+                    DEPTH.set(DEPTH.get() - 1);
+                    match r.ok()? {
+                        Val::I32(x) => x,
+                        _ => return None,
+                    }
+                }
+                Operand::Const(c @ 128..=192) => self.s.m.i32(u32::from(c - 128)),
+                Operand::Const(c @ 193..=208) => self.s.m.i32((192 - i32::from(c)) as u32),
+                Operand::Literal(k) => self.s.m.i32(k),
+                _ => return None,
+            };
+            args.push(x);
+        }
+        let ones = self.s.m.i32(u32::MAX);
+        let r = match op {
+            "s_mov_b32" => args[0],
+            "s_not_b32" => self.s.m.bin(at, Bin::Xor, args[0], ones),
+            "s_and_b32" => self.s.m.bin(at, Bin::And, args[0], args[1]),
+            "s_or_b32" => self.s.m.bin(at, Bin::Or, args[0], args[1]),
+            "s_xor_b32" => self.s.m.bin(at, Bin::Xor, args[0], args[1]),
+            "s_andn2_b32" => {
+                let n = self.s.m.bin(at, Bin::Xor, args[1], ones);
+                self.s.m.bin(at, Bin::And, args[0], n)
+            }
+            _ => {
+                let n = self.s.m.bin(at, Bin::Xor, args[1], ones);
+                self.s.m.bin(at, Bin::Or, args[0], n)
+            }
+        };
+        self.vals.insert(v, Val::I32(r));
+        Some(r)
     }
 
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
@@ -16060,6 +16147,14 @@ impl<'a> Lower<'a> {
                 // level). The console takes derivatives from neighbouring
                 // lanes there; compute them from the lanes if a resolve
                 // shows the wrong mip.
+                // (the port source, `DARNER_PORTED_SHADERS=1`) the programs `ported_misc` names: from the quad.
+                60 if !self.s.pixel && ported_misc::quad_grads() => {
+                    let g = self.ported_quad_grads(c, &cs[..spatial.min(3)], guard);
+                    args.extend(&os);
+                    args.extend(g);
+                    args.push(clamp);
+                    call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                }
                 60 if !self.s.pixel => {
                     args.extend(&os);
                     args.push(self.s.m.f32(0));

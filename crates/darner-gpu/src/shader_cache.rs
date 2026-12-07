@@ -297,6 +297,14 @@ fn build() -> [u8; 32] {
     // the host runs waves of 32: a translation made for another must not be served.
     hash.update(&darner_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(darner_shader::emit::host_uses_wave32())]);
+    // (the port source, `DARNER_PORTED_SHADERS=1`) What the host told the translator of its ray queries
+    // (`crate::rt::tell_translator`): which walks it lifts follows from it. Only when told,
+    // so the keys without the switch stay what they were.
+    #[cfg(windows)]
+    if let told @ 1.. = crate::rt::told() {
+        hash.update(b"ported host ray queries");
+        hash.update(&[told]);
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -1350,6 +1358,10 @@ mod tests {
             "DARNER_EXACT64_SHADERS",
             // (a ray query test's: where a console program is)
             "DARNER_HWRT_SHADER",
+            // (the runtime replacement rules' tests: where the captured console programs are)
+            "DARNER_PORTED_CAPTURE",
+            "DARNER_PORTED_RT_SHADERS",
+            "DARNER_PORTED_RT_ONLY",
         ];
         let read: Vec<&str> = darner_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"DARNER_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

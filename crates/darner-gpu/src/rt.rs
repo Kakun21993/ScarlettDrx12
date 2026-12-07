@@ -1257,6 +1257,99 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     Some((ready.empty_gpu, pool))
 }
 
+/// The host top level a translated ray query traces, from whichever builder builds the
+/// title's structures (`draw.rs`, for both forms of query: Darner's `t230..`
+/// (`darner_shader::emit::RayQueries::tlas_srvs`) and the sites form `t242..`
+/// (`darner_shader::emit::sites`, a user-data entry of kind `USER_RTAS + k`)): `title` is the
+/// address the title's structure view names (0: none). With the builder's calls hooked
+/// ([`crate::bvh`], the port source's hooks, `DARNER_PORTED_HOOKS=1`) the structure this module built there
+/// ([`structure`]), with its instance array; else the hardware module's (`crate::hwrt`,
+/// `DARNER_HW_RT=1` or `DARNER_PORTED_SHADERS=1`), an empty top level when none is built there,
+/// with no instance array. `None`: no host side to trace (below tier 1.1, or this module's not
+/// ready yet): the dispatch is dropped. Kept alive on `list`.
+#[cfg(windows)]
+pub(crate) fn top_level(list: &HostList, title: u64, hash: &str, view: u32) -> Option<(u64, Option<u64>)> {
+    match builder(crate::bvh::hooked()) {
+        Builder::Hooks => structure(list, (title != 0).then_some(title), hash, view).map(|(gpu, array)| (gpu, Some(array))),
+        Builder::Hardware => {
+            let gpu = crate::hwrt::tlas_gpu_va(list, title);
+            (gpu != 0).then_some((gpu, None))
+        }
+    }
+}
+
+/// What [`tell_translator`] told the translator (bit 0: inline ray queries, bit 1: the heap's
+/// structure views are host structures; bit 7: told), for the shader cache's key.
+static TOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// (the port source, `DARNER_PORTED_SHADERS=1`) At the host device's creation, before the first translation:
+/// tells the translator (`darner_shader::emit::ported_rt`) whether the device runs inline ray
+/// queries (tier 1.1, `crate::hwrt::supported`) and whether a console structure's view in the
+/// descriptor heap becomes a host top level's view (the hardware module does that,
+/// `descriptor/host.rs` `tlas_view_va`, while it builds the structures: [`told`]). Without the
+/// switch nothing is said and nothing changes.
+#[cfg(windows)]
+pub(crate) fn tell_translator(device: &ID3D12Device) {
+    if !darner_shader::emit::ported_shaders() {
+        return;
+    }
+    let queries = crate::hwrt::supported(device);
+    let views = queries && crate::hwrt::requested();
+    darner_shader::emit::set_host_ray_queries(queries);
+    darner_shader::emit::set_host_structure_views(views);
+    TOLD.store(0x80 | u8::from(queries) | u8::from(views) << 1, Ordering::Relaxed);
+    tracing::info!(
+        queries,
+        heap_views = views,
+        builder = if crate::hwrt::requested() { "hardware module" } else { "the port source's builder hooks (DARNER_PORTED_HOOKS=1) or none" },
+        "DARNER_PORTED_SHADERS=1: host ray tracing told to the translator"
+    );
+}
+
+/// [`TOLD`]: 0 when nothing was told (the switch off), for the shader cache's key.
+pub(crate) fn told() -> u8 {
+    TOLD.load(Ordering::Relaxed)
+}
+
+/// Which builder's structures [`top_level`] binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builder {
+    /// This module's, by the port source's hooks of the builder's calls.
+    Hooks,
+    /// The hardware module's (`crate::hwrt`), whose own empty structure stands in when it
+    /// builds none (as Darner's `t230..` binds always did).
+    Hardware,
+}
+
+fn builder(hooked: bool) -> Builder {
+    if hooked { Builder::Hooks } else { Builder::Hardware }
+}
+
+/// The root UAV of the sites' counters (`darner_shader::emit::sites::SLOT_RT_COUNTS`, written
+/// by the sites with a candidate body in diagnostics builds): [`counters`] when this module is
+/// ready; else, when the hardware module builds the structures, a buffer of ours of the same
+/// size that nothing reads back (the report's counts and samples are this module's).
+pub(crate) fn counters_any() -> Option<u64> {
+    if let Some(gpu) = counters() {
+        return Some(gpu);
+    }
+    struct Spare(#[allow(dead_code)] ID3D12Resource, u64);
+    // SAFETY: D3D12 objects are free-threaded; the buffer lives for the process.
+    unsafe impl Send for Spare {}
+    // SAFETY: as above.
+    unsafe impl Sync for Spare {}
+    static SPARE: OnceLock<Option<Spare>> = OnceLock::new();
+    SPARE
+        .get_or_init(|| {
+            let made = buffer(u64::from(COUNTS_DWORDS) * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray-query site counters (spare)")?;
+            // SAFETY: a live buffer.
+            let gpu = unsafe { made.GetGPUVirtualAddress() };
+            Some(Spare(made, gpu))
+        })
+        .as_ref()
+        .map(|s| s.1)
+}
+
 // ---- the prebuilt structures' buffers ----
 
 /// The size of a [`Slab`]. Structures are ranges of it on 256 bytes, so a structure costs its
@@ -5030,6 +5123,56 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod top_level_tests {
+    use darner_shader::emit::{self, sites};
+
+    /// `draw.rs` binds the two forms of ray query and their side buffers by slot alone, so the
+    /// slots of each must be the others' never: Darner's structures `t230..=t241`, the sites'
+    /// `t242..`, their counters `u249`, a replacement's positions `u242..` and `u254`, and
+    /// Darner's own root UAVs; and the user-data kinds of the sites' views no other kind.
+    #[test]
+    fn the_ray_query_slots_and_kinds_of_both_forms_are_apart() {
+        for slot in 0..=u8::MAX {
+            let darner = (emit::SLOT_TLAS_BASE..=emit::SLOT_TLAS_MAX).contains(&slot);
+            assert!(!(darner && sites::is_rtas_slot(slot)), "t{slot}");
+        }
+        assert!(sites::is_rtas_slot(sites::SLOT_RTAS) && sites::is_rtas_slot(sites::SLOT_RTAS + sites::RTAS_VIEWS - 1));
+        for ours in [emit::SLOT_FAULTS, emit::SLOT_SAMPLED, emit::SLOT_MEET, emit::SLOT_PAIR_MISSES] {
+            assert!(!super::is_positions_slot(ours) && ours != sites::SLOT_RT_COUNTS, "u{ours}");
+        }
+        assert!(!super::is_positions_slot(sites::SLOT_RT_COUNTS));
+        for k in 0..sites::RTAS_VIEWS {
+            assert_eq!(super::instances_view(super::SLOT_INSTANCES + k), Some(usize::from(k)));
+        }
+        assert_eq!(super::instances_view(super::SLOT_POOL), None);
+        let kinds = sites::USER_RTAS..sites::USER_RTAS + u32::from(sites::RTAS_VIEWS);
+        for other in [
+            emit::USER_MEMORY_BASE,
+            emit::USER_VIEW_ADDRESS,
+            emit::USER_VIEW_ADDRESS + 1,
+            emit::USER_VIEW_BIAS,
+            emit::USER_ROOT_ADDRESS,
+            emit::USER_ROOT_ADDRESS + 1,
+            emit::USER_DISPATCH_THREADS_X,
+            emit::USER_PIXEL_MASK,
+            emit::USER_GROUP_BASE,
+            emit::USER_QUAD_MASK,
+        ] {
+            assert!(!kinds.contains(&other), "{other:#x}");
+        }
+    }
+
+    /// The structures come from the port source's builder hooks' records once they are placed, else from
+    /// the hardware module's (whose empty top level stands in for one it did not build).
+    #[cfg(windows)]
+    #[test]
+    fn the_builder_hooked_binds_its_records_else_the_hardware_modules() {
+        assert_eq!(super::builder(true), super::Builder::Hooks);
+        assert_eq!(super::builder(false), super::Builder::Hardware);
     }
 }
 

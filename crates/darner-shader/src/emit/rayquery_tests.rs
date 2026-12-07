@@ -386,3 +386,171 @@ fn a_running_minimum_of_hit_distances_keeps_only_those_before_the_hit() {
         v.validate(&mut hs.dxil).expect("the lifted program validates");
     }
 }
+
+/// The folders holding the title's console programs (`<hash>.compute.cdxil`, never in the
+/// repository): `DARNER_PORTED_RT_SHADERS` (a `;`-separated list), else
+/// `DARNER_EXACT64_SHADERS`, else the repository's `target/bench/shaders`.
+fn ported_rt_dirs() -> Vec<std::path::PathBuf> {
+    if let Some(list) = std::env::var_os("DARNER_PORTED_RT_SHADERS") {
+        return std::env::split_paths(&list).collect();
+    }
+    vec![
+        std::env::var_os("DARNER_EXACT64_SHADERS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/bench/shaders"))),
+    ]
+}
+
+/// `ported_rt`'s switch, heap-view answer and `TEST_HW_RT` for the scope.
+struct PortedRt(Option<bool>, Option<bool>, #[allow(dead_code)] HwRt);
+
+impl PortedRt {
+    fn on(on: bool, heap_views: bool) -> Self {
+        Self(
+            super::ported_rt::TEST_ON.replace(Some(on)),
+            super::ported_rt::TEST_HEAP_VIEWS.replace(Some(heap_views)),
+            HwRt::on(false),
+        )
+    }
+}
+
+impl Drop for PortedRt {
+    fn drop(&mut self) {
+        super::ported_rt::TEST_ON.set(self.0);
+        super::ported_rt::TEST_HEAP_VIEWS.set(self.1);
+    }
+}
+
+/// (the port source, `DARNER_PORTED_SHADERS=1`) Each of the port source's ray-tracing programs found in the folders
+/// ([`ported_rt_dirs`]): how many of its walks the switch lifts (with and without the host's
+/// heap structure views), against `DARNER_HW_RT=1`'s count; a program with nothing lifted is
+/// its translation without the switch, byte for byte; a lifted one validates. Prints one line
+/// a program (hashes and counts only).
+#[test]
+#[ignore = "reads the title's programs (DARNER_PORTED_RT_SHADERS)"]
+fn ported_rt_programs_lift_their_walks() {
+    let dirs = ported_rt_dirs();
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    let (mut seen, mut validated, mut same_as_hw) = (0, 0, 0);
+    let mut bad: Vec<String> = Vec::new();
+    // `DARNER_PORTED_RT_ONLY`: a comma-separated list of hash prefixes to look at.
+    let only: Option<Vec<String>> = std::env::var("DARNER_PORTED_RT_ONLY").ok().map(|v| v.split(',').map(str::to_owned).collect());
+    for &hash in super::ported_rt::RT {
+        let name = format!("{hash:016x}.compute.cdxil");
+        if only.as_ref().is_some_and(|o| !o.iter().any(|p| name.starts_with(p.as_str()))) {
+            continue;
+        }
+        let Some(bytes) = dirs.iter().find_map(|d| std::fs::read(d.join(&name)).ok()) else {
+            continue;
+        };
+        seen += 1;
+        let plain = {
+            let _g = PortedRt::on(false, false);
+            super::translate(&bytes)
+        };
+        let ported = {
+            let _g = PortedRt::on(true, false);
+            super::translate(&bytes)
+        };
+        // (with the host's heap structure views: only where a walk was kept)
+        let heap_kept = ported.as_ref().is_ok_and(|h| h.ray_queries.lifted() < h.ray_queries.found());
+        let ported_heap = if heap_kept {
+            let _g = PortedRt::on(true, true);
+            super::translate(&bytes)
+        } else {
+            Err(crate::ShaderError::Malformed("(not tried)"))
+        };
+        let hw = {
+            let _g = HwRt::on(true);
+            super::translate(&bytes)
+        };
+        let count = |r: &Result<HostShader, _>| match r {
+            Ok(h) => format!("{}/{} [{}+{}] {}", h.ray_queries.lifted(), h.ray_queries.found(), h.ray_queries.lifted[0], h.ray_queries.lifted[1], h.ray_queries.why.as_deref().unwrap_or("-")),
+            Err(e) => format!("error: {e}"),
+        };
+        eprintln!(
+            "PORTED-RT {hash:016x}: ported {} | ported+heap {} | hw_rt {}",
+            count(&ported),
+            count(&ported_heap),
+            count(&hw)
+        );
+        // The program with the host's heap structure views: `DARNER_HW_RT=1`'s where both lift
+        // every walk, and it validates too.
+        if let Ok(mut h) = ported_heap
+            && h.ray_queries.lifted() > 0
+        {
+            if let Ok(hw) = &hw
+                && h.ray_queries.lifted() == h.ray_queries.found()
+                && hw.ray_queries.lifted() == hw.ray_queries.found()
+                && (h.dxil != hw.dxil || h.ray_queries.tlas_srvs != hw.ray_queries.tlas_srvs)
+            {
+                bad.push(format!("{hash:016x}: with heap views, not DARNER_HW_RT's program"));
+            }
+            if let Some(v) = validator.as_mut() {
+                match v.validate(&mut h.dxil) {
+                    Ok(_) => validated += 1,
+                    Err(e) => bad.push(format!("{hash:016x}: the lifted program with heap views: {e}")),
+                }
+            }
+        }
+        let (Ok(plain), Ok(mut ported)) = (plain, ported) else { continue };
+        // Every walk lifted both ways: the program `DARNER_HW_RT=1` makes, byte for byte (its
+        // forced miss reaches only walks left unlifted).
+        if let Ok(hw) = &hw
+            && ported.ray_queries.lifted() == ported.ray_queries.found()
+            && hw.ray_queries.lifted() == hw.ray_queries.found()
+        {
+            if ported.dxil == hw.dxil && ported.ray_queries.tlas_srvs == hw.ray_queries.tlas_srvs {
+                same_as_hw += 1;
+            } else {
+                bad.push(format!("{hash:016x}: not DARNER_HW_RT's program"));
+            }
+        }
+        if ported.ray_queries.lifted() == 0 {
+            if plain.dxil != ported.dxil {
+                bad.push(format!("{hash:016x}: nothing lifted, yet changed"));
+            }
+        } else if let Some(v) = validator.as_mut() {
+            match v.validate(&mut ported.dxil) {
+                Ok(_) => validated += 1,
+                Err(e) => bad.push(format!("{hash:016x}: the lifted program: {e}")),
+            }
+        }
+    }
+    eprintln!(
+        "PORTED-RT: {seen} of {} programs found in {dirs:?}; {same_as_hw} the program DARNER_HW_RT=1 makes; {validated} lifted ones validated",
+        super::ported_rt::RT.len()
+    );
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// (ported) A program `ported_rt` marks is analysed as with `DARNER_HW_RT=1` (its node test
+/// found and counted, and not lifted when it is no traversal loop), but a walk left unlifted is
+/// the program's own, not the forced miss of `DARNER_HW_RT=1`; unmarked, nothing is counted
+/// and the program is as without the switch.
+#[test]
+fn a_program_ported_rt_marks_is_analysed_and_keeps_its_own_walk() {
+    for wide in [true, false] {
+        let words = program(wide, WHOLE);
+        let (plain, none) = {
+            let _g = PortedRt::on(false, false);
+            lowered(&words)
+        };
+        assert_eq!(none, super::RayQueries::default(), "wide={wide}");
+        let (marked, rq) = {
+            let _g = PortedRt::on(true, false);
+            let _h = super::ported_rt::test_here(true);
+            lowered(&words)
+        };
+        assert_eq!(rq.found(), 1, "wide={wide}: the node test is found");
+        assert_eq!(rq.lifted(), 0, "wide={wide}: and not lifted");
+        assert!(rq.why.is_some(), "wide={wide}: with a reason");
+        assert_eq!(marked, plain, "wide={wide}: the walk as without the switch");
+        let (unmarked, rq) = {
+            let _g = PortedRt::on(true, true);
+            lowered(&words)
+        };
+        assert_eq!(rq, super::RayQueries::default(), "wide={wide}");
+        assert_eq!(unmarked, plain, "wide={wide}");
+    }
+}

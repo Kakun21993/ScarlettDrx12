@@ -745,7 +745,10 @@ fn primary_write(inst: &Inst) -> Option<Value> {
 /// traversal loop into DXIL `RayQuery`.
 pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut plan = Plan::default();
-    if !super::super::hw_rt()
+    // (the port source, `DARNER_PORTED_SHADERS=1`) the programs the port source replaces with host ray queries are
+    // lifted without `DARNER_HW_RT` (`emit::ported_rt`).
+    let ported_only = !super::super::hw_rt() && super::super::ported_rt::lift_here();
+    if !(super::super::hw_rt() || ported_only)
         || parts.native.stage != HwStage::Cs
         || parts.res.bvh.is_empty()
     {
@@ -774,8 +777,16 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // every outer `bvh32` loop pair to collect all non-overlapping candidate loops!
     let mut candidates: Vec<LoopCandidate> = Vec::new();
     let mut claimed_blocks: HashSet<usize> = HashSet::new();
+    // (ported) Without `DARNER_HW_RT`, a structure from a view of the descriptor heap is a host
+    // structure only once the host says so (`ported_rt::heap_views`).
+    let heap_refused = |cand: &LoopCandidate| {
+        ported_only && matches!(cand.tlas_info.kind, TlasKind::Heap { .. }) && !super::super::ported_rt::heap_views()
+    };
+    const HEAP_REFUSED: &str = "DARNER_PORTED_SHADERS: a structure from a heap view, which the host does not bind as one";
     for bvh_site in bvh64_sites {
-        match analyze_bvh64_structure(parts, &ir, bvh_site, &claimed_blocks) {
+        match analyze_bvh64_structure(parts, &ir, bvh_site, &claimed_blocks)
+            .and_then(|c| if heap_refused(&c) { Err(HEAP_REFUSED.to_owned()) } else { Ok(c) })
+        {
             Ok(cand) => {
                 claimed_blocks.extend(cand.loop_blocks.iter().copied());
                 candidates.push(cand);
@@ -820,7 +831,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             outer_header,
             outer_blocks,
             &claimed_blocks,
-        ) {
+        )
+        .and_then(|c| if heap_refused(&c) { Err(HEAP_REFUSED.to_owned()) } else { Ok(c) })
+        {
             Ok(cand) => {
                 claimed_blocks.extend(cand.loop_blocks.iter().copied());
                 candidates.push(cand);
@@ -3491,6 +3504,32 @@ fn find_triangle_hit_info(
     let mut prebound_mask_phis = Vec::new();
     let mut seen_lanes = HashSet::new();
     let mut seen_phis = HashSet::new();
+    // What holds in every lane that runs the callback: a lane bit from the skipped walk that
+    // it forces (the `else` side of a node-type test the walk branches on, say) is bound to
+    // that, and only one it leaves open to the compare's own reading.
+    let cb_reach: Vec<(Bool, bool)> = match &cb_kind {
+        CallbackKind::Blocks { blocks, .. } => vec![(st.reach[blocks[0]], true)],
+        CallbackKind::Inline { block, start, .. } => {
+            let mut c = vec![(st.reach[*block], true)];
+            if let Some(g) = st.guards[*block][*start] {
+                c.push((g, true));
+            }
+            c
+        }
+    };
+    let forced = |lv: Value| -> Option<bool> {
+        let lane = st.bools.atom_bool(Atom::Lane(lv))?;
+        let can = |holds: bool| {
+            let mut all = cb_reach.clone();
+            all.push((lane, holds));
+            st.bools.meet(&all)
+        };
+        match (can(true), can(false)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    };
     let mut collect_bool_atoms = |b: Bool| {
         for atom in st.bools.support(b) {
             match atom {
@@ -3500,7 +3539,7 @@ fn find_triangle_hit_info(
                         && loop_blocks.contains(&site.0)
                         && !cb_site_set.contains(&site)
                     {
-                        let val = eval_pre_callback_lane_bit(
+                        let guess = eval_pre_callback_lane_bit(
                             ir,
                             site,
                             inv_d,
@@ -3509,6 +3548,10 @@ fn find_triangle_hit_info(
                             header,
                             loop_blocks,
                         );
+                        let val = match guess {
+                            PreboundLane::CandFrontFace => guess,
+                            PreboundLane::Const(_) => forced(lv).map_or(guess, PreboundLane::Const),
+                        };
                         prebound_lanes.push((lv, val));
                     }
                 }

@@ -217,6 +217,12 @@ impl Bools {
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
     }
 
+    /// The lane's bit of `atom` as a node, if some condition here reads it.
+    pub(crate) fn atom_bool(&self, atom: Atom) -> Option<Bool> {
+        let &v = self.ids.get(&atom)?;
+        self.unique.get(&(v, Bool::FALSE, Bool::TRUE)).copied()
+    }
+
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
         let mut vars = self.vars(b);

@@ -602,6 +602,10 @@ impl HostPipeline {
                         slot == darner_shader::emit::SLOT_FAULTS || slot == darner_shader::emit::SLOT_SAMPLED
                             || slot == darner_shader::emit::SLOT_MEET
                             || slot == darner_shader::emit::SLOT_PAIR_MISSES
+                            // (the port source's ray-query sites: their counters, and a replacement's
+                            // positions; `crate::rt`)
+                            || slot == darner_shader::emit::sites::SLOT_RT_COUNTS
+                            || crate::rt::is_positions_slot(slot)
                     } else {
                         slot == darner_shader::emit::SLOT_STRIDES
                             || slot == darner_shader::emit::SLOT_TABLE_STRIDES
@@ -610,6 +614,9 @@ impl HostPipeline {
                             // (a hardware ray tracing structure, `DARNER_HW_RT`)
                             || (darner_shader::emit::SLOT_TLAS_BASE..=darner_shader::emit::SLOT_TLAS_MAX)
                                 .contains(&slot)
+                            // (a host structure of the port source's sites form, `t242..`; a structure is
+                            // bound by its address alone)
+                            || darner_shader::emit::sites::is_rtas_slot(slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the

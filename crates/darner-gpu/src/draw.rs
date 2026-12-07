@@ -2933,6 +2933,11 @@ impl State {
                 _ => 0,
             };
         }
+        if kind.wrapping_sub(darner_shader::emit::sites::USER_RTAS) < u32::from(darner_shader::emit::sites::RTAS_VIEWS) {
+            // The structure view a site's ray query traces, which `bind` binds at
+            // `t<SLOT_RTAS + k>`; the shader does not read the dword.
+            return 0;
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;
@@ -3485,6 +3490,10 @@ impl State {
                     }
                 }
             }
+            // The instance arrays of the sites form's top levels bound below, by view
+            // (`crate::rt`; with the port source's builder hooks only).
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut rtas_arrays = [None::<u64>; darner_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased } in views {
                     if srv && slot == darner_shader::emit::SLOT_MEMORY {
@@ -3544,12 +3553,37 @@ impl State {
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
                             .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
-                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
-                        if gpu == 0 {
+                        // (from whichever builder builds the title's structures: `hwrt`'s,
+                        // or the port source's hooks' with `DARNER_PORTED_HOOKS=1`; `crate::rt::top_level`)
+                        let view = u32::from(slot - darner_shader::emit::SLOT_TLAS_BASE);
+                        let Some((gpu, _)) = crate::rt::top_level(list, console_va, &stage.shader.hash, view) else {
                             once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
                             return false;
-                        }
-                        // (`tlas_gpu_va` keeps the host structure on the list.)
+                        };
+                        // (`top_level` keeps the host structure on the list.)
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    if srv && darner_shader::emit::sites::is_rtas_slot(slot) {
+                        // Ours (the port source's sites form: `DARNER_PORTED_SITES=1`, `DARNER_PORTED_SHADERS=1`,
+                        // or a replacement's declared views): the host top level of the
+                        // structure view whose table and dword the user-data entry of kind
+                        // `USER_RTAS + k` names (the shader does not read that dword).
+                        let k = slot - darner_shader::emit::sites::SLOT_RTAS;
+                        let kind = darner_shader::emit::sites::USER_RTAS + u32::from(k);
+                        let console_va = t
+                            .host
+                            .user_data
+                            .iter()
+                            .find(|u| u.root == RootType::Other(kind))
+                            .map_or(0, |u| self.view_address(compute, u.slot, u.dword));
+                        let Some((gpu, array)) = crate::rt::top_level(list, console_va, &stage.shader.hash, u32::from(k)) else {
+                            once!(slot, "a ray query of a site without host structures: the dispatch is dropped");
+                            return false;
+                        };
+                        // (its instance array, for a replacement's positions `u<SLOT_INSTANCES + k>`)
+                        rtas_arrays[usize::from(k)] = array;
                         self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
                         continue;
                     }
@@ -3587,6 +3621,32 @@ impl State {
                 }
             }
             for &RootViewBinding { slot, param, .. } in &stage.root_uavs {
+                if slot == darner_shader::emit::sites::SLOT_RT_COUNTS {
+                    // Ours: the counters of the port source's ray-query sites (diagnostics builds).
+                    // (The buffer lives as long as the process.)
+                    let Some(gpu) = crate::rt::counters_any() else {
+                        once!("a ray-query site's counters could not be made: the dispatch is dropped");
+                        return false;
+                    };
+                    self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
+                    continue;
+                }
+                if crate::rt::is_positions_slot(slot) {
+                    // Ours: the positions' pool, or the instance array of the top level bound
+                    // at structure view k (a replacement that declares positions; only the port source's
+                    // builder hooks keep them, `crate::rt`).
+                    let gpu = match crate::rt::instances_view(slot) {
+                        Some(k) => rtas_arrays[k],
+                        None => crate::rt::pool(),
+                    };
+                    let Some(gpu) = gpu else {
+                        once!(slot, "a shader reads triangle positions the host side does not keep: the dispatch is dropped");
+                        return false;
+                    };
+                    // (The pool lives as long as the process, an array while the list holds it.)
+                    self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
+                    continue;
+                }
                 if slot == darner_shader::emit::SLOT_PAIR_MISSES {
                     // Ours: where a console wave's halves note a meeting that ran out.
                     // (The buffer lives as long as the process.)

@@ -27,6 +27,27 @@ with the port. The branch is not public, so where the ROADMAP says nothing, the 
 | `DARNER_STREAM_ARENA` | The title's streaming pager is replaced by an arena of ours, committed as it is handed out, in place of its physical pool. | `crates/*-gpu/src/pager.rs`, `apps/*/src/hooks.rs` (`stream_pager`). Always on in the port source (`apps/*/src/run.rs:213`). | `crates/darner-hle/src/pager.rs`, `apps/darner/src/run.rs` | Off. `1` turns it on (`pager.rs:68`). | Work in progress: commit d17debbc4 says it "crashes without the texture port"; marked experimental (`run.rs:894`). | Removed with the file, as `DARNER_STREAM_BUDGET_MB` (A9). |
 | `DARNER_PIPELINE_RELEASE` | A graphics pipeline made ahead that no draw has asked for is let go once made; a draw that needs it later loads it from the pipeline library. | `crates/*-gpu/src/pipeline/make.rs` (`Pending::make`, lines 174-190). Always on in the port source (no switch found). | `crates/darner-gpu/src/pipeline/make.rs` (lines 493-511) | **On.** `0` turns it off (`make.rs:509-510`). | The doc comment still ends "Off by default until measured" (`make.rs:503`); the code is on (note 7). | Not stated (rebar not public). |
 
+## Replacement shaders made at run time (`DARNER_PORTED_SHADERS`)
+
+The port source replaces a number of the title's programs with hand-written shaders. Darner
+ships none of them and no title code: with `DARNER_PORTED_SHADERS=1` the translator makes the
+same change at run time, from the title's own program, for the programs the port source
+replaces (named by hash only). A program whose rule does not hold, or whose form does not
+translate, is translated as before, with the reason in the log. Off by default (unset or any
+value but `1`); the shader cache keys on it (`SWITCHES` in `crates/darner-shader/src/lib.rs`).
+
+| Programs | What changes | Darner file |
+|---|---|---|
+| Ray-tracing compute programs (64) | Each walk of the console's ray-tracing structure becomes a host DXR 1.1 ray query, as `DARNER_HW_RT=1` does for every program; not with `DARNER_HW_RT=1` or `DARNER_BVH_BUILDER=1`, or on a host without inline ray queries. Log tag `PORTED-RT`. | `crates/darner-shader/src/emit/ported_rt.rs`, `crates/darner-gpu/src/rt.rs`, `hwrt.rs`, `draw.rs` |
+| Water and volumetric compute programs (8) | The console wave kept whole (folded form), and the console's own loop exits in place of the 4,096-round guard. Log tag `PORTED-WATER`. | `crates/darner-shader/src/emit/ported_water.rs` |
+| Projected-decal and tile programs | The by-hash forms without `DARNER_PORTED_BY_HASH`, quad-gradient sampling in the two resolves, batched LDS clears. | `crates/darner-shader/src/emit/ported_misc.rs` |
+| Light atlas, two tile filters, binning pass, final pass | The console wave's values for every lane, and a loop limit of their own. Log tag `PORTED-MISC2`. | `crates/darner-shader/src/emit/ported_misc2.rs` |
+
+Tests that need captured console programs read them from `DARNER_PORTED_CAPTURE` or
+`DARNER_PORTED_RT_SHADERS` and are skipped without them. `ported_match_tests.rs` (ignored by
+default, `PORTED_MATCH_*` variables) compares the translation with a locally compiled
+replacement on the host GPU; neither the programs nor the replacements are in the repository.
+
 ## Notes
 
 1. **Heap feed.** The port source feeds the title's whole graphics heap to one buffer on the card, from

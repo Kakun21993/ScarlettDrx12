@@ -160,6 +160,9 @@ mod alike;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// (ported) Translation vs the port source's replacement on the host GPU, per program (ignored by default).
+#[cfg(all(test, windows))]
+mod ported_match_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -513,6 +516,15 @@ pub fn ported_sites() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SITES").is_some_and(|v| v == "1"))
 }
 
+/// (ported) `DARNER_PORTED_SHADERS=1` (off by default): the port source's replacement shaders, made at run
+/// time: the programs the port source replaces by hand get the change the port source made, from the title's own
+/// program, where the rule's check holds (else translated as before). Part of the
+/// translation: the shader cache keys on it ([`SWITCHES`]).
+pub fn ported_shaders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SHADERS").is_some_and(|v| v == "1"))
+}
+
 /// (ported) `DARNER_PORTED_LIVE_QUADS=1` (off by default): a pixel program's killed lanes go on
 /// with their quad where the console's whole-quad mode keeps them
 /// ([`structure::live_quad_sources`]); a program that does not translate so is translated
@@ -529,7 +541,7 @@ pub fn ported_live_quads() -> bool {
 /// apply to the programs they name. Off, those programs translate as every other.
 pub fn ported_by_hash() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_BY_HASH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_BY_HASH").is_some_and(|v| v == "1")) || ported_misc::by_hash_here()
 }
 
 /// (ported) `DARNER_PORTED_LOCAL_AS_IS=1` (off by default): in [`emit`]'s wave64 forms, each
@@ -679,7 +691,7 @@ const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "7b2c3c1db2298f44:1024";
 
 /// The loop limit of its own `DARNER_SHADER_LOOP_LIMIT_OF` names for the program in `container`.
 pub fn program_loop_limit(container: &[u8]) -> Option<u32> {
-    program_loop_limit_in(program_loop_limits(), container)
+    program_loop_limit_in(program_loop_limits(), container).or_else(|| ported_water::loop_limit(container)).or_else(|| ported_misc2::loop_limit(container))
 }
 
 /// `DARNER_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16 hex digits and a
@@ -959,6 +971,11 @@ pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod water_tile_append;
+use lower::ported_misc;
+mod ported_rt;
+pub use ported_rt::{set_host_ray_queries, set_host_structure_views};
+mod ported_water;
+mod ported_misc2;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = darner_tracy::zone!("shader: translate");
@@ -984,6 +1001,8 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
+    // (the port source, `DARNER_PORTED_SHADERS=1`) the port source's ray-tracing programs: their walks lifted ([`ported_rt`]).
+    let _ported_rt = ported_rt::enter(&c);
     // (the port source, `DARNER_PORTED_SITES=1`) Host ray queries in place of listed structure walks
     // ([`sites`]); as before if that form does not translate.
     if ported_sites()
@@ -1140,6 +1159,7 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = darner_tracy::zone!("shader: emit");
+    let _ported_misc = ported_misc::enter(c); // (the port source, `DARNER_PORTED_SHADERS=1`: [`ported_misc`])
     // (the port source, with [`ported_by_hash`]) waves whose lanes all left are gone in the programs
     // `by_hash` names ([`ir::with_gone`]).
     let gone = ported_by_hash() && by_hash::stripped_gone(c);
@@ -1317,6 +1337,9 @@ fn emit_strict(
             return local.map(|(shader, _)| shader);
         }
     }
+    // (the port source, `DARNER_PORTED_SHADERS=1`) the console wave whole, for the water programs [`ported_water`] names
+    if let Some(shader) = ported_water::whole_wave(c, native, p) { return Ok(shader); }
+    if let Some(shader) = ported_misc2::whole_wave(c, native, p) { return Ok(shader); }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every

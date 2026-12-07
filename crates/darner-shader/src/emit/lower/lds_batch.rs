@@ -34,7 +34,7 @@ pub(crate) fn on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_LDS_BATCH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DARNER_LDS_BATCH").is_some_and(|v| v == "1")) || super::ported_misc::lds_batch_here()
 }
 
 #[cfg(test)]
