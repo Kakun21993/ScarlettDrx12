@@ -9394,6 +9394,26 @@ pub(crate) fn walls_trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_WALLS_TRACE").is_some_and(|v| v == "1" || v == "2"))
 }
 
+/// The copies of title textures read back that the lists of a submission
+/// recorded at their closes ([`crate::texback`]), seen in the order the lists
+/// run, before any of them is sent ([`crate::texback::submitted`]).
+fn texture_backs_submitted(runs: &[&HostList]) {
+    let keys: Vec<Vec<crate::texback::Key>> =
+        runs.iter().map(|run| run.deferred().texture_backs.iter().map(crate::texback::Back::key).collect()).collect();
+    if keys.iter().all(Vec::is_empty) {
+        return;
+    }
+    let superseded = crate::texback::superseded(&keys);
+    for ((run, keys), superseded) in runs.iter().zip(&keys).zip(superseded) {
+        if keys.is_empty() {
+            continue;
+        }
+        for (back, superseded) in run.deferred().texture_backs.iter_mut().zip(superseded) {
+            crate::texback::submitted(back, superseded);
+        }
+    }
+}
+
 /// After `list` has run: the texels its read-backs copied into host
 /// buffers of ours go to the title's memory (`HostList::defer_read_back`).
 ///
@@ -12632,6 +12652,7 @@ impl Host {
             None => runs,
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
+        texture_backs_submitted(runs);
         // The plan for two queues: the textures' states before the preludes
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
@@ -20645,6 +20666,7 @@ impl Meter {
         crate::shadow::class_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        crate::texback::line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();

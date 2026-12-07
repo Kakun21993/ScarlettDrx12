@@ -607,6 +607,21 @@ impl Back {
         (self.ticket.at, self.ticket.end)
     }
 
+    /// The texture and the title memory its texels go to: copies with the same key land the
+    /// same bytes in the same place.
+    pub(crate) fn key(&self) -> Key {
+        (self.ticket.owner, self.ticket.at, self.ticket.end)
+    }
+
+    /// The texels the copy takes, over all its subresources.
+    fn texels(&self) -> u64 {
+        self.footprints
+            .subresources
+            .iter()
+            .map(|(f, _)| u64::from(f.Footprint.Width) * u64::from(f.Footprint.Height) * u64::from(f.Footprint.Depth))
+            .sum()
+    }
+
     pub(crate) fn recycle(mut self) {
         if let Some(card) = &mut self.card
             && let Some((buffer, pooled)) = card.linear.take()
@@ -658,7 +673,9 @@ fn record_texture(
         match record_on_card(host, list, texture, &layout, &ticket, &footprints) {
             Some(card) => {
                 crate::rebar_pool::back_card(bytes);
-                return Some(Back { buffer: ReadBack(None), footprints, layout, ticket, card: Some(card) });
+                let back = Back { buffer: ReadBack(None), footprints, layout, ticket, card: Some(card) };
+                count(RECORDED, back.texels());
+                return Some(back);
             }
             None => crate::rebar_pool::back_left(bytes),
         }
@@ -681,7 +698,9 @@ fn record_texture(
         // SAFETY: an open list; the texture is in the copy-source state.
         { crate::texcopy::region(crate::texcopy::Cause::ReadBack, &to, &from, None); let _m = crate::marks::copy(list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
-    Some(Back { buffer, footprints, layout, ticket, card: None })
+    let back = Back { buffer, footprints, layout, ticket, card: None };
+    count(RECORDED, back.texels());
+    Some(back)
 }
 
 /// The pattern tables of a layout, in a buffer of their own that stays (one for each kind of
@@ -873,6 +892,7 @@ pub(crate) fn land(back: &Back) {
     // landing: the range is declared written to the title's reads (`texture_back_ranges`), and the
     // epoch is recorded.
     if back.card.is_some() {
+        count(CARD_LANDED, 0);
         if crate::watch::epochs_on() {
             let (at, end) = back.range();
             crate::watch::record_write_epoch(at, end - at);
@@ -948,6 +968,7 @@ pub(crate) fn land(back: &Back) {
     if !landed {
         return;
     }
+    count(LANDED, 0);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         if compare {
@@ -972,6 +993,86 @@ static SAME: AtomicU64 = AtomicU64::new(0);
 fn same() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DARNER_TEXBACK_SAME"))
+}
+
+/// A copy's texture and title memory ([`Back::key`]): owner, first and end address.
+pub(crate) type Key = (usize, usize, usize);
+
+/// Since the last frame-rate line ([`line`]), each as a count and its texels: copies recorded,
+/// distinct textures copied in a frame (counted at submission), copies a later list of the same
+/// submission copied again ("superseded": their bytes are overwritten before the title can read
+/// them, which it does only once the submission has run), landings by the CPU and by the card
+/// (no texels).
+static STATS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+const RECORDED: usize = 0;
+const DISTINCT: usize = 1;
+const SUPERSEDED: usize = 2;
+const LANDED: usize = 3;
+const CARD_LANDED: usize = 4;
+
+fn count(what: usize, texels: u64) {
+    STATS[what][0].fetch_add(1, Ordering::Relaxed);
+    if texels != 0 {
+        STATS[what][1].fetch_add(texels, Ordering::Relaxed);
+    }
+}
+
+/// For the copies of one submission, list by list in the order the lists run (each copy by its
+/// [`Key`]): whether a later copy of the submission, in a later list or later in the same one,
+/// lands the same bytes in the same place.
+pub(crate) fn superseded(lists: &[Vec<Key>]) -> Vec<Vec<bool>> {
+    let mut later = std::collections::HashSet::new();
+    let mut out: Vec<Vec<bool>> = lists.iter().map(|keys| vec![false; keys.len()]).collect();
+    for (keys, gone) in lists.iter().zip(out.iter_mut()).rev() {
+        for (key, gone) in keys.iter().zip(gone.iter_mut()).rev() {
+            *gone = !later.insert(*key);
+        }
+    }
+    out
+}
+
+/// A copy of a list being submitted, `superseded` if a later one of the submission lands the same
+/// ([`superseded`]): counted.
+pub(crate) fn submitted(back: &mut Back, superseded: bool) {
+    static SEEN: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+    let texels = back.texels();
+    let frame = crate::frame::current();
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashMap::new);
+        if seen.len() >= 4096 {
+            seen.retain(|_, f| *f == frame);
+        }
+        if seen.insert(back.ticket.owner, frame) != Some(frame) {
+            count(DISTINCT, texels);
+        }
+    }
+    if superseded {
+        count(SUPERSEDED, texels);
+    }
+}
+
+/// For the frame-rate line: what the read-backs did per frame since the last one.
+pub(crate) fn line(frames: f64) {
+    let t: Vec<[f64; 2]> = STATS
+        .iter()
+        .map(|s| [s[0].swap(0, Ordering::Relaxed) as f64 / frames, s[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e6])
+        .collect();
+    if t.iter().all(|s| s[0] == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "textures back per frame (DARNER_TEXTURE_BACK): {:.1} copies recorded ({:.2} megatexels), {:.1} distinct textures ({:.2}), \
+         {:.1} copies superseded by a later one in the same submission ({:.2}); {:.1} landed by the CPU, {:.1} by the card",
+        t[RECORDED][0],
+        t[RECORDED][1],
+        t[DISTINCT][0],
+        t[DISTINCT][1],
+        t[SUPERSEDED][0],
+        t[SUPERSEDED][1],
+        t[LANDED][0],
+        t[CARD_LANDED][0],
+    );
 }
 
 
