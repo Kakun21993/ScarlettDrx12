@@ -10,7 +10,10 @@
 //! (in place of Larp's `Host::tiles_send` and `geometry_tiles_sent`), the ray
 //! tracing classes and `LARP_RT_WHOLE` are left out, and the tests are new.
 //! `crate::host`'s `pieces_send` calls [`send`] on the host's queue, where
-//! the pieces' copies follow on the same queue and need no wait.
+//! the pieces' copies follow on the same queue and need no wait. The stream
+//! windows (`crate::streamwin`, `DARNER_STREAM_WINDOWS=fill`) are buffers of
+//! their own class ([`Class::Stream`]) on the same heaps and the same send,
+//! their fills behind it on the same queue.
 //!
 //! A [`Sparse`] is a D3D12 reserved buffer (`CreateReservedResource`): its
 //! address range is its whole size, and card memory is mapped into it chunk by
@@ -81,10 +84,12 @@ const IDLE_US: u64 = 2_000_000;
 pub(crate) enum Class {
     /// The buffers of streamed buffers' pieces.
     Geometry = 0,
+    /// The write-once stream windows (`crate::streamwin`, `DARNER_STREAM_WINDOWS=fill`).
+    Stream = 1,
 }
 
 /// How many [`Class`]es there are.
-const CLASSES: usize = 1;
+const CLASSES: usize = 2;
 
 impl Class {
     /// The least tiled resources tier a buffer of it is reserved at: where a
@@ -92,7 +97,9 @@ impl Class {
     /// comment), the second.
     fn tier(self) -> i32 {
         match self {
-            Class::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
+            // (A fill queued for a chunk released before its mapping went out writes a NULL
+            // mapping: dropped only from tier 2.)
+            Class::Geometry | Class::Stream => D3D12_TILED_RESOURCES_TIER_2.0,
         }
     }
 }
@@ -767,6 +774,12 @@ pub(crate) struct Counts {
     /// another thread had given memory first (the piece taken went back).
     pub(crate) unlocked: u64,
     pub(crate) lost: u64,
+}
+
+/// Of `class`, without taking the counts since the last report: bytes with memory (chunks taken
+/// or mapped), chunks mapped.
+pub(crate) fn held(class: Class) -> (u64, u64) {
+    (HELD[class as usize].load(Ordering::Relaxed), MAPPED[class as usize].load(Ordering::Relaxed))
 }
 
 /// [`Counts`] of `class` (the report takes those since the last).

@@ -12231,12 +12231,33 @@ impl Host {
     /// submits the list after that, and this submission's take (or an
     /// earlier one's) holds the copy. Sent here, before the lists of this
     /// submission are sent (here or by the sender thread), on the same queue.
+    ///
+    /// With `DARNER_STREAM_WINDOWS=fill` the stream windows' fills
+    /// (`crate::streamwin::take`) go here too, in this order: the fills are
+    /// taken first, so every tile a fill taken writes had its mapping asked
+    /// for before `crate::sparse::send`, which sends it now; then the fills
+    /// ([`Host::stream_fills`]); then the submission's lists, all on this
+    /// queue.
     fn pieces_send(&self, number: u64) {
-        if !crate::pieces::on() {
+        let pieces = crate::pieces::on();
+        let fill = crate::streamwin::filling();
+        if !pieces && !fill {
             return;
         }
+        let fills = if fill { crate::streamwin::take() } else { None };
         // (On one queue nothing waits for the mappings: its bool is for a copy queue.)
         let _ = crate::sparse::send(&self.queue);
+        if pieces {
+            self.pieces_copies(number);
+        }
+        if let Some(fills) = fills {
+            self.stream_fills(number, fills);
+        }
+    }
+
+    /// The pieces' bytes waiting to go up, sent ahead of submission
+    /// `number`'s lists ([`Host::pieces_send`]).
+    fn pieces_copies(&self, number: u64) {
         let copies = crate::pieces::take();
         if copies.is_empty() {
             return;
@@ -12286,6 +12307,82 @@ impl Host {
         }
         // Sources and destinations until this submission, behind the copies, has finished.
         retire(copies);
+    }
+
+    /// The stream windows' fills (`DARNER_STREAM_WINDOWS=fill`), sent ahead
+    /// of submission `number`'s lists, behind the tile mappings
+    /// ([`Host::pieces_send`]): the copies from upload memory into the
+    /// window buffers, then the sampled read-backs of what they wrote. The
+    /// window buffers stay in the common state between submissions; a copy
+    /// into one promotes it, so a read-back of it in the same list is put
+    /// behind a barrier, and it goes back to the common state after.
+    fn stream_fills(&self, number: u64, batch: crate::streamwin::Batch) {
+        if batch.copies.is_empty() {
+            crate::streamwin::sent(batch, number);
+            return;
+        }
+        // A list of ours that ran before a finished submission is free again.
+        static LISTS: Mutex<Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>> = Mutex::new(Vec::new());
+        let finished = FINISHED.load(Ordering::Acquire);
+        let free = {
+            let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            lists.iter().position(|l| l.0 <= finished).map(|i| lists.swap_remove(i))
+        };
+        // The window buffers read back (each once).
+        let mut read: Vec<&ID3D12Resource> = Vec::new();
+        for p in &batch.probes {
+            if !read.iter().any(|w| w.as_raw() == p.window.as_raw()) {
+                read.push(&p.window);
+            }
+        }
+        // SAFETY: an allocator no list of the card's uses any more, or a new
+        // one; live buffers, the ranges inside them (cut by `crate::streamwin`);
+        // every buffer read back was written by a copy of this list before.
+        let made = unsafe {
+            (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+                let (allocator, list) = match free {
+                    Some((_, allocator, list)) => {
+                        allocator.Reset()?;
+                        list.Reset(&allocator, None)?;
+                        (allocator, list)
+                    }
+                    None => {
+                        let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let list: ID3D12GraphicsCommandList =
+                            self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        name(&list, || "the stream windows' fills".into());
+                        (allocator, list)
+                    }
+                };
+                for c in &batch.copies {
+                    list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len);
+                }
+                if !read.is_empty() {
+                    let to_read: Vec<_> =
+                        read.iter().map(|w| transition(w, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)).collect();
+                    list.ResourceBarrier(&to_read);
+                    for p in &batch.probes {
+                        list.CopyBufferRegion(&p.back, 0, &p.window, p.at, p.len);
+                    }
+                    let back: Vec<_> =
+                        read.iter().map(|w| transition(w, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)).collect();
+                    list.ResourceBarrier(&back);
+                }
+                list.Close()?;
+                before_send(&self.queue);
+                let _cq = compute_queue::to_queue(&self.queue);
+                self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok((allocator, list))
+            })()
+        };
+        match made {
+            Ok((allocator, list)) => {
+                self.card_sent();
+                LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, allocator, list));
+            }
+            Err(e) => fail(format_args!("the stream windows' fills could not be sent ({e})")),
+        }
+        crate::streamwin::sent(batch, number);
     }
 
     /// [`Host::execute`], or with `late` the first half of

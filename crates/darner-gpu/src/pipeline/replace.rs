@@ -439,6 +439,7 @@ mod tests {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            table_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: vec![4],
             root_indexed_views: Vec::new(),
