@@ -964,6 +964,8 @@ fn sweep() {
     crate::pagenotes::tick();
     // Streamed chunks' final ranges, if asked for (`DARNER_STREAMED_FINAL`).
     crate::streamed::tick();
+    // Write-once stream windows, counted (`DARNER_STREAM_WINDOWS=count`).
+    crate::streamwin::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("DARNER_SWEEP").is_none_or(|v| v != "0")) {
         return;

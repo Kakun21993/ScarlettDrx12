@@ -99,6 +99,8 @@ mod fileback;
 pub mod finals;
 #[cfg(windows)]
 pub mod streamed;
+#[cfg(windows)]
+pub mod streamwin;
 /// Configure optional file-backed CPU mirrors before the GPU is initialised.
 /// The caller must validate this absolute folder with `ensure_outside_repo`.
 /// Only submission-owned two-sided copies use it; no file is imported by D3D12.

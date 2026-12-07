@@ -13104,7 +13104,11 @@ fn find_root_cbv_now(address: u64) -> Option<RootCbv> {
                 return Some(RootCbv::Scratch(len));
             }
             let end = address.checked_add(1)?;
-            loose(address, end, true, false).map(RootCbv::Shadow)
+            let found = loose(address, end, true, false);
+            if found.is_some() {
+                crate::streamwin::loose_answer(address);
+            }
+            found.map(RootCbv::Shadow)
         }
     }
 }
@@ -13152,7 +13156,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         BufferHit::Found(shadow) => shadow,
         BufferHit::Miss => {
             let end = address.checked_add(len.max(1))?;
-            loose(address, end, len <= 1, any)
+            let found = loose(address, end, len <= 1, any);
+            if found.is_some() {
+                crate::streamwin::loose_answer(address);
+            }
+            found
         }
     }
 }
@@ -13160,6 +13168,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     // A piece's address: the buffer of pieces there, never a window or a copy of title memory.
     if crate::pieces::holds(address, len) {
+        crate::streamwin::piece_answer();
         return BufferHit::Found(piece_copy_at(address));
     }
     let quick = quick_find();

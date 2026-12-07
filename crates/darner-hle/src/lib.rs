@@ -99,6 +99,10 @@ pub use darner_gpu::transient_census;
 /// `stream_pager` detours tell it).
 #[cfg(windows)]
 pub use darner_gpu::streamed;
+/// Write-once stream windows, counted (`DARNER_STREAM_WINDOWS=count`;
+/// `apps/darner`'s `stream_pager` detours tell it).
+#[cfg(windows)]
+pub use darner_gpu::streamwin;
 /// Streamed buffers as pieces (`DARNER_PIECES`) and the root views' sizes;
 /// `apps/darner`'s `pieces` replacements tell them.
 #[cfg(windows)]

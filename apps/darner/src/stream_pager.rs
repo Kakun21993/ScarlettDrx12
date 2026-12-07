@@ -22,6 +22,10 @@
 //! it: the piece range reserved after the pager's init, every chunk the
 //! title's pager takes back (before its function runs) as released, and
 //! the vertex-copy fills.
+//!
+//! With `DARNER_STREAM_WINDOWS=count` the same detours are placed and tell
+//! `darner_gpu::streamwin` each placement's physical chunks and their
+//! releases (the ones told to `streamed`), for counting only.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -45,6 +49,14 @@ static PIECES: AtomicBool = AtomicBool::new(false);
 
 fn pieces() -> bool {
     PIECES.load(Ordering::Acquire)
+}
+
+/// Whether the detours tell `streamwin` (`DARNER_STREAM_WINDOWS=count`): set
+/// once all of them are placed, as [`FINAL`].
+static WINDOWED: AtomicBool = AtomicBool::new(false);
+
+fn windowed() -> bool {
+    WINDOWED.load(Ordering::Acquire)
 }
 
 /// `[at, at + len)` of the pager's memory goes back: the pieces over it are
@@ -209,8 +221,8 @@ extern "system" fn pager_init(window_size: u64, pool_size: u64) -> u64 {
     INIT_OUT[2].store(read(2), Ordering::Relaxed);
     INIT_OUT[3].store(result & 0xff, Ordering::Relaxed);
     INIT_SEEN.fetch_add(1, Ordering::Release);
-    // (Pieces ask `streamed` where the CPU window is.)
-    if finals() || pieces() {
+    // (Pieces and the stream windows ask `streamed` where the CPU window is.)
+    if finals() || pieces() || windowed() {
         tell_windows();
     }
     // The piece range beside the windows, of their size (Larp: by the same
@@ -304,12 +316,17 @@ extern "system" fn chunks_placed(map: *const u8) -> u64 {
     let result = original(map);
     // The map's physical chunks are final from now on (Larp's `chunks_placed`,
     // which replaces the function; here it ran).
-    if finals() {
+    if finals() || windowed() {
         tell_windows();
         let mut chunks = [(0usize, 0usize); CHUNKS];
         // SAFETY: as above.
         let n = unsafe { physical_chunks(map, &mut chunks) };
-        streamed::placed(&chunks[..n]);
+        if finals() {
+            streamed::placed(&chunks[..n]);
+        }
+        if windowed() {
+            darner_hle::streamwin::placed(&chunks[..n]);
+        }
     }
     result
 }
@@ -324,6 +341,9 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
     // final before it can be handed out again (Larp's `chunk_released`).
     if finals() && is_physical & 0xff != 0 {
         streamed::released(address as usize, size as usize, Release::Chunk);
+    }
+    if windowed() && is_physical & 0xff != 0 {
+        darner_hle::streamwin::released(address as usize, size as usize);
     }
     if finals() {
         let kind = if is_physical & 0xff != 0 { streamed::ChunkKind::Physical } else { streamed::ChunkKind::Virtual };
@@ -355,6 +375,17 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
         // SAFETY: as above.
         for (at, _, kind) in unsafe { all_chunks(map) } {
             streamed::taken_back(at, Some(kind));
+        }
+    }
+    // The same chunks, for the stream windows.
+    if windowed() && !map.is_null() {
+        let mut chunks = [(0usize, 0usize); CHUNKS];
+        // SAFETY: the map the title passed, alive for this call.
+        let (whole, n) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map, &mut chunks)) };
+        for &(address, size) in &chunks[..n] {
+            if whole || size < 0x801 {
+                darner_hle::streamwin::released(address, size);
+            }
         }
     }
     // The same chunks go back here; the rest through the single-chunk free.
@@ -472,7 +503,8 @@ pub fn stream_pager(hooks: &'static Hooks, base: usize) {
     let counting = std::env::var("DARNER_STREAM_PAGER").as_deref() == Ok("count");
     let telling = streamed::on();
     let pieced = crate::pieces::told();
-    if !counting && !telling && !pieced {
+    let windows = darner_hle::streamwin::counting();
+    if !counting && !telling && !pieced && !windows {
         return;
     }
     let (Some(p), Some(s)) = (hooks.stream_pager, hooks.streamed) else {
@@ -528,6 +560,11 @@ pub fn stream_pager(hooks: &'static Hooks, base: usize) {
     if telling && all {
         FINAL.store(true, Ordering::Release);
     }
+    if windows && all {
+        WINDOWED.store(true, Ordering::Release);
+    } else if windows {
+        log::say(true, format_args!("DARNER_STREAM_WINDOWS=count: not all stream pager hooks are placed; nothing is counted"));
+    }
     if pieced && all {
         PIECES.store(true, Ordering::Release);
     } else if pieced {
@@ -535,9 +572,10 @@ pub fn stream_pager(hooks: &'static Hooks, base: usize) {
     }
     log::info(format_args!(
         "stream pager hooks placed (DARNER_STREAM_PAGER=count: {counting}; DARNER_STREAMED_FINAL=1: {}; \
-         DARNER_PIECES=1: {}): the pager's calls are counted{}",
+         DARNER_PIECES=1: {}; DARNER_STREAM_WINDOWS=count: {}): the pager's calls are counted{}",
         telling && all,
         pieced && all,
+        windows && all,
         if telling && all { ", and streamed chunks are final from placement to release" } else { "" }
     ));
     if telling && !all {

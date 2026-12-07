@@ -82,7 +82,7 @@ impl Windows {
 /// The windows: A's base, size, B's base. Size 0: not told yet.
 static WINDOWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
-fn windows() -> Option<Windows> {
+pub(crate) fn windows() -> Option<Windows> {
     // The size is stored last with release: a reader that sees it sees the
     // bases of the same call (the windows are told once).
     let size = WINDOWS[1].load(Ordering::Acquire);
@@ -322,6 +322,8 @@ static OUTSIDE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// lock where they take one.
 #[inline]
 pub(crate) fn write_seen(site: Site, at: usize, len: usize, copy_back: bool) {
+    // (`DARNER_STREAM_WINDOWS=count`: the chunks it ends there, counted.)
+    crate::streamwin::write_seen(at, len, copy_back);
     if !on() {
         return;
     }
