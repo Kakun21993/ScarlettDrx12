@@ -3462,6 +3462,15 @@ pub(crate) extern "system" fn create_placed_srv(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         #[cfg(feature = "diagnostics")]
         off16::placed(false, &resource, &desc);
+        // A mip handle where the address was (with the mip streaming
+        // replacements placed): the view of the handle's texture
+        // (`crate::mips`; the title's view writers call it directly).
+        if crate::mips::installed() && crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+            let resource = crate::resource::placed_desc_key(&resource);
+            let (_, desc) = normal_placed(false, resource, desc);
+            crate::mips::view_of(&resource, &desc, handle, true);
+            return;
+        }
         let (resource, desc) = normal_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
