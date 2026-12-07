@@ -43,6 +43,11 @@
 //! name replaced by its host structure's card address ([`INSTANCES`]: an
 //! instance naming no host structure gets mask 0 and no structure, counted).
 //!
+//! The console's packed index format 53 and its quantised vertex format 16
+//! are decoded on the card by passes of ours before the builds ([`DECODE`],
+//! [`POSITIONS`]), into 16-bit indices and R32G32B32_FLOAT positions, the
+//! formats the prebuild is told.
+//!
 //! Kept from ours, which Larp has not (`super`'s module comment, #3706): a
 //! triangle naming a vertex at or past `VertexCount` becomes `0,0,0` (the
 //! title's 16- and 32-bit indices are copied on the card, as 32-bit, at every
@@ -259,8 +264,13 @@ const C_COMPACT_UNREAD: usize = 48;
 const C_UPDATE_RESIZED: usize = 49;
 const C_POST_UNFLAGGED: usize = 50;
 const C_POST_NO_BUFFER: usize = 51;
+/// Packed index buffers decoded on the card; quantised position buffers
+/// decoded, their vertices.
+const C_DECODED: usize = 52;
+const C_POSITIONS: usize = 53;
+const C_POSITION_VERTICES: usize = 54;
 /// Builds refused, by [`Refusal`]; then prebuilds answered 0, by the same.
-const C_REFUSED: usize = 52;
+const C_REFUSED: usize = 55;
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 const C_COUNT: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
 static C: [AtomicU64; C_COUNT] = [const { AtomicU64::new(0) }; C_COUNT];
@@ -1035,6 +1045,12 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    /// Bottom level: packed index buffers to decode (geometry, source,
+    /// triangles, corner swap, vertices).
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
+    /// Bottom level: quantised positions (vertex format 16) to decode
+    /// (geometry, source of the header and vertices, vertices, stride).
+    positions: Vec<(usize, (u64, u64), u32, u32)>,
     /// Bottom level, ours: the title's 16- or 32-bit indices to clamp
     /// (geometry, host address, triangles, vertices, 4-byte indices).
     clamps: Vec<(usize, u64, u32, u32, bool)>,
@@ -1343,6 +1359,8 @@ fn job(dest: u64, inputs: u64, copies: &mut Copies) -> Option<Job> {
         flags,
         count,
         geometries: Vec::new(),
+        decodes: Vec::new(),
+        positions: Vec::new(),
         clamps: Vec::new(),
         sanes: Vec::new(),
         transforms: Vec::new(),
@@ -1374,6 +1392,16 @@ fn job(dest: u64, inputs: u64, copies: &mut Copies) -> Option<Job> {
         match geometry(at + i * 56, &mut found) {
             Ok(g) => {
                 let k = job.geometries.len();
+                if let Some((source, triangles, swap)) = g.decode {
+                    // SAFETY: triangle descriptions (`geometry` makes only those).
+                    let vertices = unsafe { g.desc.Anonymous.Triangles.VertexCount };
+                    job.decodes.push((k, source, triangles, swap, vertices));
+                }
+                if let Some((source, stride)) = g.positions {
+                    // SAFETY: as above.
+                    let vertices = unsafe { g.desc.Anonymous.Triangles.VertexCount };
+                    job.positions.push((k, source, vertices, stride));
+                }
                 if let Some((source, triangles, vertices, wide)) = g.clamp {
                     job.clamps.push((k, source, triangles, vertices, wide));
                 }
@@ -1400,6 +1428,12 @@ fn size_job(mgr: &super::HwRtManager, job: &mut Job) {
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
         geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+    }
+    for g in job.decodes.iter().map(|d| d.0).chain(job.clamps.iter().map(|c| c.0)) {
+        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+    }
+    for g in job.positions.iter().map(|p| p.0).chain(job.sanes.iter().map(|s| s.0)) {
+        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
@@ -1467,6 +1501,7 @@ struct Described {
     ib: u64,
     vb: u64,
     stride: u64,
+    swap: bool,
 }
 
 /// The geometry description (56 bytes) at `g` in host form, reading no
@@ -1491,21 +1526,23 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2
     // of a packed index buffer's triangles.
     let stride = stride_word & 0x7FFF;
-    // The console's quantised positions (format 16) are not decoded here.
-    if vertex_format == 16 {
-        return Err(Refusal::VertexFormat);
-    }
+    let swap = stride_word & 0x8000 != 0;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     if vertices > 0 && stride % comp != 0 {
         return Err(Refusal::Alignment);
     }
-    // What the build reads: format 6 sanitised at a stride of 12 (ours),
-    // else the title's vertices.
-    let stride_host = if vertex_format == 6 { 12 } else { stride };
+    // What the build reads: the decoded positions of format 16, format 6
+    // sanitised at a stride of 12 (ours), else the title's vertices.
+    let (vertex_host, stride_host) = match vertex_format {
+        16 => (DXGI_FORMAT_R32G32B32_FLOAT, 12),
+        6 => (DXGI_FORMAT_R32G32B32_FLOAT, 12),
+        _ => (DXGI_FORMAT(vertex_format as i32), stride),
+    };
     let (index_host, count_host) = match index_format {
         0 => (DXGI_FORMAT_UNKNOWN, indices),
         // (clamped into 32-bit indices, whole triangles: ours)
         57 | 42 => (DXGI_FORMAT_R32_UINT, indices / 3 * 3),
+        53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
         _ => return Err(Refusal::IndexFormat),
     };
     let present = |yes: bool| if yes { stand_in } else { 0 };
@@ -1516,7 +1553,7 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                 Transform3x4: present(transform != 0),
                 IndexFormat: index_host,
-                VertexFormat: DXGI_FORMAT(vertex_format as i32),
+                VertexFormat: vertex_host,
                 IndexCount: count_host,
                 VertexCount: vertices,
                 IndexBuffer: present(index_format != 0),
@@ -1527,7 +1564,7 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
             },
         },
     };
-    Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride })
+    Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top
@@ -1612,6 +1649,12 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 /// reads for it.
 struct Made {
     desc: D3D12_RAYTRACING_GEOMETRY_DESC,
+    /// The packed index buffer to decode: (host address and bias,
+    /// triangles, corner swap).
+    decode: Option<((u64, u64), u32, bool)>,
+    /// The quantised positions to decode: (host address and bias of the
+    /// header, stride).
+    positions: Option<((u64, u64), u32)>,
     /// Ours: the title's indices to clamp (host address, triangles,
     /// vertices, 4-byte indices).
     clamp: Option<(u64, u32, u32, bool)>,
@@ -1624,7 +1667,7 @@ struct Made {
 /// A geometry description (56 bytes) at `g` in host form ([`describe`], with
 /// the build's addresses).
 fn geometry(g: u64, copies: &mut Copies) -> Result<Made, Refusal> {
-    let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride } =
+    let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
         describe(g, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
@@ -1640,14 +1683,36 @@ fn geometry(g: u64, copies: &mut Copies) -> Result<Made, Refusal> {
     // again while the record is in use.
     let transform_bytes =
         if transform != 0 { Some((transform, read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?)) } else { None };
+    // Vertex format 16, the console's quantised position ([`POSITIONS`]):
+    // its header, before the vertex buffer, is read with the vertices from
+    // the same host copy.
+    let quantised = vertex_format == 16;
+    let mut positions = None;
     let mut sane = None;
     let vertex_gpu = if vertices > 0 {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
-        let gpu = copy_of(vb, len)?;
+        let gpu = if quantised {
+            let header = vb.checked_sub(HEADER).ok_or(Refusal::Header)?;
+            // Readable title memory: a page that is not reads as zeros in a
+            // copy. A piece's address is not memory: its system copy is read
+            // (`crate::pieces`), and a header outside the vertex buffer's
+            // piece is counted.
+            crate::pieces::header(header, vb);
+            read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header))
+                .ok_or(Refusal::Header)?;
+            copy_of(header, HEADER + len)? + HEADER
+        } else {
+            copy_of(vb, len)?
+        };
         if gpu % comp != 0 {
             return Err(Refusal::Alignment);
         }
-        if vertex_format == 6 {
+        if quantised {
+            let header = gpu - HEADER;
+            // (the decoded buffer's address is set when it is made)
+            positions = Some(((header & !15, header & 15), stride as u32));
+            0
+        } else if vertex_format == 6 {
             // (the sanitised buffer's address is set when it is made)
             sane = Some((gpu, vertices, stride as u32));
             0
@@ -1657,17 +1722,29 @@ fn geometry(g: u64, copies: &mut Copies) -> Result<Made, Refusal> {
     } else {
         0
     };
-    let clamp = match index_format {
-        0 => None,
-        // 57 or 42 ([`describe`] takes no other)
-        _ => {
+    let (clamp, decode) = match index_format {
+        0 => (None, None),
+        57 | 42 => {
             let size = if index_format == 57 { 2 } else { 4 };
             let gpu = copy_of(ib, u64::from(indices) * size)?;
             if gpu % size != 0 {
                 return Err(Refusal::Alignment);
             }
             // (the clamped buffer's address is set when it is made)
-            Some((gpu, indices / 3, vertices, size == 4))
+            (Some((gpu, indices / 3, vertices, size == 4)), None)
+        }
+        // 53 ([`describe`] takes no other)
+        _ => {
+            let len = packed_indices(ib);
+            if len == 0 {
+                return Err(Refusal::Unreadable);
+            }
+            let gpu = copy_of(ib, len)?;
+            if gpu % 4 != 0 {
+                return Err(Refusal::Alignment);
+            }
+            // (the decoded buffer's address is set when it is made)
+            (None, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -1677,7 +1754,39 @@ fn geometry(g: u64, copies: &mut Copies) -> Result<Made, Refusal> {
         t.IndexBuffer = 0;
         t.VertexBuffer.StartAddress = vertex_gpu;
     }
-    Ok(Made { desc, clamp, sane, transform: transform_bytes })
+    Ok(Made { desc, decode, positions, clamp, sane, transform: transform_bytes })
+}
+
+/// The bytes of an index buffer in the console's packed format (DXGI format
+/// 53 in a geometry description), at `ib`, as the builder's triangle loaders
+/// read it: a 12-byte header whose first dword's low 17 bits count 16-byte
+/// block records after it, then a dword per triangle (the second header
+/// dword counts them), then 16-bit indices, which a block record places at up
+/// to 2 x 0x1FFFF bytes and a triangle's dword up to 254 bytes further. The
+/// end is taken from the block records (at most 4096 read); 0 if the header
+/// cannot be read. The bytes are read from the system copy of a piece's
+/// address. (CNF-Larp `larp-gpu/src/bvh.rs` `packed_indices`.)
+fn packed_indices(ib: u64) -> u64 {
+    // A piece's address is not memory: its system copy is read (`crate::pieces`).
+    let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
+    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+        return 0;
+    };
+    let blocks = u64::from(d0 & 0x1FFFF);
+    let triangles = 12 + 16 * blocks;
+    let indices = triangles + 4 * u64::from(d1);
+    let mut furthest = 0u64;
+    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
+    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
+        for r in records.chunks_exact(16) {
+            let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+            let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+        }
+    } else {
+        furthest = 0x1FFFF;
+    }
+    indices + 2 * furthest + 256 + 4
 }
 
 /// Puts the jobs' transforms in `l`'s upload memory, 48 bytes each (on 16
@@ -1765,19 +1874,60 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     // The buffers our passes wrote: made readable by the builds before them,
     // unordered access again after (they are leases).
     let mut written: Vec<ID3D12Resource> = Vec::new();
-    // Ours: the title's indices clamped, format-6 vertices sanitised, into
-    // one lease for the call.
+    // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex),
+    // and (ours) the title's indices clamped and format-6 vertices
+    // sanitised: one lease for the call.
     let inputs: u64 = jobs
         .iter()
         .flat_map(|j| {
+            let decodes = j.decodes.iter().map(|d| decoded_indices(d.2));
+            let positions = j.positions.iter().map(|p| (u64::from(p.2) * 12).max(1).next_multiple_of(256));
             let clamps = j.clamps.iter().map(|c| (u64::from(c.2) * 12).max(1).next_multiple_of(256));
-            clamps.chain(j.sanes.iter().map(|s| (u64::from(s.2) * 12).max(1).next_multiple_of(256)))
+            let sanes = j.sanes.iter().map(|s| (u64::from(s.2) * 12).max(1).next_multiple_of(256));
+            decodes.chain(positions).chain(clamps).chain(sanes)
         })
         .sum();
     if inputs > 0
         && let Some((out, base)) = mgr.lease(l, inputs)
     {
         let mut carve = Carve { base, used: 0 };
+        if jobs.iter().any(|j| !j.decodes.is_empty()) {
+            ready.decode.bind(l);
+        }
+        for job in &mut jobs {
+            for &(g, (source, bias), triangles, swap, vertices) in &job.decodes {
+                let at = carve.take(decoded_indices(triangles));
+                // SAFETY: an open list, live buffers (the copy is held by the list).
+                unsafe {
+                    let constants = [triangles, u32::from(swap), bias as u32, vertices];
+                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootShaderResourceView(1, source);
+                    l.list.SetComputeRootUnorderedAccessView(2, at);
+                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                }
+                job.geometries[g].Anonymous.Triangles.IndexBuffer = at;
+                add(C_DECODED, 1);
+            }
+        }
+        if jobs.iter().any(|j| !j.positions.is_empty()) {
+            ready.positions.bind(l);
+        }
+        for job in &mut jobs {
+            for &(g, (source, bias), vertices, stride) in &job.positions {
+                let at = carve.take(u64::from(vertices) * 12);
+                // SAFETY: an open list, live buffers (the copy is held by the list).
+                unsafe {
+                    let constants = [vertices, stride, bias as u32, 0];
+                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootShaderResourceView(1, source);
+                    l.list.SetComputeRootUnorderedAccessView(2, at);
+                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                }
+                job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = at;
+                add(C_POSITIONS, 1);
+                add(C_POSITION_VERTICES, u64::from(vertices));
+            }
+        }
         for job in &mut jobs {
             for &(g, source, triangles, vertices, wide) in &job.clamps {
                 let at = carve.take(u64::from(triangles) * 12);
@@ -1795,10 +1945,11 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         passes = true;
         written.push(out);
     } else if inputs > 0 {
-        // No buffer: the structures with indices or format-6 vertices get none.
+        // No buffer: the structures with inputs to decode, indices or
+        // format-6 vertices get none.
         add(C_NO_MEMORY, 1);
         jobs.retain(|j| {
-            if j.clamps.is_empty() && j.sanes.is_empty() {
+            if j.decodes.is_empty() && j.positions.is_empty() && j.clamps.is_empty() && j.sanes.is_empty() {
                 return true;
             }
             map().as_mut().and_then(|m| gone(m, j.dest));
@@ -2184,6 +2335,10 @@ fn pass(device: &ID3D12Device, what: &str, source: &str) -> Option<Pass> {
 
 /// Our passes and the counts buffer, made once.
 struct Passes {
+    /// [`DECODE`].
+    decode: Pass,
+    /// [`POSITIONS`].
+    positions: Pass,
     instances: Pass,
     /// Dword 0: instances that named no host structure (written by
     /// [`INSTANCES`], read for the report).
@@ -2205,12 +2360,14 @@ fn passes() -> Option<&'static Passes> {
     PASSES
         .get_or_init(|| {
             let mgr = super::manager()?;
+            let decode = pass(&mgr.device, "packed indices", DECODE)?;
+            let positions = pass(&mgr.device, "quantised positions", POSITIONS)?;
             let instances = pass(&mgr.device, "instances", INSTANCES)?;
             let (counts, data) = crate::host::host()?.shared_buffer_own(COUNTS_DWORDS as u64 * 4)?;
             crate::host::name(&counts, || "host ray tracing counts".into());
             // SAFETY: the mapping of a buffer of that many bytes.
             unsafe { std::ptr::write_bytes(data, 0, COUNTS_DWORDS * 4) };
-            Some(Passes { instances, counts, counts_data: data as usize })
+            Some(Passes { decode, positions, instances, counts, counts_data: data as usize })
         })
         .as_ref()
 }
@@ -2221,6 +2378,100 @@ fn instance_misses() -> u64 {
     // SAFETY: the persistent mapping of the counts buffer, written by the card.
     passes().map_or(0, |p| u64::from(unsafe { std::ptr::read_volatile(p.counts_data as *const u32) }))
 }
+
+/// The bytes [`DECODE`] writes for `triangles` triangles, on 256 bytes: 12 a
+/// pair.
+fn decoded_indices(triangles: u32) -> u64 {
+    (u64::from(triangles.div_ceil(2)) * 12).next_multiple_of(256)
+}
+
+/// The console's packed index buffer (DXGI format 53) as 16-bit indices
+/// (R16_UINT, what the title's prebuilds are told; an index is one of the
+/// buffer's 16-bit values), in triangle order, one pair of triangles a
+/// thread: the pair's six indices are three whole dwords at 12 bytes a pair,
+/// so no two threads write one dword. The last pair of an odd count has a
+/// second triangle of 0 0 0, past the build's index count. At `bias` bytes
+/// into t0: a 12-byte header (dword 0 bits 16:0 the block records, dword 1
+/// the triangle dwords), the 16-byte block records, a dword per triangle
+/// (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit
+/// indices; a block's base in indices is its record's dword 0 bit 14 << 16 |
+/// dword 1 bits 15:0. A triangle past the triangle dwords is 0 0 0. `swap`:
+/// corners 0 and 2 change places (the geometry's stride bit 15). Ours, added:
+/// a triangle with a corner at or past `vertices` (when not 0) is 0 0 0.
+const DECODE: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertices; };
+ByteAddressBuffer ib : register(t0);
+RWByteAddressBuffer outb : register(u0);
+uint u16at(uint o) {
+    uint a = bias + o;
+    uint w = ib.Load(a & ~3u);
+    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
+}
+uint3 corners(uint t, uint first, uint words) {
+    if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
+    uint tri = ib.Load(bias + first + 4u * t);
+    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
+    uint at = first + 4u * words;
+    uint c0 = tri & 0x7Fu;
+    uint c1 = (tri >> 7) & 0x7Fu;
+    uint c2 = (tri >> 14) & 0x7Fu;
+    if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
+    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (vertices != 0u && (v.x >= vertices || v.y >= vertices || v.z >= vertices)) return uint3(0u, 0u, 0u);
+    return v;
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint p = id.x;
+    if (2u * p >= triangles) return;
+    uint blocks = ib.Load(bias) & 0x1FFFFu;
+    uint words = ib.Load(bias + 4u);
+    uint first = 12u + 16u * blocks;
+    uint3 a = corners(2u * p, first, words);
+    uint3 b = corners(2u * p + 1u, first, words);
+    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+}
+"#;
+
+/// Bytes of vertex format 16's header before the vertex buffer
+/// ([`POSITIONS`]).
+const HEADER: u64 = 32;
+
+/// The console's vertex format 16, a quantised position of 8 bytes, as the
+/// console's builder decodes it, written as R32G32B32_FLOAT for every vertex
+/// of a geometry, one vertex a thread. [`HEADER`] bytes before the vertex
+/// buffer (at `bias` bytes into t0): the offset (3 floats) and a mode dword,
+/// then the scale (3 floats) at -16. A vertex is two dwords d0, d1 at the
+/// stride's step: a = d0 bits 31:8, b = d1 bits 15:0 << 8 | d0 bits 7:0, c =
+/// d1 bits 31:16, as unsigned integers; p = (a, b, c) * scale + offset per
+/// component. The mode orders p's components as x, y, z: 0 (p2, p1, p0), 1
+/// (p1, p2, p0), any other (p0, p1, p2). Ours, added: a position not finite
+/// or farther than 1e10 becomes NaN (an inactive triangle).
+const POSITIONS: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+ByteAddressBuffer vb : register(t0);
+RWByteAddressBuffer outb : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint v = id.x;
+    if (v >= vertices) return;
+    uint4 head = vb.Load4(bias);
+    float3 offset = asfloat(head.xyz);
+    float3 scale = asfloat(vb.Load3(bias + 16u));
+    uint2 d = vb.Load2(bias + 32u + stride * v);
+    float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
+    float3 p = q * scale + offset;
+    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
+    uint3 m = asuint(o) & 0x7FFFFFFFu;
+    uint3 bits = (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) ? uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u) : asuint(o);
+    outb.Store3(12u * v, bits);
+}
+"#;
 
 /// The title's instance descriptions (64 bytes, the bottom level's title
 /// address at +56) with that address replaced by its host structure's,
@@ -2375,6 +2626,13 @@ pub(crate) fn report_line() {
         got(C_NO_LIST),
         got(C_CLAMPED),
         got(C_SANITISED),
+    );
+    tracing::info!(
+        "host ray tracing (larp) decoded on the card: packed index buffers {}, quantised position buffers {} ({} \
+         vertices)",
+        got(C_DECODED),
+        got(C_POSITIONS),
+        got(C_POSITION_VERTICES),
     );
     tracing::info!(
         "host ray tracing (larp) compaction: copies {} ({} MB to {} MB), of a structure without ALLOW_COMPACTION {}, \
