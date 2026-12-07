@@ -3351,7 +3351,8 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
             3 => 5,
             4 => 4,
             5 => 6,
-            6 => 1,
+            // (Its one word is `UnusedField_NothingToDefine`.)
+            6 => 0,
             7 => 2,
             8 => 3,
             9 => 3,
@@ -3363,6 +3364,10 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
     for w in &mut desc[(start + used).min(10)..10] {
         *w = 0;
     }
+    // Words 12 to 15 are the console's trailing fields, which nothing here
+    // reads: left as the title gave them, they made shapes of their own.
+    // Ported from larp (larpcity), commit a3e5531.
+    desc[12..].fill(0);
     // A buffer view of a buffer: its first element into its address
     // (`DARNER_PLACED_FOLD=1`; off by default). With it on, characters'
     // clothing and caps changed to other variants of theirs for single frames
@@ -4093,6 +4098,72 @@ mod tests {
         tex[3] = 0;
         (tex[8], tex[9]) = (0, 0);
         assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+    }
+
+    /// A 1D texture array's shader resource view keeps its least level
+    /// (word 8) and loses its padding and the console's trailing words; an
+    /// unordered one uses words 2 to 4. Ported from larp (larpcity), commits
+    /// d569e10 and a3e5531.
+    #[test]
+    fn placed_tex1d_array_views_keep_min_lod_and_lose_padding() {
+        let mut a = [0xDEAD_BEEF; 16];
+        a[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        a[1] = 3; // D3D12_SRV_DIMENSION_TEXTURE1DARRAY
+        a[2] = 0x1688; // Shader4ComponentMapping
+        a[3] = 0xCAFE_BABE; // alignment padding (must be zeroed)
+        a[4] = 0; // MostDetailedMip
+        a[5] = 4; // MipLevels
+        a[6] = 1; // FirstArraySlice
+        a[7] = 2; // ArraySize
+        a[8] = 2.0f32.to_bits(); // ResourceMinLODClamp (must survive)
+        a[9] = 0xBAAD_F00D; // union tail padding (must be zeroed)
+        a[10] = 0x1111_2222; // placed address lo
+        a[11] = 0x0000_0001; // placed address hi
+        // a[12..16] stay 0xDEAD_BEEF (console trailing fields, must be zeroed)
+        let resource = [0u32; 14];
+        let normal = |d: [u32; 16]| normal_placed(false, resource, d).1;
+
+        let norm_a = normal(a);
+        assert_eq!(norm_a[3], 0, "SRV alignment padding word 3 must be zeroed");
+        assert_eq!(norm_a[8], 2.0f32.to_bits(), "Texture1DArray SRV ResourceMinLODClamp (word 8) must be preserved");
+        assert_eq!(norm_a[9], 0, "SRV union tail word 9 must be zeroed");
+        assert_eq!(norm_a[10], a[10]);
+        assert_eq!(norm_a[11], a[11]);
+        assert_eq!(&norm_a[12..], &[0, 0, 0, 0], "console trailing words 12..16 must be zeroed");
+
+        let mut b = a;
+        b[8] = 3.0f32.to_bits();
+        assert_ne!(
+            shape_of(false, &resource, &normal(a)).0,
+            shape_of(false, &resource, &normal(b)).0,
+            "Texture1DArray SRVs with different ResourceMinLODClamp must produce distinct shapes"
+        );
+
+        let mut a_dirty = a;
+        a_dirty[3] = 0x1234_5678;
+        a_dirty[9] = 0x8765_4321;
+        a_dirty[12] = 0xAAAA_BBBB;
+        assert_eq!(
+            shape_of(false, &resource, &normal(a)).0,
+            shape_of(false, &resource, &normal(a_dirty)).0,
+            "identical Texture1DArray SRVs with different padding must produce the same shape"
+        );
+
+        // UAV Texture1DArray uses 5 words (0..5); words 5..10 remain zeroed.
+        let mut uav = [0xDEAD_BEEF; 16];
+        uav[0] = 28;
+        uav[1] = 3; // D3D12_UAV_DIMENSION_TEXTURE1DARRAY
+        uav[2] = 0; // MipSlice
+        uav[3] = 1; // FirstArraySlice
+        uav[4] = 2; // ArraySize
+        uav[10] = 0x3333_4444;
+        uav[11] = 0x0000_0002;
+        let norm_uav = normal_placed(true, resource, uav).1;
+        assert_eq!(&norm_uav[..5], &uav[..5]);
+        assert_eq!(&norm_uav[5..10], &[0; 5]);
+        assert_eq!(norm_uav[10], uav[10]);
+        assert_eq!(norm_uav[11], uav[11]);
+        assert_eq!(&norm_uav[12..], &[0; 4]);
     }
 
     #[test]
