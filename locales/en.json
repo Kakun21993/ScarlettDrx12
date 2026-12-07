@@ -716,6 +716,7 @@
     "panel.metric.fsr_frame_generation_version": "FSR {0} FRAME GEN",
     "panel.metric.game_cpu": "CPU GAME",
     "panel.metric.game_ram": "GAME RAM",
+    "panel.metric.game_ram_value": "{0} GB ({1} COMMITTED)",
     "panel.metric.gpu_busy": "GPU BUSY",
     "panel.metric.gpu_wait": "WAITS FOR GPU",
     "panel.metric.longest_frame": "LONGEST",

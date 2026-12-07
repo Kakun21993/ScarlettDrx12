@@ -497,6 +497,12 @@ enum StatRow {
     Bar { name: &'static str, unit: Unit, pieces: Vec<Piece>, whole: u64, mark: u64, over: bool, hover: Option<usize> },
 }
 
+/// The GAME RAM value from bytes: the working set, and committed memory after it.
+fn game_ram(working: u64, private: u64) -> String {
+    let gb = |bytes: u64| format!("{:.1}", bytes as f64 / (1u64 << 30) as f64);
+    tr_format("panel.metric.game_ram_value", &[&gb(working), &gb(private)])
+}
+
 fn metric(label: &str, value: String, color: Rgb) -> StatRow {
     StatRow::Metric { label: tr(label).to_owned(), value, color, bold: false, small: false }
 }
@@ -616,7 +622,9 @@ struct Numbers {
     cost: f64,
     c: [f64; COUNTERS],
     pc: Pc,
-    /// The game's committed memory, and the card's: the budget, what is used, and shared.
+    /// The game's memory (its working set, and committed), and the card's: the budget,
+    /// what is used, and shared.
+    working: u64,
     private: u64,
     budget: u64,
     windows_budget: u64,
@@ -694,7 +702,7 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
         let vram = if n.budget > 0 && n.used as f64 > n.budget as f64 * 0.85 { theme::CORAL } else { theme::TEXT };
         let label = if n.budget < n.windows_budget { "panel.metric.vram_limit" } else { "panel.metric.vram" };
         groups.push(vec![
-            metric("panel.metric.game_ram", format!("{:.1} GB", gb(n.private)), theme::TEXT),
+            metric("panel.metric.game_ram", game_ram(n.working, n.private), theme::TEXT),
             metric(label, format!("{:.1}/{:.1} GB", gb(n.used), gb(n.budget)), vram),
             metric("panel.metric.shared_vram", format!("{:.1} GB", gb(n.shared)), theme::MUTED),
         ]);
@@ -756,7 +764,7 @@ fn below(n: &Numbers, parts: Parts) -> Vec<StatRow> {
 /// The numbers now. `c`: [`Counters`] per frame, `output` the picture's size.
 #[allow(clippy::too_many_arguments)]
 fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host, parts: Parts) -> Numbers {
-    let (_, private) = process_memory();
+    let (working, private) = process_memory();
     let ([budget, used, _, shared], windows_budget) = host.video_memory_with_windows_budget().unwrap_or_default();
     let console = match crate::console::current() {
         crate::console::Console::SeriesS => "panel.console.series_s",
@@ -778,6 +786,7 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
         cost,
         c,
         pc,
+        working,
         private,
         budget,
         windows_budget,
@@ -2006,6 +2015,13 @@ mod tests {
         rows_fit(&[fsr_upscaler("4.1.2", Some(Mode::UltraPerformance), true)]);
     }
 
+    /// GAME RAM shows the working set first and the committed memory after it.
+    #[test]
+    fn game_ram_shows_the_working_set() {
+        assert_eq!(game_ram(12 << 30, 19 << 30), "12.0 GB (19.0 COMMITTED)");
+        rows_fit(&[metric("panel.metric.game_ram", game_ram(99 << 30, 999 << 30), theme::TEXT)]);
+    }
+
     /// Each row's name and number lie beside each other inside the box, with a space
     /// between, at every scale.
     fn rows_fit(rows: &[StatRow]) {
@@ -2041,7 +2057,8 @@ mod tests {
             cost: 99_999.0,
             c,
             pc: Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 },
-            private: 99 << 30,
+            working: 99 << 30,
+            private: 999 << 30,
             budget: 48 << 30,
             windows_budget: 48 << 30,
             used: 47 << 30,
@@ -2549,6 +2566,7 @@ mod tests {
             worst: 52.0,
             c,
             pc: Pc { cpu_game: 31.0, cpu_pc: 44.0, free: 14 << 30, total: 32 << 30, commit_left: 21 << 30 },
+            working: 9 << 30,
             private: 11 << 30,
             budget: 11 << 30,
             windows_budget: 11 << 30,

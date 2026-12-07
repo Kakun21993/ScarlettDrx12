@@ -627,7 +627,7 @@ input gets slightly more delay.
 | **CONSOLE AND BUILD** | SHOWN, HIDDEN | **SHOWN** | Which console the game runs as, and which build of this program. |
 | **RESOLUTION, DLSS, RAYS** | SHOWN, HIDDEN | **SHOWN** | The size drawn and shown, DLSS and its model, frame generation, and which ray tracing runs. |
 | **GPU TIME AND DRAWS** | SHOWN, HIDDEN | **SHOWN** | How long the card works on a frame, and how long the game waits for it. A busy GPU means the card limits your fps. Also draws per frame, and draws skipped. |
-| **GAME RAM AND VRAM** | SHOWN, HIDDEN | **SHOWN** | Game memory, local GPU memory in use against the Windows budget, and shared GPU memory. **VRAM LIMIT** appears when Darner is using a lower limit. |
+| **GAME RAM AND VRAM** | SHOWN, HIDDEN | **SHOWN** | Game memory (its working set: what sits in RAM, with its committed memory in brackets), local GPU memory in use against the Windows budget, and shared GPU memory. **VRAM LIMIT** appears when Darner is using a lower limit. |
 | **CPU USE AND FREE RAM** | SHOWN, HIDDEN | **SHOWN** | How busy the CPU is (the game and the whole PC), free RAM, and how much more can be committed. |
 | **PC SPECS (CPU, RAM, GPU)** | SHOWN, HIDDEN | **SHOWN** | Your CPU and its current clock, your RAM (size, speed, sticks), and your GPU and its video memory. Handy for screenshots in bug reports. |
 | **GRAPHS** | SHOWN, HIDDEN | **SHOWN** | The last two minutes as graphs: fps, CPU use, RAM, VRAM. |
