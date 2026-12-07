@@ -693,6 +693,13 @@ pub(super) struct Writer {
     copy: bool,
 }
 
+impl Writer {
+    /// The title memory it writes: from, to.
+    pub(super) fn range(&self) -> (usize, usize) {
+        (self.from, self.to)
+    }
+}
+
 /// What `items` of the line write.
 pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     let mut out = Vec::new();

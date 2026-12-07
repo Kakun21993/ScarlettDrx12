@@ -169,6 +169,92 @@ pub(crate) fn bake_narrowed() {
     BAKE[LEFT_OUT + 1].fetch_add(1, Relaxed);
 }
 
+/// What one flight in the air writes of title memory once it has run, for
+/// [`reads_wait`]: its number, the ranges (from, to) of its declared writes
+/// (copies back, texture read-backs, copies of ours, bottom-of-pipe writes),
+/// and whether its shaders also wrote title memory that no range declares
+/// (in place, or a copy the card owns).
+pub(crate) struct FlightWrites {
+    pub(crate) number: u64,
+    pub(crate) ranges: Vec<(usize, usize)>,
+    pub(crate) undeclared: bool,
+}
+
+/// Why a settle for reads ([`reads_wait`]) waits for everything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KeptFull {
+    /// What is read is not known there (the bake's pass over the heap, a
+    /// source whose memory is not known).
+    Unknown,
+    /// A flight in the air writes title memory it does not declare.
+    Undeclared,
+    /// Flights being landed may write what is read, and none is left behind
+    /// them in the line to wait for.
+    Landing,
+    /// Without the relay nothing waits for less than everything.
+    NoRelay,
+}
+
+const KEPT_FULL: usize = 4;
+
+/// What a settle for reads of title memory waits for ([`reads_wait`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReadWait {
+    /// Nothing in the air writes what is read.
+    Nothing,
+    /// Everything in the air, and why.
+    All(KeptFull),
+    /// Until this submission has run.
+    Until(u64),
+}
+
+/// What a read of `reads` (from, to) waits for, with `flights` in the air
+/// (in the order of the line) and `landing` whether flights being landed
+/// may write one of them: the highest flight whose declared writes touch
+/// one; everything if any flight writes undeclared memory. Flights being
+/// landed come before every flight in the line, so the first of those minus
+/// one waits for them (or longer, where numbers were skipped).
+pub(crate) fn reads_wait(reads: &[(usize, usize)], flights: &[FlightWrites], landing: bool) -> ReadWait {
+    if flights.iter().any(|f| f.undeclared) {
+        return ReadWait::All(KeptFull::Undeclared);
+    }
+    let meets = |&(from, to): &(usize, usize)| reads.iter().any(|&(at, end)| at < end && from < to && at < to && from < end);
+    let mut need = flights.iter().filter(|f| f.ranges.iter().any(meets)).map(|f| f.number).max();
+    if landing {
+        match flights.iter().map(|f| f.number).min() {
+            Some(first) => need = need.max(Some(first.saturating_sub(1))),
+            None => return ReadWait::All(KeptFull::Landing),
+        }
+    }
+    match need {
+        Some(number) => ReadWait::Until(number),
+        None => ReadWait::Nothing,
+    }
+}
+
+/// `DARNER_BAKE_SETTLE_NARROW=1` (off; `DARNER_AB` can flip it): a
+/// decoration bake's settle before it reads title memory waits only for the
+/// flights whose declared writes touch what it reads ([`reads_wait`]).
+pub(crate) fn bake_settle_narrow() -> bool {
+    crate::asked_for!("DARNER_BAKE_SETTLE_NARROW")
+}
+
+/// With [`bake_settle_narrow`]: bake settles narrowed to a submission, left
+/// out (nothing in the air wrote what the bake reads), kept whole by
+/// [`KeptFull`].
+static BAKE_SETTLE: [AtomicU64; 2 + KEPT_FULL] = [const { AtomicU64::new(0) }; 2 + KEPT_FULL];
+
+/// With [`bake_settle_narrow`]: what one settle of a bake (of its phases)
+/// waited for.
+pub(crate) fn bake_settle_was(wait: ReadWait) {
+    let at = match wait {
+        ReadWait::Until(_) => 0,
+        ReadWait::Nothing => 1,
+        ReadWait::All(why) => 2 + why as usize,
+    };
+    BAKE_SETTLE[at].fetch_add(1, Relaxed);
+}
+
 /// A bake's flush is done after `passes` passes of its loop (1 to 4).
 pub(crate) fn bake_flushed(passes: usize) {
     BAKE[FLUSHES].fetch_add(1, Relaxed);
@@ -198,7 +284,8 @@ fn maybe_say() {
     }
     let by: Vec<[u64; 3]> = BY.iter().map(|row| row.each_ref().map(|c| c.swap(0, Relaxed))).collect();
     let bake: [u64; 10] = BAKE.each_ref().map(|c| c.swap(0, Relaxed));
-    if by.iter().all(|row| row[0] == 0) && bake[FLUSHES] == 0 {
+    let settle: [u64; 2 + KEPT_FULL] = BAKE_SETTLE.each_ref().map(|c| c.swap(0, Relaxed));
+    if by.iter().all(|row| row[0] == 0) && bake[FLUSHES] == 0 && settle.iter().all(|&n| n == 0) {
         return;
     }
     let callers: Vec<String> = NAMES
@@ -210,7 +297,7 @@ fn maybe_say() {
         })
         .collect();
     tracing::info!(
-        "settles by caller, in the last 5 seconds: {}; bake flushes {}, by passes 1/2/3/4: {}/{}/{}/{}, passes that still found a need after their settle: {} for flips in lists not yet submitted, {} for flips in flight, {} other; narrowed (DARNER_BAKE_FLUSH_NARROW): {} settles left out, {} settles narrowed",
+        "settles by caller, in the last 5 seconds: {}; bake flushes {}, by passes 1/2/3/4: {}/{}/{}/{}, passes that still found a need after their settle: {} for flips in lists not yet submitted, {} for flips in flight, {} other; narrowed (DARNER_BAKE_FLUSH_NARROW): {} settles left out, {} settles narrowed; bake settles (DARNER_BAKE_SETTLE_NARROW): {} narrowed, {} left out, kept full {} (sources not known {}, undeclared writes in the air {}, being landed {}, no relay {})",
         if callers.is_empty() { "none".to_string() } else { callers.join(", ") },
         bake[FLUSHES],
         bake[PASSES],
@@ -222,6 +309,13 @@ fn maybe_say() {
         bake[STILL + 2],
         bake[LEFT_OUT],
         bake[LEFT_OUT + 1],
+        settle[0],
+        settle[1],
+        settle[2..].iter().sum::<u64>(),
+        settle[2],
+        settle[3],
+        settle[4],
+        settle[5],
     );
 }
 

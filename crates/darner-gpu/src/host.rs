@@ -5934,6 +5934,10 @@ struct Deferred {
     /// whether they write any.
     card_written: crate::indirect::batch::WriteLog,
     card_written_any: bool,
+    /// Whether shaders of this recording write title memory that no
+    /// `Step::GpuWrite` declares (in place, a copy the card owns, or left
+    /// on the card): [`settle_for_reads`] then waits for everything.
+    undeclared_writes: bool,
     /// The host copies read over the bus the prelude copies from (mode 2).
     card_copied: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Device-local buffers of `HostList::between` left in `COPY_SOURCE` until
@@ -6019,6 +6023,7 @@ impl Deferred {
         self.card_seen.clear();
         self.card_written = Default::default();
         self.card_written_any = false;
+        self.undeclared_writes = false;
         self.card_copied.clear();
         self.held.clear();
         // Its placed constants' buffers: back to the card's scratch pool
@@ -8273,13 +8278,95 @@ pub(crate) fn settle_until(number: u64, by: Settler) -> bool {
         // Under the submission lock, as [`Host::settle`]: a submission
         // being sent is in the line once the lock is had.
         let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        if watch_pipe::epoch_on() {
-            watch_pipe::bump_settle_gen();
-        }
-        relay_wait(WHY_FENCE, |line| landed() || (line.line.is_empty() && !line.settling));
-        bury(FINISHED.load(Ordering::Acquire));
+        wait_until_locked(number);
     });
     true
+}
+
+/// The wait of [`settle_until`] under the submission lock, which the caller
+/// holds.
+fn wait_until_locked(number: u64) {
+    if watch_pipe::epoch_on() {
+        watch_pipe::bump_settle_gen();
+    }
+    let landed = || FINISHED.load(Ordering::Acquire) >= number;
+    relay_wait(WHY_FENCE, |line| landed() || (line.line.is_empty() && !line.settling));
+    bury(FINISHED.load(Ordering::Acquire));
+}
+
+/// A settle for `by` before the CPU reads title memory `reads` (from, to):
+/// with the [`relay`], only until the flights in the air whose declared
+/// writes touch one of them have landed ([`settlers::reads_wait`]), none if
+/// none does; everything as [`settle_for_fence`] when a flight writes
+/// memory it does not declare, or without the relay. Looked at under the
+/// submission lock as [`settle_until`] waits (with [`settle_unlocked`]
+/// under the line's lock alone), so a submission being sent counts. What
+/// it waited for.
+pub(crate) fn settle_for_reads(reads: &[(usize, usize)], by: Settler) -> settlers::ReadWait {
+    use settlers::{KeptFull, ReadWait};
+    if !late() {
+        return ReadWait::Nothing;
+    }
+    if !relay() {
+        settle_for_fence(by);
+        return ReadWait::All(KeptFull::NoRelay);
+    }
+    let Some(host) = host() else {
+        return ReadWait::Nothing;
+    };
+    let look = || reads_look(&line(), reads);
+    if settle_unlocked() {
+        let wait = look();
+        match wait {
+            ReadWait::Nothing => {}
+            ReadWait::All(_) => settle_for_fence(by),
+            ReadWait::Until(number) => {
+                settle_until(number, by);
+            }
+        }
+        return wait;
+    }
+    let submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let wait = look();
+    match wait {
+        ReadWait::Nothing => {}
+        ReadWait::All(_) => {
+            // (It takes the lock itself: what is sent meanwhile is waited
+            // for too.)
+            drop(submitted);
+            settle_for_fence(by);
+        }
+        ReadWait::Until(number) => settlers::counted(by, || wait_until_locked(number)),
+    }
+    wait
+}
+
+/// What [`settle_for_reads`] waits for, from the line as it is.
+fn reads_look(line: &Line, reads: &[(usize, usize)]) -> settlers::ReadWait {
+    let meets = |(from, to): (usize, usize)| reads.iter().any(|&(at, end)| from < end && at < to);
+    // Flights being landed have run on the card: what they write still goes
+    // to title memory (`written` keeps their ranges until they are landed).
+    let mut landing = line.settling
+        && (reads.iter().any(|&(at, end)| touches(&line.written, at, end))
+            || line.in_hand.iter().any(|&(at, _, n)| meets((at, at + n)))
+            || line.landing.iter().any(|w| meets(w.range())));
+    let mut flights: Vec<settlers::FlightWrites> = Vec::new();
+    for item in &line.line {
+        match item {
+            Late::Run(flight) => flights.push(settlers::FlightWrites {
+                number: flight.number,
+                ranges: card_steps::writers(std::slice::from_ref(item)).iter().map(card_steps::Writer::range).collect(),
+                undeclared: flight.lists.iter().any(|list| list.host().deferred().undeclared_writes),
+            }),
+            // A bottom-of-pipe write of the flight before it.
+            Late::Write(at, _, n) => match flights.last_mut() {
+                Some(flight) => flight.ranges.push((*at, *at + *n)),
+                None => landing |= meets((*at, *at + *n)),
+            },
+            Late::Signal(..) => {}
+        }
+    }
+    settlers::reads_wait(reads, &flights, landing)
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -15833,6 +15920,7 @@ impl HostList {
         if let Some(log) = &mut deferred.batch_writes {
             log.note(address as u64, len as u64);
         }
+        deferred.undeclared_writes = true;
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuOwned(shadow.clone(), address, len));
@@ -15853,6 +15941,7 @@ impl HostList {
         if let Some(log) = &mut deferred.batch_writes {
             log.note(address, len);
         }
+        deferred.undeclared_writes = true;
         card_copy::wrote(&mut deferred, address, len);
     }
 

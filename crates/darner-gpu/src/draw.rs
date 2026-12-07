@@ -784,6 +784,25 @@ fn bake_settle() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_BAKE_SETTLE").is_none_or(|v| v != "0"))
 }
 
+/// The title memory (from, to) of the texture a bake's source slot views,
+/// all its levels: of a view placed in memory, the bytes its description
+/// takes there; of a texture resource, its console memory. `None`: not
+/// known (a buffer, no size).
+fn bake_source_memory(view: &View) -> Option<(usize, usize)> {
+    let (at, len) = match view {
+        View::Placed(false, desc_words, desc) => (
+            u64::from(desc[10]) | u64::from(desc[11]) << 32,
+            crate::resource::placed_bytes_from(desc_words, 0)?,
+        ),
+        View::Shader(resource, _) => {
+            let resource = *resource as This;
+            (crate::resource::texture_memory(resource)?.0 as u64, crate::resource::texture_bytes(resource)?)
+        }
+        _ => return None,
+    };
+    Some((at as usize, at.saturating_add(len) as usize))
+}
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`DARNER_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -5252,6 +5271,88 @@ impl State {
         })
     }
 
+    /// The title memory [`State::bake_sources`] reads to find the slots: the
+    /// constants of every stage and the pixel stage's buffers, whole (which
+    /// records it reads the constants say).
+    fn bake_reads(&self, p: &HostPipeline) -> Vec<(usize, usize)> {
+        let roots = self.roots_ref(false);
+        let entry = |slot: u8, dwords: u32| -> Option<View> {
+            let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
+                return None;
+            };
+            crate::descriptor::view(table + u64::from(dwords) * 4)
+        };
+        let mut reads = Vec::new();
+        let last = p.stages.len().saturating_sub(1);
+        for (i, stage) in p.stages.iter().enumerate() {
+            let t = stage.translated();
+            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
+                if let Some(View::Constant(address, size)) = entry(u.slot, u.table_offset_dwords) {
+                    reads.push((address as usize, (address + u64::from(size)) as usize));
+                }
+            }
+            if i != last {
+                continue;
+            }
+            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
+                if let Some((address, len)) = entry(u.slot, u.table_offset_dwords)
+                    .as_ref()
+                    .and_then(crate::descriptor::host::buffer_range)
+                {
+                    reads.push((address as usize, (address + len) as usize));
+                }
+            }
+        }
+        reads
+    }
+
+    /// The settle before a draw of the title's bake reads title memory on the
+    /// CPU (`DARNER_BAKE_SETTLE`): everything in the air, or with
+    /// `DARNER_BAKE_SETTLE_NARROW=1` (off) only the flights whose declared
+    /// writes touch what it reads (`crate::host::settle_for_reads`), in two
+    /// steps: the constants and buffers that name its sources
+    /// ([`State::bake_reads`]), then, the sources found in them, those
+    /// textures' memory, which their checks and uploads read. Everything
+    /// where that is not known: with the pass over the heap's slots (`pass`,
+    /// any texture), without the sources, or for a source whose memory is
+    /// not known. Returns the sources waited for, for
+    /// [`State::bring_bake_sources`].
+    fn settle_for_bake(&self, p: &HostPipeline, heap: &crate::descriptor::Heap, pass: bool) -> Option<Vec<u32>> {
+        use crate::host::settlers::{KeptFull, ReadWait, bake_settle_narrow, bake_settle_was};
+        let by = crate::host::Settler::BakeSettle;
+        let full = || {
+            crate::host::settle_for_fence(by);
+            None
+        };
+        if !bake_settle_narrow() {
+            return full();
+        }
+        if pass || !bake_sources_on() {
+            bake_settle_was(ReadWait::All(KeptFull::Unknown));
+            return full();
+        }
+        let named = crate::host::settle_for_reads(&self.bake_reads(p), by);
+        bake_settle_was(named);
+        if matches!(named, ReadWait::All(_)) {
+            // Everything landed: the sources are found as before.
+            return None;
+        }
+        let sources = self.bake_sources(p, heap);
+        let mut textures = Vec::with_capacity(sources.len());
+        for &index in &sources {
+            match heap.handle(index).and_then(crate::descriptor::view).as_ref().and_then(bake_source_memory) {
+                Some(range) => textures.push(range),
+                None => {
+                    bake_settle_was(ReadWait::All(KeptFull::Unknown));
+                    return full();
+                }
+            }
+        }
+        let read = crate::host::settle_for_reads(&textures, by);
+        bake_settle_was(read);
+        Some(sources)
+    }
+
     /// Before a draw of the title's bake: every slot it can pick a texture
     /// from ([`State::bake_sources`]) shows that texture as title memory
     /// holds it now, whatever the pass over the queue got to. That pass
@@ -5267,7 +5368,9 @@ impl State {
     /// bake's own, run before the bake) whatever the card's room and the
     /// pass's budget, and published with the others in `sync`. Returns
     /// the counts for the line ([`BAKE_SOURCES`]). `DARNER_BAKE_SOURCES=0`:
-    /// not done (only the pass, as before).
+    /// not done (only the pass, as before). `sources`: those the bake's
+    /// narrowed settle found and waited for ([`State::settle_for_bake`]),
+    /// else found here.
     fn bring_bake_sources(
         &self,
         list: &HostList,
@@ -5275,13 +5378,14 @@ impl State {
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
         sync: &mut BakeSync,
+        sources: Option<Vec<u32>>,
     ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
         if !bake_sources_on() {
             return None;
         }
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
-        for index in self.bake_sources(p, heap) {
+        for index in sources.unwrap_or_else(|| self.bake_sources(p, heap)) {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_texture_slot(index, handle) else { continue };
             n[1] += 1;
@@ -5437,10 +5541,9 @@ impl State {
                 // `bake_sources` reads the title's constants and records on
                 // the CPU, which flights still in the air may be writing
                 // (colour noise on skin).
-                // `DARNER_BAKE_SETTLE=0`: not.
-                if bake_settle() {
-                    crate::host::settle_for_fence(crate::host::Settler::BakeSettle);
-                }
+                // `DARNER_BAKE_SETTLE=0`: not. `DARNER_BAKE_SETTLE_NARROW=1`:
+                // only for the flights that write what the bake reads.
+                let sources = if bake_settle() { self.settle_for_bake(p, heap, bake_ms > 0) } else { None };
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
@@ -5473,7 +5576,7 @@ impl State {
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
-                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
+                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync, sources) {
                     note_bake_sources(frame, n);
                 }
                 crate::texture::BAKING.set(false);
