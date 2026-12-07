@@ -153,10 +153,10 @@ pub(crate) enum BakeWait {
     Until(u64),
 }
 
-/// `DARNER_BAKE_FLUSH_NARROW=1` (off by default; `DARNER_AB` can flip it):
+/// `DARNER_BAKE_FLUSH_NARROW` (on; `=0` off; `DARNER_AB` can flip it):
 /// a bake's flush waits as [`BakeNeed::wait`] says with `narrow`.
 pub(crate) fn bake_flush_narrow() -> bool {
-    crate::asked_for!("DARNER_BAKE_FLUSH_NARROW")
+    crate::toggled!("DARNER_BAKE_FLUSH_NARROW")
 }
 
 /// With [`bake_flush_narrow`]: a settle the flush made before and left out.
