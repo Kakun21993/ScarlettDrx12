@@ -141,6 +141,41 @@ struct List {
     thin: thin::Front,
 }
 
+// (larp) A list going away takes a frame generation recording made from it
+// along (`crate::dlssfg`).
+impl Drop for List {
+    fn drop(&mut self) {
+        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+    }
+}
+
+/// `DARNER_LARP_OWNED_MEMORY=1` (larp's way; off by default): copies with a
+/// side in memory the GPU owns (`crate::regions::owned`), the fed heap
+/// (`crate::heapfeed`), a piece (`crate::pieces`) or a buffer object of
+/// `crate::bufobj`'s class are made on the card ([`copy_owned`],
+/// [`owned_footprint_source`], [`read_back_owned`]), and writes into such
+/// memory are refused and counted ([`defer_write_on`]).
+fn larp_owned_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_LARP_OWNED_MEMORY"))
+}
+
+/// `DARNER_LARP_WAIT_MASK=1` (larp's way; off by default): a 32-bit wait
+/// for a memory value compares the word under the title's mask argument
+/// (`wait_value`'s fifth argument). Off: the whole low 32 bits, as before.
+fn larp_wait_mask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_LARP_WAIT_MASK"))
+}
+
+/// `DARNER_LARP_SPARE_STATES=1` (larp's way; off by default): the draw
+/// states of lists that have run are cleared (`State::clear`) and kept for
+/// the next submissions ([`SPARE_STATES`]) instead of dropped and made new.
+fn larp_spare_states() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_LARP_SPARE_STATES"))
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 #[cfg(windows)]
@@ -297,6 +332,63 @@ pub(crate) fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// (larp) The host lists a title list was recorded into, as the addresses
+/// the host knows them by: its earlier parts, then the one it records in.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn host_parts(this: This) -> Vec<usize> {
+    use windows::core::Interface;
+    if this.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes one of our lists, closed: nothing records
+    // into it.
+    let list = unsafe { &*this.cast::<List>() };
+    (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
+        .map(|h| h.list.as_raw() as usize)
+        .collect()
+}
+
+/// (larp) All the host lists a closed title list was recorded into, in
+/// order: its earlier parts (cut at its value writes and waits), then its
+/// current one. For a submission that runs them at once, which takes only
+/// lists without waits.
+#[cfg(windows)]
+pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes one of our lists, closed: nothing records
+    // into it.
+    let list = unsafe { &*this.cast::<List>() };
+    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+}
+
+/// (larp) Runs `f` on the host list and draw state of the title's list
+/// `this`, if it is one of ours (its function table is ours) and has a host
+/// list: for work of the layer's that a hooked call of the title records in
+/// the middle of the list (`crate::rt`). A list whose calls are written
+/// down ([`thin`]) has no host list: `None`.
+#[cfg(windows)]
+pub(crate) fn with_recording<R>(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
+) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a command list, ours or not: an object whose first field is
+    // its function table.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+        return None;
+    }
+    // SAFETY: one of our lists, by its table.
+    let list = unsafe { &*this.cast::<List>() };
+    let host = list.host.as_ref()?;
+    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(host, &mut state))
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -483,9 +575,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         return;
     }
+    if crate::perf_flags::opt_list_reuse() {
+        recycle_batched(lists, ran);
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
-        drop(_state);
+        let_state_go(_state);
         drop(_uploads);
         if !ran.contains(&i) {
             continue;
@@ -519,6 +615,97 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 drop(gone);
             }
         }
+    }
+}
+
+/// (larp, `DARNER_OPT_LIST_REUSE=1`, `crate::perf_flags::opt_list_reuse`)
+/// [`recycle`] with the pools' locks taken once for all `lists`, not once
+/// or twice a list; what each list keeps and gives back is as in
+/// [`recycle`].
+#[cfg(windows)]
+fn recycle_batched(lists: Vec<Detached>, ran: &[usize]) {
+    let mut to_idle = Vec::with_capacity(lists.len());
+    let mut projected = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        let_state_go(_state);
+        drop(_uploads);
+        if !ran.contains(&i) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+            continue;
+        }
+        if projected >= IDLE_MOST.0 {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            // Its submission has run: its prelude and read-backs serve another list.
+            host.give_prelude();
+            host.recycle_read_backs();
+            continue;
+        }
+        host.reset_landed();
+        let bytes = host.scratch_kept();
+        to_idle.push((host, bytes));
+        projected += 1;
+    }
+    if to_idle.is_empty() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let mut over = Vec::new();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    for (host, bytes) in to_idle {
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0.push(Idle(host, bytes, now));
+            idle.1 += bytes;
+        } else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            over.push(host);
+        }
+    }
+    let mut gone: Vec<Idle> = Vec::new();
+    if let Some(secs) = idle_trim() {
+        let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+        gone = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+        TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Releasing D3D12 objects must not hold the pool lock.
+    drop(idle);
+    drop(gone);
+    drop(over);
+}
+
+/// (larp) Draw states of lists that have run, cleared (`State::clear`),
+/// for the title's lists whose state goes with their submission
+/// ([`detach`]): a state taken new there grew its vectors and maps again in
+/// every recording. At most [`IDLE_MOST`]'s count of them. Only with
+/// `DARNER_LARP_SPARE_STATES=1`.
+#[cfg(windows)]
+static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+
+/// A cleared draw state ([`SPARE_STATES`]), or a new one.
+#[cfg(windows)]
+fn spare_state() -> crate::draw::State {
+    if !larp_spare_states() {
+        return Default::default();
+    }
+    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+}
+
+/// The draw state of a list that has run goes: dropped, or with
+/// `DARNER_LARP_SPARE_STATES=1` cleared as dropping it did and kept for
+/// another ([`SPARE_STATES`]).
+#[cfg(windows)]
+fn let_state_go(mut state: crate::draw::State) {
+    if !larp_spare_states() {
+        drop(state);
+        return;
+    }
+    state.clear();
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.len() < IDLE_MOST.0 {
+        spare.push(state);
     }
 }
 
@@ -663,7 +850,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare_state());
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -743,8 +930,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             host.close_if_left_open();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            let state = std::mem::replace(
+                &mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()),
+                spare_state(),
+            );
             (host, uploads, state)
         };
         let place = taken.len();
@@ -963,6 +1152,7 @@ pub(crate) fn check_put(lists: &[This], at: &str) {
 
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
+    let _zone = darner_tracy::zone!("list: close");
     check_put(&[this], "Close");
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
@@ -981,7 +1171,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's list Reset");
+    darner_tracy::title_thread_name("title: records lists");
+    let _zone = darner_tracy::zone!("list: reset");
     check_put(&[this], "Reset");
+    // (larp) A frame generation recording made from the list goes with it.
+    crate::dlssfg::discard_recording(this);
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
         .lock()
@@ -1014,6 +1208,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     #[cfg(windows)]
     with_state(this, |host, state| {
         host.reset();
+        // (larp) The card time of what the list records from here on.
+        crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
     // SAFETY: the title passes one of our lists.
@@ -1063,7 +1259,9 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+    let host = |r: This| -> Option<This> {
+        crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast())
+    };
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -1419,6 +1617,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+/// (larp) A command of the title's (or of the layer's, `crate::dlss`,
+/// `crate::dlssfg`) about to be recorded into the list uses title texture
+/// `resource` in a way that needs legacy state `state`: [`ensure_state`].
+#[cfg(windows)]
+#[cfg_attr(feature = "diagnostics", track_caller)]
+pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
+    ensure_state(list, resource, state);
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
@@ -1450,11 +1657,111 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
+/// A GPU copy of the title's, `len` bytes from title address `src` to
+/// `dst`, of which a side is memory the GPU owns
+/// (`crate::regions::owned`), or whose source lies in a buffer object of
+/// `crate::bufobj`'s class: recorded where the list stands, on the card,
+/// from the source's host copy into the destination's. A side the GPU does
+/// not own is handled as a shader's read or write of its copy: the source
+/// brought up to date from title memory before the lists, the destination
+/// declared written and put back into title memory after the submission. A
+/// buffer object's copy holds the object's bytes as they were at the
+/// recording (its first use uploads them; `tex_cmd_copy`'s staging buffer
+/// is released right after the copy is recorded). False otherwise: the copy
+/// is done in title memory at submission, as before. (larp; only with
+/// `DARNER_LARP_OWNED_MEMORY=1`.)
+#[cfg(windows)]
+fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
+    let n = len as usize;
+    // A buffer object of the class as the destination leaves it first: the
+    // copy then finds its mirrored copy.
+    crate::bufobj::destination(dst as usize, n);
+    // The fed heap (`crate::heapfeed`) as either side: its card buffer holds
+    // what the card wrote there, and a copy into it made in title memory
+    // would not reach it.
+    // A piece (`crate::pieces`) as either side: its bytes are on the card
+    // only.
+    let owned_side = crate::regions::owned(dst as usize, n)
+        || crate::regions::owned(src as usize, n)
+        || crate::heapfeed::holds(dst, len)
+        || crate::heapfeed::holds(src, len)
+        || crate::pieces::holds(dst, len)
+        || crate::pieces::holds(src, len);
+    if len == 0 || !(owned_side || crate::bufobj::in_one(src as usize, n)) {
+        // Partly over a taken buffer (`crate::wcheap`): made in title
+        // memory, whose bytes there are not the GPU's (counted).
+        if len > 0 && (crate::regions::touches_taken(dst as usize, n) || crate::regions::touches_taken(src as usize, n)) {
+            crate::regions::refused(crate::regions::Refused::CopyPart, dst as usize, n);
+        }
+        return false;
+    }
+    let (Some(from), Some(to), Some(host)) =
+        (crate::shadow::find(src, len), crate::shadow::find(dst, len), crate::host::host())
+    else {
+        // Only a buffer object's source: done in title memory, which holds
+        // its bytes.
+        if !owned_side {
+            return false;
+        }
+        crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
+        return true;
+    };
+    if from.left(src) < len || to.left(dst) < len {
+        if !owned_side {
+            return false;
+        }
+        crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
+        return true;
+    }
+    from.refresh(list, src, len);
+    to.refresh(list, dst, len);
+    to.gpu_writes(list, dst, len);
+    let (at, into) = (from.offset(src), to.offset(dst));
+    #[cfg(feature = "diagnostics")]
+    if owned_side {
+        crate::regions::on_card(dst as usize, src as usize, n);
+        list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, memory the GPU owns"));
+    } else {
+        list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
+    }
+    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    // SAFETY: an open list; the ranges lie in the live buffers (checked
+    // above), which the list keeps.
+    unsafe {
+        if std::sync::Arc::ptr_eq(&from, &to) {
+            // One buffer: through one of the list's own.
+            use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            let Some(through) = host.uav_buffer(len) else {
+                crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
+                return true;
+            };
+            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &through,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+            list.keep(&through);
+        } else {
+            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+        }
+    }
+    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    true
+}
+
 /// A copy of title memory that `list` records: on the card at its place in
-/// the list ([`crate::host::HostList::place_copy`]), or at submission.
+/// the list ([`crate::host::HostList::place_copy`]), or at submission (on
+/// the card where a side is memory the GPU owns, [`copy_owned`], with
+/// `DARNER_LARP_OWNED_MEMORY=1`).
 #[cfg(windows)]
 fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *const u8, len: usize) {
     if len == 0 {
+        return;
+    }
+    if larp_owned_memory() && copy_owned(list, to as u64, from as u64, len as u64) {
         return;
     }
     let placed = list.place_copy(to as usize, from as usize, len);
@@ -1477,10 +1784,13 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _zone = darner_tracy::zone_fine!("list: copy buffer region");
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
+        // (larp) A post-build size slot the host answered (`crate::rt`).
+        && !crate::rt::size_copied(list, to as usize, from as usize, len)
     {
         buffer_copy(this, list, to, from, len as usize);
     }
@@ -2159,6 +2469,232 @@ extern "system" fn copy_texture_region(
     let _ = (this, dst, x, y, z, src, source_box);
 }
 
+/// The buffer and offset a buffer-to-texture copy reads `bytes` of title
+/// memory at `data` from, memory the GPU owns: its host copy, where the
+/// offset suits a placed footprint (512 bytes); else a buffer of the list's
+/// own the bytes are first copied into on the card. `None` (said once) if
+/// there is no host copy. (larp; with `DARNER_LARP_OWNED_MEMORY=1`.)
+#[cfg(windows)]
+fn owned_footprint_source(
+    list: &crate::host::HostList,
+    host: &crate::host::Host,
+    data: u64,
+    bytes: u64,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+    };
+    let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
+        crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
+        return None;
+    };
+    shadow.refresh(list, data, bytes);
+    #[cfg(feature = "diagnostics")]
+    crate::regions::on_card(0, data as usize, bytes as usize);
+    let at = shadow.offset(data);
+    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
+        return Some((shadow.buffer.clone(), at));
+    }
+    let Some(through) = host.uav_buffer(bytes) else {
+        crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
+        return None;
+    };
+    // SAFETY: an open list; the range lies in the live copy (checked
+    // above); `through` is fresh, so in the common state until this copy.
+    unsafe {
+        list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &through,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+    }
+    list.keep(&through);
+    Some((through, 0))
+}
+
+
+/// (larp, `DARNER_LARP_OWNED_MEMORY=1`) larp's read back of
+/// [`copy_texture_region`], for a destination in memory the GPU owns:
+/// straight into its host copy where it can, else through a read-back
+/// buffer as larp makes it. `None` when the destination is not memory the
+/// GPU owns: then Darner's [`read_back`] makes it.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)] // the method's own arguments
+fn read_back_owned(
+    list: &crate::host::HostList,
+    dst: CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: CopyLocation,
+    source_box: *const [u32; 6],
+) -> Option<Result<(), &'static str>> {
+    const FOOTPRINT: u32 = 1;
+    if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
+        return None;
+    }
+    let (_, [_, row, rows, pitch]) = dst.footprint.host_rows()?;
+    let bytes = pitch * (rows - 1) + row;
+    let (start, size) = crate::resource::buffer_bytes(dst.resource)?;
+    if dst.footprint.offset.checked_add(bytes)? > size {
+        return None;
+    }
+    // SAFETY: inside the buffer, checked above.
+    let at = unsafe { start.add(dst.footprint.offset as usize) };
+    if !crate::regions::owned(at as usize, bytes as usize) {
+        return None;
+    }
+    let made = || -> Result<(), &'static str> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
+        use windows::core::Interface;
+        const FOOTPRINT: u32 = 1;
+        if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
+            return Err("not a texture subresource into a placed footprint");
+        }
+        if (x, y, z) != (0, 0, 0) {
+            return Err("a destination corner other than the footprint's");
+        }
+        let host = crate::host::host().ok_or("no host")?;
+        let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
+        // The title's buffer holds every row at its own pitch.
+        let bytes = pitch * (rows - 1) + row;
+        let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+        // A buffer object of `crate::bufobj`'s class there leaves it: the texels
+        // go to title memory.
+        crate::bufobj::destination(data as usize, bytes as usize);
+        let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+        // Memory the GPU owns: straight into its host copy, on the card, where
+        // the title's rows are pitched as the host's and the offset suits a
+        // placed footprint; else not made (said once).
+        let owned = if crate::regions::owned(data as usize, bytes as usize) {
+            use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+            let mut title = dst.footprint;
+            title.offset = 0;
+            let copy = crate::shadow::find(data as u64, bytes).filter(|s| s.left(data as u64) >= bytes);
+            let Some(copy) = copy.filter(|c| {
+                title == footprint && c.offset(data as u64).is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
+            }) else {
+                crate::regions::refused(crate::regions::Refused::ReadBack, data as usize, bytes as usize);
+                return Err("into memory the GPU owns, with rows or an offset the host cannot copy to");
+            };
+            copy.refresh(list, data as u64, bytes);
+            copy.gpu_writes(list, data as u64, bytes);
+            #[cfg(feature = "diagnostics")]
+            crate::regions::on_card(data as usize, 0, bytes as usize);
+            title.offset = copy.offset(data as u64);
+            Some((copy.buffer.clone(), title))
+        } else {
+            None
+        };
+        if let Some((buffer, placed)) = owned {
+            #[cfg(feature = "diagnostics")]
+            if crate::texture::title_written(texture) {
+                crate::texture::used(src.resource);
+            }
+            uses(list, src.resource, COPY_SOURCE);
+            let mut from = src;
+            from.resource = texture.as_raw().cast_const().cast();
+            let mut to = dst;
+            to.resource = buffer.as_raw().cast_const().cast();
+            to.footprint = placed;
+            let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+            // SAFETY: an open list; both locations in the host's layout, naming
+            // a live texture and the live host copy, which the list keeps; the
+            // footprint lies in the copy (checked above); the box is the
+            // title's.
+            unsafe {
+                list.list
+                    .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+            };
+            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+            return Ok(());
+        }
+        let buffer = host.read_back(size).ok_or("no read-back buffer")?;
+        #[cfg(feature = "diagnostics")]
+        if crate::texture::title_written(texture) {
+            crate::texture::used(src.resource);
+        }
+        uses(list, src.resource, COPY_SOURCE);
+        let mut from = src;
+        from.resource = texture.as_raw().cast_const().cast();
+        let mut to = dst;
+        to.resource = buffer.resource().as_raw().cast_const().cast();
+        to.footprint = footprint;
+        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| {
+            format!(
+                "read back of {:?} sub {} into buffer {:?}+{:#x}: {rows} rows of {row} bytes",
+                src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
+            )
+        });
+        // SAFETY: an open list; both locations in the host's layout (asserted
+        // in `copy_texture_region`), naming a live texture and our buffer, which
+        // the list keeps until it is reset; the box is the title's.
+        unsafe {
+            list.list
+                .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+        };
+        let shape = crate::resource::ReadbackRows {
+            row: row as usize,
+            rows: rows as usize,
+            depth: 1,
+            pitch: pitch as usize,
+            slice_pitch: (pitch * rows) as usize,
+        };
+        list.defer_read_back(buffer, data, shape);
+        Ok(())
+    };
+    Some(made())
+}
+
+/// The title's copy of a readback item's level, where it states it
+/// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
+/// `item_copy`): subresource `subresource` of title texture `resource` into
+/// the item's block `buffer` at `footprint`, recorded in title list `this`
+/// where it stands, as a read back of [`copy_texture_region`]'s.
+/// False if there is no list or host copy. (larp, for `crate::copyback`.)
+#[cfg(windows)]
+pub(crate) fn copy_into_block(
+    this: This,
+    resource: This,
+    subresource: u32,
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+        return false;
+    };
+    #[cfg(feature = "diagnostics")]
+    if crate::texture::title_written(texture) {
+        crate::texture::used(resource);
+    }
+    uses(list, resource, COPY_SOURCE);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    // SAFETY: an open list; a live texture and our buffer, which the list
+    // keeps until it is reset; the footprint lies in the buffer.
+    unsafe {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+        };
+        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    list.keep(buffer);
+    true
+}
+
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
 /// into `list`, or says why not.
 #[cfg(windows)]
@@ -2181,6 +2717,11 @@ fn read_back(
     }
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
+    }
+    if larp_owned_memory()
+        && let Some(made) = read_back_owned(list, dst, x, y, z, src, source_box)
+    {
+        return made;
     }
     let host = crate::host::host().ok_or("no host")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
@@ -2385,6 +2926,18 @@ extern "system" fn clear_rtv(
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
+        // (larp) The capture's and the pass record's notes.
+        #[cfg(feature = "diagnostics")]
+        crate::capture::op(std::ptr::from_ref(list) as usize, || {
+            // SAFETY: a live resource.
+            let d = unsafe { texture.GetDesc() };
+            format!(
+                "clear colour of {:#x} {}x{} f{} to {color:?}, {count} rectangles",
+                record.resource as usize, d.Width, d.Height, d.Format.0
+            )
+        });
+        #[cfg(feature = "diagnostics")]
+        crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // A clear of every texel is the initialisation an aliased render
@@ -2448,6 +3001,20 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
+        // (larp) The capture's and the pass record's notes.
+        #[cfg(feature = "diagnostics")]
+        crate::capture::op(std::ptr::from_ref(list) as usize, || {
+            // SAFETY: a live resource.
+            let d = unsafe { texture.GetDesc() };
+            format!(
+                "clear depth of {:#x} {}x{} f{} flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles",
+                record.resource as usize, d.Width, d.Height, d.Format.0
+            )
+        });
+        #[cfg(feature = "diagnostics")]
+        crate::passrec::clear(list, record.resource as usize, || {
+            format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
+        });
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
         list.twin_use(record.resource, false, true);
@@ -2701,10 +3268,12 @@ pub(crate) fn clear_uav_on_host(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _zone = darner_tracy::zone_fine!("list: copy memory");
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
+        && !(larp_owned_memory() && copy_owned(list, dst, src, len))
     {
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
@@ -2729,10 +3298,48 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
+/// (larp) `DispatchX` calls since the last report line, by the value of
+/// their flags.
+#[cfg(feature = "diagnostics")]
+static DISPATCH_X: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// (larp) Of the `DispatchX` calls with `USE_THREAD_DIMENSIONS` (bit 5) that
+/// reached the host since the last report line: the threads they asked for
+/// and the groups dispatched for them.
+#[cfg(feature = "diagnostics")]
+static DISPATCH_X_RUN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// (larp) A `DispatchX` call with `USE_THREAD_DIMENSIONS` goes to the host:
+/// the threads it asked for and the groups dispatched for it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_dispatch_x(threads: u64, groups: u64) {
+    DISPATCH_X_RUN[0].fetch_add(threads, std::sync::atomic::Ordering::Relaxed);
+    DISPATCH_X_RUN[1].fetch_add(groups, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// (larp) The report's line of `DispatchX` calls by flags.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn dispatch_x_line(frames: f64) {
+    let by = std::mem::take(&mut *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()));
+    let by: Vec<String> = by.iter().map(|(flags, n)| format!("{flags:#x}: {:.1}", *n as f64 / frames)).collect();
+    let [threads, groups] =
+        [0, 1].map(|k| DISPATCH_X_RUN[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::debug!(
+        "  DispatchX calls per frame by their flags: [{}]; those with bit 5 (x y z count threads) that ran asked for          {threads:.1} threads and {groups:.1} groups were dispatched (each count divided by the program's group size,          rounded up)",
+        by.join(", ")
+    );
+}
+
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags, of which the
 /// host follows one: the counts are threads, not groups (`draw.rs`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    let _zone = darner_tracy::zone_fine!("list: dispatch");
+    #[cfg(feature = "diagnostics")]
+    {
+        *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
+    }
     count_dispatch();
     #[cfg(windows)]
     with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
@@ -2913,6 +3520,18 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     let _ = (this, flags, control, address, size);
 }
 
+/// (larp) The first pipeline sync slot (0x408, 0x418 on newer lists), the
+/// cache write-back or invalidate: Darner's [`sync`].
+extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    sync(this, flags, control, address, size)
+}
+
+/// (larp) The second pipeline sync slot (0x410, 0x420 on newer lists), the
+/// wait for earlier work: Darner's [`sync`].
+extern "system" fn sync_wait(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    sync(this, flags, control, address, size)
+}
+
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
@@ -2942,6 +3561,10 @@ impl Upload {
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
+    let _zone = darner_tracy::zone_fine!("list: allocate upload");
+    // (larp) Both are 32 bits wide: the upper halves of their registers are
+    // not the title's.
+    let (size, alignment) = (size & 0xFFFF_FFFF, alignment & 0xFFFF_FFFF);
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
         return std::ptr::null_mut();
@@ -3305,6 +3928,8 @@ mod state {
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (larp) What the frame waits on: a draw was recorded.
+    crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
 /// Every draw recorded since the start (the warm-up start watches it).
@@ -3368,6 +3993,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _zone = darner_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     if max == 0 {
         return;
@@ -3450,13 +4076,17 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
-/// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// the 32 or 64 bits at `address` compare as asked with `reference`. A
+/// 32-bit wait has a mask (larp's form): the observed word is masked, the
+/// reference is not; `None` for a 64-bit wait. Darner's 32-bit waits mask
+/// with all ones and take the reference's low half (as before); with
+/// `DARNER_LARP_WAIT_MASK=1` the title's mask.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
-    wide: bool,
+    mask: Option<u32>,
 }
 
 impl ValueWait {
@@ -3491,7 +4121,7 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
-        let bytes = if self.wide { 8 } else { 4 };
+        let (_, bytes) = self.place();
         if self.address == 0 {
             return true;
         }
@@ -3509,20 +4139,25 @@ impl ValueWait {
         self.holds_for(u64::from_le_bytes(raw))
     }
 
-    /// Where the value waited for is: address and bytes.
-    #[cfg(windows)]
-    pub(crate) fn place(&self) -> (usize, usize) {
-        (self.address as usize, if self.wide { 8 } else { 4 })
+    /// (larp) The raw value at the address now, if the memory is there:
+    /// for the stall report.
+    pub(crate) fn now(&self) -> Option<u64> {
+        let (address, bytes) = self.place();
+        let mut raw = [0u8; 8];
+        (address != 0 && crate::host::read_into(address as *const u8, &mut raw[..bytes]))
+            .then(|| u64::from_le_bytes(raw))
     }
 
-    /// Whether the wait is met with `value` at its address (its low half
-    /// for a 32-bit wait).
+    /// Where the value waited for is: address and bytes.
+    pub(crate) fn place(&self) -> (usize, usize) {
+        (self.address as usize, if self.mask.is_some() { 4 } else { 8 })
+    }
+
+    /// Whether the wait is met with `value` at its address (its low half,
+    /// masked, for a 32-bit wait).
     pub(crate) fn holds_for(&self, value: u64) -> bool {
-        let (value, reference) = if self.wide {
-            (value, self.reference)
-        } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
-        };
+        let value = self.mask.map_or(value, |mask| u64::from(value as u32 & mask));
+        let reference = self.reference;
         match self.comparison {
             1 => false,
             2 => value < reference,
@@ -3580,12 +4215,14 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
+    let _zone = darner_tracy::zone_fine!("list: wait for a memory value");
+    let wide = mask.is_none();
     let wait = ValueWait {
         address,
         comparison,
         reference,
-        wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -3618,11 +4255,30 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
+/// The 32-bit wait `(address, comparison, reference)`: the low half of the
+/// reference against the word at `address` (lists whose calls are written
+/// down, [`thin`], replay it so).
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+    wait_for(this, address, comparison, reference & 0xFFFF_FFFF, Some(u32::MAX));
+}
+/// The table's 32-bit wait, `(address, comparison, reference, mask, flags)`
+/// as larp reads it: [`wait_value`], or with `DARNER_LARP_WAIT_MASK=1`
+/// (larp's way) the word masked with the title's `mask`.
+extern "system" fn wait_value_masked(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u64,
+    mask: u32,
+    _flags: u32,
+) {
+    if !larp_wait_mask() {
+        return wait_value(this, address, comparison, reference);
+    }
+    wait_for(this, address, comparison, reference & 0xFFFF_FFFF, Some(mask));
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, None);
 }
 
 /// One of the title's barrier groups, laid out as the PC's
@@ -4276,6 +4932,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _zone = darner_tracy::zone_fine!("list: barrier groups");
     // The groups are read only where what they say is used: in diagnostics
     // builds, or with `DARNER_GROUP_WAITS` set. Else every call waits, as
     // before, and nothing of them is looked at.
@@ -4360,6 +5017,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    let _zone = darner_tracy::zone_fine!("list: write a value");
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
@@ -4371,9 +5029,11 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
-    defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
+        defer_write(this, address, what, 8);
         value_written(this, address, value);
+    } else {
+        defer_write(this, address, what, 8);
     }
 }
 
@@ -4439,12 +5099,32 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
-        list.defer_write(address as *mut u8, what, bytes);
+        defer_write_on(list, address, what, bytes);
         return;
     }
     let _ = this;
     // Without a host GPU nothing runs later: write now.
     what.write(address as *mut u8, bytes);
+}
+
+/// [`defer_write`] into host list `list`. With `DARNER_LARP_OWNED_MEMORY=1`
+/// (larp's way): at a piece's address (`crate::pieces`) not memory, refused
+/// (counted); into a buffer object of `crate::bufobj`'s class, it leaves the
+/// class (the write lands in title memory); into memory the GPU owns, its
+/// host copy does not see it (said once, counted).
+#[cfg(windows)]
+fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, bytes: usize) {
+    if larp_owned_memory() {
+        if crate::pieces::holds(address, bytes as u64) {
+            crate::pieces::refused(crate::pieces::Refused::ListWrite, address, bytes as u64);
+            return;
+        }
+        crate::bufobj::destination(address as usize, bytes);
+        if crate::regions::touches_owned(address as usize, bytes) {
+            crate::regions::refused(crate::regions::Refused::Write, address as usize, bytes);
+        }
+    }
+    list.defer_write(address as *mut u8, what, bytes);
 }
 
 /// The list methods by their slot in older titles' lists (the 2020-era
@@ -4500,7 +5180,7 @@ const METHODS: [(usize, *const ()); 55] = [
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
     (69, write32 as *const ()),                   // 0x228
     (70, write64 as *const ()),                   // 0x230
-    (71, wait_value as *const ()),                // 0x238, 32 bits
+    (71, wait_value_masked as *const ()),         // 0x238, 32 bits
     (72, wait_value64 as *const ()),              // 0x240, 64 bits
     (73, depth_force_z_order_x as *const ()),     // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
@@ -4516,9 +5196,11 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318
-    // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
-    (130, sync as *const ()),
+    // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410
+    // (larp: a cache action, a wait for earlier work; both Darner's `sync`
+    // unless `DARNER_LARP_BARRIERS=1`).
+    (129, sync_cache as *const ()),
+    (130, sync_wait as *const ()),
     (137, reset_x as *const ()), // 0x448
 ];
 
@@ -4672,7 +5354,7 @@ mod tests {
             (0x230, state::depth_bounds as *const (), "OMSetDepthBoundsX"),
             (0x238, write32 as *const (), "Write32BitValueBottomOfPipeX"),
             (0x240, write64 as *const (), "Write64BitValueBottomOfPipeX"),
-            (0x248, wait_value as *const (), "Wait32BitValueX"),
+            (0x248, wait_value_masked as *const (), "Wait32BitValueX"),
             (0x250, wait_value64 as *const (), "Wait64BitValueX"),
             (0x258, depth_force_z_order_x as *const (), "SetPixelShaderDepthForceZOrderX"),
             (0x280, dispatch_x as *const (), "DispatchX"),
@@ -4682,8 +5364,8 @@ mod tests {
             (0x328, driver_hint as *const (), "DriverHintX"),
             (0x3f0, shading_rate as *const (), "RSSetShadingRate"),
             (0x408, state::dispatch_mesh as *const (), "DispatchMesh"),
-            (0x418, sync as *const (), "SyncTopOfPipeX"),
-            (0x420, sync as *const (), "SyncBottomOfPipeX"),
+            (0x418, sync_cache as *const (), "SyncTopOfPipeX"),
+            (0x420, sync_wait as *const (), "SyncBottomOfPipeX"),
             (0x458, reset_x as *const (), "ResetX"),
             (0x470, sample_mask_x as *const (), "OMSetSampleMaskX"),
             (0x490, barrier_groups as *const (), "Barrier"),
@@ -5740,3 +6422,8 @@ mod twin_family_tests {
         eprintln!("the BC7 twins hold the BC3 blocks bit for bit (every level, a box, a buffer source)");
     }
 }
+
+// (larp) Waits for memory values on the host queues, and the mask of a
+// 32-bit wait.
+// cut (merge): `mod wait_tests` (larp's tests need `host::wait_test_support`, larp's
+// host test kit, which was not ported).

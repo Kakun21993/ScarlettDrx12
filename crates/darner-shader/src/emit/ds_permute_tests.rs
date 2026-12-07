@@ -200,6 +200,11 @@ fn lower_native(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

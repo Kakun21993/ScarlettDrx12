@@ -98,6 +98,11 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
     let result = result?;
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
         stage: HwStage::Cs,
         dxil: result.dxil,
         user_data: result.user_data,

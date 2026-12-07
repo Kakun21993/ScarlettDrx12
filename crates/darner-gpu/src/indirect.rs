@@ -32,6 +32,14 @@
 //! groups per dimension, in x 2^20 ([`widest`]), and 2^20 per dispatch, one-dimensional mesh
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
+//!
+//! larp's way (ported, off by default): dispatches of programs with a group
+//! base executed in [`SPLIT`] parts of at most [`PART`] groups
+//! ([`bound_split`], `DARNER_LARP_SPLIT=1`, [`larp_split`]) instead of one
+//! wide dispatch ([`widest`]); which programs need it ([`bounded`]); a
+//! diagnostics check of records executed as made ([`record_check`]); and
+//! the clamp's notes of records whose counts it changed (budget words 5
+//! and 6, `DARNER_LARP_CLAMP_NOTES=1`).
 
 #[cfg(test)]
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -57,8 +65,11 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 1: the records are a
     // window clamped ahead of their draws: one that asks for more than can
-    // run is left empty and costs nothing.
+    // run is left empty and costs nothing. Bit 2 (larp): one dispatch,
+    // written as SPLIT records of at most 65,535 groups in x each. Bit 3
+    // (larp): the check below.
     uint has_count;
+    // (In the check: the program's tag.)
     uint count_offset;
 };
 ByteAddressBuffer src_args : register(t0);
@@ -72,6 +83,8 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
+// Parts of one dispatch executed in parts (bit 2).
+static const uint SPLIT = 2;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -87,7 +100,25 @@ groupshared uint all_asked;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
+    // Bit 3 (larp): the check of one dispatch record executed as made (one
+    // group, diagnostics): budget word 7 counts a record that asks more than
+    // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
+    // tag of a program whose record did. No record is active then: nothing
+    // else is charged or written.
+    if ((has_count & 8u) != 0) {
+        if (id.x == 0) {
+            uint3 asked3 = src_args.Load3(args_offset);
+            uint was;
+            if (max(asked3.x, max(asked3.y, asked3.z)) > 65535u) {
+                budget.InterlockedAdd(28, 1u, was);
+                budget.InterlockedMax(36, count_offset, was);
+            }
+            budget.InterlockedMax(32, asked3.x, was);
+        }
+        eff_count = 0;
+    }
     bool ahead = (has_count & 2u) != 0;
+    bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
@@ -122,9 +153,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
-        uint3 g = src_args.Load3(src_at);
+        uint3 given = src_args.Load3(src_at);
         // Up to WIDEST groups in x run as asked (`widest`).
-        g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        uint3 g = min(given, uint3(given.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        if (split) {
+            // In parts (larp): one dimension, and not the garbage of an
+            // argument nothing wrote, up to SPLIT parts of 65,535 in x;
+            // else 65,535 at most, as one part.
+            g = min(given, uint3(65535u, 65535u, 65535u));
+            if (g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+                g.x = given.x;
+            }
+        }
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
@@ -211,6 +251,28 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool over = fits[gi] == 0;
+#if LARP_NOTES
+    {
+        // Diagnostics (larp, DARNER_LARP_CLAMP_NOTES=1), budget words 5 and
+        // 6: the records whose counts leave here other than the title wrote
+        // them (5), all (6).
+        bool changed;
+        if (kind <= 1) {
+            uint2 out2 = over ? uint2(0, 0) : draw_counts;
+            uint2 in2 = src_args.Load2(src_at);
+            changed = out2.x != in2.x || out2.y != in2.y;
+        } else {
+            uint3 out3 = over ? uint3(0, 0, 0) : groups;
+            uint3 in3 = src_args.Load3(src_at);
+            changed = out3.x != in3.x || out3.y != in3.y || out3.z != in3.z;
+        }
+        uint noted;
+        budget.InterlockedAdd(24, 1u, noted);
+        if (changed) {
+            budget.InterlockedAdd(20, 1u, noted);
+        }
+    }
+#endif
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -222,6 +284,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
+        }
+        if (split) {
+            // In parts (larp): SPLIT records, 12 bytes apart, the first with
+            // the first 65,535 groups in x and the next the ones after
+            // (empty if there are none).
+            for (uint part = 0; part < SPLIT; part++) {
+                uint before = part * 65535u;
+                uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
+                dst_args.Store3(dst_at + part * 12u, uint3(x, groups.y, groups.z));
+            }
+            return;
         }
         dst_args.Store3(dst_at, groups);
         for (uint off = 12; off < stride; off += 4) {
@@ -324,10 +397,31 @@ fn rest() -> u32 {
     u32::from(std::env::var("DARNER_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether the clamp notes, in its list's budget words 5 and 6, the records
+/// whose counts it changed and all it clamped (larp's diagnostics;
+/// `DARNER_LARP_CLAMP_NOTES=1`, off by default: two more atomics a record).
+fn larp_notes() -> bool {
+    std::env::var("DARNER_LARP_CLAMP_NOTES").is_ok_and(|v| v == "1")
+}
+
+/// Whether indirect dispatches of programs with a group base that can pass
+/// [`PART`] groups in x ([`bounded`] says `None`) are executed in parts
+/// through [`bound_split`], as larp does (`DARNER_LARP_SPLIT=1`; off by
+/// default: Darner runs them as one wide dispatch, [`widest`]).
+pub(crate) fn larp_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_LARP_SPLIT").is_some_and(|v| v == "1"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define LARP_NOTES {}\n{source}",
+        widest(wide_card(device)),
+        rest(),
+        u32::from(larp_notes())
+    );
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
     // every indirect draw and dispatch is dropped (kc/nvidia).
@@ -395,7 +489,7 @@ pub(crate) fn bound(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, (false, wait)).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, count, spec, (0, wait)).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -416,8 +510,246 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, (true, wait)).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, None, spec, (AHEAD, wait)).then_some(dst)
 }
+
+/// Bits of the clamp's `has_count` beyond bit 0 (a count buffer): a window
+/// clamped ahead ([`bound_ahead`]).
+const AHEAD: u32 = 2;
+/// One dispatch in parts ([`bound_split`], larp).
+const IN_PARTS: u32 = 4;
+/// The check of a record executed as made ([`record_check`], larp).
+#[cfg(feature = "diagnostics")]
+const CHECK: u32 = 8;
+
+/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
+/// and the bytes between them (larp).
+pub(crate) const SPLIT: u32 = 2;
+pub(crate) const PART: u32 = 65_535;
+pub(crate) const PART_BYTES: u64 = 12;
+
+/// The clamp's pipeline: one of our own that any run can make, for what
+/// the host says of itself in a pipeline's cached blob
+/// (`crate::pipeline::blobs`; larp). `None` until it is made (made aside,
+/// [`clamp`]) or if it cannot be.
+pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
+    clamp().map(|c| &c.pso)
+}
+
+/// Records, in `list`, the non-destructive clamp of the record at `src` of
+/// one dispatch that a program with a group base runs
+/// (`darner_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into the
+/// list's device-local scratch buffer: [`SPLIT`] records follow each other
+/// in the scratch buffer, of which the first has the first [`PART`] groups
+/// in x and the next the ones after (empty if there are none). The console
+/// runs 115,200 groups in one dispatch (the title's final gather of
+/// indirect light: 8 for each 16x16 tile of 2560x1440); clamped to what the
+/// host runs, the tiles at the bottom of the screen kept what they showed
+/// before. The scratch buffer, and where in it the records are (larp's
+/// way, `DARNER_LARP_SPLIT=1`; Darner's is one wide dispatch, [`widest`]).
+/// Waits for earlier shader writes to the record first, as [`bound`] does
+/// when asked.
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+    let spec = (2, 12, 1);
+    validate_layout(spec, src.1, None)?;
+    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    clamp_into(list, c, &dst, budget, src, None, spec, (IN_PARTS, true)).then_some((dst, 0))
+}
+
+/// Why an indirect dispatch of a program with a group base is executed as
+/// the title made it, not in parts ([`bounded`]; larp): what keeps its
+/// record at or below [`PART`] groups in x at every render size the layer
+/// gives (at most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing
+/// read says it can pass them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Bound {
+    /// The CPU writes the count and caps it: the batch cull's blocks
+    /// (at most 17 and 1,024).
+    Cpu = 0,
+    /// The writer adds a fixed amount once per group of a dispatch of its
+    /// own (the classified gathers, at most 9,180 at 2160p; the
+    /// reconstruction, 1,170 at 1080p; the water simulation, 1,024).
+    Writer = 1,
+    /// The writer adds once per 16x16 tile of the screen (at most 32,640).
+    Screen = 2,
+    /// No bound is read for it, and nothing read says its record can pass
+    /// the limit (it is not one of [`OVER`]); a diagnostics build checks
+    /// every such record ([`record_check`]).
+    Unread = 3,
+}
+
+/// The programs whose indirect dispatches are executed in parts
+/// ([`bound_split`]): by their writer's arithmetic the record can pass
+/// [`PART`] groups in x at a render size the layer gives.
+/// By hash, in order.
+const OVER: &[&str] = &[
+    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
+    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
+    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
+    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
+    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
+    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+];
+
+/// The programs whose record's bound is read ([`Bound`]), by hash, in
+/// order.
+const BOUNDED: &[(&str, Bound)] = &[
+    ("0184869d6e47e5fa", Bound::Writer), // Gather_Classified_8
+    ("037ba4fa5aecbf89", Bound::Writer), // Gather_Classified_15
+    ("06796b9a23b4a7b1", Bound::Writer), // GatherRaymarchedLocalLightsClassified13
+    ("0a4eca09cad151c0", Bound::Writer), // Gather_Classified_31
+    ("0d6e8ac93ccea91b", Bound::Writer), // GatherRaymarchedLocalLightsClassified6
+    ("13f18b271bfdaca6", Bound::Writer), // GatherRaymarchedLocalLightsClassified28
+    ("1ac5f63486c4698b", Bound::Writer), // GatherRaymarchedLocalLightsClassified30
+    ("20ab5ea44cad8dca", Bound::Writer), // GatherRaymarchedLocalLightsClassified3
+    ("26cf79a814c4a7c8", Bound::Writer), // Gather_Classified_25
+    ("2854b7f2e22168ed", Bound::Screen), // NearPlaneTileClassificationSingleRender_UseEarlyOut
+    ("2862e80ae0bfbd1f", Bound::Writer), // Gather_Classified_5
+    ("2d1a812e23c2b70f", Bound::Writer), // GatherRaymarchedLocalLightsClassified11
+    ("2dc1a06791036e46", Bound::Writer), // GatherRaymarchedLocalLightsClassified8
+    ("374e035a642e7955", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck_UseEarlyOut
+    ("38c735dff962d023", Bound::Writer), // Sweep
+    ("3b471c122be79b3e", Bound::Cpu), // BatchCullMeshlets
+    ("481d8caa494c661c", Bound::Writer), // Gather_Classified_22
+    ("4a88a9732b2f30c4", Bound::Writer), // GatherRaymarchedLocalLightsClassified10
+    ("4c97c2ac777ebc3c", Bound::Writer), // GatherRaymarchedLocalLightsClassified5
+    ("4c9cd93d98b9347f", Bound::Writer), // GatherRaymarchedLocalLightsClassified15
+    ("4fed4bf6248dbea2", Bound::Writer), // GatherRaymarchedLocalLightsClassified29
+    ("542917a7b1af4dcd", Bound::Writer), // GatherRaymarchedLocalLightsClassified21
+    ("5b919f378a79b1a1", Bound::Writer), // GatherRaymarchedLocalLightsClassified19
+    ("5d31643ffcd84085", Bound::Writer), // Gather_Classified_27
+    ("5d6ccbb896943e8f", Bound::Screen), // NearPlaneTileClassificationSingleRender
+    ("5e197ce95da2d6ad", Bound::Writer), // GatherRaymarchedLocalLightsClassified22
+    ("63381c3250b287fa", Bound::Screen), // SpatialFilter_Std
+    ("6697dff15287e544", Bound::Writer), // GatherRaymarchedLocalLightsClassified16
+    ("6f47c21364591991", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck
+    ("7398df71d31fc190", Bound::Writer), // GatherRaymarchedLocalLightsClassified4
+    ("756fa3f4e4b4e935", Bound::Writer), // Gather_Classified_29
+    ("764ca63daec9c616", Bound::Cpu), // BatchCullMeshlets_ParaboloidShadows
+    ("776d835da5ffa646", Bound::Writer), // Gather_Classified_18
+    ("782e8e19cfa21ce1", Bound::Writer), // GatherRaymarchedLocalLightsClassified12
+    ("7a071f906f98311b", Bound::Writer), // GatherRaymarchedLocalLightsClassified20
+    ("7c1419b5888b6d38", Bound::Writer), // Gather_Classified_4
+    ("7cd148448c6f5f5e", Bound::Screen), // ClearTileSingleRender
+    ("84eafa50504bc9ef", Bound::Writer), // Gather_Classified_16
+    ("85f8e9aba7fde2a6", Bound::Writer), // Gather_Classified_20
+    ("87df99711607dd60", Bound::Writer), // Gather_Classified_19
+    ("8a7b68076089f7a8", Bound::Writer), // Gather_Classified_17
+    ("8bbcbda6008eaa37", Bound::Writer), // Gather_Classified_2
+    ("8d0899ce5fcf72a7", Bound::Writer), // GatherRaymarchedLocalLightsClassified9
+    ("90f66a7ce8cd6085", Bound::Writer), // Gather_Classified_7
+    ("9146291b38ea9ce1", Bound::Cpu), // BatchCullInitArgs
+    ("915ed81ea580a276", Bound::Writer), // Gather_Classified_3
+    ("919bafe017d59512", Bound::Writer), // Gather_Classified_11
+    ("95233550c259a69e", Bound::Writer), // GatherRaymarchedLocalLightsClassified31
+    ("962a7cfc5520cf4f", Bound::Writer), // GatherRaymarchedLocalLightsClassified7
+    ("982f3cccd5c04294", Bound::Writer), // ReconstructRaymarchClassifiedNoAlpha
+    ("9c15f00bc28065f6", Bound::Writer), // GatherRaymarchedLocalLightsClassified0
+    ("9c6637ef8c1f1d96", Bound::Writer), // Gather_Classified_13
+    ("a76402b7158613cf", Bound::Writer), // Gather_Classified_23
+    ("a9983f75e1e974a1", Bound::Writer), // GatherRaymarchedLocalLightsClassified14
+    ("aa1b3f9d32f16240", Bound::Screen), // FillTileSingleRender
+    ("ab8bd5a9904baf76", Bound::Writer), // GatherRaymarchedLocalLightsClassified2
+    ("b3077d23eaff71b8", Bound::Writer), // Gather_Classified_14
+    ("b461734931c923ed", Bound::Writer), // GatherRaymarchedLocalLightsClassified18
+    ("b4939788e50c1ed7", Bound::Writer), // Gather_Classified_12
+    ("b90ad53ea8b086b0", Bound::Writer), // GatherRaymarchedLocalLightsClassified26
+    ("bba90b2f0ff2eada", Bound::Writer), // Gather_Classified_9
+    ("bc6ca78d5425c179", Bound::Writer), // Gather_Classified_1
+    ("c33149466b5352ed", Bound::Writer), // Gather_Classified_28
+    ("c5c4a7e31b5aa399", Bound::Writer), // GatherRaymarchedLocalLightsClassified27
+    ("c7feccae4e01e454", Bound::Writer), // Gather_Classified_0
+    ("ce30cb330ef34306", Bound::Writer), // Gather_Classified_10
+    ("d1934235b4c1a802", Bound::Writer), // GatherRaymarchedLocalLightsClassified17
+    ("d6328cc01ebc6026", Bound::Screen), // FillTileSingleRender_BoundsCheck
+    ("d650520811a54b13", Bound::Screen), // ClearTileSingleRender_BoundsCheck
+    ("d9978c76c746d809", Bound::Writer), // ReconstructRaymarchClassifiedFull
+    ("dafaedf3b3cf3c09", Bound::Writer), // GatherRaymarchedLocalLightsClassified1
+    ("db18772fff8e2c62", Bound::Writer), // Gather_Classified_21
+    ("dd1a1a8167ae636e", Bound::Writer), // Gather_Classified_24
+    ("df3aef23e6df0b24", Bound::Writer), // Gather_Classified_6
+    ("e1efefa86dc88889", Bound::Writer), // ComputeTimestep
+    ("e5008781a83e9e6d", Bound::Writer), // Gather_Classified_26
+    ("e510f34f4e2abadb", Bound::Writer), // GatherRaymarchedLocalLightsClassified23
+    ("e71c92f2a86c8760", Bound::Writer), // GatherRaymarchedLocalLightsClassified24
+    ("e8dae012dd07a9ba", Bound::Cpu), // BatchCullMeshlets_ParaboloidShadows_Prev
+    ("ede59e0c382bd4d9", Bound::Writer), // Gather_Classified_30
+    ("fb251bdc3c450bd3", Bound::Writer), // GatherRaymarchedLocalLightsClassified25
+    ("fc5e66f8f873d3bb", Bound::Cpu), // BatchCullMeshlets_Prev
+    ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
+];
+
+/// Whether an indirect dispatch of program `hash` is executed as the title
+/// made it, and why: every program but those of [`OVER`] (larp; used only
+/// with [`larp_split`]).
+pub(crate) fn bounded(hash: &str) -> Option<Bound> {
+    if OVER.binary_search(&hash).is_ok() {
+        return None;
+    }
+    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+}
+
+/// Diagnostics (larp): in `list`, before the execution of the record at
+/// `src` of a program [`bounded`] exempts, one group of the clamp's
+/// pipeline that reads the record and notes in the list's budget words
+/// whether a dimension passes [`PART`] (word 7), the largest x (word 8) and
+/// `tag` (word 9). It writes no record and charges no budget. A scoped UAV
+/// barrier orders earlier writes to the record and the budget before it.
+/// Replaces the list's compute root signature and pipeline (callers bind
+/// theirs after). False, with nothing recorded, if the record or the clamp
+/// is not there.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
+    let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
+    let (Some(c), Some((budget_buf, budget))) = (clamp(), list.budget()) else { return false };
+    // SAFETY: a live D3D12 buffer resource.
+    let base = unsafe { src.GetGPUVirtualAddress() };
+    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
+        Some(_) => (base, src_offset as u32),
+        None => (base + src_offset, 0),
+    };
+    if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+        return false;
+    }
+    list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
+    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    let waits = if src.as_raw() == budget_buf.as_raw() {
+        vec![uav_barrier_for(src)]
+    } else {
+        vec![uav_barrier_for(src), uav_barrier_for(budget_buf)]
+    };
+    // SAFETY: an open list; our root signature and pipeline; the record's
+    // buffer and the list's budget words, live. Nothing is written but the
+    // budget's words 7 to 9, by atomics.
+    unsafe {
+        let l = &list.list;
+        crate::barstat::rb(l, &waits);
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, src_gpu);
+        // Not written in the check mode.
+        l.SetComputeRootUnorderedAccessView(3, budget);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.Dispatch(1, 1, 1);
+    }
+    true
+}
+
+/// Diagnostics (larp), from the budget words of a list's last run (word 7:
+/// exempt records that asked more than [`PART`] groups in a dimension; word
+/// 8: the largest x one asked; word 9: the tag of a program one of them was
+/// of, its hash's first eight digits), since the last report.
+#[cfg(feature = "diagnostics")]
+pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// [`record_clamp`] into `list`'s scratch buffer `dst`, from the state
 /// the list left it in; afterwards the list knows it is readable as
@@ -431,10 +763,10 @@ fn clamp_into(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
-    (ahead, wait): (bool, bool),
+    (how, wait): (u32, bool),
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (ahead, wait));
+    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (how, wait));
     if recorded {
         list.indirect_readable(dst);
     }
@@ -458,10 +790,11 @@ fn record_clamp_as(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
-    record_clamp(c, l, dst, budget, src, count, spec, (ahead, true))
+    record_clamp(c, l, dst, budget, src, count, spec, (u32::from(ahead) * AHEAD, true))
 }
 
-/// [`record_clamp_as`], with the pre-clamp scoped UAV waits only if `wait`.
+/// [`record_clamp_as`], with the pre-clamp scoped UAV waits only if `wait`;
+/// `how`: the clamp's mode bits ([`AHEAD`], [`IN_PARTS`], or 0).
 #[allow(clippy::too_many_arguments)]
 fn record_clamp(
     c: &Clamp,
@@ -471,7 +804,7 @@ fn record_clamp(
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
-    (ahead, wait): (bool, bool),
+    (how, wait): (u32, bool),
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -516,7 +849,7 @@ fn record_clamp(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`

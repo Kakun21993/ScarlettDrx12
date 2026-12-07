@@ -71,7 +71,12 @@ impl StaticSampler {
             _ => 0,
         };
         let filter = if mag >= 2 || min >= 2 {
-            0x54 | u32::from(mip == 2) | reduction << 7
+            if larp_aniso_linear_mip() {
+                // larp's way: every anisotropic sampler filters its mips linearly.
+                0x55 | reduction << 7
+            } else {
+                0x54 | u32::from(mip == 2) | reduction << 7
+            }
         } else {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };
@@ -95,6 +100,17 @@ impl StaticSampler {
             max_lod,
         }
     }
+}
+
+/// `DARNER_LARP_ANISO_LINEAR_MIP=1` (off by default): larp's decoding, which gives every
+/// anisotropic static sampler a linear mip filter (`0x55`) where Darner keeps the console's
+/// point mip filter (`0x54`, with [`StaticSampler::filter_for_host`] falling back on hosts
+/// without anisotropic point-mip filtering).
+fn larp_aniso_linear_mip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DARNER_LARP_ANISO_LINEAR_MIP").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 #[cfg(test)]

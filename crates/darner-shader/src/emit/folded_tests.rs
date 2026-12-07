@@ -149,6 +149,11 @@ fn folded(native: &NativeProgram) -> HostShader {
     assert_ne!(lowered.wave_size, Some(64), "a folded program needs no 64-lane waves");
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -169,7 +174,7 @@ fn folded(native: &NativeProgram) -> HostShader {
 /// `native` through the translation's own folding (`super::folded`: its structure, its
 /// retries), as a title's program goes.
 fn folded_as_translated(native: &NativeProgram) -> HostShader {
-    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let shader = super::folded(&c, native, false);
     lower::TEST_HOST_WAVE.set(was);
@@ -603,6 +608,11 @@ fn two_dimensional_groups_of_several_host_waves_give_every_console_thread_once()
     let lowered = lowered.expect("lower");
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -670,6 +680,11 @@ fn a_barrier_inside_a_branch_on_exec_still_waits_for_the_group() {
     let lowered = lowered.expect("lower");
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1091,7 +1106,7 @@ fn fits_host_regs_respects_255_register_ceiling() {
 #[test]
 fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
     let translate_strict = |native: &NativeProgram| -> HostShader {
-        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
         let p = crate::spill::build(native).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");

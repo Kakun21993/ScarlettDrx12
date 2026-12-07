@@ -824,6 +824,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             capture_mouse(hwnd, true);
         }
     }
+    detach_ime(hwnd);
     super::gameinput::register_raw_mouse(hwnd);
 }
 
@@ -874,6 +875,32 @@ fn release_drag_capture(hwnd: HWND) {
     }
 }
 
+/// larp's IME handling (`DARNER_LARP_IME_DETACH=1`, off by default; larp has
+/// it on unless `LARP_IME_DETACH=0`): detaches the Windows IME from every
+/// hooked window, and again whenever one gets the focus, so CJK input methods
+/// (MS Pinyin, Sogou, etc.) never pop up candidate boxes or intercept
+/// WASD/Shift keys during gameplay. Darner's own `DARNER_IME_ENGLISH=1`
+/// ([`english_input`]) detaches it too, from the title's top-level window,
+/// and switches that window to the English layout.
+fn detach_ime(hwnd: HWND) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("DARNER_LARP_IME_DETACH").ok().as_deref().map(str::trim) == Some("1")
+    });
+    if !enabled || hwnd.is_null() {
+        return;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // SAFETY: `hwnd` is a valid window handle on this thread; passing a null
+    // HIMC with flags=0 detaches the IME only from this window.
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -895,6 +922,7 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input(hwnd);
+        detach_ime(hwnd);
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
@@ -1211,6 +1239,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
+        darner_tracy::thread_name("darner: title suspend routines");
         // (The title's routines run here: `DARNER_CORES` binds it.)
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);

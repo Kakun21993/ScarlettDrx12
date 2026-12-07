@@ -6,7 +6,11 @@
 //! intros), `all` those that loop too (menu backgrounds, which then stay
 //! dark). Either way only until the world is first shown: movies in play
 //! (missions' cutscenes) always play, as skipping one crashed the title's
-//! script at +0x3de5030 (codefloe #211).
+//! script at +0x3de5030 (codefloe #211). `DARNER_SKIP_INTRO=1` (from larp,
+//! used when `DARNER_SKIP_BINK` is off) skips only the intro, straight to the
+//! menu: the title opens its movies from memory, so no name reaches the DLL,
+//! and the intro is the first movie, skipped only when its size and length
+//! are the intro's ([`INTRO`]); no later movie is skipped.
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -40,17 +44,18 @@
 //! before the pause, the frame copies, the `GetProcAddress` exports and the
 //! rule that only movies before the world are skipped, plus one addition:
 //! `LARP_SKIP_INTRO=1`, which skips the first movie only, and only when it is
-//! the intro (3840x2160, 450 frames). Not ported: larp needs it because its
-//! `LARP_SKIP_BINK=1` also skips mission movies, which this file's world rule
-//! never does. In starts that load a save, the intro is the only movie the
-//! title opens before the world (10 logs, 2026-12-06: the intro skipped 10
-//! times out of 10, the other 76 movies all in the world), so there
-//! `DARNER_SKIP_BINK=1` (the F1 menu's skip-intro setting) already skips just
-//! the intro. A looping menu background is not skipped by `1` either.
+//! the intro (3840x2160, 450 frames), ported as `DARNER_SKIP_INTRO=1`
+//! ([`Mode::Intro`]). larp needs it because its `LARP_SKIP_BINK=1` also skips
+//! mission movies, which this file's world rule never does. In starts that
+//! load a save, the intro is the only movie the title opens before the world
+//! (10 logs, 2026-12-06: the intro skipped 10 times out of 10, the other 76
+//! movies all in the world), so there `DARNER_SKIP_BINK=1` (the F1 menu's
+//! skip-intro setting) already skips just the intro. A looping menu
+//! background is not skipped by `1` either.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use darner_loader::{ImportResolver, Provenance, Resolution};
@@ -64,7 +69,15 @@ enum Mode {
     /// Movies that play once.
     NotLooping,
     All,
+    /// Only the intro (`DARNER_SKIP_INTRO=1`, from larp).
+    Intro,
 }
+
+/// The intro's width, height and frame count; the title's other movies are
+/// 1920x1080.
+const INTRO: (u32, u32, u32) = (3840, 2160, 450);
+/// Whether the first movie has been looked at ([`Mode::Intro`]).
+static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
 
 fn parse_mode(value: Option<&OsStr>) -> Mode {
     let Some(value) = value.and_then(OsStr::to_str) else {
@@ -153,7 +166,10 @@ static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("DARNER_SKIP_BINK").as_deref());
+        let mut mode = parse_mode(std::env::var_os("DARNER_SKIP_BINK").as_deref());
+        if mode == Mode::Off && std::env::var("DARNER_SKIP_INTRO").is_ok_and(|v| v.trim() == "1") {
+            mode = Mode::Intro;
+        }
         if mode != Mode::Off {
             tracing::info!(?mode, "Bink movies are skipped");
         }
@@ -227,6 +243,8 @@ fn skipped(movie: *mut Movie) -> bool {
             // the movie structure, which starts with `Movie`.
             let m = unsafe { &*movie };
             let looping = m.open_flags & WILL_LOOP != 0;
+            // `DARNER_SKIP_INTRO`: only the first movie can be the intro.
+            let first_movie = mode == Mode::Intro as u8 && !FIRST_SEEN.swap(true, Ordering::Relaxed);
             // The movie is on screen from the first player call until BinkClose,
             // including skipped movies held on their last frame and long gaps
             // between wrapped calls. Keep frame generation off for all of it.
@@ -244,7 +262,12 @@ fn skipped(movie: *mut Movie) -> bool {
             // in play is waited for by its script, which read a null object at +0x3de5030
             // when the movie ended at once (codefloe #211, #162).
             let in_world = darner_gpu::world_since().is_some();
-            let skip = mode != Mode::Off as u8 && (!looping || mode == Mode::All as u8) && !in_world;
+            let wanted = if mode == Mode::Intro as u8 {
+                first_movie && (m.width, m.height, m.frames) == INTRO
+            } else {
+                !looping || mode == Mode::All as u8
+            };
+            let skip = mode != Mode::Off as u8 && wanted && !in_world;
             tracing::info!(width = m.width, height = m.height, frames = m.frames, looping, in_world, skip, "Bink movie");
             first = skip;
             skip
@@ -526,6 +549,40 @@ mod tests {
         assert_eq!(COPIED.load(Ordering::Relaxed), 1);
         close(&mut *intro, 0, 0, 0);
         close(&mut *menu, 0, 0, 0);
+
+        // The intro only (larp's DARNER_SKIP_INTRO): the first movie, when it
+        // is the 4K one of 450 frames; not another movie, nor a later one
+        // like the intro.
+        FIRST_SEEN.store(false, Ordering::Relaxed);
+        bind(Mode::Intro, dll, "BinkWait", dll_wait);
+        let intro = || {
+            let mut m = movie(450, 0);
+            (m.width, m.height) = (3840, 2160);
+            m
+        };
+        let mut first = intro();
+        let first_ptr: *mut Movie = &mut *first;
+        let mut again = intro();
+        let again_ptr: *mut Movie = &mut *again;
+        let mut logo = movie(450, 0);
+        let logo_ptr: *mut Movie = &mut *logo;
+        assert_eq!(wait(first_ptr, 0, 0, 0), 0);
+        assert_eq!(first.frame_num, 450);
+        assert_eq!(wait(again_ptr, 0, 0, 0), 7);
+        assert_eq!(wait(logo_ptr, 0, 0, 0), 7);
+        for m in [first_ptr, again_ptr, logo_ptr] {
+            close(m, 0, 0, 0);
+        }
+        // A first movie that is not the intro: nothing is skipped.
+        FIRST_SEEN.store(false, Ordering::Relaxed);
+        let mut logo = movie(450, 0);
+        let logo_ptr: *mut Movie = &mut *logo;
+        let mut late = intro();
+        let late_ptr: *mut Movie = &mut *late;
+        assert_eq!(wait(logo_ptr, 0, 0, 0), 7);
+        assert_eq!(wait(late_ptr, 0, 0, 0), 7);
+        close(logo_ptr, 0, 0, 0);
+        close(late_ptr, 0, 0, 0);
     }
 
     static COPIED: AtomicUsize = AtomicUsize::new(0);

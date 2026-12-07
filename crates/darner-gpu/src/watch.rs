@@ -686,18 +686,49 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     sync_epochs: true,
 });
 
+// The waits for the journal's lock and the guards' are noted for
+// `crate::stall` (what each thread waits for, and who took the lock last),
+// as larp's `locked` does.
+
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
+        crate::stall::took(1);
         return j;
     }
-    waited(1, || JOURNAL.read().unwrap_or_else(|e| e.into_inner()))
+    let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
+    let j = waited(1, || JOURNAL.read().unwrap_or_else(|e| e.into_inner()));
+    crate::stall::took(1);
+    j
 }
 
 fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_write() {
+        crate::stall::took(1);
         return j;
     }
-    waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+    let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
+    let j = waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()));
+    crate::stall::took(1);
+    j
+}
+
+/// For [`crate::stall`]: whether the guards' lock and the journal's are held
+/// now, and what can be seen without waiting (the page ranges being asked
+/// about, [`ASKING`]).
+pub(crate) fn locks_state() -> (bool, bool, String) {
+    let guards_held = matches!(GUARDS.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+    let journal_held = matches!(JOURNAL.try_write(), Err(std::sync::TryLockError::WouldBlock));
+    let text = match ASKING.0.try_lock() {
+        Ok(held) => format!(
+            "page ranges being asked about {} (first {:x?}), changes of mapping under way {}, write faults to settle {}",
+            held.len(),
+            held.iter().take(6).collect::<Vec<_>>(),
+            !changes().is_multiple_of(2),
+            TO_SETTLE.load(std::sync::atomic::Ordering::Relaxed)
+        ),
+        Err(_) => "the asked ranges' lock held".to_owned(),
+    };
+    (guards_held, journal_held, text)
 }
 
 /// Since the last line: waits and nanoseconds of waiting, of all threads, for
@@ -1063,6 +1094,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 }
             }
         };
+        // By the range asked (`calls`): in a submission's one asking, or not.
+        #[cfg(feature = "diagnostics")]
+        calls::note(u8::from(!is_kept()), first, last, failed);
         let ns = metering.elapsed().as_nanos() as u64;
         crate::askfast::call(
             whose,
@@ -1483,6 +1517,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = merged(asked);
+    // By the range asked (`calls`): the copies' spans each holds (larp's).
+    #[cfg(feature = "diagnostics")]
+    calls::covering(&j.ahead, ranges);
     bump_ahead_gen();
     let now = j.ahead_asked;
     for (page, parts) in written {
@@ -1811,6 +1848,9 @@ fn ask_once_body(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
+    // By the range asked (`calls`): the copies' spans each holds (larp's).
+    #[cfg(feature = "diagnostics")]
+    calls::covering(&j.ahead, ranges);
     bump_ahead_gen();
     drop(j);
     drop(held);
@@ -4056,7 +4096,13 @@ fn hot() -> Option<std::time::Duration> {
             let bit = crate::ab::bit("DARNER_GUARD_HOT");
             #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
             let bit = None;
-            let ms = ms.or(bit.map(|_| 50.0)).unwrap_or(0.0);
+            // `DARNER_LARP_GUARD_HOT_WINE=1` (larp's default): 20 ms under
+            // Wine when `DARNER_GUARD_HOT` is not given (a fault is a signal
+            // there, and each protection change waits for Wine's one lock over
+            // the address space; measured in larp, RTX 5070 Ti, Proton: frames
+            // over 70 ms 331 -> 286, the frame rate unchanged).
+            let wine = (crate::switch::on("DARNER_LARP_GUARD_HOT_WINE") && crate::host::on_wine()).then_some(20.0);
+            let ms = ms.or(bit.map(|_| 50.0)).or(wine).unwrap_or(0.0);
             (std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0), bit)
         });
         #[cfg(any(feature = "diagnostics", feature = "ab"))]
@@ -4296,8 +4342,12 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
+            waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()))
+        }
     };
+    crate::stall::took(0);
     settle(&mut g);
     g
 }
@@ -4403,6 +4453,30 @@ pub(crate) fn landing_open_guards(at: usize, len: usize) {
             tally(6, opened as u64);
             crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
         }
+        let _ = opened;
+    }
+}
+
+/// Before our writes into title memory at `ranges` (address, length; larp's
+/// copy-back, `crate::shadow`): what is final there stops being so
+/// (`crate::finals`), and all their guarded blocks are opened under one hold
+/// of the guards' lock; the writes that follow then find nothing to open.
+/// What it costs: a block opened ahead whose bytes turn out to need no write
+/// counts as written at its copy's next refresh, which copies it once more.
+pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
+    let ranges: Vec<(usize, usize)> = ranges.collect();
+    for &(at, len) in &ranges {
+        crate::finals::written(at, len, true);
+    }
+    let guarded = |&(at, len): &(usize, usize)| PROTECTED.any(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if light() && !ranges.iter().any(guarded) {
+        return;
+    }
+    let mut g = guards_timed();
+    for (at, len) in ranges {
+        let opened = open(&mut g, at, at.saturating_add(len));
+        #[cfg(feature = "diagnostics")]
+        tally(6, opened as u64);
         let _ = opened;
     }
 }
@@ -5229,10 +5303,14 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // Not final any longer (`crate::finals`): the guards see this write.
+    crate::finals::written(at, len, false);
     if epochs_on() {
         record_write_epoch(at, len);
     }
     open_for_kernel_write(at, len);
+    #[cfg(feature = "diagnostics")]
+    unobserve(at, at.saturating_add(len));
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
@@ -5265,6 +5343,9 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
         return;
     }
     crate::texdiscard::written(at, len);
+    // Not final any longer (`crate::finals`), and textures of the title's
+    // events there (`crate::texevents`) uploaded again: the bytes are in.
+    crate::finals::written(at, len, false);
     if epochs_on() {
         record_write_epoch(at, len);
     }
@@ -5309,7 +5390,7 @@ pub fn stream_written(at: usize, len: usize, all_views: bool) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite(usize, usize, usize, usize);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -5323,6 +5404,10 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     crate::gpu_owned::ensure_cpu_accessible(at, len);
     // The kernel's write does not fault into the handler.
     materialize(at, len);
+    // Not final any longer (`crate::finals`).
+    crate::finals::written(at, len, false);
+    #[cfg(feature = "diagnostics")]
+    unobserve(at, at.saturating_add(len));
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -5340,7 +5425,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(first, if len == 0 { first } else { last }, at, len)
 }
 
 impl Drop for KernelWrite {
@@ -5348,6 +5433,11 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
+        // The bytes are in: textures of the title's events there
+        // (`crate::texevents`) are counted and uploaded again (larp's
+        // `kernel_wrote`).
+        #[cfg(feature = "diagnostics")]
+        unobserve(self.2, self.2.saturating_add(self.3));
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -5357,6 +5447,290 @@ impl Drop for KernelWrite {
             record_write_epoch(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
         }
     }
+}
+
+/// Whether every block of `[at, at + len)` is one we made read-only
+/// ourselves (a `VirtualProtect` to read-only that succeeded: all its pages
+/// committed, no guard page or other protection of the title's on them), not
+/// guarded in the books alone, not being opened by a fault that took no
+/// lock, and not left alone for a write of the kernel's or a change of
+/// mapping under way. While the caller holds a reading over the range
+/// ([`title_memory_reading_of_now`]) no change of mapping takes such a
+/// block away, so its bytes can be read in place with no fault and no side
+/// effect (`crate::safecopy`, larp's in-place read).
+///
+/// What it assumes, as the guards do: the title changes the protection of
+/// view memory only through the runtime.
+///
+/// Not if the guards' lock is held (by this thread, or another): the caller
+/// reads through the kernel.
+///
+/// 0 if it is; else why not: 1 the guards' lock is held, 2 some block is
+/// view memory the guards know but not read-only by us now (open for
+/// writing, absent, an alias, in the books alone), 3 some block is memory
+/// the guards do not keep (write-watched heaps, windows outside title
+/// memory, anything else).
+pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
+    if len == 0 {
+        return 3;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let g = match GUARDS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return 1,
+    };
+    let ours = |b: usize| g.protected.contains(b) && !g.soft.contains(b) && !g.left_alone(b);
+    if !unsettled(first, last) && PROTECTED.all(first, last) && (first..last).all(ours) {
+        return 0;
+    }
+    let known = |b: usize| {
+        g.protected.contains(b) || g.absent.contains(b) || g.held.contains(b) || g.aliased.contains(b) || g.soft.contains(b)
+    };
+    if (first..last).all(known) { 2 } else { 3 }
+}
+
+/// Our own write `write` into title memory `[at, at + len)` (what shaders
+/// wrote, put back by larp's ways: `crate::shadow`'s merge of what the card
+/// changed, `crate::copyback`), with the guards' lock held from the opening
+/// of its guarded blocks until the bytes are in. `write` may store only runs
+/// of the range: the range is what is told and opened, once.
+///
+/// Between an opening and the write another thread's guarding could find
+/// the blocks just opened, report them written, and make them read-only
+/// again, before our bytes went in: under Wine the write then failed, and
+/// on Windows it went through a read-only page no guard sees, so the copies
+/// that took the block before kept the old bytes.
+pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
+    // What shaders wrote, put back: not final any longer (`crate::finals`).
+    crate::finals::written(at, len, true);
+    // Buffer objects of `crate::bufobj`'s class there leave it.
+    crate::bufobj::layer_writes(at, len);
+    // Textures of the title's events (`crate::texevents`) there: what the
+    // card wrote is in title memory only now, so they are uploaded again.
+    if epochs_on() && len != 0 {
+        record_write_epoch(at, len);
+    }
+    let end = at.saturating_add(len);
+    let mut g = guards_timed();
+    open(&mut g, at, end);
+    #[cfg(feature = "diagnostics")]
+    unobserve(at, end);
+    let r = write();
+    drop(g);
+    // In the heap fed in the card's memory: the bytes go up to it too.
+    crate::heapfeed::layer_wrote(at, len);
+    // A placed texture there changes with no descriptor written.
+    crate::descriptor::host::remapped(at, len);
+    r
+}
+
+/// Before the runtime writes title memory `[at, at + len)` (larp's runtime:
+/// a file read into it, a storage read and its decode into the
+/// destination): the guarded blocks are opened ([`writing`]) and nothing is
+/// told yet. [`kernel_wrote`] follows when the bytes are in. (Darner's
+/// runtime holds a [`kernel_writing`] across the read instead.)
+pub fn kernel_write_begins(at: usize, len: usize) {
+    writing(at, len);
+}
+
+/// After [`kernel_write_begins`]: the runtime's write into title memory
+/// `[at, at + len)` is done, whole or in part. The consumers that take the
+/// bytes at their own pace are told: told before the bytes are in, one that
+/// acts meanwhile takes them half written and nothing tells it again.
+pub fn kernel_wrote(at: usize, len: usize) {
+}
+
+/// Since the last report: views of title memory mapped and the pages they
+/// show, views taken away and their pages, of those the views taken away for
+/// a part of them only (the rest mapped again) and the pages mapped again;
+/// then two slots larp counts gap faults in (Darner's are [`MET`]); then the
+/// views that ended where the next page was of another section, where it
+/// was not at the next place of the same section, the pages mapped one by
+/// one for lying over placeholders that could not be joined, and the views
+/// taken away to be mapped again as part of a longer one.
+pub(crate) static VIEW_CALLS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+/// The runtime's views of title memory alive now.
+pub(crate) static VIEWS_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Why a view of title memory ended short of the pages asked for
+/// ([`title_memory_view_short`]).
+#[derive(Clone, Copy)]
+pub enum ViewShort {
+    /// The next page is of another section (another allocation).
+    Section,
+    /// The next page is of the same section, not at the next place.
+    Place,
+    /// The pages lie over placeholders that could not be joined: mapped
+    /// one by one.
+    Placeholders,
+    /// Not short: a neighbouring view was taken away and mapped again as
+    /// part of this one.
+    Joined,
+}
+
+/// A view of title memory ended short `n` times (or pages) for `why`.
+pub fn title_memory_view_short(why: ViewShort, n: usize) {
+    let i = match why {
+        ViewShort::Section => 8,
+        ViewShort::Place => 9,
+        ViewShort::Placeholders => 10,
+        ViewShort::Joined => 11,
+    };
+    VIEW_CALLS[i].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The runtime mapped (`map`) or took away a view of `pages` pages of title
+/// memory, and `alive` views are mapped now.
+pub fn title_memory_view_call(map: bool, pages: usize, alive: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let i = if map { 0 } else { 2 };
+    VIEW_CALLS[i].fetch_add(1, Relaxed);
+    VIEW_CALLS[i + 1].fetch_add(pages as u64, Relaxed);
+    VIEWS_ALIVE.store(alive as u64, Relaxed);
+}
+
+/// The runtime took a view away for a part of it only and maps `again`
+/// pages of it again where they were.
+pub fn title_memory_view_cut(again: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    VIEW_CALLS[4].fetch_add(1, Relaxed);
+    VIEW_CALLS[5].fetch_add(again as u64, Relaxed);
+}
+
+/// The runtime takes the view over title memory `[at, at + len)` away and
+/// maps the same pages again at the same addresses, as a part of another
+/// view (larp's runtime; Darner's tells [`title_memory_splitting`] and
+/// [`title_memory_unmapping`]). What the bytes show does not change: only
+/// the protection is the new view's, read-write. The guards there are given
+/// up, and the views told of there (`crate::titleviews`) are forgotten until
+/// the runtime tells them again. Called before the view goes.
+pub fn title_memory_view_again(at: usize, len: usize) {
+    crate::titleviews::views_gone(at, len);
+    let mut g = guards();
+    open(&mut g, at, at.saturating_add(len));
+}
+
+/// The runtime mapped a view at `[at, at + len)` of bytes that other views
+/// show, as told to `crate::titleviews::title_memory_view` (larp's books of
+/// views; Darner's are `crate::inplace`'s, [`views_mapped`]): it is
+/// writable, so a guarded block at another address of the same bytes can be
+/// written through it unseen. Such blocks are opened: noted written, and
+/// guarded again with the new view at their next check.
+pub(crate) fn views_mapped_at(at: usize, len: usize) {
+    if len == 0 || !view_guard() {
+        return;
+    }
+    let mut others = Vec::new();
+    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
+        let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
+        if aliases.len() < MANY_VIEWS {
+            others.extend(aliases.into_iter().map(|a| a / BLOCK).filter(|&b| PROTECTED.any(b, b + 1)));
+        }
+    }
+    if others.is_empty() {
+        return;
+    }
+    let mut g = guards();
+    let blocks: Vec<usize> = others.into_iter().filter(|&b| g.protected.contains(b)).collect();
+    #[cfg(feature = "diagnostics")]
+    ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    unguard(&mut g, &blocks);
+}
+
+/// Diagnostics, with `crate::writers::observing` (`DARNER_WRITERS=1`):
+/// blocks of write-watched memory made read-only after a refresh took them,
+/// with the protection they had, only so that the first write to each is a
+/// fault whose writer can be named. Nothing a copy holds depends on them.
+#[cfg(feature = "diagnostics")]
+static OBSERVED: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
+
+/// A refresh asked about title memory `[start, end)`: with
+/// `crate::writers::observing`, its blocks that are no view memory (which
+/// has its guards) are made read-only until their next write. A write the
+/// kernel makes for the title into such a block fails, as into a guarded
+/// one; the runtime's own are announced ([`writing`], [`kernel_writing`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn observe(start: usize, end: usize) {
+    use crate::memcalls::sys::{
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    if !crate::writers::observing() || start >= end {
+        return;
+    }
+    let g = guards();
+    let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
+    for block in start / BLOCK..end.div_ceil(BLOCK) {
+        if PROTECTED.any(block, block + 1)
+            || g.protected.contains(block)
+            || g.absent.contains(block)
+            || g.held.contains(block)
+            || g.aliased.contains(block)
+            || observed.contains_key(&block)
+        {
+            continue;
+        }
+        // View memory is the guards': left to them.
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || info.State != MEM_COMMIT || info.Type == MEM_MAPPED {
+            continue;
+        }
+        let mut old = 0;
+        // SAFETY: title memory; only its protection changes.
+        if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } == 0 {
+            continue;
+        }
+        if old == PAGE_READWRITE {
+            observed.insert(block, old);
+        } else {
+            // Not plain read-write memory: as it was.
+            // SAFETY: as above.
+            unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
+        }
+    }
+}
+
+/// Gives the blocks of `[start, end)` made read-only by [`observe`] their
+/// protection back (not one the guards have taken since); whether any was.
+#[cfg(feature = "diagnostics")]
+fn unobserve(start: usize, end: usize) -> bool {
+    use crate::memcalls::sys::VirtualProtect;
+    if !crate::writers::observing() {
+        return false;
+    }
+    let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let blocks: Vec<(usize, u32)> = observed.range(start / BLOCK..end.div_ceil(BLOCK)).map(|(&b, &p)| (b, p)).collect();
+    for &(block, protection) in &blocks {
+        observed.remove(&block);
+        if PROTECTED.any(block, block + 1) {
+            continue;
+        }
+        let mut old = 0;
+        // SAFETY: title memory; only its protection changes.
+        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, protection, &mut old) };
+    }
+    !blocks.is_empty()
+}
+
+/// Diagnostics: guard faults taken per block since the start (with
+/// `crate::writers::observing`).
+#[cfg(feature = "diagnostics")]
+static FAULTED: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+
+/// Diagnostics, with `crate::writers::observing`: a guard fault at `at`
+/// opened its block; its writer is named (`crate::writers`), not under the
+/// guards' lock (the writer log takes the locks of the title's events).
+#[cfg(feature = "diagnostics")]
+fn name_writer(context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, at: usize) {
+    if !crate::writers::observing() {
+        return;
+    }
+    *FAULTED.lock().unwrap_or_else(|e| e.into_inner()).entry(at / BLOCK).or_insert(0) += 1;
+    crate::writers::fault(context, at);
 }
 
 /// What `DARNER_PAGE_WRITES` asks to be done with a write the guards do
@@ -5411,6 +5785,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         return;
     }
     crate::texdiscard::written(at, len);
+    // Not final any longer (`crate::finals`), and textures of the title's
+    // events there (`crate::texevents`) uploaded again: the bytes are in.
+    crate::finals::written(at, len, false);
     if epochs_on() {
         record_write_epoch(at, len);
     }
@@ -5800,6 +6177,10 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // What is final there (`crate::finals`) is counted where it meets.
+    crate::finals::remapped(at, len);
+    #[cfg(feature = "diagnostics")]
+    let _counted = crate::vmcalls::remapped(len);
     // The bytes at the address change: the card's are not the title's now.
     crate::gpu_owned::ensure_cpu_accessible(at, len);
     res_invalidate(at, len);
@@ -6055,8 +6436,16 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
-    // The views the runtime told us of there are no longer what it shows.
+    // The views the runtime told us of there are no longer what it shows
+    // (Darner's books, and larp's `crate::titleviews`).
     crate::inplace::views_gone(at, len);
+    crate::titleviews::views_gone(at, len);
+    // Other bytes now, with their own protection.
+    #[cfg(feature = "diagnostics")]
+    if crate::writers::observing() {
+        let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+        OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|block, _| !range.contains(block));
+    }
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
@@ -6279,6 +6668,19 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // A block read-only only to name its writer ([`observe`]): it has
+        // its protection back, and the writer is named. Under the guards'
+        // lock, which `observe` holds while it makes blocks read-only.
+        #[cfg(feature = "diagnostics")]
+        if crate::writers::observing() && !PROTECTED.any(block, block + 1) {
+            let g = guards();
+            let observed = unobserve(at, at + 1);
+            drop(g);
+            if observed {
+                crate::writers::fault(context, at);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
         // Descriptor heap hooks: the hooked view heap is written through its hooks
         // only; a write that faults on its guard is one they miss, and is traced
         // (`crate::heap_hooks`; its STRICT switch stops the process there).
@@ -6298,6 +6700,7 @@ pub(crate) fn install() {
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+                    name_writer(context, at);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -6387,6 +6790,7 @@ pub(crate) fn install() {
                     FAULTS[2].fetch_add(held, std::sync::atomic::Ordering::Relaxed);
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+                    name_writer(context, at);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -6423,6 +6827,110 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+/// Diagnostics: every call of the kernel's write watch by the page range it
+/// asked about, so the calls a report counts are named: each range by the
+/// host copies' spans asked in it and the creation each lies in.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod calls {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Mutex;
+
+    use super::PAGE;
+
+    /// (site, first page, last page, failed) -> calls since the last report.
+    static CALLS: Mutex<Option<HashMap<(u8, usize, usize, bool), u64>>> = Mutex::new(None);
+
+    /// (first page, last page) -> the spans `(start, end)` of the host
+    /// copies asked about in that range since the last report (at most
+    /// [`SPANS`]), and whether others were left out.
+    type Covered = HashMap<(usize, usize), (BTreeSet<(usize, usize)>, bool)>;
+    static COVERED: Mutex<Option<Covered>> = Mutex::new(None);
+
+    /// The spans kept per range.
+    const SPANS: usize = 4;
+
+    pub(super) fn note(site: u8, first: usize, last: usize, failed: bool) {
+        let mut map = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(HashMap::new).entry((site, first, last, failed)).or_insert(0) += 1;
+    }
+
+    /// A host copy's span `[start, end)` was asked about in the kernel call
+    /// over pages `[first, last)`.
+    pub(super) fn covered(first: usize, last: usize, start: usize, end: usize) {
+        let mut map = COVERED.lock().unwrap_or_else(|e| e.into_inner());
+        let (spans, more) = map.get_or_insert_with(HashMap::new).entry((first, last)).or_default();
+        if spans.len() < SPANS || spans.contains(&(start, end)) {
+            spans.insert((start, end));
+        } else {
+            *more = true;
+        }
+    }
+
+    /// The spans `ranges` of an asking ahead, each under the page range of
+    /// `ahead` (the kernel calls that asking made) that holds it.
+    pub(super) fn covering(ahead: &[(usize, usize)], ranges: &[(usize, usize)]) {
+        for &(start, end) in ranges {
+            if start >= end {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if let Some(&(a, b)) = ahead.iter().find(|&&(a, b)| a <= first && last <= b) {
+                covered(a, b, start, end);
+            }
+        }
+    }
+
+    /// A span in words: its start and size, and the creation it lies in
+    /// (`crate::bufobj::seen`: start, size, flags, what became of it, its
+    /// creator), or none.
+    fn span_words(start: usize, end: usize) -> String {
+        let at = format!("{start:#x}+{:#x}", end - start);
+        match crate::bufobj::seen::holding(start) {
+            Some(d) if d.start == start && d.len == end - start => format!("{at}, the creation of {}", d.words()),
+            Some(d) => format!("{at}, in the creation of {}", d.words()),
+            None => format!("{at}, in no creation"),
+        }
+    }
+
+    /// The ranges asked most since the last report, with where they lie and
+    /// the copies asked about in them.
+    pub(crate) fn report(frames: f64) {
+        let Some(map) = CALLS.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let covered = COVERED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let total: u64 = map.values().sum();
+        let mut rows: Vec<_> = map.into_iter().collect();
+        rows.sort_by_key(|&(k, n)| (std::cmp::Reverse(n), k));
+        let distinct = rows.len();
+        let words: Vec<String> = rows
+            .iter()
+            .take(16)
+            .map(|&((site, first, last, failed), n)| {
+                let (start, len) = (first * PAGE, (last - first) * PAGE);
+                let copies = match covered.get(&(first, last)) {
+                    Some((spans, more)) if !spans.is_empty() => format!(
+                        "copies {}{}",
+                        spans.iter().map(|&(a, b)| span_words(a, b)).collect::<Vec<_>>().join(" | "),
+                        if *more { " | and others" } else { "" },
+                    ),
+                    _ => "no copy named".to_owned(),
+                };
+                format!(
+                    "{:.2} a frame {start:#x}+{len:#x} {} ({}{}; {copies})",
+                    n as f64 / frames,
+                    if site == 0 { "in the submission's one asking" } else { "by a refresh alone" },
+                    crate::regions::describe(crate::regions::base_of(start)),
+                    if failed { ", refused by the kernel" } else { "" },
+                )
+            })
+            .collect();
+        tracing::debug!(
+            "  write watch calls by the range asked, per frame {:.1} over {distinct} distinct ranges; the most asked: {}",
+            total as f64 / frames,
+            words.join("; "),
+        );
+    }
 }
 
 /// A runtime that keeps views in its books alone, for tests

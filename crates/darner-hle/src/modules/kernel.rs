@@ -9,6 +9,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
+use crate::modules::files::host;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
@@ -256,13 +257,15 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         }
         return title_export(module, name, host::get_proc_address(module, name));
     };
-    // Values below 0x10000 are ordinals; we export by name only.
+    // Values below 0x10000 are ordinals; we export by name only. A miss
+    // fails as the host's does, with the last error set (from larp).
     if (name as usize) < 0x1_0000 {
         tracing::warn!(
             module = m.name,
             ordinal = name as usize,
             "GetProcAddress by ordinal"
         );
+        host::set_last_error(ERROR_PROC_NOT_FOUND);
         return std::ptr::null_mut();
     }
     // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
@@ -271,6 +274,7 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         Some(e) => e.address as *mut c_void,
         None => {
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+            host::set_last_error(ERROR_PROC_NOT_FOUND);
             std::ptr::null_mut()
         }
     }
@@ -406,6 +410,40 @@ pub extern "C" fn terminate() -> ! {
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title passed an invalid parameter");
     host::abort()
+}
+
+/// Logs where the host C runtime's `abort` was called from: an exit with
+/// code 3 that the title's own hooks above never see, from inside a host
+/// DLL the title passes through to (its C++ runtime terminating on an
+/// exception nothing catches, a library's own fatal check) or from ours.
+/// Under Proton the title vanished this way during its first load with
+/// nothing in any log. The handler returns, and the abort goes on.
+pub fn report_host_aborts() {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    extern "C" fn on_abort(_: i32) {
+        let mut frames = [std::ptr::null_mut(); 40];
+        // SAFETY: fills at most `frames.len()` return addresses.
+        let n = unsafe {
+            RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+        };
+        let stack: Vec<_> = frames[..usize::from(n)]
+            .iter()
+            .map(|&f| darner_loader::locate(f as usize))
+            .collect();
+        let thread = std::thread::current();
+        darner_loader::log_crash(&format!(
+            "host abort (the process exits with code 3) on thread {:?} ({}): {}",
+            thread.id(),
+            thread.name().unwrap_or("unnamed"),
+            stack.join(" < ")
+        ));
+    }
+    const SIGABRT: i32 = 22;
+    // SAFETY: the C runtime's `signal` with a handler of the right type.
+    unsafe { signal(SIGABRT, on_abort) };
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
@@ -632,6 +670,7 @@ fn refuse(file: &str) {
 }
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 /// The title's argument list: the program, then what was given after `--`.
 /// The host's own would be ours (`darner run <exe> ...`), and the title
@@ -676,11 +715,13 @@ fn title_argv(program: &str, args: &[String]) -> TitleArgv {
 fn argv() -> &'static TitleArgv {
     static ARGV: std::sync::OnceLock<TitleArgv> = std::sync::OnceLock::new();
     ARGV.get_or_init(|| {
-        // The program's name stays what the host says (as it was before).
-        let program = std::env::args_os().next().unwrap_or_default();
+        // The program's name stays what the host says (as it was before);
+        // `DARNER_LARP_TITLE_ARGV0=1`: the title's executable, as larp gives it.
+        let program = larp_argv0()
+            .unwrap_or_else(|| std::env::args_os().next().unwrap_or_default().to_string_lossy().into_owned());
         let args = runtime::title_args();
         tracing::info!(?args, "the title's arguments");
-        title_argv(&program.to_string_lossy(), args)
+        title_argv(&program, args)
     })
 }
 
@@ -692,6 +733,43 @@ pub extern "C" fn __p___argc() -> *mut i32 {
 /// See [`TitleArgv`].
 pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
     argv().list.get()
+}
+
+/// The title's executable, as larp's start passes it ([`set_title_args`]).
+static TITLE_EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// larp's way of giving the title its arguments: the executable and what
+/// was given after `--`. Here the arguments go to [`runtime::set_title_args`]
+/// (the first set wins, so Darner's own start, which sets them first, is
+/// unchanged), and the executable is kept for `argv[0]`, used only with
+/// `DARNER_LARP_TITLE_ARGV0=1` (larp's `argv[0]`; Darner's default is the
+/// host program's name).
+pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
+    let _ = TITLE_EXE.set(exe.to_string_lossy().into_owned());
+    runtime::set_title_args(args.to_vec());
+}
+
+/// `argv[0]` as larp has it, when `DARNER_LARP_TITLE_ARGV0=1` asks for it.
+fn larp_argv0() -> Option<String> {
+    let on = std::env::var_os("DARNER_LARP_TITLE_ARGV0").is_some_and(|v| v == "1");
+    on.then(|| TITLE_EXE.get().cloned()).flatten()
+}
+
+/// `_register_thread_local_exe_atexit_callback`, which the title's C runtime
+/// calls at its start with what runs the destructors of its executable's
+/// thread-local objects. By default it goes to the host's C runtime, as
+/// before. `DARNER_LARP_TLS_ATEXIT=1` (larp's way): taken here and dropped.
+/// The host's keeps a single callback for the process and ends the process
+/// at a second (`terminate`), and the host program's own start-up may have
+/// registered one first (larp's build with the Tracy client does). The
+/// title's is then not called: it would run at the title's return from
+/// `main`, where the process ends.
+pub extern "C" fn _register_thread_local_exe_atexit_callback(callback: usize) {
+    static LARP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LARP.get_or_init(|| std::env::var_os("DARNER_LARP_TLS_ATEXIT").is_some_and(|v| v == "1")) {
+        return;
+    }
+    host!("ucrtbase.dll", "_register_thread_local_exe_atexit_callback": extern "C" fn(usize))(callback)
 }
 
 /// One argument as `CommandLineToArgvW` and the C runtime read it back:
@@ -1294,6 +1372,7 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(__p___argc),
             hle_export!(__p___argv),
+            hle_export!(_register_thread_local_exe_atexit_callback),
             hle_export!(GetCommandLineA),
             hle_export!(GetCommandLineW),
             hle_export!(GetModuleHandleW),

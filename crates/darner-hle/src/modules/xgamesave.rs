@@ -2007,6 +2007,35 @@ mod tests {
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
     }
+
+    /// From larp: a torn newer manifest, a newer version missing a blob, a
+    /// version of another slot and a non-canonical `v09` together neither
+    /// displace the last complete save nor stop the next update going above
+    /// them all.
+    #[test]
+    fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = container_dir(tmp.path(), "test");
+        commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))]).unwrap();
+        std::fs::create_dir(dir.join("v2")).unwrap();
+        std::fs::write(dir.join("v2").join(MANIFEST), b"torn").unwrap();
+        std::fs::create_dir(dir.join("v3")).unwrap();
+        std::fs::write(dir.join("v3").join(MANIFEST), manifest("test", "", &["missing"])).unwrap();
+        commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).unwrap();
+        std::fs::create_dir(dir.join("v09")).unwrap();
+        let c = Container { dir: dir.clone(), name: "test".into() };
+        assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
+        let update = Update {
+            dir: dir.clone(),
+            name: "test".into(),
+            display: None,
+            changes: vec![("checkpoint".into(), Some(b"next".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert!(dir.join("v5").join(MANIFEST).is_file());
+        assert_eq!(read(&c, None).unwrap()[0].1, b"next");
+        assert!(dir.join("v09").is_dir());
+    }
 }
 
 /// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe

@@ -14,6 +14,11 @@
 //! Only textures read through descriptor tables are brought up to date
 //! (directly indexed views are not known per draw); plane 0 is uploaded
 //! (every mip and array slice), depth and stencil planes are not.
+//!
+//! From larp: the detiling its title statements use ([`detile_into`],
+//! [`Part`]; `crate::texevents`, `crate::mips`), and a diagnostics count of
+//! textures used before any statement of the title's or copy on the card
+//! reached them ([`used`]).
 
 pub(crate) mod ahead;
 pub(crate) mod claim;
@@ -681,8 +686,47 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
+    // (larp) Counted with the other format views' copies.
+    crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    // The timing run's slowest programs: what this copy moves (larp).
+    #[cfg(feature = "diagnostics")]
+    if crate::host::timing_run()
+        && let Some(key) = crate::copystat::where_wanted("alias copy")
+    {
+        let side = |t: &ID3D12Resource| {
+            // SAFETY: a live resource.
+            let d = unsafe { t.GetDesc() };
+            format!(
+                "{}x{}x{} mips {} f{} {}",
+                d.Width,
+                d.Height,
+                d.DepthOrArraySize,
+                d.MipLevels,
+                d.Format.0,
+                crate::host::heap_kind(t)
+            )
+        };
+        let way = match &through.buffer {
+            Some(buffer) => {
+                // SAFETY: a live buffer.
+                let bytes = unsafe { buffer.GetDesc() }.Width;
+                format!("through a buffer of {bytes:#x} bytes ({}), two texture copies", crate::host::heap_kind(buffer))
+            }
+            None => "straight across, one texture copy".to_owned(),
+        };
+        crate::copystat::where_note(
+            key,
+            format!(
+                "from {source:?} ({}) {way} into {placed:?} ({}) of {} parts, {}",
+                side(from),
+                side(to),
+                through.parts.len(),
+                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
+            ),
+        );
+    }
     let Some(buffer) = &through.buffer else {
         for index in 0..through.parts.len() {
             // SAFETY: an open list and live textures whose formats the
@@ -1499,6 +1543,94 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
     const TARGET_DEPTH_UNORDERED: i32 = 0x7;
     // SAFETY: a live resource.
     unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
+}
+
+/// Diagnostics (larp), since the last line and since the start: uses of a
+/// texture the title fills whose host copy no statement fed and no list
+/// wrote ([`used`]).
+#[cfg(feature = "diagnostics")]
+static UNFED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Diagnostics (larp): a use of title texture `resource`, one the title
+/// fills ([`title_written`]): a table's read, a copy's source, the
+/// upscaler's input (not the making of a slot). A host copy the title's
+/// events feed is counted by them (`crate::texevents::serves`, with its
+/// check); one no statement fed and no list wrote is counted here and named
+/// once per description (the first 64): what it is, how it came to be and
+/// whether the title's events reach it (`crate::resource::describe_at`).
+/// In Darner such a host copy is still filled from title memory
+/// ([`upload`]); the count says where larp's statements would not reach.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn used(resource: This) {
+    // (larp also skips one its texture events feed, `crate::texevents::serves`:
+    // cut in the merge, so none is.)
+    if host_wrote(resource as usize) {
+        return;
+    }
+    for n in &UNFED {
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
+    let (width, height, slices, levels, format) = desc.brief();
+    let shape = format!("{width}x{height}x{slices}, {levels} levels, format {format}");
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 64 || seen.contains(&shape) {
+            return;
+        }
+        seen.push(shape.clone());
+    }
+    tracing::debug!(
+        frame = crate::frame::current(),
+        address = format_args!("{:#x}", memory as usize),
+        resource = format_args!("{:#x}", resource as usize),
+        "a texture used before any statement of the title's or copy on the card reached it, of a description not \
+         named yet: {shape}"
+    );
+}
+
+/// Diagnostics (larp): the line of [`used`], per frame since the last.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn unfed_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::debug!(
+        "  textures used before any statement of the title's or copy on the card reached them (a table's read, a \
+         copy's source, the upscaler's input; larp's host copies hold zeros there) per frame: {:.2}, since the \
+         start {}",
+        UNFED[0].swap(0, Relaxed) as f64 / frames,
+        UNFED[1].load(Relaxed),
+    );
+}
+
+/// One subresource to detile into upload memory: the title's level and
+/// array slice, and where its rows go (the footprint's offset is from
+/// `data`) with their count (larp: `crate::texevents`, `crate::mips`).
+pub(crate) struct Part {
+    pub(crate) mip: u32,
+    pub(crate) slice: u32,
+    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) rows: u32,
+}
+
+/// Detiles the subresources `parts` of a texture laid out as `layout` from
+/// `tiled` (its memory from the start, at least as far as the levels named
+/// reach) into upload memory at `data`. False if one could not be detiled
+/// (said once). (larp: the detiling the title's statements use.)
+pub(crate) fn detile_into(layout: &darner_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+    let _zone = darner_tracy::zone!("texture: detile");
+    for p in parts {
+        let f = p.footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * p.rows as usize * f.Depth as usize;
+        // SAFETY: the caller's upload memory holds every part's footprint.
+        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+            once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
+            return false;
+        }
+    }
+    true
 }
 
 /// Records, once per list, the copy of `resource`'s staging buffer into

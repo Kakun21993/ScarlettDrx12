@@ -243,8 +243,15 @@ pub(crate) fn display_size() -> (u32, u32) {
             let (w, h) = v.trim().split_once(['x', 'X'])?;
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
         });
+        // `DARNER_LARP_NATIVE_MODE=1` (larp's way, off by default): without
+        // `DARNER_DISPLAY_MODE`, report the native output size the launcher
+        // picked at startup (`darner_core::NATIVE_OUTPUT`) instead of 4K.
+        let native = || {
+            std::env::var_os("DARNER_LARP_NATIVE_MODE").is_some_and(|v| v == "1")
+        };
         let size = match asked {
             Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
+            _ if native() => darner_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160)),
             _ => (3840, 2160),
         };
         tracing::info!(width = size.0, height = size.1, "display mode reported to the title");

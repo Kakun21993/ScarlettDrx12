@@ -334,6 +334,18 @@ pub fn status(exes: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Read-only query for the startup advisor (from larp; `advisor::check`, `run::menu_choices`):
+/// `Some(Some(mb))` if an NVIDIA driver is present and the shader heap is set, `Some(None)` if
+/// it is present and the heap is still at the default 512 MiB, `None` without an NVIDIA driver.
+pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
+    let drs = Drs::open().ok()?;
+    let bytes = match drs.profile_of(exe).ok()? {
+        Some((handle, _)) => drs.heap(handle).ok()?,
+        None => None,
+    };
+    Some(bytes.map(|b| b >> 20))
+}
+
 /// Sets the heap to `mb` MiB for `exes`: in [`PROFILE`] (made if missing), or, for an exe
 /// already in another profile (one made with Profile Inspector, say), in that profile.
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {

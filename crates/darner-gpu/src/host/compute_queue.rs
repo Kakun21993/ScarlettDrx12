@@ -197,6 +197,11 @@ struct State {
 
 static QUEUES: OnceLock<Option<Queues>> = OnceLock::new();
 
+/// The second queue, if it was made (`crate::cardzones` reads its clock).
+pub(crate) fn queue() -> Option<ID3D12CommandQueue> {
+    QUEUES.get()?.as_ref().map(|q| q.compute.clone())
+}
+
 /// Something other than a plain title submission went to the direct queue
 /// since the second last waited for everything (set before it is sent).
 /// The first compute submission waits.

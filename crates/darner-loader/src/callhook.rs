@@ -103,6 +103,11 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
     if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
         bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
     }
+    // The page now contains executable code; make the generated thunk visible to the CPU.
+    // SAFETY: our own page, just written.
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), page as _, code.len());
+    }
     Ok(page as usize)
 }
 
@@ -176,6 +181,22 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     jump.resize(prologue.len(), 0x90);
     // SAFETY: the caller's promise.
     unsafe { write_code(entry, &jump) }
+}
+
+/// Writes `new` over the code at `at` if the bytes there are `expected`
+/// (refuses, changing nothing, otherwise; the error names what is there).
+/// (From larp.)
+///
+/// # Safety
+/// `at` is mapped title code that no thread runs yet.
+pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
+    if found != expected {
+        bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
+    }
+    // SAFETY: the caller's promise.
+    unsafe { write_code(at, new) }
 }
 
 /// Replaces the whole function at `at`, whose first bytes are `expected` (at

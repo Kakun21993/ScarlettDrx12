@@ -67,6 +67,11 @@
 //! has looked at lately go back first, so later faults can still be mapped.
 //! `DARNER_RT_FAULT_KEEP=0` keeps the old, once-only budget.
 //!
+//! A page of a piece's address (`crate::pieces`, larp's, with
+//! `DARNER_LARP_OWNED`) has no memory of the process behind it: it is in its
+//! buffer of pieces, numbered whole as a title buffer's copy is (ported from
+//! larp; such a buffer is one raw-view section).
+//!
 //! shortcut: a page held for anything else is kept for the rest of the run.
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
@@ -116,6 +121,13 @@ const FAULTS_ALL: usize = 2048;
 const SWEEP: usize = 128;
 /// The faulted pages' budget in MiB when none is given.
 const FAULT_MB: u64 = 1024;
+/// A buffer of pieces is numbered whole only up to this size (larp: a raw
+/// view reaches 2^27 dwords at most, and a directory offset is 32 bits).
+const SECTION_MOST: u64 = 2 * crate::pieces::LARGE;
+
+/// Pages left without a copy for want of a number, since the last
+/// [`numbered`] (diagnostics; larp's count).
+static NO_NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// The number of pages `DARNER_RT_FAULT_MB` asks for (1024 MiB by default).
 fn fault_pages(value: Option<&str>) -> usize {
@@ -394,6 +406,11 @@ impl Memory {
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        #[cfg(feature = "diagnostics")]
+        DIRECTORY_ON_CARD.store(
+            if crate::host::heap_kind(&directory.buffer).contains("PC memory") { 1 } else { 2 },
+            Relaxed,
+        );
         Some(Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
@@ -463,6 +480,7 @@ impl Memory {
             return Some(n);
         }
         if self.copies.len() >= COPIES as usize {
+            NO_NUMBER.fetch_add(1, Relaxed);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
             return None;
@@ -483,6 +501,9 @@ impl Memory {
     fn map(&mut self, page: u64) -> bool {
         if self.copy_of(page).is_some() {
             return true;
+        }
+        if crate::pieces::holds(page * PAGE, PAGE) {
+            return self.map_piece(page);
         }
         if !self.possible(page) {
             return false;
@@ -545,6 +566,46 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
+        true
+    }
+
+    /// [`Memory::map`] of a page of a piece's address (ported from larp:
+    /// `crate::pieces`). No memory of the process is behind it, so not
+    /// [`Memory::possible`]: the page is its buffer of pieces' (the copy
+    /// [`crate::shadow::find`] gives with `DARNER_LARP_OWNED`), numbered
+    /// whole as a title buffer's copy is, and closed to stores until a
+    /// builder dispatch is given it to write ([`Memory::opens`]).
+    fn map_piece(&mut self, page: u64) -> bool {
+        if page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
+            return false;
+        }
+        let start = page * PAGE;
+        let whole = |s: &Arc<Shadow>| s.pieces_buffer() && s.span().1 <= SECTION_MOST && s.offset_in(start).is_some();
+        let Some(shadow) = crate::shadow::find(start, PAGE).filter(whole) else {
+            self.refused.insert(page);
+            self.stats.unknown += 1;
+            return false;
+        };
+        let fresh = !self.numbers.contains_key(&(Arc::as_ptr(&shadow) as usize));
+        let Some(n) = self.number(shadow.clone()) else {
+            return false;
+        };
+        let (first, len) = shadow.span();
+        if fresh {
+            let mut at = first.next_multiple_of(PAGE);
+            while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+                let entry = self.entry(at / PAGE);
+                // SAFETY: an entry of the directory.
+                if unsafe { entry.read() } == 0 {
+                    close(entry, n, at - first);
+                }
+                at += PAGE;
+            }
+        }
+        // SAFETY: as above.
+        if unsafe { self.entry(page).read() } == 0 {
+            close(self.entry(page), n, start - first);
+        }
         true
     }
 
@@ -1415,6 +1476,98 @@ pub(crate) fn release_heap(key: usize) {
     if let Some(m) = guard.as_mut() {
         m.heaps.remove(&key);
     }
+}
+
+/// For the memory line (`crate::shadow::memory_line`, larp's): the copies
+/// numbered now and their bytes; then larp's idle copies and copies let go
+/// (as numbers and bytes), which are 0 here: every numbered copy is kept for
+/// the run (see the module), none is idle-tracked or let go.
+pub(crate) fn held() -> [u64; 6] {
+    let mut out = [0u64; 6];
+    if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for shadow in &m.copies {
+            out[0] += 1;
+            out[1] += shadow.span().1;
+        }
+    }
+    out
+}
+
+/// Where the directory's copy on the card is (diagnostics, larp's): 0 not
+/// made yet, 1 the PC's memory, 2 the card's.
+#[cfg(feature = "diagnostics")]
+static DIRECTORY_ON_CARD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether the directory of title memory by address shaders read is in the
+/// PC's memory (diagnostics, larp's; `None` before it is made).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn directory_in_pc() -> Option<bool> {
+    match DIRECTORY_ON_CARD.load(Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// What a program that reads title memory by address may reach, for the
+/// timing run's report on the slowest programs (diagnostics, larp's): the
+/// heaps of the directory and the fault notes, and the numbered copies by
+/// placement (how many, MB).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn where_text() -> String {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_ref() else {
+        return "directory not made yet".into();
+    };
+    let mut by: Vec<(&'static str, u64, u64)> = Vec::new();
+    for shadow in &m.copies {
+        let len = shadow.span().1;
+        let place = shadow.placement();
+        match by.iter_mut().find(|b| b.0 == place) {
+            Some(b) => {
+                b.1 += 1;
+                b.2 += len;
+            }
+            None => by.push((place, 1, len)),
+        }
+    }
+    let copies: Vec<String> = by.iter().map(|(p, n, len)| format!("{p} {n} ({:.1} MB)", *len as f64 / 1e6)).collect();
+    format!(
+        "directory {}, fault notes {}, {} pages in {} arenas, numbered copies by placement: {}",
+        crate::host::heap_kind(&m.directory.1.buffer),
+        crate::host::heap_kind(&m.faults.0),
+        m.pages.len(),
+        m.arenas.len(),
+        copies.join(", ")
+    )
+}
+
+/// Copies numbered now, of them named lately (all: they are kept for the
+/// run), how many can be, and since the last call: numbers given back (none
+/// here) and pages left without a copy for want of a number (diagnostics,
+/// larp's shape).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn numbered() -> (usize, usize, u32, u64, u64) {
+    let now = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.copies.len());
+    (now, now, COPIES, 0, NO_NUMBER.swap(0, Relaxed))
+}
+
+/// larp's report line of title memory by address (diagnostics, called by
+/// `crate::bvh::report`): the numbered copies and the pages held, per frame
+/// where it counts. Darner's own line ([`Memory::report`], every ten
+/// seconds) is unchanged.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frames: f64) {
+    let pages = match MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(m) => m.pages.len(),
+        None => return,
+    };
+    let (copies, _, cap, _, no_number) = numbered();
+    tracing::debug!(
+        "  title memory by address: numbered copies {copies} of {cap} (kept for the run), {pages} pages in arenas; \
+         per frame {:.1} pages left without a copy for want of a number",
+        no_number as f64 / frames.max(1.0),
+    );
 }
 
 #[cfg(test)]

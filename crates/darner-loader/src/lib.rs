@@ -36,6 +36,8 @@ pub mod descriptor_sites;
 #[cfg(windows)]
 pub mod heap_sites;
 pub mod frame_rate;
+// Per-build addresses of the title's watchdog (from larp).
+mod hooks;
 pub mod prepare;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
@@ -60,6 +62,9 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+// larp's TLS write watch (diagnostics builds, `DARNER_LARP_TLS_WATCH=1`).
+#[cfg(all(windows, feature = "diagnostics"))]
+mod tls_watch;
 #[cfg(windows)]
 pub mod vehicle_notch;
 #[cfg(windows)]
@@ -78,6 +83,19 @@ pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::note_at_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
+pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
+// larp's crate-root names for the detour, relocation and replay helpers,
+// which Darner keeps in `subthreads`.
+#[cfg(windows)]
+pub use subthreads::{
+    DetourError, MAX_ADDED, MoveError, Moved, call_after, call_site, call_stub, detour,
+    detour_found, function_ends, move_data, near_data, patch, replace, replay_bytes,
+    replay_dirty, replay_for, replay_install, replayed,
+};
+#[cfg(windows)]
+pub use tls::title_tls_index;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};

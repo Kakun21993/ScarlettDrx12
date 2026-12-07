@@ -179,6 +179,33 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
+/// larp moves its coarse clock here at every submission and frame; Darner's
+/// [`coarse_ms`] reads the system's tick and needs no moving. Kept for
+/// larp's callers.
+#[allow(dead_code)]
+pub(crate) fn tick() {}
+
+/// A number no earlier call gave, never 0 (from larp): what a container
+/// takes each time it is emptied, so that a note of the number says "this
+/// container, with nothing emptied since", whichever one is pooled and used
+/// again.
+#[allow(dead_code)]
+pub(crate) fn fresh_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Notes in `used` that it was used at this [`moment`] (from larp): stored
+/// only where that changes, so that threads binding the same object within
+/// a tenth of a second read its line and leave it shared.
+#[allow(dead_code)]
+pub(crate) fn note_used(used: &std::sync::atomic::AtomicU64) {
+    let now = moment();
+    if used.load(Ordering::Relaxed) != now {
+        used.store(now, Ordering::Relaxed);
+    }
+}
+
 /// For tests (the memory bench, `membench`): the free physical RAM that
 /// [`available_physical_ram`] and the pressure of [`crate::residency`] tell,
 /// plus one; 0 (the default): the system's. What is kept by free RAM
@@ -200,6 +227,70 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
     ok.then_some(m.ullAvailPhys)
+}
+
+/// The least free physical RAM, in MiB, for making new host copies
+/// (`DARNER_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// From larp (ported there from Kelvaroq's 0091 host RAM floor: a run died
+/// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
+/// 147 MB of RAM resident; commit charge is not the resource that ran out).
+/// Only [`host_ram_ok`] reads it, where a copy is optional.
+fn host_ram_floor_mb() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("DARNER_HOST_RAM_FLOOR_MB").ok().as_deref()))
+}
+
+/// `DARNER_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
+/// (default 768, junk reads as the default).
+fn host_ram_floor_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(768)
+        .min(1 << 26)
+}
+
+/// Whether new host copies may be made with `avail` bytes of free
+/// physical RAM: always when the floor is off or RAM could not be asked
+/// (an unanswerable host counts as room).
+fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
+    floor_mb == 0 || avail.is_none_or(|a| (a >> 20) >= floor_mb)
+}
+
+/// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
+/// run's floor and the RAM available at this moment. For where a copy is
+/// *optional* (a card-side shadow copy): paths that return host memory
+/// (uploads) are never gated on it. From larp.
+#[allow(dead_code)]
+pub(crate) fn host_ram_ok() -> bool {
+    host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
+}
+
+#[cfg(test)]
+mod host_ram_floor_tests {
+    use super::*;
+
+    #[test]
+    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
+        assert_eq!(host_ram_floor_from(None), 768);
+        assert_eq!(host_ram_floor_from(Some("512")), 512);
+        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
+        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+    }
+
+    #[test]
+    fn the_measured_death_state_is_not_room() {
+        // 147 MiB resident free with a 768 MiB floor: no new host copies.
+        assert!(!host_ram_ok_for(Some(147 << 20), 768));
+        assert!(host_ram_ok_for(Some(768 << 20), 768));
+        assert!(!host_ram_ok_for(Some((768 << 20) - (1 << 20)), 768));
+    }
+
+    #[test]
+    fn unknown_ram_and_a_zero_floor_count_as_room() {
+        assert!(host_ram_ok_for(None, 768));
+        assert!(host_ram_ok_for(Some(0), 0));
+        assert!(host_ram_ok_for(None, 0));
+    }
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -931,6 +1022,274 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+// From larp: `DARNER_NOTE_BUFFERS` notes of host objects and their ends,
+// and the diagnostics' notes of textures let go at a held slot's null.
+
+/// `DARNER_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
+/// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
+fn notes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+}
+
+/// `DARNER_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
+/// more as it is made (what it is for, its size, its address on the card),
+/// and one as the host destroys it ([`Gone`]), to name the objects whose
+/// memory a fault report's address lay in: the report lists every range
+/// that ever held the address, with the times it was bound and unbound.
+pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64) {
+    if size < (1 << 20) || !notes_on() {
+        return;
+    }
+    // SAFETY: a plain query of a buffer.
+    let at = unsafe { buffer.GetGPUVirtualAddress() };
+    tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
+    Gone::attach(buffer, what, format!("size={size} at={at:#x}"));
+}
+
+/// `DARNER_NOTE_BUFFERS=1`: as [`note_buffer`], for a host texture of 1 MiB
+/// or more (by the host's allocation size). D3D12 gives a texture no address
+/// on the card: the fault report names its range by the image's size, levels
+/// and format, so its line gives those.
+pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource) {
+    if !notes_on() {
+        return;
+    }
+    let Some(host) = host() else { return };
+    // SAFETY: plain queries of a live texture and the device.
+    let (desc, size) = unsafe {
+        let desc = texture.GetDesc();
+        (desc, host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes)
+    };
+    if size < (1 << 20) {
+        return;
+    }
+    let shape = format!(
+        "size={size} {}x{}x{} levels={} format={} flags={:#x}",
+        desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0, desc.Flags.0
+    );
+    tracing::debug!(what, "noted host objects: a texture made, {shape}");
+    Gone::attach(texture, what, shape);
+}
+
+/// What a noted host object was, logged when the host destroys the object:
+/// kept as private data of the object, which the host releases when it
+/// destroys it, after it gave back the object's memory (vkd3d-proton
+/// `d3d12_resource_destroy`, as D3D12 does). A minimal COM object: its first
+/// field is the table of `IUnknown`'s three methods.
+#[repr(C)]
+struct Gone {
+    methods: &'static GoneMethods,
+    refs: AtomicU32,
+    what: &'static str,
+    shape: String,
+    /// The object, as [`LET_GO`] has it.
+    #[cfg(feature = "diagnostics")]
+    object: usize,
+}
+
+#[repr(C)]
+struct GoneMethods {
+    query: unsafe extern "system" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+}
+
+/// The key of [`Gone`] in an object's private data.
+const GONE_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f14);
+
+static GONE_METHODS: GoneMethods = GoneMethods { query: Gone::query, add_ref: Gone::add_ref, release: Gone::release };
+
+impl Gone {
+    /// Gives `object` a [`Gone`] that logs `what` and `shape` when the host
+    /// destroys it.
+    fn attach(object: &ID3D12Resource, what: &'static str, shape: String) {
+        Gone::attach_as(object, &GONE_KEY, what, shape);
+    }
+
+    /// [`Gone::attach`] under `key`: an object has one `Gone` for each key.
+    fn attach_as(object: &ID3D12Resource, key: &windows::core::GUID, what: &'static str, shape: String) {
+        let gone = Box::into_raw(Box::new(Gone {
+            methods: &GONE_METHODS,
+            refs: AtomicU32::new(1),
+            what,
+            shape,
+            #[cfg(feature = "diagnostics")]
+            object: object.as_raw() as usize,
+        }));
+        // SAFETY: a COM object of ours, its first field its method table;
+        // the `IUnknown` made here owns the reference it was made with.
+        let unknown = unsafe { windows::core::IUnknown::from_raw(gone.cast()) };
+        // SAFETY: a plain call on a live object; the host takes a reference
+        // of its own.
+        if let Err(e) = unsafe { object.SetPrivateDataInterface(key, &unknown) } {
+            tracing::warn!(error = %e, what, "noted host objects: one takes no private data; its end is not said");
+        }
+    }
+
+    unsafe extern "system" fn query(
+        this: *mut std::ffi::c_void,
+        iid: *const windows::core::GUID,
+        out: *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT {
+        if out.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
+        // SAFETY: the caller passes an interface id and a place for the answer.
+        unsafe {
+            if !iid.is_null() && *iid == windows::core::IUnknown::IID {
+                Gone::add_ref(this);
+                *out = this;
+                return windows::Win32::Foundation::S_OK;
+            }
+            *out = std::ptr::null_mut();
+        }
+        windows::Win32::Foundation::E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
+        // SAFETY: a live `Gone`.
+        unsafe { &*this.cast::<Gone>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
+        // SAFETY: a live `Gone`.
+        let left = unsafe { &*this.cast::<Gone>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            // SAFETY: the last reference: made by `Box::into_raw` in `attach`.
+            let gone = unsafe { Box::from_raw(this.cast::<Gone>()) };
+            #[cfg(feature = "diagnostics")]
+            if gone.what == crate::shows::WHAT {
+                crate::shows::gone(gone.object, &gone.shape);
+                return left;
+            }
+            tracing::debug!(what = gone.what, "noted host objects: one gone, {}", gone.shape);
+            #[cfg(feature = "diagnostics")]
+            if gone.what == LET_GO_WHAT {
+                let mut let_go = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(map) = let_go.as_mut() {
+                    map.remove(&gone.object);
+                    LET_GO_N.store(map.len(), Ordering::Relaxed);
+                }
+            }
+        }
+        left
+    }
+}
+
+/// The key of `crate::shows`'s [`Gone`] in an object's private data.
+#[cfg(feature = "diagnostics")]
+const SHOWN_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f16);
+
+/// Diagnostics (`crate::shows`): `object`, written into a descriptor for
+/// the first time, tells that record its end, with `shape`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn watch_shown(object: &ID3D12Resource, shape: String) {
+    Gone::attach_as(object, &SHOWN_KEY, crate::shows::WHAT, shape);
+}
+
+/// Diagnostics: the host textures a freed slot's host slot showed when it
+/// was made null with the slot still held back from the title's pool
+/// (`crate::descriptor::host`, `HostHeap::make_from`; `crate::slotfree`),
+/// by the object's address with what was said of it, from that null until
+/// the host destroys the texture ([`Gone`] under [`LET_GO_KEY`]). A card
+/// fault's dump has named destroyed textures of the sizes such nulls let
+/// go, read by a program half a minute after: the lines say whether the
+/// null is what ends the texture (who else holds it then), when the host
+/// destroys it, and whether a slot is made of it again in between
+/// ([`shown_after_let_go`]); named objects carry the null in their name,
+/// so a dump says whether its texture is one of these.
+#[cfg(feature = "diagnostics")]
+static LET_GO: Mutex<Option<FastMap<usize, String>>> = Mutex::new(None);
+#[cfg(feature = "diagnostics")]
+static LET_GO_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "diagnostics")]
+const LET_GO_WHAT: &str = "a texture let go at a held slot's null";
+/// The key of [`LET_GO`]'s [`Gone`] in a texture's private data.
+#[cfg(feature = "diagnostics")]
+const LET_GO_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_8c61_2a7d_e3b9_0f15);
+
+/// Diagnostics ([`LET_GO`]): the host slot `slot` of the title slot at
+/// `handle` is made null while the title's pool has not the slot back, and
+/// lets go of `texture`, which it showed (the caller holds `texture` by a
+/// reference of its own beside the slot's). `others`: the other slots of
+/// the heap that keep the texture, how many and the first of them; asked
+/// only when something beside the slot holds it, and at most
+/// [`LET_GO_LOOKS`] times a frame (it walks the heap's slots).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn let_go_at_null(texture: &ID3D12Resource, slot: u32, handle: u64, showed: &str, others: impl FnOnce() -> (usize, Vec<u32>)) {
+    /// The walks of the heap a frame, and the lines since the start.
+    const LET_GO_LOOKS: u64 = 8;
+    const LET_GO_SAID: u64 = 4000;
+    static LOOKS: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let raw = texture.as_raw() as usize;
+    let frame = crate::frame::current();
+    // (The slot's reference and the caller's.)
+    let beside = references(texture).saturating_sub(2);
+    // SAFETY: a plain query of a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let shape = format!(
+        "{}x{}x{} levels={} format={} flags={:#x}",
+        d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0
+    );
+    let slots = if beside == 0 {
+        "none looked for".to_string()
+    } else {
+        let look = {
+            let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+            if looks.0 != frame {
+                *looks = (frame, 0);
+            }
+            looks.1 += 1;
+            looks.1 <= LET_GO_LOOKS
+        };
+        if look {
+            let (n, first) = others();
+            format!("{n} {first:?}")
+        } else {
+            "not looked for (the frame's walks are spent)".to_string()
+        }
+    };
+    let said = format!(
+        "slot {slot} at {handle:#x}, frame {frame}, {shape}, object {raw:#x}; it showed {showed}; references beside the slot's {beside} (other slots of the heap, lists, staged views, the texture's owner); other slots that keep it: {slots}"
+    );
+    let first = {
+        let mut let_go = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+        let map = let_go.get_or_insert_with(Default::default);
+        let first = map.insert(raw, said.clone()).is_none();
+        LET_GO_N.store(map.len(), Ordering::Relaxed);
+        first
+    };
+    if SAID.fetch_add(1, Ordering::Relaxed) < LET_GO_SAID {
+        tracing::trace!("freed view slots: a held slot's null lets go of a host texture{}: {said}", if first { "" } else { " (let go by another such null before)" });
+    }
+    if first {
+        name(texture, || format!("let go at null: slot {slot} frame {frame} {shape}"));
+        Gone::attach_as(texture, &LET_GO_KEY, LET_GO_WHAT, said);
+    }
+}
+
+/// Diagnostics ([`LET_GO`]): host slot `slot` is made of `texture`; said
+/// if a held slot's null let go of that texture and the host has not
+/// destroyed it since.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) {
+    if LET_GO_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let let_go = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(said) = let_go.as_ref().and_then(|map| map.get(&(texture.as_raw() as usize)))
+        && SAID.fetch_add(1, Ordering::Relaxed) < 400
+    {
+        tracing::debug!(
+            "freed view slots: slot {slot} is made ({by}) of a host texture a held slot's null let go of (frame {}): {said}",
+            crate::frame::current()
+        );
+    }
+}
+
 /// Pressure-only retirement of idle host lists and oversized fetch buffers.
 /// A process-wide opt-out for matched measurements and compatibility diagnosis.
 fn idle_reclaim() -> bool {
@@ -1172,6 +1531,100 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// The number of the last submission finished (waited for, or landed).
+/// From larp.
+#[allow(dead_code)]
+pub(crate) fn finished() -> u64 {
+    FINISHED.load(Ordering::Acquire)
+}
+
+/// The number of the last submission started. From larp.
+#[allow(dead_code)]
+pub(crate) fn started() -> u64 {
+    STARTED.load(Ordering::Acquire)
+}
+
+/// larp's retirement of release-only objects (upload buffers, shadow
+/// copies) whose drop only releases COM objects or frees memory. Darner's
+/// [`retire`] already drops off the submitting thread ([`bury_pool`]), so
+/// this is [`retire`]; `bytes` is larp's size note, unused here.
+#[allow(dead_code)]
+pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
+    let _ = bytes;
+    retire(object);
+}
+
+/// larp's bounded background reaper for release-only objects already
+/// settled ([`reap_now`]): a below-normal thread that drops what it is
+/// sent, under [`REAPER_BYTE_BUDGET`] bytes queued.
+type ReleaseEntry = (usize, Box<dyn std::any::Any + Send>);
+/// Approximate bytes queued in `darner-reaper`.
+static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        std::thread::Builder::new()
+            .name("darner-reaper".into())
+            .spawn(move || {
+                // SAFETY: this thread's own priority.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                while let Ok((bytes, batch)) = rx.recv() {
+                    drop(batch);
+                    if bytes != 0 {
+                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    })
+    .as_ref()
+}
+
+/// Drops an already-settled release-only object: on `darner-reaper` with
+/// larp's `DARNER_OPT_RELEASE_HELD` (off by default) and within the budget;
+/// else here, at once.
+#[allow(dead_code)]
+pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
+    if crate::perf_flags::opt_release_held()
+        && bytes <= REAPER_BYTE_BUDGET
+        && let Some(tx) = reaper_tx()
+    {
+        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
+            let entry: ReleaseEntry = (bytes, Box::new(object));
+            if let Err(
+                std::sync::mpsc::TrySendError::Full((b, batch))
+                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
+            ) = tx.try_send((bytes, vec![entry]))
+            {
+                if b != 0 {
+                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
+                }
+                drop(batch);
+            }
+            return;
+        }
+        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    }
+    drop(object);
+}
+
+/// For the memory line (larp's `crate::shadow::memory_line`): the objects
+/// that wait for a submission to finish now.
+#[allow(dead_code)]
+pub(crate) fn retired_waiting() -> usize {
+    RETIRED.iter().map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()).len()).sum()
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -1273,7 +1726,6 @@ impl<T> RetirementQueue<T> {
         self.waiting.entry(at).or_default().push(object);
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.waiting.values().map(Vec::len).sum()
     }
@@ -1579,6 +2031,23 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
     SUBMITTING[0].store(phase, Ordering::Relaxed);
+}
+
+/// What the submitting thread is doing now and for how long (larp: the
+/// stall observer's report, `crate::stall::say`).
+#[allow(dead_code)]
+pub(crate) fn submitting_now() -> String {
+    let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
+        0 => "between submissions",
+        1 => "preparing a submission",
+        2 => "waiting for the card to run a submission",
+        _ => "copying back what a submission wrote",
+    };
+    format!(
+        "the submitting thread is {phase} (of {} lists) for {:.1} ms",
+        SUBMITTING[1].load(Ordering::Relaxed),
+        now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0
+    )
 }
 
 /// What was going on when the host device went: whether a submission was
@@ -1916,6 +2385,49 @@ fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
+/// The process's private memory that is in the PC's physical memory (the
+/// memory lines of the log; a walk of the working set, so off the frame's
+/// path; from larp). The private bytes are not that on
+/// Windows: they count every page committed, touched or not, and whatever
+/// else the system charges to the process's commit. Windows reports the
+/// private working set in the longer form of the counters
+/// (`PROCESS_MEMORY_COUNTERS_EX2`, Windows 10 22H2 on); a system that
+/// fills only the short form leaves the field 0, or refuses the longer
+/// one, and the private bytes stand in: an older Windows, and Wine, whose
+/// private bytes are the anonymous memory resident or swapped out, so the
+/// same thing already.
+pub(crate) fn private_resident() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    /// `PROCESS_MEMORY_COUNTERS_EX2`: `cb`, the page faults, six sizes
+    /// (the working set's and the quotas'), `PagefileUsage`, its peak and
+    /// `PrivateUsage`, `PrivateWorkingSetSize`, `SharedCommitUsage`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        _page_faults: u32,
+        _before: [usize; 6],
+        pagefile: usize,
+        _between: [usize; 2],
+        private_working_set: usize,
+        _shared_commit: u64,
+    }
+    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
+    // SAFETY: our own process; the structure begins as the short form does
+    // and `cb` says its whole size, which is what the call may fill.
+    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0;
+    if filled && c.private_working_set != 0 {
+        return c.private_working_set as u64;
+    }
+    // The short form, which every system fills.
+    c = Counters { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: as above; the short form is the structure's beginning, up
+    // to the peak of `PagefileUsage`.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
+    c.pagefile as u64
+}
+
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
@@ -1924,6 +2436,32 @@ static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 /// Sets what a host GPU failure does (the runtime's crash report).
 pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
+}
+
+/// What the runtime prints with the diagnostics report, after the GPU side's
+/// lines (`darner-hle`: the storage module's counts, the settings
+/// manager's update), in the order they were added. From larp.
+static ON_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Adds to what the runtime prints with each diagnostics report.
+pub fn on_report(report: fn()) {
+    ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+}
+
+/// What the runtime prints with each report in every build, release too
+/// (`darner-hle` gameinput's line). From larp.
+static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what the runtime prints with each report, in every build.
+pub fn on_every_report(report: fn()) {
+    let _ = ON_EVERY_REPORT.set(report);
+}
+
+/// Called first by each of the layer's frame threads (larp's
+/// `crate::host::frame_thread`): Darner keeps what it runs in `crate::cores`
+/// (`on_frame_thread`, `DARNER_CORES=fast`), so this asks the same hook.
+pub(crate) fn frame_thread() {
+    crate::cores::frame_thread();
 }
 
 /// `DARNER_TEST_CLOSE_FAIL=n` (tests of the recovery): every n-th host list
@@ -1950,7 +2488,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
-                "; a diagnostics build with DARNER_D3D12_DEBUG=1 names the command",
+                "; a diagnostics build with DARNER_D3D12_DEBUG=1 names the command (vkd3d-proton has no \
+                 debug layer, and reports a fault in its own log with VKD3D_CONFIG=fault and VKD3D_DEBUG=err)",
             ),
             None => {}
         }
@@ -1960,6 +2499,21 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     if removed {
         log_removal_context();
     }
+    // The card driver's dump of the fault, if Aftermath is on: written by
+    // a thread of the driver's, which the end of the process would cut off
+    // (from larp).
+    #[cfg(feature = "aftermath")]
+    if removed {
+        crate::aftermath::wait_dump();
+    }
+    // vkd3d-proton marks the device removed before it writes its fault
+    // report (up to 5 s to see the loss, 1 s for the driver's report: its
+    // `device.c`, `d3d12_device_report_fault`); ending the process at once
+    // would cut the report off (from larp).
+    if removed && let Some(config) = vkd3d_reports_faults() {
+        tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
+        std::thread::sleep(std::time::Duration::from_secs(6));
+    }
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
@@ -1967,6 +2521,18 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
+}
+
+/// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
+/// breadcrumbs (`fault`, `breadcrumbs`, `breadcrumbs_sync`,
+/// `breadcrumbs_trace`: whole names between commas or semicolons, as it
+/// reads them). From larp.
+fn vkd3d_reports_faults() -> Option<String> {
+    let config = std::env::var("VKD3D_CONFIG").ok()?;
+    config
+        .split([',', ';'])
+        .any(|o| o == "fault" || o == "breadcrumbs" || o == "breadcrumbs_sync" || o == "breadcrumbs_trace")
+        .then_some(config)
 }
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
@@ -2222,6 +2788,13 @@ fn say_separation_switches() {
 }
 
 fn create() -> anyhow::Result<Host> {
+    // PIX's capture libraries hook the device's making (`DARNER_PIX`, from
+    // larp).
+    crate::pix::load();
+    // NVIDIA's Aftermath takes no device made before it was enabled (from
+    // larp; a build with the `aftermath` feature).
+    #[cfg(feature = "aftermath")]
+    crate::aftermath::enable();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -2305,6 +2878,8 @@ fn create() -> anyhow::Result<Host> {
             .ok_or_else(windows::core::Error::empty)
             .context("D3D12CreateDevice returned an empty device")?;
         require_direct_heaps(&device);
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::initialize(&device);
         // Before anything is made with it (`DARNER_MEM_OWNERS`).
         crate::memhook::install(&device);
         // Before anything is made with it (`DARNER_RECORD`).
@@ -3047,6 +3622,13 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// larp's occlusion-query segments of this list (`crate::query`'s larp
+    /// path, `DARNER_LARP_QUERIES=1`; idle otherwise).
+    larp_queries: crate::query::OnList,
+    /// larp's timestamps of the card's clock for the profiler's zones
+    /// (`crate::cardzones`); marks are taken only with `DARNER_CARD_TIMES`
+    /// or a profiler build, idle otherwise.
+    pub(crate) zones: crate::cardzones::OnList,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4173,7 +4755,7 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
     if crate::replay::record::on() {
         let text = text();
         crate::replay::record::name(object, &text);
-        if dred_any()
+        if names_on()
             && let Ok(object) = object.cast::<ID3D12Object>()
         {
             // SAFETY: a plain call on a live object.
@@ -4181,11 +4763,133 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
         }
         return;
     }
-    if dred_any()
+    if names_on()
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // SAFETY: a plain call on a live object.
         let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text())) };
+    }
+}
+
+/// `crate::aftermath::wanted`, in a build with the `aftermath` feature
+/// (from larp).
+fn aftermath_wanted() -> bool {
+    #[cfg(feature = "aftermath")]
+    return crate::aftermath::wanted();
+    #[cfg(not(feature = "aftermath"))]
+    false
+}
+
+/// Whether host objects are named (from larp): with device-removed data
+/// on, whose report names the allocations a page fault hit; with NVIDIA's
+/// Aftermath on (a build with the `aftermath` feature), whose dump names the
+/// resource a faulting address lay in; or with `DARNER_NAME_OBJECTS` set (in
+/// every build), for a report taken outside the program (Nsight's crash-dump
+/// monitor; under vkd3d-proton the names reach the driver only with
+/// `debug_utils` in `VKD3D_CONFIG`).
+pub(crate) fn names_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| dred_any() || aftermath_wanted() || std::env::var_os("DARNER_NAME_OBJECTS").is_some())
+}
+
+/// [`timing`] for the other modules (from larp).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn timing_run() -> bool {
+    timing()
+}
+
+/// The heap a host resource was made in, as the device says
+/// (diagnostics, from larp): its type, and for a custom heap its memory
+/// pool (L0 the PC's memory, L1 the card's) and CPU page property.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a plain query of a live resource.
+    if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
+        return "heap unknown (reserved?)".into();
+    }
+    match heap.Type.0 {
+        1 => "default".into(),
+        2 => "upload (PC memory)".into(),
+        3 => "readback (PC memory)".into(),
+        5 => "gpu-upload (card memory)".into(),
+        4 => format!(
+            "custom {} cpu-page {}",
+            match heap.MemoryPoolPreference.0 {
+                1 => "L0 (PC memory)",
+                2 => "L1 (card memory)",
+                _ => "pool unknown",
+            },
+            match heap.CPUPageProperty.0 {
+                1 => "not-available",
+                2 => "write-combine",
+                3 => "write-back",
+                _ => "unknown",
+            }
+        ),
+        t => format!("type {t}"),
+    }
+}
+
+/// A root parameter of `num_32bit_values` constants at `b<shader_register>`
+/// (from larp).
+pub(crate) fn root_param_constants(
+    shader_register: u32,
+    num_32bit_values: u32,
+) -> D3D12_ROOT_PARAMETER {
+    D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: shader_register,
+                RegisterSpace: 0,
+                Num32BitValues: num_32bit_values,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// A root descriptor parameter of `parameter_type` at `shader_register`
+/// (from larp).
+pub(crate) fn root_param_descriptor(
+    parameter_type: D3D12_ROOT_PARAMETER_TYPE,
+    shader_register: u32,
+) -> D3D12_ROOT_PARAMETER {
+    D3D12_ROOT_PARAMETER {
+        ParameterType: parameter_type,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR {
+                ShaderRegister: shader_register,
+                RegisterSpace: 0,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// Serializes and creates a root signature from `params` without relying on
+/// HLSL `[RootSignature(...)]`, which Wine's `vkd3d-shader` drops (from larp).
+pub(crate) fn root_signature_from_params(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER],
+) -> windows::core::Result<ID3D12RootSignature> {
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    // SAFETY: `desc` points at the live `params` slice and the serialized
+    // blob bytes are consumed completely before `blob` is dropped.
+    unsafe {
+        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
     }
 }
 
@@ -5959,6 +6663,51 @@ const KEEP_BYTES: usize = 256 << 10;
 /// is past [`KEEP_BYTES`].
 fn past_keep(capacity: usize, size: usize) -> bool {
     capacity.saturating_mul(size) > KEEP_BYTES
+}
+
+/// larp's per-list maps' and sets' hasher: their keys are pointers,
+/// addresses and small numbers the layer makes, mixed by Darner's
+/// [`AddressHash`] in place of SipHash (larp's `KeyHasher` lived in its
+/// descriptor stage, not ported).
+pub(crate) type FastHash = std::hash::BuildHasherDefault<AddressHash>;
+pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
+pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
+
+/// larp's `Reuse`: emptied for the next use, with its capacity kept up to
+/// [`KEEP_BYTES`] (always, where Darner's [`Trim`] does so only with
+/// [`list_reuse`]). The elements are dropped in the same order either way.
+pub(crate) trait Reuse {
+    fn reuse(&mut self);
+}
+
+impl<T> Reuse for Vec<T> {
+    fn reuse(&mut self) {
+        if past_keep(self.capacity(), std::mem::size_of::<T>()) {
+            *self = Vec::new();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
+    fn reuse(&mut self) {
+        if past_keep(self.capacity(), std::mem::size_of::<(K, V)>()) {
+            *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
+    fn reuse(&mut self) {
+        if past_keep(self.capacity(), std::mem::size_of::<K>()) {
+            *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
 }
 
 impl<T> Trim for Vec<T> {
@@ -9363,6 +10112,23 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
+    /// Host queue `queue`'s clock (0: the direct queue, 1: the second queue
+    /// of `compute_queue`, when made): what it reads now and its ticks a
+    /// second (larp, for `crate::cardzones`).
+    pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
+        let q = match queue {
+            0 => self.queue.clone(),
+            1 => compute_queue::queue()?,
+            _ => return None,
+        };
+        let (mut card, mut ours) = (0, 0);
+        // SAFETY: plain queries of our queue.
+        unsafe {
+            q.GetClockCalibration(&mut card, &mut ours).ok()?;
+            Some((card, q.GetTimestampFrequency().ok()?))
+        }
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
@@ -9587,6 +10353,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                larp_queries: crate::query::OnList::default(),
+                zones: crate::cardzones::OnList::default(),
             })
         }
     }
@@ -13370,6 +14138,12 @@ fn refresh_within_covers_or_insert(spans: &mut Vec<(usize, usize)>, start: usize
 }
 
 impl HostList {
+    /// larp's occlusion-query segments of the list (`crate::query`,
+    /// `DARNER_LARP_QUERIES=1`).
+    pub(crate) fn larp_queries(&self) -> &crate::query::OnList {
+        &self.larp_queries
+    }
+
     /// The list as `ID3D12GraphicsCommandList7`, asked when it was made: the
     /// enhanced barriers of `DARNER_NARROW_BARRIERS` and of the placed copies
     /// would otherwise ask the host for the interface on every call.
@@ -13492,6 +14266,9 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        if crate::query::larp_enabled() {
+            crate::query::close(self);
+        }
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
@@ -13820,6 +14597,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        if crate::query::larp_enabled() {
+            crate::query::reset(self);
+        }
         self._alive.used();
         crate::streamline::discard_pending(self.take_upscale());
         self.hudless.store(0, Ordering::Relaxed);
@@ -14056,6 +14836,14 @@ impl HostList {
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().copies.is_empty()
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// The legacy state this list last moved title texture host copy `copy`
+    /// to ([`HostList::transition`]), if it uses the copy (larp's
+    /// `last_use`, for the pass recorder, `crate::passrec`).
+    pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|s| s.1)
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -14351,7 +15139,11 @@ impl HostList {
         self.settle(depth, DEPTH_WRITE);
         self.alias_use_now(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
+        // Our own draw: outside larp's open occlusion segment (as larp's
+        // `twin_out`); with `DARNER_LARP_QUERIES` off none is open.
+        crate::query::outside(self, || {
+            record_plane_pass(&self.list, &depth.texture, &plane.texture, &twin.plane_views);
+        });
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -17993,6 +18785,13 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// larp's [`read_into`] without its count of reads inside buffers the GPU
+/// owns; Darner keeps no such count, so the two are one. For larp's callers.
+#[allow(dead_code)]
+pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
+    read_into(src, dst)
+}
+
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
 /// zeros for the rest; returns how many bytes were there. Safe while the
 /// runtime remaps title memory (the kernel, or a copy that takes the fault,
@@ -18186,6 +18985,22 @@ impl Host {
     /// given memory ahead of the list that uploads them).
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
+    }
+
+    /// Sends `list`, a closed list of a caller's own (`crate::dlssfg`), on
+    /// our queue and signals the caller's `fence` with `value` behind it
+    /// (larp's `run_own` on Darner's one queue).
+    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: a closed list, our queue and the caller's fence.
+        unsafe {
+            before_send(&self.queue);
+            let _cq = crate::host::compute_queue::to_queue(&self.queue);
+            self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            drop(_cq);
+            self.card_sent();
+            self.queue.Signal(fence, value)?;
+        }
+        Ok(())
     }
 
     /// A pooled, persistently mapped read-back buffer of at least `size`
@@ -19386,6 +20201,37 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
+/// Whether the swap chain last made allows tearing ([`tearing`]), for
+/// [`present_flags`] (from larp).
+static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The flags of a present at interval 0 ([`TEARING`]); from larp, for
+/// presents made outside the presenter (`crate::dlssfg`).
+#[allow(dead_code)]
+pub(crate) fn present_flags() -> DXGI_PRESENT {
+    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+}
+
+/// The result of a swap chain's Present: one other than plain success is
+/// said once for each result, since a swap chain that shows nothing says
+/// why only there. From larp.
+#[allow(dead_code)]
+pub(crate) fn presented(result: windows::core::HRESULT) {
+    if result.0 == 0 {
+        return;
+    }
+    static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&result.0) {
+        said.push(result.0);
+        tracing::warn!(
+            result = format_args!("{:#010x}", result.0 as u32),
+            message = %result.message(),
+            "swap chain: Present did not plainly succeed (said once per result)"
+        );
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 /// The frame rate the meter last counted, in tenths of a frame a second (0: none yet): for the
@@ -20306,6 +21152,17 @@ impl Meter {
                     "the decal heap's defragment relocations (02384a60fda6f2d0) since start"
                 );
             }
+            // Other crates' lines (from larp: `on_every_report`, `on_report`).
+            if let Some(report) = ON_EVERY_REPORT.get() {
+                report();
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                for report in reports {
+                    report();
+                }
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -21079,6 +21936,7 @@ impl Host {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let tearing = tearing(&factory);
             tracing::info!(tearing, "swap chain: frames shown as soon as presented (DARNER_TEARING=0: at the next refresh)");
+            TEARING.store(tearing, Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -21133,6 +21991,9 @@ impl Host {
                 }
             } };
             no_alt_enter(&swap_chain, hwnd);
+            // (larp: the window the picture is shown in, for the overlay's
+            // size and the planes' client area.)
+            SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
             let copy = self.new_list()?;
             copy.close();
@@ -21578,6 +22439,85 @@ pub(crate) fn legal_state(texture: &ID3D12Resource, state: u32) -> u32 {
     legal_for(unsafe { texture.GetDesc() }.Flags.0 as u32, state)
 }
 
+/// The host states in which a texture is written (target, unordered
+/// access, depth write, stream out, copy and resolve destination, video
+/// writes, ray-tracing structure): a list whose uses of a texture have
+/// none of them only reads it. From larp.
+const USE_WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000 | 0x2_0000 | 0x8_0000 | 0x40_0000 | 0x80_0000;
+
+/// The legacy states of a use that reads a texture, as larp's lists note it
+/// ([`use_class`]): by shaders through a view (both shader read states), by
+/// a depth view that writes no plane, as a copy's or resolve's source.
+#[allow(dead_code)]
+pub(crate) const TEXTURE_READ: u32 = 0x20 | 0x40 | 0x80;
+
+/// A use that needs legacy state `state` as larp's lists note it: the state
+/// for one that writes the texture, [`TEXTURE_READ`] for one that reads it.
+#[allow(dead_code)]
+pub(crate) fn use_class(state: u32) -> u32 {
+    if state & USE_WRITE_STATES != 0 { state } else { TEXTURE_READ }
+}
+
+// From larp.
+/// The window the swap chain shows the picture in; 0 before there is one.
+static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
+pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    // SAFETY: plain client-rect query on the presentation window.
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return None;
+    }
+    let w = (rc.right - rc.left).max(0) as u32;
+    let h = (rc.bottom - rc.top).max(0) as u32;
+    (w > 0 && h > 0).then_some([w, h])
+}
+
+/// The DPI of the monitor the picture's window is on, and the height of the
+/// window's client area in that monitor's pixels: for the size of what the
+/// layer draws over the picture (`crate::overlay`). Asked as a thread that
+/// knows each monitor's DPI, whatever the process declared of itself (one
+/// that declared nothing is told 96 and a client area scaled to match).
+pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    #[link(name = "shcore")]
+    unsafe extern "system" {
+        fn GetDpiForMonitor(monitor: *mut std::ffi::c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    /// `MDT_EFFECTIVE_DPI`.
+    const EFFECTIVE: u32 = 0;
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    // SAFETY: plain queries of a window of this process; the thread's
+    // context is put back as it was.
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let (mut x, mut y) = (0u32, 0u32);
+        let asked = GetDpiForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0, EFFECTIVE, &mut x, &mut y);
+        let mut client = RECT::default();
+        let sized = GetClientRect(hwnd, &mut client);
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
+    }
+}
+
 /// [`legal_state`] for a texture with resource flags `flags`.
 pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
     // (flag, set or clear forbids, state bits): render target, unordered
@@ -21669,6 +22609,90 @@ impl Host {
         let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
         let n = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..n]), desc.Flags & 2 != 0))
+    }
+
+    /// The host adapter's dedicated video memory in bytes (its physical
+    /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
+    /// budget this does not move with other processes. From larp.
+    #[allow(dead_code)]
+    pub(crate) fn adapter_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            // SAFETY: a plain DXGI query.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// From larp.
+    #[allow(dead_code)]
+    pub(crate) fn is_amd(&self) -> bool {
+        self.adapter
+            .as_ref()
+            // SAFETY: a plain DXGI query.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// Whether the host GPU adapter is a discrete NVIDIA GPU
+    /// (`VendorId == 0x10de`). From larp.
+    #[allow(dead_code)]
+    pub(crate) fn is_discrete_nvidia(&self) -> bool {
+        self.adapter
+            .as_ref()
+            // SAFETY: a plain DXGI query.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
+    /// (larp: scopes `#249`'s `ptxas` OOM workaround away from Ada/Ampere
+    /// `#1201`).
+    #[allow(dead_code)]
+    pub(crate) fn is_nvidia_blackwell(&self) -> bool {
+        static BLACKWELL: OnceLock<bool> = OnceLock::new();
+        *BLACKWELL.get_or_init(|| {
+            if on_wine() {
+                return false;
+            }
+            let Some(adapter) = self.adapter.as_ref() else {
+                return false;
+            };
+            // SAFETY: plain DXGI descriptor query on live adapter.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                return false;
+            };
+            if desc.VendorId != 0x10de {
+                return false;
+            }
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            is_nvidia_blackwell_description(&name)
+        })
+    }
+
+    /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
+    /// Windows (`VendorId == 0x10de` and not Wine), via
+    /// `IDXGIAdapter::CheckInterfaceSupport`. From larp.
+    #[allow(dead_code)]
+    pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
+        static VERSION: OnceLock<Option<u32>> = OnceLock::new();
+        *VERSION.get_or_init(|| {
+            if on_wine() {
+                return None;
+            }
+            let adapter = self.adapter.as_ref()?;
+            // SAFETY: plain DXGI descriptor query on live adapter.
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            if desc.VendorId != 0x10de {
+                return None;
+            }
+            // SAFETY: queries the UMD version for IDXGIDevice on this adapter.
+            let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
+            let c = ((umd >> 16) & 0xffff) as u32;
+            let d = (umd & 0xffff) as u32;
+            Some((c % 10) * 10_000 + d)
+        })
     }
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
@@ -22494,6 +23518,198 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+// From larp: Alt+Enter and the settings' borderless switch in the GPU side
+// (`darner_gpu::alt_enter`, `darner_gpu::set_borderless`). Darner's own
+// Alt+Enter lives in `darner-hle`'s lifecycle module and stays the one in
+// use; these run only where a caller asks for them.
+
+/// larp: set where a swap chain larger than the monitor is made (Darner sets
+/// it nowhere, so it stays false); the borderless window then keeps one
+/// pixel off its height to stay in composed flip.
+static LARP_OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Private message posted from the render thread to switch `hwnd` to
+/// borderless fullscreen safely on its own Win32 message-loop thread.
+const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
+/// The window back as it was, if it is borderless ([`set_borderless`]).
+const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+
+/// Makes the shown window borderless over its monitor (`on`) or puts it
+/// back as it was, as Alt+Enter does, on the window's own thread. False if
+/// no window is shown yet.
+pub fn set_borderless(on: bool) -> bool {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return false;
+    }
+    let message = if on { WM_APP_BORDERLESS } else { WM_APP_WINDOWED };
+    // SAFETY: a plain post to the window the swap chain was made for.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(HWND(hwnd as *mut std::ffi::c_void)),
+            message,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+/// For the procedure of a window (the title's, through `darner-hle`, or
+/// ours), before anything else sees `message`: true if it is Alt+Enter in
+/// the window the picture is shown in, which then goes no further. The key
+/// switches that window between how it was and a borderless window over
+/// its monitor ([`switch_borderless`]). The swap chain is not touched: its
+/// buffers keep the title's size and stretch to the window, as they do to
+/// a window of any size, so neither the copy into them nor frame
+/// generation (made for the picture's size) is told anything.
+pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_BORDERLESS {
+        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            switch_borderless(HWND(hwnd));
+        }
+        return true;
+    }
+    if message == WM_APP_WINDOWED {
+        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            switch_borderless(HWND(hwnd));
+        }
+        return true;
+    }
+    if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        let topmost = WINDOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|w| w.hwnd == hwnd as usize && w.topmost);
+        if topmost {
+            let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
+            let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            // SAFETY: the shown window on its own thread; Z-order update only.
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(hwnd),
+                    Some(z_after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+        return false;
+    }
+    // Alt held: bit 29 of the key's flags.
+    const ALT: isize = 1 << 29;
+    // The key was already down: a repeat.
+    const REPEAT: isize = 1 << 30;
+    const VK_RETURN: usize = 0x0D;
+    let enter = match message {
+        WM_SYSKEYDOWN => wparam == VK_RETURN,
+        // The character the key makes, which the default procedure would
+        // turn into the window menu's key.
+        WM_SYSCHAR => wparam == usize::from(b'\r'),
+        _ => false,
+    };
+    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
+        return false;
+    }
+    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
+        switch_borderless(HWND(hwnd));
+    }
+    true
+}
+
+/// How a window was before [`switch_borderless`] made it cover its monitor.
+struct Windowed {
+    hwnd: usize,
+    style: isize,
+    ex_style: isize,
+    placement: WINDOWPLACEMENT,
+    topmost: bool,
+}
+
+// SAFETY: a window's handle as a number and plain values.
+unsafe impl Send for Windowed {}
+
+static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+/// Makes `hwnd` a borderless window over the monitor it is on, or, if it
+/// is one, puts back its frame, place and size. On the window's thread.
+fn switch_borderless(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // Not held while the window is moved: that sends it messages.
+    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // SAFETY: our caller's window, on its own thread; plain calls on it.
+    unsafe {
+        if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
+            let _ = SetWindowPlacement(hwnd, &was.placement);
+            // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
+            let (after, flags) = if was.topmost {
+                (Some(HWND_NOTOPMOST), SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+            } else {
+                (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+            };
+            let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
+            tracing::debug!("Alt+Enter: the window is back as it was");
+            return;
+        }
+        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetWindowPlacement(hwnd, &mut placement).is_err()
+            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+        {
+            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
+            return;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
+        let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
+        let m = monitor.rcMonitor;
+        // Only trim 1px off borderless height when the swap chain exceeds the monitor's
+        // dimensions (or opted in via DARNER_NO_TEARING=1 / DARNER_BORDERLESS_COMPOSED=1),
+        // keeping full monitor height for normal native-resolution / G-SYNC setups
+        // (avoids Windows 11 taskbar auto-hide regressions). Opt out with DARNER_BORDERLESS_EXACT=1.
+        let env_on = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        };
+        let exact = env_on("DARNER_BORDERLESS_EXACT");
+        let avoid_direct_flip =
+            !exact && (LARP_OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("DARNER_NO_TEARING") || env_on("DARNER_BORDERLESS_COMPOSED"));
+        let borderless_h = if avoid_direct_flip { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
+        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
+        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
+        // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
+        let z_after = if avoid_direct_flip { HWND_TOPMOST } else { HWND_TOP };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(z_after),
+            m.left,
+            m.top,
+            m.right - m.left,
+            borderless_h,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        );
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement, topmost: avoid_direct_flip });
+        tracing::debug!(
+            left = m.left,
+            top = m.top,
+            width = m.right - m.left,
+            height = m.bottom - m.top,
+            "Alt+Enter: the window covers its monitor, without a frame"
+        );
+    }
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
@@ -24865,3 +26081,52 @@ void main(uint3 tid : SV_DispatchThreadID) {
     }
 }
 
+/// Whether we run under Wine (larp's `crate::host::on_wine`; Darner's lives
+/// in `crate::resource`).
+#[allow(dead_code)]
+pub(crate) fn on_wine() -> bool {
+    crate::resource::on_wine()
+}
+
+/// Whether an adapter description names an NVIDIA Blackwell card (RTX 50,
+/// RTX PRO Blackwell), not an Ada or older workstation card. From larp.
+pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
+    let upper = description.to_ascii_uppercase();
+    if upper.contains("BLACKWELL") {
+        return true;
+    }
+    if upper.contains("QUADRO")
+        || upper.contains("RTX 5000")
+        || upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA")
+    {
+        return false;
+    }
+    upper.contains("RTX 50")
+}
+
+#[cfg(test)]
+mod nvidia_blackwell_tests {
+    use super::is_nvidia_blackwell_description;
+
+    #[test]
+    fn is_nvidia_blackwell_description_distinguishes_blackwell_from_ada_and_ampere() {
+        for blackwell in [
+            "NVIDIA GeForce RTX 5060 Laptop GPU",
+            "NVIDIA GeForce RTX 5070 Ti",
+            "NVIDIA GeForce RTX 5080",
+            "NVIDIA GeForce RTX 5090",
+            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        ] {
+            assert!(is_nvidia_blackwell_description(blackwell), "{blackwell}");
+        }
+        for other in [
+            "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "NVIDIA GeForce RTX 4060 Ti",
+            "NVIDIA GeForce RTX 3070 Ti",
+            "Quadro RTX 5000",
+            "NVIDIA RTX 5000 Ada Generation",
+        ] {
+            assert!(!is_nvidia_blackwell_description(other), "{other}");
+        }
+    }
+}

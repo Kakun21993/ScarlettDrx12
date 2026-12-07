@@ -633,9 +633,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// `DARNER_RECORD_THREADS` asks for (6 to `most`); unset, empty or 5, the
 /// title keeps its own count and nothing is changed.
 fn asked(most: usize) -> Option<usize> {
-    let text = std::env::var("DARNER_RECORD_THREADS").unwrap_or_default();
+    // larp's name for the same switch, `DARNER_SUBRENDER_WORKERS`, where Darner's is unset.
+    let text = std::env::var("DARNER_RECORD_THREADS")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| std::env::var("DARNER_SUBRENDER_WORKERS").ok())
+        .unwrap_or_default();
     if text.trim().is_empty() {
-        return None;
+        // larp's default, eight (as many as the build's table allows), only with
+        // `DARNER_LARP_RECORD_THREADS=1`; Darner's is the title's own five.
+        let larp = std::env::var("DARNER_LARP_RECORD_THREADS").is_ok_and(|v| v.trim() == "1");
+        return (larp && most > BUILT).then_some(most);
     }
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,

@@ -18,6 +18,11 @@
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
+//!
+//! A read into a mip handle's transient buffer (`darner_gpu::mips`, from
+//! larp) is written into that buffer and told to it when it has run.
+//! Diagnostics builds count the requests and their time ([`stats`], from
+//! larp).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -33,6 +38,15 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use darner_formats::bcpack::{self, Tables};
+
+/// Where an address destination lies (larp's `darner_gpu::mips::Destination`;
+/// that module was cut in the merge, so only `Title` is ever made).
+#[allow(dead_code)]
+enum Destination {
+    Title,
+    Buffer(()),
+    Refused,
+}
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -363,11 +377,27 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(256)
     }) << 20;
-    tracing::info!(size, floor, "dstorage: staging buffer size");
+    // larp's: the size set outright, whatever the title asks.
+    let effective = larp_staging_override().unwrap_or_else(|| u64::from(size).max(floor));
+    tracing::info!(size, floor, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size).max(floor);
+        scheduler.lock().staging = effective;
     }
     S_OK
+}
+
+/// `DARNER_LARP_STAGING_MB=<n>` (unset by default), larp's
+/// `DSTORAGE_STAGING_MB`: the staging buffer is `n` MiB (16 to 512) from the
+/// start, in place of the title's size and of the floor of
+/// `DARNER_DSTORAGE_STAGING_MB` (which only raises the title's).
+fn larp_staging_override() -> Option<u64> {
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("DARNER_LARP_STAGING_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|mb| mb.clamp(16, 512) << 20)
+    })
 }
 
 /// `DARNER_DSTORAGE_STAGING_NEXT=1` (off by default): a head read that
@@ -440,6 +470,9 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 mod store;
 mod destinations;
+mod stats;
+
+use stats::{Phase, Served, Stamp};
 
 /// `DARNER_DSTORAGE_CACHE=1` (off by default): BCPack requests' decoded
 /// bytes are kept in the cache folder across runs and read back instead of
@@ -1056,6 +1089,11 @@ struct Job {
     file: HeldFile,
     dest: HeldDestination,
     staging: u64,
+    /// Where its address destination lies ([`Read::into`]), taken when it
+    /// has run.
+    into: Option<Destination>,
+    /// When it was submitted ([`stats`]).
+    queued: Stamp,
 }
 
 // SAFETY: as for `Lane`.
@@ -1072,7 +1110,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             next_id: 0,
             next_seq: 0,
             staged: 0,
-            staging: STAGING,
+            staging: larp_staging_override().unwrap_or(STAGING),
             starved: false,
             next: staging_next(),
             clock: [0; 3],
@@ -1107,19 +1145,28 @@ fn scheduler() -> Option<&'static Scheduler> {
         let all = std::thread::available_parallelism().map_or(4, |n| n.get());
         let free = darner_gpu::off_the_frames_cores();
         let shared = free >= all;
+        let larp = larp_workers();
         let workers = match number("DARNER_DSTORAGE_WORKERS") {
+            Some(n) if n > 0 && larp => (n as usize).min(64),
             Some(n) if n > 0 => n as usize,
+            _ if larp => all,
             _ if shared => shared_workers(all),
             _ => free,
         };
-        let priority = number("DARNER_DSTORAGE_PRIORITY").map_or(if shared { 0 } else { -1 }, |p| p.clamp(-2, 2));
+        let priority = match number("DARNER_DSTORAGE_PRIORITY") {
+            Some(p) => p.clamp(-2, 2),
+            None if larp => 0,
+            None => if shared { 0 } else { -1 },
+        };
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
                         #[cfg(windows)]
-                        darner_gpu::keep_off_the_frames_cores("dstorage");
+                        if !larp {
+                            darner_gpu::keep_off_the_frames_cores("dstorage");
+                        }
                         #[cfg(windows)]
                         if priority != 0 {
                             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1135,8 +1182,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             tracing::warn!("dstorage: no worker thread could start");
             return false;
         }
-        tracing::info!(workers = started, priority, "dstorage: workers (DARNER_DSTORAGE_WORKERS, DARNER_DSTORAGE_PRIORITY)");
+        tracing::info!(workers = started, priority, larp, "dstorage: workers (DARNER_DSTORAGE_WORKERS, DARNER_DSTORAGE_PRIORITY, DARNER_LARP_WORKERS)");
         stuck::watch(scheduler);
+        #[cfg(feature = "diagnostics")]
+        darner_gpu::on_report(stats::report);
         true
     });
     started.then_some(scheduler)
@@ -1484,6 +1533,29 @@ fn shared_workers(processors: usize) -> usize {
     (processors / 4).clamp(2, 8)
 }
 
+/// `DARNER_LARP_WORKERS=1` (off by default): larp's workers, as many as the
+/// processors (`DARNER_DSTORAGE_WORKERS` at most 64), at normal priority
+/// unless `DARNER_DSTORAGE_PRIORITY` says, and not kept off the frame's
+/// cores.
+fn larp_workers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_LARP_WORKERS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Requests waiting for a worker and running, over every queue (larp's
+/// diagnostics report, [`stats`]).
+#[cfg(feature = "diagnostics")]
+fn depth_now() -> (usize, usize) {
+    let Some(scheduler) = scheduler() else {
+        return (0, 0);
+    };
+    let lanes = scheduler.lock();
+    lanes
+        .lanes
+        .values()
+        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
@@ -1493,13 +1565,15 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        stats::started(job.queued);
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = darner_gpu::timeline::span("streaming: a request");
         // With `staging_next`, the staging goes back once the source is
         // read; the rest of the request still runs on this worker.
         let (staging, mut released) = (job.staging, false);
-        let result = execute(&job.request, || {
+        let into = job.into.take();
+        let served = execute_into(&job.request, into.as_ref(), || {
             if staging > 0 && staging_next() {
                 let mut lanes = scheduler.lock();
                 lanes.staged -= staging;
@@ -1512,6 +1586,15 @@ fn work(scheduler: &'static Scheduler) {
         if released {
             job.staging = 0;
         }
+        // From larp: a read into a mip handle's transient buffer has its
+        // bytes in (or failed): the buffer it completes is detiled and its
+        // copy queued here, before the status entry after it is written, and
+        // its hold on the buffer's memory goes with it.
+        // (larp's `darner_gpu::mips` was cut in the merge: `into` is never
+        // a transient buffer, so there is nothing to tell.)
+        let _ = into;
+        stats::finished(&job.request, *served.as_ref().unwrap_or(&Served::Failed));
+        let result = served.map(drop);
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1610,9 +1693,10 @@ impl Lanes {
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
+            stats::refused();
             return None;
         }
-        let (seq, Read { request, note, file, dest }) = lane.reads.pop_front()?;
+        let (seq, Read { request, note, file, dest, into, queued }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
@@ -1631,6 +1715,8 @@ impl Lanes {
             file,
             dest,
             staging,
+            into,
+            queued,
         })
     }
 
@@ -1705,20 +1791,26 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+        let now = Stamp::now();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    read.queued = now;
                     lane.reads.push_back((seq, read));
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, Mark::Status(status))),
+                Command::Status(mut status) => {
+                    status.submitted = now;
+                    lane.statuses.push_back((seq, Mark::Status(status)));
+                }
                 Command::Signal(signal) => lane.statuses.push_back((seq, Mark::Signal(signal))),
                 Command::Event(event) => lane.statuses.push_back((seq, Mark::Event(event))),
             }
         }
         lane.flush();
+        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
 
@@ -1796,6 +1888,7 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            stats::status_written(status.submitted);
             if poll_wait() > 0 {
                 wake_pollers();
             }
@@ -1807,12 +1900,32 @@ impl Lane {
 /// the file and the destination. Raw reads go straight to their
 /// destination, memory sources need none (as on the console).
 fn staging_bytes(request: &Request) -> u64 {
+    if larp_staging_charge() {
+        return larp_staging_bytes(request);
+    }
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
     if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
     }
+}
+
+/// `DARNER_LARP_STAGING_CHARGE=1` (off by default): staging charged the
+/// larp way ([`larp_staging_bytes`]).
+fn larp_staging_charge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_LARP_STAGING_CHARGE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// larp's staging charge: a plain file read holds its source too (larp
+/// reads it beside its destination, [`larp_plain_beside`]), and zlib before
+/// BCPack also holds the inflated source alongside the input, whatever the
+/// source.
+fn larp_staging_bytes(request: &Request) -> u64 {
+    let file = request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(file) * u64::from(request.source_size) + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1992,17 +2105,29 @@ struct Read {
     note: Note,
     file: HeldFile,
     dest: HeldDestination,
+    /// From larp: where its address destination lies, asked at its enqueue
+    /// (`darner_gpu::mips::destination`; none for page destinations). One
+    /// in a mip handle's transient buffer holds the buffer's memory until
+    /// the request has run (`darner_gpu::mips::landed`) or is dropped unrun.
+    into: Option<Destination>,
+    /// When it was enqueued, then submitted ([`stats`]).
+    queued: Stamp,
 }
 
 impl Read {
     fn new(request: Request, note: Note) -> Self {
         let file = HeldFile::new(&request);
         let dest = HeldDestination::new(&request);
+        // larp asked `darner_gpu::mips::destination` here; that module was cut
+        // in the merge, so every address destination is title memory.
+        let into = (request.options & PAGE_DESTINATION == 0).then_some(Destination::Title);
         Self {
             request,
             note,
             file,
             dest,
+            into,
+            queued: Stamp::now(),
         }
     }
 }
@@ -2205,6 +2330,8 @@ struct Status {
     index: u32,
     /// For the log.
     enqueued: u64,
+    /// When the title submitted it ([`stats`]).
+    submitted: Stamp,
 }
 
 impl Drop for Status {
@@ -2246,7 +2373,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    queue(this, Command::Status(Status { array, index, enqueued, submitted: Stamp::now() }));
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -2318,6 +2445,7 @@ fn queue(this: QueueRef, command: Command) {
 /// list (memory only the CPU sees).
 extern "system" fn submit(this: QueueRef) {
     let _called = darner_gpu::timeline::span("the title's DirectStorage Submit");
+    let _zone = darner_tracy::zone!("dstorage: the title submits");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -2485,7 +2613,16 @@ fn damaged_file(path: &str, offset: u64) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 /// `landed` is called once the source of a decoded read is read.
+#[cfg_attr(not(test), allow(dead_code))]
 fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
+    execute_into(request, None, landed).map(drop)
+}
+
+/// [`execute`], with where the destination lies ([`Read::into`]; `None`:
+/// title memory or physical pages, as before larp's mip buffers), and how
+/// the request was served ([`stats`]).
+fn execute_into(request: &Request, into: Option<&Destination>, landed: impl FnOnce()) -> Result<Served, HRESULT> {
+    let _zone = darner_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -2518,8 +2655,26 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        // `DARNER_LARP_PLAIN_BESIDE=1`: larp's way, a file read into title
+        // memory is read into a buffer of ours first and copied in, so the
+        // kernel never writes a guarded block.
+        if larp_plain_beside() && options & (MEMORY_SOURCE | PAGE_DESTINATION) == 0 {
+            let mut data = vec![0; size];
+            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            return stats::timed(Phase::Write, || {
+                into_destination_at(request, into, size, |out| {
+                    out.copy_from_slice(&data[..out.len()]);
+                    Ok(out.len())
+                })
+            })
+            .map(|()| Served::Plain)
             .map_err(|hr| fail(hr, "copying"));
+        }
+        return stats::timed(Phase::Write, || {
+            into_destination_at(request, into, size, |out| read_into(request, out).map(|()| size))
+        })
+        .map(|()| Served::Plain)
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The decoded-result store (`DARNER_DSTORAGE_CACHE=1`; `None` when off):
@@ -2527,7 +2682,7 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     // through the same destination path as a decode.
     let wanted = store::global().and_then(|store| store.wanted(request, file_id(request)));
     if let Some(wanted) = &wanted
-        && let Some(stored) = wanted.get()
+        && let Some(stored) = stats::timed(Phase::Store, || wanted.get())
     {
         landed();
         let bytes = stored.bytes();
@@ -2535,9 +2690,11 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             let decoded = tables.and_then(|tables| decode_for_check(request, bc, tables));
             wanted.checked(request, bytes, decoded.as_deref());
         }
-        into_destination(request, size, |out| {
-            out.copy_from_slice(&bytes[..out.len()]);
-            Ok(out.len())
+        stats::timed(Phase::Write, || {
+            into_destination_at(request, into, size, |out| {
+                out.copy_from_slice(&bytes[..out.len()]);
+                Ok(out.len())
+            })
         })
         .map_err(|hr| fail(hr, "writing a stored result"))?;
         tracing::trace!(
@@ -2546,7 +2703,7 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             size,
             "dstorage: request done from the cache"
         );
-        return Ok(());
+        return Ok(Served::Stored);
     }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
@@ -2560,17 +2717,20 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         source
     };
     let mut kept = None;
-    into_destination(request, size, |out| match tables {
-        Some(tables) => {
-            bcpack::decode(bc, &source, out, tables).map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
-            if let Some(wanted) = &wanted
-                && kept.is_none()
-            {
-                kept = wanted.keep(out);
+    stats::timed(Phase::Write, || {
+        into_destination_at(request, into, size, |out| match tables {
+            Some(tables) => {
+                stats::timed(Phase::Unpack, || bcpack::decode(bc, &source, out, tables))
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+                if let Some(wanted) = &wanted
+                    && kept.is_none()
+                {
+                    kept = stats::timed(Phase::Store, || wanted.keep(out));
+                }
+                Ok(out.len())
             }
-            Ok(out.len())
-        }
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        })
     })?;
     // Only a request whose decode and destination both went through.
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
@@ -2582,7 +2742,16 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         size,
         "dstorage: request done"
     );
-    Ok(())
+    Ok(Served::Decoded)
+}
+
+/// `DARNER_LARP_PLAIN_BESIDE=1` (off by default): a plain read of a file
+/// into title memory is read into a buffer of ours and copied in, as larp
+/// does, instead of read into the destination with the guard opened and
+/// tried again when the host refuses ([`READ_RETRIES`]).
+fn larp_plain_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_LARP_PLAIN_BESIDE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A BCPack request decoded as without the store, into a buffer of its own
@@ -2679,6 +2848,11 @@ impl Replay {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let _zone = darner_tracy::zone!("dstorage: inflate");
+    stats::timed(Phase::Inflate, || inflate_into(source, out))
+}
+
+fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -2765,6 +2939,7 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Held, HRESULT> {
+    let _zone = darner_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
@@ -2990,10 +3165,11 @@ impl ReadBuffer<'_> {
     }
 }
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    read_into_buffer(request, ReadBuffer::Guest(out))
+    let _zone = darner_tracy::zone!("dstorage: read");
+    stats::timed(Phase::Read, || read_into_buffer(request, ReadBuffer::Guest(out)))
 }
 fn read_into_owned(request: &Request, out: &mut Vec<u8>) -> Result<(), HRESULT> {
-    read_into_buffer(request, ReadBuffer::Owned(out))
+    stats::timed(Phase::Read, || read_into_buffer(request, ReadBuffer::Owned(out)))
 }
 fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HRESULT> {
     if request.source.is_null() {
@@ -3072,12 +3248,40 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
 /// rest (GPU address = CPU address), so an address is written in place;
 /// physical pages are too when they are consecutive pages of one
 /// allocation, and otherwise go through a buffer.
+#[cfg_attr(not(test), allow(dead_code))]
 fn into_destination(
     request: &Request,
     len: usize,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    into_destination_at(request, None, len, fill)
+}
+
+/// [`into_destination`], with where an address destination lies, asked at
+/// the request's enqueue ([`Read::into`], from larp). One inside a mip
+/// handle's transient buffer (`darner_gpu::mips::read_into`) is the layer's
+/// own memory: written there, with nothing announced. One that is a handle,
+/// or that runs past such a buffer, is no memory to write: the request
+/// fails. Title memory (or `None`) is written as [`into_destination`] did.
+fn into_destination_at(
+    request: &Request,
+    into: Option<&Destination>,
+    len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let _zone = darner_tracy::zone!("dstorage: into the destination");
     if request.options & PAGE_DESTINATION == 0 {
+        match into {
+            None | Some(Destination::Title) => {}
+            Some(Destination::Buffer(_)) => {
+                // SAFETY: the buffer holds the request's `destination_size`
+                // bytes, at least `len`, and the request's hold keeps them
+                // until it has run.
+                let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+                return fill(out).map(drop);
+            }
+            Some(Destination::Refused) => return Err(E_INVALIDARG),
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -4532,7 +4736,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, enqueued: 0, submitted: Stamp::now() })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -4986,6 +5190,44 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    /// From larp: the queue's table has spare slots past the ones the title
+    /// calls, each its own logging stub, so a newer method never jumps past
+    /// the table.
+    #[test]
+    fn the_queue_table_has_room_after_its_last_method() {
+        let table = &QUEUE_VTABLE.0;
+        assert!(table.len() >= 16, "{} slots", table.len());
+        let spares = &table[12..];
+        assert!(spares.iter().all(|f| !f.is_null()));
+        for (i, f) in spares.iter().enumerate() {
+            assert!(!spares[..i].contains(f), "slot {} repeats", 12 + i);
+        }
+    }
+
+    /// From larp: its staging charge (`DARNER_LARP_STAGING_CHARGE`) counts
+    /// plain file reads and the overlapping decode buffers.
+    #[test]
+    fn the_larp_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
+        let base = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: 64 << 20,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 8 << 20,
+            intermediate_size: 24 << 20,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let size = |options| larp_staging_bytes(&Request { options, ..base });
+        assert_eq!(size(0) * 4, STAGING);
+        assert_eq!(size(MEMORY_SOURCE), 0);
+        assert_eq!(size(ZLIB), 8 << 20);
+        assert_eq!(size(ZLIB | 2), STAGING);
+        assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
     }
 }
 

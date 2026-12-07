@@ -86,3 +86,6 @@ Thumbs.db
 /darner-settings.*.txt
 # A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
 /imgui.ini
+
+# Rustfmt backups
+**/*.rs.bk

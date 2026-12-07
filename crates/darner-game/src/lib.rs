@@ -1,9 +1,11 @@
 //! Everything specific to the title: its container formats, build
 //! identities, and the hooks we place in its code (located by per-build
-//! offsets or byte-pattern signatures). What may and may not be stored here
-//! is defined in docs/asset-policy.md.
+//! offsets or byte-pattern signatures).
 
+pub mod hooks;
+pub mod mips;
 pub mod prompts;
+pub mod settings;
 pub mod sgd5;
 pub mod subrender;
 
@@ -23,7 +25,7 @@ pub struct KnownBuild {
     /// Files of the package the title cannot start without, checked before
     /// it runs.
     pub required_files: &'static [RequiredFile],
-    /// Checked offsets for the keyboard prompt hook.
+    /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
     /// The title's graphics heap, for `DARNER_HEAP_TWIN` (`None`: not known
     /// for this build, the switch does nothing).

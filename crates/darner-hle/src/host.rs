@@ -117,7 +117,6 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
     imp::resolve(dll, &name)
 }
 
-#[cfg(windows)]
 mod imp {
     use std::collections::HashMap;
     use std::ffi::CString;
@@ -257,12 +256,5 @@ mod imp {
             // SAFETY: our own thread's handle.
             unsafe { WaitForSingleObject(thread, INFINITE) };
         }
-    }
-}
-
-#[cfg(not(windows))]
-mod imp {
-    pub(super) fn resolve(_dll: &str, _symbol: &darner_pe::ImportSymbol) -> Option<usize> {
-        None
     }
 }

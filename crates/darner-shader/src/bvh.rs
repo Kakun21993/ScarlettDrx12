@@ -1,9 +1,9 @@
 //! The console GPU's ray-tracing node test, `image_bvh_intersect_ray` and
-//! `image_bvh64_intersect_ray`, on the CPU: the node formats, and what the
-//! instruction returns for one ray and one node. The emitter lowers the
-//! instruction to the same arithmetic in the same order
-//! (`emit/intersect.rs`), so its code can be compared against this dword
-//! for dword.
+//! `image_bvh64_intersect_ray`, on the CPU: the node formats, the
+//! descriptor's bits, and what the instruction returns for one ray and one
+//! node. The emitter lowers the instruction to the same arithmetic in the
+//! same order (`emit/intersect.rs`), so its code can be compared against
+//! this dword for dword.
 //!
 //! The instruction tests one ray against one 64-byte node of a bounding
 //! volume hierarchy and returns four dwords. Traversal (the stack, instance

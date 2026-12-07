@@ -43,6 +43,12 @@ use windows_sys::Win32::System::Threading::{FlushProcessWriteBuffers, GetCurrent
 #[path = "console_insn_decode.rs"]
 mod decode;
 
+/// larp's emulation (decoding with iced-x86, every instruction done on the
+/// thread's saved registers, no rewriting), used in place of ours with
+/// `DARNER_LARP_CONSOLE_INSN=1`.
+#[path = "console_insn_larp.rs"]
+mod larp;
+
 use decode::{ConsoleOnly, decode, extrq, insertq};
 
 /// Bytes of a block [`near`] gives: Windows' allocation granularity, so one
@@ -91,6 +97,10 @@ const NOT_OURS: i32 = 0;
 /// `ctx` is the faulting thread's context, for the exception being
 /// dispatched: its instruction's bytes were just fetched.
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+    if switches().larp {
+        // SAFETY: forwarded from the caller.
+        return unsafe { larp::emulate(ctx) };
+    }
     let at = ctx.Rip as usize;
     // A fault while this thread rewrites (a Rust abort is a `ud2`) is not ours, and must not wait
     // for the lock the thread holds.
@@ -339,6 +349,8 @@ struct Switches {
     clzero: bool,
     waits: bool,
     sse4a: bool,
+    /// `DARNER_LARP_CONSOLE_INSN=1`: larp's emulation instead (see [`larp`]).
+    larp: bool,
 }
 
 fn switches() -> &'static Switches {
@@ -352,6 +364,7 @@ fn switches() -> &'static Switches {
             clzero: on_unless_0("DARNER_PATCH_CLZERO"),
             waits: on_unless_0("DARNER_PATCH_WAITS"),
             sse4a: on_if_1("DARNER_PATCH_SSE4A"),
+            larp: on_if_1("DARNER_LARP_CONSOLE_INSN"),
         }
     })
 }

@@ -3,7 +3,21 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+// (larp's `agility` is left out: Darner's `match_d3d12_core` below picks the runtime and exports
+// the same two symbols.)
+#[cfg(windows)]
+mod advisor;
 mod census;
+#[cfg(windows)]
+mod copyback;
+#[cfg(windows)]
+mod heap_events;
+#[cfg(windows)]
+mod hooks;
+#[cfg(windows)]
+mod host_name;
+#[cfg(windows)]
+mod hud_virtual;
 mod inspect;
 #[cfg(windows)]
 mod mods;
@@ -29,6 +43,14 @@ mod subrender;
 mod translate;
 #[cfg(windows)]
 mod warm;
+// From larp (`apps/larp`): title hooks and replaced title functions (`DARNER_LARP_HOOKS=1`),
+// the mods' host name, the startup advisor and larp's log zip.
+#[cfg(windows)]
+// cut (merge): `mod mips` (larp's mip streaming hooks need darner_gpu::mips, which was cut).
+#[cfg(windows)]
+mod pieces;
+#[cfg(windows)]
+mod ziplogs;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -350,7 +372,7 @@ fn check_d3d12_beside() {
     about = i18n::text("cli.about")
 )]
 struct Cli {
-    #[arg(long = "language", global = true, value_name = "LANG", help = i18n::text("cli.arg.language"))]
+    #[arg(long = "language", alias = "lang", global = true, value_name = "LANG", help = i18n::text("cli.arg.language"))]
     _language: Option<String>,
 
     #[command(subcommand)]
@@ -531,6 +553,18 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// The title's budget for streamed memory (texture levels and
+        /// geometry) in MB, in place of the one it sets for the console it
+        /// sees: for a card with less memory than that console. Lower
+        /// only; the title drops levels to fit. (From larp: placed with
+        /// `DARNER_LARP_HOOKS=1`; Darner's own is `DARNER_STREAM_BUDGET_MB`.)
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        stream_budget: Option<u64>,
+        /// The budget of the card's memory the layer goes by, in MB, in
+        /// place of the system's where it is lower: for a card other
+        /// programs share, or to run as a smaller card. (From larp.)
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -592,7 +626,7 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
@@ -605,8 +639,8 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let mut next = 1.min(args.len());
     while let Some(arg) = args.get(next).and_then(|a| a.to_str()) {
         match arg {
-            "--language" if next + 1 < args.len() => next += 2,
-            arg if arg.starts_with("--language=") => next += 1,
+            "--language" | "--lang" if next + 1 < args.len() => next += 2,
+            arg if arg.starts_with("--language=") || arg.starts_with("--lang=") => next += 1,
             _ => break,
         }
     }
@@ -620,6 +654,40 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
         args.insert(next, "play".into());
     }
     args
+}
+
+/// The most a budget option takes, in MB (1 TiB): more would overflow `<< 20` on the way
+/// to bytes (from larp).
+const MAX_BUDGET_MB: u64 = 1_048_576;
+
+/// `--stream-budget` and `--card-budget` (from larp): 1 to [`MAX_BUDGET_MB`].
+fn parse_budget_mb(value: &str) -> Result<u64, String> {
+    let mb = value
+        .parse::<u64>()
+        .map_err(|_| format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))?;
+    if (1..=MAX_BUDGET_MB).contains(&mb) {
+        Ok(mb)
+    } else {
+        Err(format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))
+    }
+}
+
+/// larp's start, before anything that can load a mod: the main module shown under
+/// `DARNER_HOST_NAME` while mods load (`host_name`), larp's advisor
+/// (`DARNER_LARP_ADVISOR=1`), Darner's MFG Unlocker and mods folder unless larp's loaders are
+/// asked for, then larp's (`mods::load_all`: `DARNER_LARP_MFG=1`, `DARNER_LARP_MODS=1`).
+#[cfg(windows)]
+fn load_mods_and_mfg(darner_mfg: impl FnOnce()) {
+    let host = host_name::apply();
+    if std::env::var("DARNER_LARP_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+        advisor::check();
+    }
+    if !mods::larp_mfg_wanted() {
+        darner_mfg();
+    }
+    // The mods folder (off unless DARNER_MODS=1).
+    mods::load();
+    mods::load_all(host);
 }
 
 fn main() -> Result<()> {
@@ -653,14 +721,17 @@ fn main() -> Result<()> {
     let mut options = command_line.iter().skip(1).take_while(|arg| *arg != "--").filter_map(|arg| arg.to_str());
     let explicit = loop {
         let Some(arg) = options.next() else { break None };
-        if arg == "--language" {
+        if arg == "--language" || arg == "--lang" {
             break options.next();
         }
-        if let Some(tag) = arg.strip_prefix("--language=") {
+        if let Some(tag) = arg.strip_prefix("--language=").or_else(|| arg.strip_prefix("--lang=")) {
             break Some(tag);
         }
     };
     i18n::initialize(explicit);
+    // The Tracy profiler (from larp; nothing without the `tracy` feature).
+    darner_tracy::thread_name("darner-main");
+    darner_tracy::wait_for_profiler();
     if let Some(language) = explicit.filter(|tag| !tag.trim().is_empty()) {
         // SAFETY: only the main thread is running; children inherit this CLI override.
         unsafe { std::env::set_var(i18n::LANGUAGE, language) };
@@ -728,9 +799,9 @@ fn main() -> Result<()> {
             }
             darner_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
-            play::load_mfg();
             // The mods folder (off unless DARNER_MODS=1): after MFG's slot, before the title runs.
-            mods::load();
+            // (larp's host name, advisor and loaders around them: `load_mods_and_mfg`.)
+            load_mods_and_mfg(play::load_mfg);
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             // Every question is asked and answered: the console goes out of the way.
             play::minimise_console(own_console);
@@ -788,7 +859,7 @@ fn main() -> Result<()> {
             warm,
         } => {
             // `DARNER_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("DARNER_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = view_limit_from_env(std::env::var("DARNER_VIEW_LIMIT").ok().as_deref()) {
                 darner_shader::emit::set_view_heap_limit(n);
             }
             // `DARNER_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
@@ -919,9 +990,20 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            stream_budget,
+            card_budget,
             title_args,
         } => {
             darner_hle::runtime::set_title_args(title_args);
+            // larp's start options chosen in its settings menu, where the environment and the
+            // command line leave them, and its two budgets (`run::larp_start`).
+            #[cfg(windows)]
+            {
+                let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+                run::larp_budgets(stream_budget, card_budget);
+            }
+            #[cfg(not(windows))]
+            let _ = (stream_budget, card_budget);
             // MFG Unlocker named by the script launcher (`build-darner.ps1 -ForceMfg` sets
             // DARNER_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
             // MFG Unlocker when the F1 menu (or darner-settings.txt) turned it on: `darner play`
@@ -933,14 +1015,15 @@ fn main() -> Result<()> {
             // (A DLL the launcher names wins: one MFG Unlocker, not two.)
             #[cfg(windows)]
             if execute {
-                if std::env::var_os("DARNER_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
-                    play::load_mfg();
-                } else {
-                    play::load_mfg_from_menu();
-                }
                 // The mods folder (off unless DARNER_MODS=1), only when the title is executed:
                 // `darner run` without `--execute` binds the image and loads no third-party code.
-                mods::load();
+                load_mods_and_mfg(|| {
+                    if std::env::var_os("DARNER_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+                        play::load_mfg();
+                    } else {
+                        play::load_mfg_from_menu();
+                    }
+                });
             }
             run::run(&exe, unimplemented, strict, execute, console)
         }
@@ -948,7 +1031,14 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         #[cfg(windows)]
-        Command::ZipLogs => zip_logs(),
+        // larp's zip (the Windows user name taken out of the logs) with DARNER_LARP_ZIP_LOGS=1.
+        Command::ZipLogs => {
+            if std::env::var("DARNER_LARP_ZIP_LOGS").is_ok_and(|v| v.trim() == "1") {
+                ziplogs::run()
+            } else {
+                zip_logs()
+            }
+        }
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present, validate, iterations, validate_framegen, lifecycle, frames, focus_wait, combined } => {
             let size = output
@@ -1007,6 +1097,10 @@ fn show_config() -> Result<()> {
             .as_ref()
             .map_or("(none)".into(), |p| p.display().to_string())
     );
+    // The display language (from larp).
+    let tag = darner_core::i18n::language();
+    let lang_name = darner_core::i18n::language_name(tag).unwrap_or(tag);
+    println!("language    : {tag} ({lang_name})");
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
@@ -1054,6 +1148,30 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see darner.example.toml)"
     );
     Ok(all)
+}
+
+/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other DARNER switches do.
+fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::view_limit_from_env;
+
+    #[test]
+    fn view_limit_accepts_shell_whitespace() {
+        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    }
+
+    #[test]
+    fn view_limit_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(view_limit_from_env(value), None, "{value:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1302,4 +1420,32 @@ mod tests {
         assert!(super::Cli::try_parse_from(["darner", "preload", "--used", "--all"]).is_err());
     }
 
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{Cli, parse_budget_mb};
+    use clap::Parser;
+
+    #[test]
+    fn budget_parser_accepts_positive_values_without_shift_overflow() {
+        assert_eq!(parse_budget_mb("1").unwrap(), 1);
+        assert_eq!(parse_budget_mb("1048576").unwrap(), 1_048_576);
+        assert!(parse_budget_mb("0").is_err());
+        assert!(parse_budget_mb("1048577").is_err());
+        assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn run_budgets_reject_zero_and_values_above_one_tib() {
+        for option in ["--stream-budget", "--card-budget"] {
+            for value in ["0", "1048577"] {
+                let parsed = Cli::try_parse_from(["darner", "run", "game.exe", option, value]);
+                assert!(parsed.is_err(), "{option} {value} should be rejected");
+            }
+        }
+        assert!(
+            Cli::try_parse_from(["darner", "run", "game.exe", "--stream-budget", "1048576", "--card-budget", "1"]).is_ok()
+        );
+    }
 }

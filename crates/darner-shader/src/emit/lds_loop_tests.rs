@@ -82,7 +82,9 @@ fn translate_tile(shared_light: bool) -> Result<HostShader, ShaderError> {
     // Only the selection digest is shared. The instructions and IO above are synthetic.
     let c = Container {
         version: (1, 0),
+        size: 0,
         parts: vec![],
+        raw: &[],
         digest: [
             0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06,
             0xcc, 0xf6,

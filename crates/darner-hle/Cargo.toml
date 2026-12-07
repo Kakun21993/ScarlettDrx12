@@ -14,10 +14,13 @@ darner-loader.workspace = true
 darner-pe.workspace = true
 darner-formats.workspace = true
 darner-simd.workspace = true
+darner-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
+# Profiling zones and thread names (from larp).
+darner-tracy.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -83,6 +86,8 @@ ab = ["darner-gpu/ab"]
 bench-remote = ["darner-gpu/bench-remote"]
 # The frame recorder in a build without the rest of diagnostics (darner-gpu's `record`).
 record = ["darner-gpu/record"]
+# NVIDIA's Aftermath (`darner-gpu` `aftermath.rs`), from larp.
+aftermath = ["darner-gpu/aftermath"]
 
 [lints]
 workspace = true

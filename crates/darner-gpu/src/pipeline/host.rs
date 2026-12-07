@@ -203,11 +203,12 @@ impl GraphicsState {
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
-    /// (+8 for those holding pointers).
+    /// (+8 for those holding pointers). Whether it took anything from it
+    /// (larp's; its list of creations records only those).
     ///
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
-    pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) {
+    pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -236,7 +237,7 @@ impl GraphicsState {
                 12 => {
                     let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
                     if layout.pInputElementDescs.is_null() {
-                        return;
+                        return false;
                     }
                     let elements = std::slice::from_raw_parts(
                         layout.pInputElementDescs,
@@ -285,9 +286,10 @@ impl GraphicsState {
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
-                _ => {}
+                _ => return false,
             }
         }
+        true
     }
 
     /// A stream with neither a depth-stencil subobject nor a depth format
@@ -468,6 +470,10 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// What the card's time spent in it goes under (`crate::cardzones::pipeline`):
+    /// made at its first mark and kept for the run. From larp.
+    #[allow(dead_code)]
+    pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -736,6 +742,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                card_name: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -834,6 +841,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                card_name: std::sync::OnceLock::new(),
             });
         }
 
@@ -951,6 +959,7 @@ impl HostPipeline {
             "host graphics state"
         );
         Some(HostPipeline {
+            card_name: std::sync::OnceLock::new(),
             compute: false,
             mesh: false,
             pso,
@@ -1960,6 +1969,11 @@ mod tests {
         let _ = translated.set(Some(Translated {
             host: darner_shader::emit::HostShader {
                 ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
                 stage: hw,
                 dxil,
                 user_data,

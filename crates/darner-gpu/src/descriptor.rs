@@ -16,6 +16,38 @@ pub(crate) mod host;
 pub(crate) mod noneutral;
 #[cfg(any(windows, test))]
 mod slots;
+#[cfg(test)]
+mod read_tests;
+// cut (merge): `mod stage` (larp's staged views, file kept on disk) needs
+// larp's descriptor design (decision 0007: slot lists, `Shifts`, texture
+// uses, `buffer_copy_by`), not ported.
+
+/// Offline translation as on a host whose view heap ends in the null slot
+/// `null_slot`: the translator gets the clamp the game sets from its heap
+/// (`host::probe_view_limit`), the heap's null slot. (larp; adapted: larp
+/// also set the end of the title's slots from its heap layout of single
+/// and staged slots, which Darner's host heap does not have, and Darner's
+/// host sets no title limit.)
+#[cfg(windows)]
+pub fn translate_as_host(null_slot: u32) {
+    darner_shader::emit::set_view_heap_limit(null_slot);
+}
+
+// cut (merge): `DARNER_LARP_VIEW_EVENTS` (larp's texture events, mip
+// handles and staged views for views of placed memory) needs larp's
+// descriptor design (host heap `mirror_by`/`remake`/`unmake_shown`/`apart`,
+// `host::By`), `crate::texevents`, `crate::mips` and `descriptor::stage`,
+// none of them ported. Darner's records and placed views are kept.
+
+/// `DARNER_LARP_RECORD_STRIPES=1`: larp's torn-read guard for view records:
+/// the layer's writes of a record are counted in a stripe of record
+/// addresses ([`writing`]) and [`view`] reads a record with [`read_record`],
+/// which reads again over a write under way. Off: records written and read
+/// as Darner did.
+fn larp_record_stripes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_LARP_RECORD_STRIPES"))
+}
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -266,6 +298,80 @@ fn mirror(handle: u64) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     mirror_in_heaps(&heaps, handle);
 }
+
+/// Runs `f` with the shader-visible heap holding `handle` and the
+/// descriptor's index, while `SHADER_HEAPS` is held (so the heap cannot be
+/// dropped meanwhile). larp's `shader_slot`, over Darner's lock: larp
+/// publishes leaked copies of the list instead (`SHADER_HEAPS_READ`), which
+/// Darner does not take.
+#[cfg(windows)]
+fn with_shader_slot<R>(handle: u64, f: impl FnOnce(&Heap, u32) -> R) -> Option<R> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let &(_, _, at) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+    // the `SHADER_HEAPS` write lock.
+    let heap = unsafe { &*(at as *const Heap) };
+    let index = heap.index(handle)?;
+    Some(f(heap, index))
+}
+
+/// The title is about to give the view slot at `handle` back to its pool
+/// of single views (`desc_view_pool_free`). (larp: what the slot showed of
+/// the texture registry ended here, `crate::texevents::slot_freed`; cut
+/// (merge) with `crate::texevents`, larp's texture events, not ported. Kept
+/// as an inert entry point for `darner_hle`.)
+#[cfg(windows)]
+pub fn view_slot_freeing(handle: u64) {
+    let _ = handle;
+}
+
+/// The title gave the view slot at `handle` back to its pool of single
+/// views: the pass over the buffer views shaders pick by index is told the
+/// slot changed. (larp)
+#[cfg(windows)]
+pub fn view_slot_freed(handle: u64) {
+    with_shader_slot(handle, |heap, index| {
+        if let Some(Some(host)) = heap.host.get() {
+            host.buffer_slot_freed(index);
+        }
+    });
+}
+
+/// `crate::slotfree` is about to give the view slot at `handle` back to
+/// the title's pool: a host slot that still holds a host resource is made
+/// from its record, which names no view (null), and lets the resource go.
+/// (larp; adapted: larp made the slot as its drain does, `mirror_now`, a
+/// making of its descriptor design; here Darner's [`mirror`].)
+#[cfg(windows)]
+pub(crate) fn view_slot_returning(handle: u64) {
+    let keeps = with_shader_slot(handle, |heap, index| matches!(heap.host.get(), Some(Some(host)) if host.keeps(index)));
+    if keeps == Some(true) {
+        mirror(handle);
+    }
+}
+
+/// The title address of the top level that the structure view at `handle`
+/// names, if a shader-visible heap holds one there. (larp)
+#[cfg(windows)]
+pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
+    with_shader_slot(handle, |_, _| ())?;
+    view(handle).as_ref().and_then(structure_address)
+}
+
+/// The title address of the top level a structure view (a shader view of
+/// dimension 11, `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`)
+/// names: description words 4 and 5. (larp)
+pub(crate) fn structure_address(view: &View) -> Option<u64> {
+    match view {
+        View::Shader(_, Some(d)) if d[1] == 11 => Some(u64::from(d[4]) | u64::from(d[5]) << 32),
+        _ => None,
+    }
+}
+
+// cut (merge): larp's `mirror_by`, `mirror_now`, `remake`, `unmake_shown`
+// and `apart_from_makings` (makings of a slot by `host::By`, the linger's
+// null, writes apart from makings) need larp's host heap design (decision
+// 0007), not ported.
 
 /// Mirrors a sequence of `(dst, count)` ranges of stride `step`, hoisting
 /// `SHADER_HEAPS` lookup and batching [`host::QueueFlusher`] across consecutive
@@ -1333,6 +1439,9 @@ pub(crate) struct RtvRecord {
     pub(crate) resource: This,
     desc: [u32; 6],
 }
+// SAFETY: (larp) the record's resource pointer is a title object, used
+// from any thread as the title does.
+unsafe impl Send for RtvRecord {}
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
@@ -1452,7 +1561,7 @@ impl View {
     /// of resources or of memory) or memory the title placed a texture in:
     /// such views get host slots only for draws.
     #[cfg(windows)]
-    fn is_buffer(&self) -> bool {
+    pub(crate) fn is_buffer(&self) -> bool {
         match self {
             View::Constant(..) | View::Placed(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
@@ -1721,6 +1830,24 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Shapes numbered, by where the number was had: the thread's own copy or
+/// the table read, the table read under its lock, a new shape under the
+/// write lock (diagnostics builds; larp's `shapes_line`, counted at
+/// Darner's lookups).
+#[cfg(feature = "diagnostics")]
+static SHAPES_NUMBERED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The report's line (diagnostics builds). (larp)
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shapes_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [own, indexed, locked] = [0, 1, 2].map(|i| SHAPES_NUMBERED[i].swap(0, Relaxed) as f64 / frames);
+    tracing::debug!(
+        "  placed views' shapes numbered per frame: {own:.0} from the thread's own list, {indexed:.0} from the index, \
+         {locked:.1} under the views' lock"
+    );
+}
+
 #[cfg(windows)]
 pub(super) const SHAPE_ADDR_UNSET: u64 = 0;
 #[cfg(windows)]
@@ -1874,6 +2001,9 @@ fn words_for(view: View) -> [u32; 2] {
                     } else {
                         shapes_read().shape_index.get(&shape).copied()
                     };
+                    #[cfg(feature = "diagnostics")]
+                    SHAPES_NUMBERED[if known.is_none() { 2 } else if shape_cache() { 0 } else { 1 }]
+                        .fetch_add(1, Relaxed);
                     let shape = known.or_else(|| shapes_write().shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
@@ -2108,6 +2238,11 @@ static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new(
 /// locking on submissions with no newly-made textures.
 #[cfg(windows)]
 static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// cut (merge): larp's `stated_late`/`waits` and the `MAKINGS` diagnostics
+// (host copies made at the title's statements, found by slots made inside
+// a drain) need larp's resource statements (`resource::host_copy_stated`)
+// and texture events, not ported.
 
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
@@ -2793,6 +2928,7 @@ fn record(handle: u64, view: View) {
     }
     let [i, generation] = words_for(view);
     let words = [VIEW_TAG, i, generation];
+    let _writing = larp_record_stripes().then(|| writing(handle));
     // Descriptor heap hooks: into the hooked view heap through our view of
     // it (its pages are read-only at the title's address), and noted.
     #[cfg(windows)]
@@ -2809,8 +2945,142 @@ fn record(handle: u64, view: View) {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
     }
+    drop(_writing);
     #[cfg(windows)]
     mirror(handle);
+}
+
+// cut (merge): larp's `write_words`, `write_mip_view`, `event_record` and
+// `larp_placed_record` (records carrying staged views, texture events)
+// need `descriptor::stage`, `crate::texevents`, `crate::mips` and larp's
+// host heap makings, not ported.
+
+/// A slot's record is read by threads other than the one that writes it,
+/// and a read that met a write half done would take the index of one
+/// record with the generation of another. So every write of a record the
+/// layer makes is counted in a stripe of record addresses ([`writing`]):
+/// the low bits of the stripe's word count the writes under way, the bits
+/// above ([`STRIPE_DONE`]) the writes done; a reader reads the word, the
+/// record and the word again ([`read_record`]). (larp; Darner's own
+/// records use it with `DARNER_LARP_RECORD_STRIPES=1`.)
+#[repr(align(128))]
+struct Stripe(std::sync::atomic::AtomicU64);
+const STRIPES: usize = 64;
+static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+/// A stripe's word: the writes under way below this, the writes done in
+/// units of it.
+const STRIPE_DONE: u64 = 1 << 16;
+
+/// The stripe of the record at `handle`: by its 32-byte slot.
+fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
+    &STRIPE[(handle >> 5) as usize % STRIPES].0
+}
+
+/// A write of the record at a handle under way ([`writing`]).
+pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        // The record's words are stored before the write counts done.
+        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The layer is about to write the record at `handle` (its stores follow,
+/// and end when the guard goes): readers of the stripe read again until it
+/// is done ([`Stripe`]). Holds no lock. (larp)
+pub(crate) fn writing(handle: u64) -> Writing {
+    use std::sync::atomic::{Ordering, fence};
+    let stripe = stripe(handle);
+    stripe.fetch_add(1, Ordering::Relaxed);
+    // The count is seen before any of the record's words.
+    fence(Ordering::Release);
+    Writing(stripe)
+}
+
+/// The first `N` words of the record at `handle` (3: tag, index,
+/// generation; 8: a view's whole record), never parts of two writes
+/// ([`Stripe`]). (larp)
+pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(test)]
+    use read_tests::{read_words, sleep, spin_loop};
+    #[cfg(not(test))]
+    use std::{hint::spin_loop, thread::sleep};
+    use std::sync::atomic::{Ordering, fence};
+    let stripe = stripe(handle);
+    let mut spins_left = 32u32;
+    loop {
+        let before = stripe.load(Ordering::Acquire);
+        if before.is_multiple_of(STRIPE_DONE) {
+            let words = read_words::<N>(handle);
+            // The words are read before the stripe is read again.
+            fence(Ordering::Acquire);
+            if stripe.load(Ordering::Relaxed) == before {
+                return words;
+            }
+        }
+        // A preempted lower-priority writer needs a runnable CPU to finish.
+        if spins_left > 0 {
+            spins_left -= 1;
+            spin_loop();
+        } else {
+            sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
+/// title's heaps) by 16-byte loads, each one access. (larp)
+#[cfg_attr(test, allow(dead_code))]
+fn read_words<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(target_arch = "x86_64")]
+    if handle.is_multiple_of(16) {
+        let mut words = [0; N];
+        for (k, part) in words.chunks_mut(4).enumerate() {
+            // SAFETY: inside the slot (16 bytes at least, 32 for a view's
+            // whole record), aligned; volatile, so one load of the 16 bytes.
+            let four: [u32; 4] = unsafe {
+                std::mem::transmute(((handle + 16 * k as u64) as *const core::arch::x86_64::__m128i).read_volatile())
+            };
+            part.copy_from_slice(&four[..part.len()]);
+        }
+        return words;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    unsafe { (handle as *const [u32; N]).read_unaligned() }
+}
+
+// cut (merge): larp's `RECORDS`/`records_line` diagnostics (texture-event
+// writes, lingers, remakes), the `ENDED` log of released table entries
+// (`ended_count`, `ended_in`, `entry_at`) and the staged `Record`
+// (`staged_record`): their readers are larp's texture events, staged views
+// and descriptor design, not ported. (The `ENDED` log also took a lock in
+// every `forget`.)
+
+/// Diagnostics: what the record at a handle names ([`named`]). (larp)
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) enum Named {
+    /// The handle is no slot of a shader-visible view heap.
+    Outside,
+    /// No record of ours: the record's first word.
+    None(u32),
+    /// A record of a view that has ended (its resource was released).
+    Ended,
+    View(View),
+}
+
+/// Diagnostics: what the record at `handle` names, for a reader of slot
+/// numbers the title wrote into data (`crate::tableslots`). (larp)
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn named(handle: u64) -> Named {
+    if with_shader_slot(handle, |heap, _| !heap.samplers()) != Some(true) {
+        return Named::Outside;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG {
+        return Named::None(tag);
+    }
+    view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -2903,8 +3173,12 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    let [tag, i, generation] = if larp_record_stripes() {
+        read_record::<3>(handle)
+    } else {
+        // SAFETY: the handle is a descriptor slot the title passes back.
+        unsafe { (handle as *const [u32; 3]).read_unaligned() }
+    };
     if tag != VIEW_TAG {
         return None;
     }
@@ -3540,6 +3814,42 @@ mod safety_tests {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// larp's `normalize_placed_desc` test, on Darner's [`normal_placed`]:
+    /// a Texture1DArray shader view keeps its min LOD clamp (word 8), and
+    /// its padding (word 3) and union tail (word 9) are cleared. (Darner
+    /// keeps the console words 12 to 15, which larp clears.)
+    #[test]
+    fn placed_tex1d_array_srv_keeps_min_lod_clamp() {
+        let mut a = [0xDEAD_BEEF; 16];
+        a[0] = 28;
+        a[1] = 3;
+        a[2] = 0x1688;
+        a[3] = 0xCAFE_BABE;
+        a[4] = 0;
+        a[5] = 4;
+        a[6] = 1;
+        a[7] = 2;
+        a[8] = 2.0f32.to_bits();
+        a[9] = 0xBAAD_F00D;
+        a[10] = 0x1111_2222;
+        a[11] = 1;
+        let resource = [0u32; 14];
+        let (_, norm) = normal_placed(false, resource, a);
+        assert_eq!(norm[3], 0);
+        assert_eq!(norm[8], 2.0f32.to_bits());
+        assert_eq!(norm[9], 0);
+        assert_eq!((norm[10], norm[11]), (a[10], a[11]));
+        let mut b = a;
+        b[8] = 3.0f32.to_bits();
+        let (_, norm_b) = normal_placed(false, resource, b);
+        assert_ne!(shape_of(false, &resource, &norm).0, shape_of(false, &resource, &norm_b).0);
+        let mut dirty = a;
+        dirty[3] = 0x1234_5678;
+        dirty[9] = 0x8765_4321;
+        let (_, norm_dirty) = normal_placed(false, resource, dirty);
+        assert_eq!(shape_of(false, &resource, &norm).0, shape_of(false, &resource, &norm_dirty).0);
+    }
 
     /// The per-thread copies of the shapes of placed views answer as the
     /// shared table does, for more shapes than they hold (their slots taken

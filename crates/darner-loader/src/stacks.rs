@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::crash::{MAX_FRAMES, locate, unwind_copy};
 
-/// The most of a stack copied for a walk ([rames_of]), and the zeros after.
+/// The most of a stack copied for a walk ([`frames_of`]), and the zeros after.
 const COPY_BYTES: usize = 512 << 10;
 const COPY_SLACK: usize = 64 << 10;
 

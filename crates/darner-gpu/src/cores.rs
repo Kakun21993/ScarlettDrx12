@@ -509,7 +509,7 @@ pub(crate) fn on_frame_thread(start: fn()) {
     let _ = FRAME_THREAD.set(start);
 }
 
-fn frame_thread() {
+pub(crate) fn frame_thread() {
     if let Some(start) = FRAME_THREAD.get() {
         start();
     }
