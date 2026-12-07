@@ -1047,7 +1047,24 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     } else {
         0
     };
-    front(this).put(BARRIER_GROUPS, &[u64::from(count) | said << 60]);
+    // `DARNER_GROUP_MOVES`: the whole-texture entries read now too, for
+    // the replay's moves (`super::enhanced::pack_moves`); how many in bits
+    // 32-55.
+    let moves = if count > 0 && !groups.is_null() && super::enhanced::group_moves() {
+        // SAFETY: the title's groups, for this call.
+        unsafe { super::enhanced::pack_moves(count, groups) }
+    } else {
+        Vec::new()
+    };
+    if moves.is_empty() {
+        front(this).put(BARRIER_GROUPS, &[u64::from(count) | said << 60]);
+    } else {
+        front(this).put_with(
+            BARRIER_GROUPS,
+            &[u64::from(count) | (moves.len() as u64 & 0xFF_FFFF) << 32 | said << 60],
+            &[bytes_of(moves.as_ptr(), moves.len())],
+        );
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -1297,7 +1314,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                         3 => Some(super::GroupWrites::Other),
                         _ => None,
                     };
-                    super::barrier_groups_known(list, n as u32, std::ptr::null(), known);
+                    let m = ((w[0] >> 32) & 0xFF_FFFF) as usize;
+                    let moves: *const super::enhanced::Entry = at_or(w, 1);
+                    // SAFETY: `m` entries written down by `barrier_groups`.
+                    let moves = if m == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(moves, m) } };
+                    super::barrier_groups_moved(list, n as u32, std::ptr::null(), known, moves);
                 }
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),

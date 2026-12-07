@@ -1462,6 +1462,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        enhanced::use_moved(list);
     }
     list.flush_activations();
 }
@@ -4379,6 +4380,22 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// read (`known`): a thin list reads it at the title's call, while the groups
 /// are live, and replays the call without them.
 pub(crate) fn barrier_groups_known(this: This, count: u32, groups: *const u8, known: Option<GroupWrites>) {
+    #[cfg(windows)]
+    barrier_groups_moved(this, count, groups, known, &[]);
+    #[cfg(not(windows))]
+    let _ = (this, count, groups, known);
+}
+
+/// [`barrier_groups_known`] with the whole-texture entries a written-down
+/// list read at the title's call (`DARNER_GROUP_MOVES`, [`enhanced::group_moves`]).
+#[cfg(windows)]
+pub(crate) fn barrier_groups_moved(
+    this: This,
+    count: u32,
+    groups: *const u8,
+    known: Option<GroupWrites>,
+    moves: &[enhanced::Entry],
+) {
     // The groups are read only where what they say is used: in diagnostics
     // builds, or with `DARNER_GROUP_WAITS` set (or turned on and off by
     // `DARNER_AB`). Else every call waits, as before, and nothing of them is
@@ -4446,21 +4463,21 @@ pub(crate) fn barrier_groups_known(this: This, count: u32, groups: *const u8, kn
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             with_state(this, |_, state| state.synced());
+            // `DARNER_GROUP_MOVES`: the groups' whole-texture moves, with
+            // the wait in one call (alone where there is none).
+            let moved = enhanced::group_moves_for(list, count, groups, moves);
             if !crate::host::place::narrow_groups() && !group_waits(writes) {
+                enhanced::record_moves(list, moved, None);
                 return;
             }
             title_wait(this, true);
-            if wait_needed(this) && !wait_shared(list) {
+            let wait = (wait_needed(this) && !wait_shared(list)).then(|| {
                 // SAFETY: the same layout; no resource named.
-                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group", 1, true));
-                // SAFETY: an open list.
-                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
-            }
+                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) }
+            });
+            enhanced::record_moves(list, moved, wait);
         }
     }
-    #[cfg(not(windows))]
-    let _ = (this, count, groups, known);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
