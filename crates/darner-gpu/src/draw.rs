@@ -5049,20 +5049,38 @@ impl State {
         let mut settled = false;
         let mut flipped = 0usize;
         let mut passes = 0;
+        // `DARNER_BAKE_FLUSH_NARROW=1`: no settle for flips in lists not yet
+        // submitted (promoted below), and for flips in flight only until
+        // their highest submission has run (`BakeNeed::wait`).
+        use crate::host::settlers::BakeWait;
+        let narrow = crate::host::settlers::bake_flush_narrow();
         for _ in 0..4 {
             passes += 1;
-            let need_settle = host.bake_need().any();
-            if need_settle {
-                settled = true;
-                crate::host::settle_for_fence(crate::host::Settler::BakeFlush);
+            let need = host.bake_need();
+            let wait = need.wait(narrow);
+            match wait {
+                BakeWait::Nothing if need.any() => crate::host::settlers::bake_left_out(),
+                BakeWait::Nothing => {}
+                BakeWait::All => crate::host::settle_for_fence(crate::host::Settler::BakeFlush),
+                BakeWait::Until(number) => {
+                    if crate::host::settle_until(number, crate::host::Settler::BakeFlush) {
+                        crate::host::settlers::bake_narrowed();
+                    }
+                }
             }
+            let need_settle = wait != BakeWait::Nothing;
+            settled |= need_settle;
             flipped += host.texture_views_remade();
             flipped += host.texture_slots_flip();
             if !need_settle {
                 break;
             }
             let after = host.bake_need();
-            if !after.any() {
+            if after.wait(narrow) == BakeWait::Nothing {
+                // (After the fourth pass none was made before either.)
+                if after.any() && passes < 4 {
+                    crate::host::settlers::bake_left_out();
+                }
                 break;
             }
             crate::host::settlers::still_needed(&after);

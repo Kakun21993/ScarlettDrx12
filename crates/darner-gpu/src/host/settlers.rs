@@ -62,11 +62,13 @@ static BY: [[AtomicU64; 3]; SETTLERS] = [const { [const { AtomicU64::new(0) }; 3
 /// Of the bake's flush: flushes; flushes by passes made (1, 2, 3, 4); passes
 /// that still found a need after their settle, by why (flips in lists not
 /// yet submitted, flips in flight, other: levels made again after a
-/// submission not yet run).
-static BAKE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// submission not yet run); with [`bake_flush_narrow`], settles left out
+/// and settles narrowed to a submission.
+static BAKE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const FLUSHES: usize = 0;
 const PASSES: usize = 1;
 const STILL: usize = 5;
+const LEFT_OUT: usize = 8;
 
 /// Milliseconds since the first count, at the last line.
 static SAID_AT: AtomicU64 = AtomicU64::new(0);
@@ -121,6 +123,50 @@ impl BakeNeed {
     pub(crate) fn any(&self) -> bool {
         self.unsubmitted || self.in_flight.is_some() || self.other.is_some()
     }
+
+    /// What the flush waits for. Without `narrow`, as it always has:
+    /// everything in the air while any need is there. With it
+    /// ([`bake_flush_narrow`]): flips in lists not yet submitted ask for
+    /// nothing, as no settle can land them (the flush promotes them itself
+    /// after its loop, as it did after four settles in vain); flips in
+    /// flight and levels made again only until the highest submission they
+    /// wait for has run, which is when `texture_slots_flip` and
+    /// `texture_views_remade` take them.
+    pub(crate) fn wait(&self, narrow: bool) -> BakeWait {
+        if !narrow {
+            return if self.any() { BakeWait::All } else { BakeWait::Nothing };
+        }
+        match self.in_flight.max(self.other) {
+            Some(number) => BakeWait::Until(number),
+            None => BakeWait::Nothing,
+        }
+    }
+}
+
+/// What a bake's flush waits for ([`BakeNeed::wait`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BakeWait {
+    Nothing,
+    /// Everything in the air ([`super::settle_for_fence`]).
+    All,
+    /// Until this submission has run ([`super::settle_until`]).
+    Until(u64),
+}
+
+/// `DARNER_BAKE_FLUSH_NARROW=1` (off by default; `DARNER_AB` can flip it):
+/// a bake's flush waits as [`BakeNeed::wait`] says with `narrow`.
+pub(crate) fn bake_flush_narrow() -> bool {
+    crate::asked_for!("DARNER_BAKE_FLUSH_NARROW")
+}
+
+/// With [`bake_flush_narrow`]: a settle the flush made before and left out.
+pub(crate) fn bake_left_out() {
+    BAKE[LEFT_OUT].fetch_add(1, Relaxed);
+}
+
+/// With [`bake_flush_narrow`]: a settle that waited only up to a submission.
+pub(crate) fn bake_narrowed() {
+    BAKE[LEFT_OUT + 1].fetch_add(1, Relaxed);
 }
 
 /// A bake's flush is done after `passes` passes of its loop (1 to 4).
@@ -151,7 +197,7 @@ fn maybe_say() {
         return;
     }
     let by: Vec<[u64; 3]> = BY.iter().map(|row| row.each_ref().map(|c| c.swap(0, Relaxed))).collect();
-    let bake: [u64; 8] = BAKE.each_ref().map(|c| c.swap(0, Relaxed));
+    let bake: [u64; 10] = BAKE.each_ref().map(|c| c.swap(0, Relaxed));
     if by.iter().all(|row| row[0] == 0) && bake[FLUSHES] == 0 {
         return;
     }
@@ -164,7 +210,7 @@ fn maybe_say() {
         })
         .collect();
     tracing::info!(
-        "settles by caller, in the last 5 seconds: {}; bake flushes {}, by passes 1/2/3/4: {}/{}/{}/{}, passes that still found a need after their settle: {} for flips in lists not yet submitted, {} for flips in flight, {} other",
+        "settles by caller, in the last 5 seconds: {}; bake flushes {}, by passes 1/2/3/4: {}/{}/{}/{}, passes that still found a need after their settle: {} for flips in lists not yet submitted, {} for flips in flight, {} other; narrowed (DARNER_BAKE_FLUSH_NARROW): {} settles left out, {} settles narrowed",
         if callers.is_empty() { "none".to_string() } else { callers.join(", ") },
         bake[FLUSHES],
         bake[PASSES],
@@ -174,5 +220,31 @@ fn maybe_say() {
         bake[STILL],
         bake[STILL + 1],
         bake[STILL + 2],
+        bake[LEFT_OUT],
+        bake[LEFT_OUT + 1],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bake_waits_only_for_flips_a_settle_can_land() {
+        // Flips by state, with submission 10 run: unsubmitted, in flight
+        // (12, 15), landed (7), and levels made again after 11.
+        let need = BakeNeed::of(true, [12, 7, 15], [11], 10);
+        assert_eq!(need, BakeNeed { unsubmitted: true, in_flight: Some(15), other: Some(11) });
+        assert_eq!(need.wait(false), BakeWait::All);
+        assert_eq!(need.wait(true), BakeWait::Until(15));
+        // Only in lists not yet submitted: before, a settle; now none.
+        let pending = BakeNeed::of(true, [3], [], 10);
+        assert_eq!(pending.wait(false), BakeWait::All);
+        assert_eq!(pending.wait(true), BakeWait::Nothing);
+        // Levels alone wait for theirs.
+        assert_eq!(BakeNeed::of(false, [], [14], 10).wait(true), BakeWait::Until(14));
+        // All landed: no settle either way.
+        let landed = BakeNeed::of(false, [9, 10], [4], 10);
+        assert_eq!((landed.wait(false), landed.wait(true)), (BakeWait::Nothing, BakeWait::Nothing));
+    }
 }

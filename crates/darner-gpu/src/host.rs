@@ -8247,6 +8247,42 @@ pub(crate) fn settle_for_fence(by: Settler) {
     settlers::counted(by, || settle_now(WHY_FENCE));
 }
 
+/// [`settle_for_fence`] for `by`, narrowed to submission `number`: with the
+/// [`relay`], it waits until the flights up to `number` have landed
+/// ([`FINISHED`], stored once their landing is done), or sooner where the
+/// whole settle would have ended sooner (the line empty, or with
+/// [`settle_unlocked`] what was in it landed), never for what was sent after
+/// `number`. Without the relay a whole settle. Whether it was narrowed.
+pub(crate) fn settle_until(number: u64, by: Settler) -> bool {
+    if !relay() {
+        settle_for_fence(by);
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    let landed = || FINISHED.load(Ordering::Acquire) >= number;
+    settlers::counted(by, || {
+        if settle_unlocked() {
+            let mark = {
+                let line = line();
+                line.landed_items + line.taking + line.line.len() as u64
+            };
+            relay_wait(WHY_FENCE, |line| landed() || line.landed_items >= mark);
+            return;
+        }
+        // Under the submission lock, as [`Host::settle`]: a submission
+        // being sent is in the line once the lock is had.
+        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if watch_pipe::epoch_on() {
+            watch_pipe::bump_settle_gen();
+        }
+        relay_wait(WHY_FENCE, |line| landed() || (line.line.is_empty() && !line.settling));
+        bury(FINISHED.load(Ordering::Acquire));
+    });
+    true
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
