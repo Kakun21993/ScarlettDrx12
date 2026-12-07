@@ -431,6 +431,7 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     m.next = (m.next + 1) % pairs();
     m.pending.push_back((pair, kind, std::time::Instant::now(), crate::queue::presented()));
     let _m = crate::marks::event(list, "card meter: begin");
+    crate::barstat::work(list, crate::barstat::Work::Other);
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
     Span(pair)
@@ -447,6 +448,7 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
         return;
     };
     let _m = crate::marks::event(list, "card meter: end");
+    crate::barstat::work(list, crate::barstat::Work::Other);
     // SAFETY: an open list, our heap and our read-back buffer, the pair's
     // own sixteen bytes of it.
     unsafe {
@@ -542,6 +544,7 @@ pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span 
                 && let Some(stats) = m.stats.as_ref()
                 && unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT
             {
+                crate::barstat::work(list, crate::barstat::Work::Other);
                 // SAFETY: an open list and our heap; spans of a list do not
                 // overlap (the one before ended where this one begins).
                 unsafe { list.BeginQuery(&stats.0, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, span.0) };
@@ -565,6 +568,7 @@ pub(crate) fn end_pipeline(list: &ID3D12GraphicsCommandList, span: Span, cmds: u
         if m.stats_open.remove(&span.0)
             && let Some(stats) = m.stats.as_ref()
         {
+            crate::barstat::work(list, crate::barstat::Work::Other);
             // SAFETY: the query this list began ([`begin_named`]); the
             // span's own 88 bytes of our read-back buffer.
             unsafe {

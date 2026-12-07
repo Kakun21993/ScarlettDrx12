@@ -905,6 +905,7 @@ pub(crate) fn probe(
                 back: 1,
             };
             crate::texcopy::region(crate::texcopy::Cause::Tools, &to, &from, Some(&pixel));
+            crate::barstat::work(&list, crate::barstat::Work::Other);
             list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
         }
         Some(buffer)

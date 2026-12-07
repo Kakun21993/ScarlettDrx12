@@ -220,6 +220,7 @@ unsafe fn buffer_barriers(list: &HostList, barriers: &[D3D12_BUFFER_BARRIER]) ->
             pBufferBarriers: barriers.as_ptr(),
         },
     }];
+    crate::barstat::work(&list.list, crate::barstat::Work::Other);
     // SAFETY: caller guarantees open list and live buffer resources.
     unsafe { list7.Barrier(&group) };
     NARROW_STATS[0].fetch_add(barriers.len() as u64, Ordering::Relaxed);
@@ -417,6 +418,8 @@ pub(super) fn forwarded(forwards: &[Forward], n: usize, i: usize) -> bool {
 unsafe fn wait_for_all(host: &Host, list: &HostList) {
     let enhanced = enhanced_barriers(host);
     let _m = crate::marks::event(&list.list, "placed: wait for all (global)");
+    // An enhanced barrier is work to the batching of barriers: those before it go first.
+    crate::barstat::work(&list.list, crate::barstat::Work::Other);
     // SAFETY: the caller's.
     unsafe {
         if enhanced && let Some(list7) = list.list7() {

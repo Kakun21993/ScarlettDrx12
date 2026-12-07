@@ -347,6 +347,7 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
         }]);
         l.RSSetScissorRects(&[rect]);
         l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        crate::barstat::work(l, crate::barstat::Work::Other);
         l.DrawInstanced(3, 1, 0, 0);
     }
     list.changed_something();

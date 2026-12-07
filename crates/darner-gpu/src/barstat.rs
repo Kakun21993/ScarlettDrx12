@@ -75,25 +75,336 @@ fn bucket(run: u32) -> usize {
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
 pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
     if on() {
-        add(CALLS, 1);
-        for b in barriers {
-            match b.Type {
-                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => add(TRANSITION, 1),
-                D3D12_RESOURCE_BARRIER_TYPE_ALIASING => add(ALIASING, 1),
-                D3D12_RESOURCE_BARRIER_TYPE_UAV => {
-                    // SAFETY: the type says which member is set.
-                    if unsafe { &b.Anonymous.UAV }.pResource.is_none() {
-                        add(GLOBAL_UAV, 1);
-                    } else {
-                        add(RES_UAV, 1);
-                    }
-                }
-                _ => {}
-            }
-        }
+        count_call(list, barriers);
     }
     // SAFETY: the caller's.
     unsafe { list.ResourceBarrier(barriers) };
+}
+
+/// [`rb`], the barriers counted as `cause`'s.
+///
+/// # Safety
+/// As [`rb`].
+pub(crate) unsafe fn rb_for(cause: Cause, list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    let _cause = because(cause);
+    // SAFETY: the caller's.
+    unsafe { rb(list, barriers) };
+}
+
+/// One `ResourceBarrier` call of ours, counted: by kind, and in the tally of the list it is homed on.
+fn count_call(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    add(CALLS, 1);
+    for b in barriers {
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => add(TRANSITION, 1),
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => add(ALIASING, 1),
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                if global_uav(b) {
+                    add(GLOBAL_UAV, 1);
+                } else {
+                    add(RES_UAV, 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (cause, bind) = (CAUSE.get(), BIND.get());
+    homed(list, |s| s.inner().tally.call(barriers, cause, bind));
+}
+
+/// Whether `b` is the UAV barrier on every resource.
+fn global_uav(b: &D3D12_RESOURCE_BARRIER) -> bool {
+    // SAFETY: the type says which member is set.
+    b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && unsafe { &b.Anonymous.UAV }.pResource.is_none()
+}
+
+/// Why the layer records a barrier: set around the calls by [`because`], read when they are counted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Cause {
+    Other,
+    /// A wait of the title's: its barrier groups and pipeline syncs (`crate::list`).
+    TitleWait,
+    /// The title's own `ResourceBarrier` batch (its global UAV barrier counts as a title wait).
+    TitleBarrier,
+    /// A texture moved to the state a draw or dispatch binds it in (`crate::draw::State::bind`).
+    Bind,
+    /// The clamp of indirect arguments (`crate::indirect`): before its pass, and after it.
+    ClampBefore,
+    ClampAfter,
+    /// A depth texture's colour twin.
+    Twin,
+}
+
+thread_local! {
+    static CAUSE: std::cell::Cell<Cause> = const { std::cell::Cell::new(Cause::Other) };
+    /// The serial of the bind running on this thread (0: none), for the A->B->A pairs of one bind.
+    static BIND: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The host list this thread records into now, by its command list's address, with its barrier
+    /// state ([`home`]).
+    static HOME: std::cell::RefCell<Option<(usize, std::sync::Arc<Shared>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the cause and bind it replaced when dropped.
+pub(crate) struct Because(Option<(Cause, u32)>);
+
+/// Barriers recorded until the result is dropped are counted as `cause`'s (nothing changes while
+/// neither the statistics nor the batching of barriers can be on).
+pub(crate) fn because(cause: Cause) -> Because {
+    if !engaged() {
+        return Because(None);
+    }
+    static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let bind = BIND.get();
+    if cause == Cause::Bind {
+        BIND.set(SERIAL.fetch_add(1, Relaxed).max(1));
+    }
+    Because(Some((CAUSE.replace(cause), bind)))
+}
+
+impl Drop for Because {
+    fn drop(&mut self) {
+        if let Some((cause, bind)) = self.0 {
+            CAUSE.set(cause);
+            BIND.set(bind);
+        }
+    }
+}
+
+/// Whether barrier calls are followed per list at all: the statistics, or the batching of barriers
+/// (`DARNER_BARRIER_BATCH` set, or named by `DARNER_AB`), which can be on.
+#[inline]
+pub(crate) fn engaged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        let named = crate::ab::bit("DARNER_BARRIER_BATCH").is_some();
+        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+        let named = false;
+        on() || named || std::env::var_os("DARNER_BARRIER_BATCH").is_some()
+    })
+}
+
+/// A host list's barrier state, shared with the threads that record into it ([`home`]).
+#[derive(Default)]
+pub(crate) struct Shared {
+    inner: std::sync::Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    tally: Tally,
+}
+
+impl Shared {
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The list was reset or closed: what was counted since its last work goes.
+    pub(crate) fn forget(&self) {
+        if engaged() {
+            self.inner().tally = Tally::default();
+        }
+    }
+}
+
+/// This thread records into `list` from now on: the barriers it records there are counted in the
+/// list's tally (and, batched, queued on it). Called where a title call takes its host list.
+#[inline]
+pub(crate) fn home(list: &crate::host::HostList) {
+    if !engaged() {
+        return;
+    }
+    use windows::core::Interface;
+    let raw = list.list.as_raw() as usize;
+    HOME.with_borrow_mut(|home| {
+        if home.as_ref().is_none_or(|h| h.0 != raw || !std::sync::Arc::ptr_eq(&h.1, &list.bars)) {
+            *home = Some((raw, list.bars.clone()));
+        }
+    });
+}
+
+/// `f` on the barrier state of `list`, if this thread is homed on it.
+fn homed<R>(list: &impl windows::core::Interface, f: impl FnOnce(&Shared) -> R) -> Option<R> {
+    let raw = list.as_raw() as usize;
+    HOME.with_borrow(|home| home.as_ref().filter(|h| h.0 == raw).map(|h| f(&h.1)))
+}
+
+/// What is recorded next on a command list ([`work`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Work {
+    /// A dispatch of the title's (direct, or an indirect execution of dispatches).
+    Dispatch,
+    /// Anything else that is not a barrier: draws, copies, clears, resolves, ray-tracing builds,
+    /// queries, predication, discards, enhanced barriers, our own dispatches, the list's close.
+    Other,
+}
+
+/// Called just before `list` records a piece of work: the barriers since the last are settled.
+#[inline]
+pub(crate) fn work(list: &impl windows::core::Interface, kind: Work) {
+    if !engaged() {
+        return;
+    }
+    homed(list, |s| {
+        if on() {
+            s.inner().tally.settle(kind);
+        }
+    });
+}
+
+/// The kinds of barrier before dispatches, by why ([`Cause`]; a bind's transitions by their states).
+const KINDS: usize = 10;
+const KIND_NAMES: [&str; KINDS] = [
+    "title wait",
+    "title barrier",
+    "bind UAV->SR",
+    "bind SR->UAV",
+    "bind RT/depth->SR",
+    "bind other",
+    "clamp before",
+    "clamp after",
+    "twin",
+    "other",
+];
+
+fn kind_of(b: &D3D12_RESOURCE_BARRIER, cause: Cause) -> usize {
+    const SR: i32 = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0;
+    const UAV: i32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0;
+    const TARGET: i32 =
+        D3D12_RESOURCE_STATE_RENDER_TARGET.0 | D3D12_RESOURCE_STATE_DEPTH_WRITE.0 | D3D12_RESOURCE_STATE_DEPTH_READ.0;
+    match cause {
+        Cause::TitleWait => 0,
+        Cause::TitleBarrier if global_uav(b) => 0,
+        Cause::TitleBarrier => 1,
+        Cause::Bind if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+            // SAFETY: the type says which member is set.
+            let t = unsafe { &b.Anonymous.Transition };
+            let (from, to) = (t.StateBefore.0, t.StateAfter.0);
+            if from & UAV != 0 && to & SR != 0 {
+                2
+            } else if from & SR != 0 && to & UAV != 0 {
+                3
+            } else if from & TARGET != 0 && to & SR != 0 {
+                4
+            } else {
+                5
+            }
+        }
+        Cause::Bind => 5,
+        Cause::ClampBefore => 6,
+        Cause::ClampAfter => 7,
+        Cause::Twin => 8,
+        Cause::Other => 9,
+    }
+}
+
+/// The resource a barrier names (transition, per-resource UAV, the aliasing barrier's after).
+fn resource_of(b: &D3D12_RESOURCE_BARRIER) -> Option<&ID3D12Resource> {
+    // SAFETY: the type says which member is set.
+    unsafe {
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => b.Anonymous.Transition.pResource.as_ref(),
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => b.Anonymous.UAV.pResource.as_ref(),
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => b.Anonymous.Aliasing.pResourceAfter.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Our barrier calls on one list since its last piece of work.
+#[derive(Default)]
+struct Tally {
+    calls: u32,
+    by_kind: [u32; KINDS],
+    /// Barriers on textures (the title's, by their host copies) and on buffers (ours: the title's
+    /// buffers have no resources of their own).
+    textures: u32,
+    buffers: u32,
+    /// Calls that hold the global UAV barrier, and the transitions in calls that do not.
+    global_calls: u32,
+    transitions_apart: u32,
+    /// The transitions made in binds: resource, subresource, before, after, the bind's serial.
+    bound: Vec<(usize, u32, i32, i32, u32)>,
+    /// A->B followed by B->A of one subresource within one bind.
+    pairs: u32,
+}
+
+impl Tally {
+    fn call(&mut self, barriers: &[D3D12_RESOURCE_BARRIER], cause: Cause, bind: u32) {
+        self.calls += 1;
+        let global = barriers.iter().any(global_uav);
+        self.global_calls += u32::from(global);
+        for b in barriers {
+            self.by_kind[kind_of(b, cause)] += 1;
+            if let Some(r) = resource_of(b) {
+                // SAFETY: a live resource the barrier names.
+                if unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+                    self.buffers += 1;
+                } else {
+                    self.textures += 1;
+                }
+            }
+            if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                continue;
+            }
+            self.transitions_apart += u32::from(!global);
+            if cause == Cause::Bind && bind != 0 {
+                // SAFETY: the type says which member is set.
+                let t = unsafe { &b.Anonymous.Transition };
+                use windows::core::Interface;
+                let r = t.pResource.as_ref().map_or(0, |r| r.as_raw() as usize);
+                let (from, to) = (t.StateBefore.0, t.StateAfter.0);
+                if self.bound.iter().any(|&(br, bs, bf, bt, bb)| {
+                    br == r && bs == t.Subresource && bf == to && bt == from && bb == bind
+                }) {
+                    self.pairs += 1;
+                }
+                if self.bound.len() < 64 {
+                    self.bound.push((r, t.Subresource, from, to, bind));
+                }
+            }
+        }
+    }
+
+    /// A piece of work follows: what came before it is counted, and the tally starts again.
+    fn settle(&mut self, kind: Work) {
+        if self.calls == 0 {
+            if kind == Work::Dispatch {
+                add_cause(DISPATCHES_AFTER, 1);
+            }
+            return;
+        }
+        if kind == Work::Dispatch {
+            add_cause(DISPATCHES_AFTER + (self.calls.min(3) as usize), 1);
+            for (k, &n) in self.by_kind.iter().enumerate() {
+                add_cause(BEFORE_DISPATCH + k, u64::from(n));
+            }
+            add_cause(BEFORE_TEXTURES, u64::from(self.textures));
+            add_cause(BEFORE_BUFFERS, u64::from(self.buffers));
+        }
+        add_cause(PAIRS, u64::from(self.pairs));
+        if self.global_calls > 0 {
+            add_cause(APART, u64::from(self.transitions_apart));
+        }
+        *self = Tally { bound: std::mem::take(&mut self.bound), ..Tally::default() };
+        self.bound.clear();
+    }
+}
+
+/// Dispatches by how many barrier calls of ours came just before them: 0, 1, 2, 3 or more.
+const DISPATCHES_AFTER: usize = 0;
+const BEFORE_DISPATCH: usize = 4;
+const BEFORE_TEXTURES: usize = BEFORE_DISPATCH + KINDS;
+const BEFORE_BUFFERS: usize = BEFORE_TEXTURES + 1;
+const PAIRS: usize = BEFORE_BUFFERS + 1;
+const APART: usize = PAIRS + 1;
+const CAUSE_SLOTS: usize = APART + 1;
+
+static CAUSES: [AtomicU64; CAUSE_SLOTS] = [const { AtomicU64::new(0) }; CAUSE_SLOTS];
+
+fn add_cause(slot: usize, n: u64) {
+    CAUSES[slot].fetch_add(n, Relaxed);
 }
 
 /// An enhanced `Barrier` call with this many global, buffer and texture barriers.
@@ -302,6 +613,22 @@ pub(crate) fn log(frames: f64) {
         c[BACK_TO_BACK],
         hist(RUNS),
         hist(RUNS_IF_DROPPED),
+    );
+    let k: Vec<f64> = CAUSES.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+    let kinds = (0..KINDS).map(|i| format!("{} {:.0}", KIND_NAMES[i], k[BEFORE_DISPATCH + i])).collect::<Vec<_>>().join(", ");
+    tracing::info!(
+        "barrier causes per frame (DARNER_BARRIER_STATS=1): the title's dispatches by our ResourceBarrier calls just \
+         before them: 0: {:.0}, 1: {:.0}, 2: {:.0}, 3+: {:.0}; barriers before them by cause: {kinds}; by resource: \
+         title texture {:.0}, buffer of ours {:.0}; A->B->A pairs within one bind {:.0}; transitions in another call than \
+         a global wait with no work between {:.0}",
+        k[DISPATCHES_AFTER],
+        k[DISPATCHES_AFTER + 1],
+        k[DISPATCHES_AFTER + 2],
+        k[DISPATCHES_AFTER + 3],
+        k[BEFORE_TEXTURES],
+        k[BEFORE_BUFFERS],
+        k[PAIRS],
+        k[APART],
     );
 }
 

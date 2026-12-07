@@ -710,6 +710,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             // host copies into each other ([`direct`]), part for part alike.
             let (into, out) = (part(to, index), part(from, index));
             crate::texcopy::region(crate::texcopy::Cause::Alias, &into, &out, None);
+            crate::barstat::work(&list.list, crate::barstat::Work::Other);
             // SAFETY: as above.
             unsafe {
                 list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
@@ -2271,6 +2272,7 @@ fn record_upload(
         { crate::texcopy::region(crate::texcopy::Cause::Upload, &to, &from, None); let _m = crate::marks::copy(&*list.list, "ours: texture upload"); unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
     if guarded {
+        crate::barstat::work(&list.list, crate::barstat::Work::Other);
         // SAFETY: an open list; no predicate from here on (the title's lists
         // set none: the engine does not pass SetPredication on).
         unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
@@ -2382,6 +2384,7 @@ fn guard_upload(list: &HostList, resource: This) -> bool {
     }
     let Some((buffer, offset, value)) = predicate_slot() else { return false };
     let r = resource as usize;
+    crate::barstat::work(&list.list, crate::barstat::Work::Other);
     // SAFETY: an open list and a live upload buffer (GENERIC_READ holds
     // PREDICATION).
     unsafe { list.list.SetPredication(buffer, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };

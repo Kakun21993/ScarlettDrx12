@@ -43,6 +43,9 @@ pub(crate) struct Mark(Option<ID3D12GraphicsCommandList>);
 /// Opens an event named `what` on `list` (nothing with the switch off) until
 /// the result is dropped: hold it over the copy it names, on the same list.
 pub(crate) fn copy(list: &impl Interface, what: &'static str) -> Mark {
+    // Every copy of ours comes here just before it is recorded: the barriers before it are settled
+    // (`crate::barstat`).
+    crate::barstat::work(list, crate::barstat::Work::Other);
     if !on() {
         return Mark(None);
     }

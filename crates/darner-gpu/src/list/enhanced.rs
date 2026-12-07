@@ -409,7 +409,7 @@ pub(crate) fn record(this: This, entries: &[Entry]) {
     if !moves.is_empty() {
         crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, texture moves", moves.len(), false));
         // SAFETY: an open list; the textures are held by the list's states.
-        unsafe { crate::barstat::rb(&list.list, &moves) };
+        unsafe { crate::barstat::rb_for(crate::barstat::Cause::TitleBarrier, &list.list, &moves) };
     }
     // Mode 2 of the alias pool: activations after the moves.
     list.flush_activations();
@@ -434,6 +434,7 @@ pub(crate) fn record(this: This, entries: &[Entry]) {
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: host.as_ptr() },
         }];
         crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, enhanced global", host.len(), false));
+        crate::barstat::work(&list.list, crate::barstat::Work::Other);
         // SAFETY: an open list; global barriers name no resource.
         unsafe { list7.Barrier(&group) };
     } else {
@@ -442,7 +443,7 @@ pub(crate) fn record(this: This, entries: &[Entry]) {
         let barrier = unsafe { std::mem::transmute::<super::Barrier, D3D12_RESOURCE_BARRIER>(super::UAV_BARRIER) };
         crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, enhanced", 1, true));
         // SAFETY: an open list.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        unsafe { crate::barstat::rb_for(crate::barstat::Cause::TitleWait, &list.list, &[barrier]) };
     }
 }
 

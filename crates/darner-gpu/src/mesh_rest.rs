@@ -184,6 +184,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
         list.SetPipelineState(&rest.pso);
         if mode == Mode::Draw {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+            crate::barstat::work(list, crate::barstat::Work::Other);
             list.DrawInstanced(1, 1, 0, 0);
         }
     }

@@ -4132,6 +4132,7 @@ impl State {
         // dispatch first in a new recording sets its root signature, heaps
         // and pipeline instead of trusting the last recording's.
         self.follow_host_list(list);
+        let _cause = crate::barstat::because(crate::barstat::Cause::Bind);
         // Whether the twins' unordered views this pipeline names count as
         // written, for every `readable` of this bind (`DARNER_TWIN_READ_UAV`).
         let _twin_uav = TwinUavWrites::set(twin_uav_writes(
@@ -7006,6 +7007,7 @@ impl State {
         {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
+        crate::barstat::work(&list.list, crate::barstat::Work::Dispatch);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         if crate::barstat::on() {
@@ -7805,6 +7807,7 @@ impl State {
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
+                    crate::barstat::work(&list.list, crate::barstat::Work::Other);
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
                     unsafe { l6.DispatchMesh(x, y, z) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -9204,6 +9207,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            crate::barstat::work(&list.list, crate::barstat::Work::Other);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -9417,6 +9421,7 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            crate::barstat::work(&list.list, crate::barstat::Work::Other);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -10006,6 +10011,8 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                let work = if kind == DISPATCH { crate::barstat::Work::Dispatch } else { crate::barstat::Work::Other };
+                crate::barstat::work(&list.list, work);
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {

@@ -556,6 +556,7 @@ impl Pass {
             list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             list.SetComputeRootDescriptorTable(1, gpu);
             list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+            crate::barstat::work(list, crate::barstat::Work::Other);
             list.Dispatch(6, 27, 1);
             crate::barstat::rb(list, &[
                 transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),

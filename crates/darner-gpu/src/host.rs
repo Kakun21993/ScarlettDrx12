@@ -3080,6 +3080,9 @@ pub(crate) struct HostList {
     /// ([`crate::mesh_rest`]): a draw state that saw another number binds
     /// its pipeline and root signature again.
     rests: std::sync::atomic::AtomicU64,
+    /// Its barriers since its last piece of work, for the threads that record into it
+    /// (`crate::barstat`).
+    pub(crate) bars: std::sync::Arc<crate::barstat::Shared>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The pair of timestamps its run is timed with since its last reset
@@ -3929,6 +3932,7 @@ fn record_twin_copy(
     colour: bool,
     trigger: crate::twintrace::Trigger,
 ) {
+    let _cause = crate::barstat::because(crate::barstat::Cause::Twin);
     let (from, to) = if colour {
         (depth, &twin.colour.texture)
     } else {
@@ -5532,6 +5536,7 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
         // SAFETY: the caller's.
         unsafe {
             list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
+            crate::barstat::work(list, crate::barstat::Work::Other);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -5652,6 +5657,7 @@ unsafe fn card_batch_pass(
         // SAFETY: the caller's.
         unsafe {
             list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            crate::barstat::work(list, crate::barstat::Work::Other);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -9895,6 +9901,7 @@ impl Host {
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
+                bars: std::sync::Arc::default(),
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
                 metered: AtomicU32::new(u32::MAX),
@@ -12538,13 +12545,13 @@ impl Host {
                 if !read.is_empty() {
                     let to_read: Vec<_> =
                         read.iter().map(|w| transition(w, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)).collect();
-                    crate::barstat::rb(&list, &to_read);
+                    crate::barstat::rb(&list,&to_read);
                     for p in &batch.probes {
                         list.CopyBufferRegion(&p.back, 0, &p.window, p.at, p.len);
                     }
                     let back: Vec<_> =
                         read.iter().map(|w| transition(w, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)).collect();
-                    crate::barstat::rb(&list, &back);
+                    crate::barstat::rb(&list,&back);
                 }
                 list.Close()?;
                 before_send(&self.queue);
@@ -14131,6 +14138,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        crate::barstat::home(self);
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
@@ -14174,12 +14182,15 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+            crate::barstat::work(&self.list, crate::barstat::Work::Other);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        // (The barriers left at the end go before the list closes.)
+        crate::barstat::work(&self.list, crate::barstat::Work::Other);
         self.mark_closing();
         // SAFETY: our list.
         let closed = unsafe { self.list.Close() };
@@ -14487,6 +14498,8 @@ impl HostList {
 
     /// `open`: the list is open for recording when it returns.
     fn reset_with(&self, open: bool) {
+        // What was recorded goes with the reset, and the barriers not yet recorded with it.
+        self.bars.forget();
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -14817,7 +14830,7 @@ impl HostList {
                 } else {
                     let barrier = crate::alias_rt::aliasing_barrier(texture);
                     // SAFETY: open command list and live aliased reserved texture.
-                    unsafe { crate::barstat::rb(&self.list, &[barrier]) };
+                    unsafe { crate::barstat::rb(&self.list,&[barrier]) };
                 }
             }
         }
@@ -15085,6 +15098,7 @@ impl HostList {
 
     /// As [`Self::twins_to_depth`], for the twins `which` picks.
     fn twins_to_depth_where(&self, which: impl Fn(&TwinUse) -> bool, trigger: crate::twintrace::Trigger) {
+        let _cause = crate::barstat::because(crate::barstat::Cause::Twin);
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
@@ -15611,6 +15625,7 @@ impl HostList {
             let started = std::time::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+                crate::barstat::work(&self.list, crate::barstat::Work::Other);
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
@@ -16325,7 +16340,7 @@ impl HostList {
         let _m = crate::marks::event_n(&self.list, "close: between buffers to common", barriers.len() as u64);
         // SAFETY: an open list and live buffers this recording left in
         // `COPY_SOURCE`.
-        unsafe { crate::barstat::rb(&self.list, &barriers) };
+        unsafe { crate::barstat::rb(&self.list,&barriers) };
         self.deferred().retired_uavs.extend(between);
     }
 
@@ -19864,13 +19879,13 @@ mod present_aside {
             c.list.Reset(&c.allocator, None)?;
             let whole = crate::marks::list(&c.list, crate::marks::ListKind::Present);
             let back: ID3D12Resource = chain.GetBuffer(chain.GetCurrentBackBufferIndex())?;
-            crate::barstat::rb(&c.list, &[
+            crate::barstat::rb(&c.list,&[
                 super::transition(&c.from, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 super::transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
             crate::texcopy::resource(crate::texcopy::Cause::Present, &back, &c.from);
             { let _m = crate::marks::copy(&*c.list, "ours: present copy in"); c.list.CopyResource(&back, &c.from); }
-            crate::barstat::rb(&c.list, &[
+            crate::barstat::rb(&c.list,&[
                 super::transition(&c.from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
                 super::transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
             ]);
@@ -21794,7 +21809,7 @@ impl Host {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                 }
                 pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
-                crate::barstat::rb(&list, &pre);
+                crate::barstat::rb(&list,&pre);
                 if let Err(err) = composer.record(
                     self,
                     slot.map_or(0, |i| i + 1),
@@ -21816,7 +21831,7 @@ impl Host {
                     post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                 }
                 post.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
-                crate::barstat::rb(&list, &post);
+                crate::barstat::rb(&list,&post);
                 true
             } else {
                 false
@@ -21862,13 +21877,13 @@ impl Host {
             // copied into it whole.
             let shot = shot.and_then(|path| {
                 let read = if composed {
-                    crate::barstat::rb(&list, &[transition(
+                    crate::barstat::rb(&list,&[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
                     let read = crate::screenshot::read_back(&self.device, list, &back, 0);
-                    crate::barstat::rb(&list, &[transition(
+                    crate::barstat::rb(&list,&[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -22395,7 +22410,7 @@ mod present_seen {
                 .ok()
                 .and(buffer)
                 .map(|buffer| {
-                    crate::barstat::rb(&list, &[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    crate::barstat::rb(&list,&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     list.CopyTextureRegion(
                         &D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&buffer),
@@ -22412,7 +22427,7 @@ mod present_seen {
                         },
                         None,
                     );
-                    crate::barstat::rb(&list, &[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    crate::barstat::rb(&list,&[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
                     (buffer, footprint)
                 })
         };

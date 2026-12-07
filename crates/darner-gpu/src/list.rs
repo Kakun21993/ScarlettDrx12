@@ -252,6 +252,9 @@ pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
+        // What it records (the upscaler's own commands among it) is work: the barriers before it go
+        // first (`crate::barstat`).
+        crate::barstat::work(&host.list, crate::barstat::Work::Other);
         // The layer's own work in the title's list (the upscaler, frame
         // generation's inputs): its uses of aliased textures are the
         // layer's, `crate::alias_rt::Via::Layer`.
@@ -301,7 +304,9 @@ pub(crate) fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let list = unsafe { (*this.cast::<List>()).host.as_ref() }?;
+    crate::barstat::home(list);
+    Some(list)
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -1325,6 +1330,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 let global = slice.iter().any(|h| h.kind == 2 && h.first.is_null());
                 crate::marks::wait_text(if on_buffers { "barrier on a buffer" } else { "barrier" }, slice.len(), global)
             });
+            let _cause = crate::barstat::because(crate::barstat::Cause::TitleBarrier);
             // SAFETY: an open list and live resources.
             unsafe { crate::barstat::rb(&list.list, host) };
         };
@@ -1410,6 +1416,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     crate::marks::marker_with(&list.list, || {
                         crate::marks::wait_text("barrier on a buffer, narrowed", enhanced_bufs.len(), false)
                     });
+                    crate::barstat::work(&list.list, crate::barstat::Work::Other);
                     // SAFETY: open list; buffer resources are kept alive on `list` and in `enhanced_bufs`.
                     unsafe { list7.Barrier(&group) };
                     true
@@ -1642,6 +1649,7 @@ unsafe fn twin_record(
     match (plan, buffer) {
         (TwinPlan::Direct, _) => {
             crate::texcopy::region(crate::texcopy::Cause::Twin, to, from, region);
+            crate::barstat::work(list, crate::barstat::Work::Other);
             // SAFETY: the caller's.
             unsafe { list.CopyTextureRegion(to, x, y, z, from, region) }
         }
@@ -1651,6 +1659,7 @@ unsafe fn twin_record(
             let mut from = unsafe { std::ptr::read(from) };
             from.Anonymous.PlacedFootprint.Footprint.Format = format;
             crate::texcopy::region(crate::texcopy::Cause::Twin, to, &from, region);
+            crate::barstat::work(list, crate::barstat::Work::Other);
             // SAFETY: the caller's; the same bytes, named in the twin's format.
             unsafe { list.CopyTextureRegion(to, x, y, z, &from, region) }
         }
@@ -1671,6 +1680,7 @@ unsafe fn twin_record(
             // ... (SAFETY: the caller's; the buffer holds the footprint) ...
             let into = middle(footprint.Footprint.Format);
             crate::texcopy::region(crate::texcopy::Cause::Twin, &into, from, None);
+            crate::barstat::work(list, crate::barstat::Work::Other);
             // SAFETY: as above.
             unsafe { list.CopyTextureRegion(&into, 0, 0, 0, from, None) };
             barrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -1687,6 +1697,7 @@ unsafe fn twin_record(
             });
             let out = middle(twin);
             crate::texcopy::region(crate::texcopy::Cause::Twin, to, &out, region.as_ref().map(std::ptr::from_ref));
+            crate::barstat::work(list, crate::barstat::Work::Other);
             // SAFETY: the caller's.
             unsafe { list.CopyTextureRegion(to, x, y, z, &out, region.as_ref().map(std::ptr::from_ref)) };
             barrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
@@ -1850,6 +1861,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 for (to_sub, from_sub) in pairs {
                     let (dest, source) = (at(other, to_sub), at(from, from_sub));
                     crate::texcopy::region(crate::texcopy::Cause::Twin, &dest, &source, None);
+                    crate::barstat::work(&list.list, crate::barstat::Work::Other);
                     // SAFETY: an open list; live textures of one format
                     // family whose two subresources are the same size
                     // (`crate::resource::host_target`).
@@ -2093,6 +2105,7 @@ extern "system" fn copy_texture_region(
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
         crate::texcopy::region(crate::texcopy::Cause::Title, (&raw const to_location).cast(), (&raw const from).cast(), host_box);
+        crate::barstat::work(&list.list, crate::barstat::Work::Other);
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
@@ -2183,7 +2196,7 @@ extern "system" fn copy_texture_region(
             // SAFETY: a bitwise copy of the host layout, as `from_location`.
             let to_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const location).cast()) };
             // SAFETY: the open list; barriers on the list's own buffer.
-            let mut barrier = |b: &[_]| unsafe { crate::barstat::rb(&list.list, b) };
+            let mut barrier = |b: &[_]| unsafe { crate::barstat::rb_for(crate::barstat::Cause::Twin, &list.list, b) };
             // SAFETY: as above; the twin is laid out as the destination, and
             // the buffer is the list's until it has run.
             unsafe {
@@ -2281,6 +2294,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     crate::texcopy::region(crate::texcopy::Cause::Title, (&raw const to).cast(), (&raw const from).cast(), host_box);
+    crate::barstat::work(&list.list, crate::barstat::Work::Other);
     // SAFETY: as above.
     unsafe {
         list.list
@@ -2343,6 +2357,7 @@ extern "system" fn resolve(
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
+        crate::barstat::work(&list.list, crate::barstat::Work::Other);
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
@@ -2455,6 +2470,7 @@ extern "system" fn clear_rtv(
                 )]);
             }
             list.flush_activations();
+            crate::barstat::work(&list.list, crate::barstat::Work::Other);
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
         list.target_written(record.resource);
@@ -2513,6 +2529,7 @@ extern "system" fn clear_dsv(
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        crate::barstat::work(&list.list, crate::barstat::Work::Other);
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
@@ -2737,6 +2754,7 @@ pub(crate) fn clear_uav_on_host(
             ptr: v.shader.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(offset),
         };
         list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
+        crate::barstat::work(&list.list, crate::barstat::Work::Other);
         match values {
             ClearValues::Uint(values) => list
                 .list
@@ -2960,7 +2978,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 crate::marks::marker_with(&list.list, || crate::marks::wait_text("pipeline sync", 1, true));
                 // SAFETY: an open list.
-                unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+                unsafe { crate::barstat::rb_for(crate::barstat::Cause::TitleWait, &list.list, &[barrier]) };
             }
         }
     }
@@ -4312,7 +4330,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, narrowed", 1, true));
         // SAFETY: an open list.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        unsafe { crate::barstat::rb_for(crate::barstat::Cause::TitleWait, &list.list, &[barrier]) };
         return;
     }
     let mut emitted_enhanced = false;
@@ -4342,6 +4360,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         crate::marks::marker_with(&list.list, || {
             crate::marks::wait_text("barrier group, narrowed, enhanced", g.globals.len() + g.buffers.len(), false)
         });
+        crate::barstat::work(&list.list, crate::barstat::Work::Other);
         // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
         unsafe { list7.Barrier(&g.groups) };
         emitted_enhanced = true;
@@ -4352,7 +4371,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, narrowed", 1, true));
         // SAFETY: an open list.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        unsafe { crate::barstat::rb_for(crate::barstat::Cause::TitleWait, &list.list, &[barrier]) };
         return;
     }
     if !g.uavs.is_empty() {
@@ -4362,7 +4381,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
         };
         crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, narrowed", g.uavs.len(), false));
         // SAFETY: open list and live resources.
-        unsafe { crate::barstat::rb(&list.list, host) };
+        unsafe { crate::barstat::rb_for(crate::barstat::Cause::TitleWait, &list.list, host) };
     }
     crate::host::place::NARROW_STATS[2].fetch_add(1, Relaxed);
 }
@@ -4475,6 +4494,7 @@ pub(crate) fn barrier_groups_moved(
                 // SAFETY: the same layout; no resource named.
                 unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) }
             });
+            let _cause = crate::barstat::because(crate::barstat::Cause::TitleWait);
             enhanced::record_moves(list, moved, wait);
         }
     }

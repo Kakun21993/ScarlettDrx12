@@ -187,6 +187,7 @@ pub(crate) fn record(
         list.SetPipelineState(&p.pso);
         list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(2 * slot * p.step) });
+        crate::barstat::work(list,crate::barstat::Work::Other);
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         // What reads the output next sees all of it.
         crate::barstat::rb(&list, &[D3D12_RESOURCE_BARRIER {

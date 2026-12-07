@@ -337,7 +337,7 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        crate::barstat::rb(l, &first[..first_len]);
+        crate::barstat::rb_for(crate::barstat::Cause::ClampBefore, l, &first[..first_len]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -346,11 +346,12 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget_gpu);
+        crate::barstat::work(l, crate::barstat::Work::Other);
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // `dst`'s transition makes the clamped records visible to
         // `ExecuteIndirect`; `budget_buf` is ordered by the next clamp's
         // scoped UAV barrier or `card_budget_out`'s copy transition.
-        crate::barstat::rb(l, &[after]);
+        crate::barstat::rb_for(crate::barstat::Cause::ClampAfter, l, &[after]);
     }
 }
 

@@ -549,7 +549,7 @@ fn record_clamp(
     );
     unsafe {
         // Earlier shader writes to the argument, count, and budget buffers first.
-        crate::barstat::rb(l, &first[..first_len]);
+        crate::barstat::rb_for(crate::barstat::Cause::ClampBefore, l, &first[..first_len]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -558,9 +558,10 @@ fn record_clamp(
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootUnorderedAccessView(4, budget);
+            crate::barstat::work(l, crate::barstat::Work::Other);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        crate::barstat::rb(l, &[after]);
+        crate::barstat::rb_for(crate::barstat::Cause::ClampAfter, l, &[after]);
     }
     true
 }

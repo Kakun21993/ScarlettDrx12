@@ -694,6 +694,7 @@ fn record_texture(
     // skip if a later list of it copies the same texture ([`submitted`]).
     let last = if last_only() { crate::texture::predicate_slot() } else { None };
     if let Some((predicate, offset, _)) = last {
+        crate::barstat::work(list, crate::barstat::Work::Other);
         // SAFETY: an open list; a live upload buffer (GENERIC_READ holds PREDICATION). The title's
         // lists set no predicate (the engine does not pass SetPredication on), so none is undone.
         unsafe { list.SetPredication(predicate, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
@@ -715,6 +716,7 @@ fn record_texture(
         { crate::texcopy::region(crate::texcopy::Cause::ReadBack, &to, &from, None); let _m = crate::marks::copy(list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
     if last.is_some() {
+        crate::barstat::work(list, crate::barstat::Work::Other);
         // SAFETY: as above.
         unsafe { list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
     }
@@ -795,12 +797,14 @@ fn record_on_card(
     }
     let skip = arm(ticket);
     if let Some((buffer, offset, _)) = skip {
+        crate::barstat::work(list, crate::barstat::Work::Other);
         // SAFETY: an open list; a live upload buffer (GENERIC_READ holds PREDICATION). The title's
         // lists set no predicate (the engine does not pass SetPredication on), so none is undone.
         unsafe { list.SetPredication(buffer, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
     }
     crate::gpudetile::record_tile(list, tiler, &linear, pool.gpu, &meta.buffer, &jobs);
     if skip.is_some() {
+        crate::barstat::work(list, crate::barstat::Work::Other);
         // SAFETY: as above.
         unsafe { list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
     }

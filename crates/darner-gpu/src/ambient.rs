@@ -990,6 +990,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
         l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, image);
         l.SetPipelineState(&pass.pipeline);
+        crate::barstat::work(l, crate::barstat::Work::Other);
         l.Dispatch((desc.Width as u32).div_ceil(8), desc.Height.div_ceil(8), 1);
         uav_barrier(l);
     }
@@ -1192,6 +1193,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(bound);
+        crate::barstat::work(l, crate::barstat::Work::Other);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
     }
@@ -1260,6 +1262,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
+            crate::barstat::work(l, crate::barstat::Work::Other);
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
