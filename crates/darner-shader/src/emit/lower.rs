@@ -1181,14 +1181,17 @@ pub fn sampled_marks_on() -> bool {
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware, and whether it reads table buffers.
-pub fn host_settings() -> [u32; 5] {
+/// what it writes for the console's own hardware, whether it reads table buffers, and
+/// whether the host's ray-tracing structures hold triangles alone
+/// ([`super::set_hw_rt_triangles_only`]).
+pub fn host_settings() -> [u32; 6] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
         u32::from(super::shader::table_buffers()),
+        u32::from(super::hw_rt_triangles_only()),
     ]
 }
 

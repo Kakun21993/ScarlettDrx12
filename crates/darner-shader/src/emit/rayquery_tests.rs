@@ -497,3 +497,20 @@ fn a_running_minimum_of_hit_distances_keeps_only_those_before_the_hit() {
         v.validate(&mut hs.dxil).expect("the lifted program validates");
     }
 }
+
+/// Ray queries skip procedural primitives only where the host says its
+/// structures hold triangles alone (`DARNER_HW_RT_HOST=larp`), never beside
+/// `RAY_FLAG_SKIP_TRIANGLES`, and the host's word for it is in the shader
+/// cache's key ([`super::host_settings`]). (Ported from larp (larpcity),
+/// commit 7e0a7f0.)
+#[test]
+fn ray_queries_skip_procedural_primitives_only_on_a_triangles_only_host() {
+    let was = super::TEST_TRIANGLES_ONLY.replace(Some(false));
+    assert_eq!(rayquery::query_flags(0x04), 0x04);
+    assert_eq!(super::host_settings()[5], 0);
+    super::TEST_TRIANGLES_ONLY.set(Some(true));
+    assert_eq!(rayquery::query_flags(0x04), 0x204);
+    assert_eq!(rayquery::query_flags(0x100), 0x100, "not beside RAY_FLAG_SKIP_TRIANGLES");
+    assert_eq!(super::host_settings()[5], 1);
+    super::TEST_TRIANGLES_ONLY.set(was);
+}

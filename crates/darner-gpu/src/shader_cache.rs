@@ -1362,7 +1362,8 @@ mod tests {
     #[test]
     fn every_switch_of_the_translator_is_in_the_key() {
         // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
-        // `DARNER_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
+        // `DARNER_BVH_BUILDER` too), and `host_settings` (`host_rdna`; and the host's
+        // `DARNER_HW_RT_HOST=larp`, which the translator does not read: `hw_rt_triangles_only`).
         const ELSEWHERE: &[&str] = &[
             "DARNER_SHADER_LOOP_LIMIT",
             "DARNER_GROUP_SYNC",

@@ -45,6 +45,22 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_TRIANGLES: u32 = 0x100;
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+}
+
+/// The constant flags of an emitted ray query: `flags`, with
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` where the host's structures hold
+/// triangles alone ([`super::super::hw_rt_triangles_only`]), the drivers' faster
+/// triangle-only walk; not with `RAY_FLAG_SKIP_TRIANGLES`, which may not
+/// be given with it. (Ported from larp (larpcity), commit 7e0a7f0, which
+/// adds it always: its host builds triangles alone.)
+pub(in crate::emit) fn query_flags(flags: u32) -> u32 {
+    if super::super::hw_rt_triangles_only() && flags & ray_flag::SKIP_TRIANGLES == 0 {
+        flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES
+    } else {
+        flags
+    }
 }
 
 /// Whether diagnostic lifting logs are enabled (`DARNER_HW_RT_WHY=1`).
@@ -7252,7 +7268,7 @@ impl<'a> Lower<'a> {
 
         // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        let rq = self.s.allocate_ray_query(self.s.entry, query_flags(q.const_ray_flags));
         self.rq_handles.insert(qidx, rq);
         // `Some`: whether the heap slot shows a host structure; a lane whose
         // slot does not skips the walk as a miss (below, with `active_guard`).

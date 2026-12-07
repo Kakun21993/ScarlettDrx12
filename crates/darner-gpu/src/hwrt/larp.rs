@@ -100,6 +100,13 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// the title runs). Only then is anything answered here.
 pub fn memory_hooked() {
     HOOKED.store(true, Ordering::Release);
+    // The structures built here hold triangles alone (no procedural boxes):
+    // the translated ray queries skip procedural primitives (a setting of
+    // the translator's the shader cache keys on). (Ported from larp
+    // (larpcity), commit 7e0a7f0.)
+    if wanted() {
+        darner_shader::emit::set_hw_rt_triangles_only(true);
+    }
     tracing::info!(
         "host ray tracing (DARNER_HW_RT_HOST=larp): the title's structure memory (a block, a free) is the layer's; \
          prebuild, build, rehydrate and copy are answered with host structures built in it"
