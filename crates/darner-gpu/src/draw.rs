@@ -1293,8 +1293,9 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
-    /// `DARNER_ROOT_ARG_SKIP`: the graphics root arguments the host list
-    /// holds since its root signature was last set ([`crate::root_args`]).
+    /// `DARNER_ROOT_ARG_SKIP`, `DARNER_ROOT_ARG_RANGE`: the root arguments
+    /// the host list holds since its root signature was last set
+    /// ([`crate::root_args`]).
     root_args: crate::root_args::RootArgs,
     /// Calls to `SetGraphicsRootSignature` / `SetComputeRootSignature` on the host list (tests).
     #[cfg(test)]
@@ -4163,7 +4164,9 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
-        if !compute && crate::root_args::on() {
+        // `DARNER_ROOT_ARG_RANGE` (read once a bind: `DARNER_AB` may flip it).
+        let constant_range = crate::root_args::range();
+        if !compute && (crate::root_args::on() || constant_range) {
             crate::root_args::report();
         }
         // Textures picked by index, before anything asks for them.
@@ -4235,12 +4238,13 @@ impl State {
             }
             // SAFETY: an open list and a live root signature.
             unsafe {
+                // Every root argument of the bind point is undefined now.
                 if compute {
                     l.SetComputeRootSignature(&p.root);
+                    self.root_args.clear_compute();
                 } else {
                     l.SetGraphicsRootSignature(&p.root);
-                    // Every root argument is undefined now.
-                    self.root_args.clear();
+                    self.root_args.clear_graphics();
                 }
             }
             self.host_roots[usize::from(compute)] = root;
@@ -4354,15 +4358,30 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // (`DARNER_ROOT_ARG_SKIP=1`: not when the list holds these
-                // very dwords there already.)
-                let skip = !compute && crate::root_args::on() && !self.root_args.constants(param, values);
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else if !skip {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                // (`DARNER_ROOT_ARG_RANGE=1`: only the words from the first to
+                // the last that differ from what the list holds there;
+                // `DARNER_ROOT_ARG_SKIP=1`, graphics: not when the list holds
+                // these very dwords there already. Neither: the whole block,
+                // and what was held is forgotten.)
+                let range = if constant_range {
+                    self.root_args.constant_range(compute, param, values)
+                } else if !compute && crate::root_args::on() {
+                    if self.root_args.constants(param, values) { 0..values.len() } else { 0..0 }
+                } else {
+                    self.root_args.constants_unknown(compute);
+                    0..values.len()
+                };
+                if !range.is_empty() {
+                    let (changed, offset) = (&values[range.clone()], range.start as u32);
+                    // SAFETY: an open list; `changed` lies in the parameter at
+                    // `offset`, and the words outside it are set on this list
+                    // for this root signature already.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, changed.len() as u32, changed.as_ptr().cast(), offset);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, changed.len() as u32, changed.as_ptr().cast(), offset);
+                        }
                     }
                 }
             }
@@ -7005,6 +7024,8 @@ impl State {
             if let Some((param, word)) = compute_word(p, darner_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                // (`DARNER_ROOT_ARG_RANGE`: the list no longer holds what `bind` noted.)
+                self.root_args.constants_unknown(true);
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
@@ -9687,7 +9708,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        // (`DARNER_ROOT_ARG_SKIP`: the passes of ours an indirect execution
+        // (`DARNER_ROOT_ARG_SKIP`, `_RANGE`: the passes of ours an indirect execution
         // records around it are not followed argument by argument, so what
         // the host list held before it and after it is not known.)
         self.root_args.clear();
