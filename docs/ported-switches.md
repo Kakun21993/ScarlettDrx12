@@ -4,6 +4,8 @@ The port source is a GPL-3.0-or-later fork of Darner. Its source is kept read-on
 `reference/port-source/` (see `reference/README.md`): it is never built or run. Parts of it are already
 in Darner, each behind a `DARNER_` switch. This page lists them. Every switch here is off by
 default unless the table says otherwise. ROADMAP task S3 keeps this page current.
+`DARNER_PORT_PROFILE=1` turns on, in one go, the ones that match the port source's defaults:
+[port-profile.md](port-profile.md).
 
 In the table, "port source" paths are under `reference/port-source/`, and "Darner file(s)" paths are
 Darner's own. "Rebar" is what the ROADMAP's **Frozen** section says staff's `rebar` branch does

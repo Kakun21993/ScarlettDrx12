@@ -25,6 +25,8 @@ mod mods;
 mod nvprofile;
 #[cfg(windows)]
 mod play;
+#[cfg(windows)]
+mod port_profile;
 mod preload_gate;
 #[cfg(windows)]
 mod preload_resume;
