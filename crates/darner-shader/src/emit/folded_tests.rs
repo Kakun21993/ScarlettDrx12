@@ -1259,7 +1259,8 @@ fn a_wave_sum_of_doubles_after_lanes_left_takes_only_the_lanes_that_stayed() {
     for (s0, s1) in [(64u32, 0u32), (40, 3), (33, 31), (32, 0), (64, 32), (64, 40), (20, 25)] {
         let Some(out) = run(&shader, &[s0, s1], 64 * 4) else { return };
         let lanes = (s1 + 1..s0).collect::<Vec<_>>();
-        let sum = lanes.iter().map(|&t| f64::from(t + 1)).sum::<f64>().to_bits();
+        // (from +0: an empty sum is +0 on the card, as on the console)
+        let sum = lanes.iter().fold(0.0f64, |s, &t| s + f64::from(t + 1)).to_bits();
         let count = (lanes.len() as f32).to_bits();
         let want = [sum as u32, (sum >> 32) as u32, count, 0];
         check(&out, 64, 4, |_, j| want[j], &["sum lo", "sum hi", "count", ""]);
