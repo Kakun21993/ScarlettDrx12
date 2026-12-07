@@ -372,15 +372,27 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     S_OK
 }
 
-/// `DARNER_DSTORAGE_STAGING_NEXT=1` (off by default): a head read that
-/// does not fit in staging lets the next lane by weight whose head fits
-/// start instead of holding every worker back, and a request gives its
+/// `DARNER_DSTORAGE_HOL_BYPASS=0` turns it off (on by default): a head read
+/// that does not fit in staging lets the next lane by weight whose head fits
+/// start instead of holding every worker back, at most [`MAX_HOL_BYPASS`]
+/// times before the head is waited for. Ported from larp (larpcity), commit
+/// a9a94f5.
+fn hol_bypass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("DARNER_DSTORAGE_HOL_BYPASS").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(on, "dstorage: other lanes past a full staging (DARNER_DSTORAGE_HOL_BYPASS)");
+        on
+    })
+}
+
+/// `DARNER_DSTORAGE_STAGING_NEXT=1` (off by default): a request gives its
 /// staging back once its source is read, not when it is done.
 fn staging_next() -> bool {
     static NEXT: OnceLock<bool> = OnceLock::new();
     *NEXT.get_or_init(|| {
         let on = std::env::var("DARNER_DSTORAGE_STAGING_NEXT").is_ok_and(|v| v.trim() == "1");
-        tracing::info!(on, "dstorage: other lanes past a full staging (DARNER_DSTORAGE_STAGING_NEXT)");
+        tracing::info!(on, "dstorage: staging back once the source is read (DARNER_DSTORAGE_STAGING_NEXT)");
         on
     })
 }
@@ -1011,6 +1023,17 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// How many smaller heads may start past a head that does not fit in
+/// staging before starts stop until staging drains for it.
+const MAX_HOL_BYPASS: usize = 4;
+
+/// The head read passed over for want of staging, and how often.
+#[derive(Clone, Copy)]
+struct Blocked {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -1022,8 +1045,9 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
-    /// [`staging_next`].
-    next: bool,
+    /// [`hol_bypass`], and the head it passes over.
+    bypass: bool,
+    blocked: Option<Blocked>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -1098,7 +1122,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             staged: 0,
             staging: STAGING,
             starved: false,
-            next: staging_next(),
+            bypass: hol_bypass(),
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1629,32 +1654,58 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). With [`hol_bypass`], a
+    /// head that has no room lets up to [`MAX_HOL_BYPASS`] heads of other
+    /// lanes that fit start before it, then starts wait until staging has
+    /// drained for it (ported from larp (larpcity), commit a9a94f5).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, mut id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, _)| *seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
+        }
+        let (_, winner, winner_seq) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let seq = l.reads.front()?.0;
+                Some(((self.clock[l.class], l.class, l.clock, seq), id, seq))
+            })
             .min()?;
-        if self.next
-            && !self.fits(id)
-            && let Some(other) = self.fitting()
-        {
+        let id = if self.fits(winner) {
+            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                self.blocked = None;
+            }
+            winner
+        } else {
+            // Bypasses already counted carry over to a new blocked head while
+            // staging is held, so alternating heads cannot starve.
+            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                self.blocked = Some(Blocked { lane: winner, seq: winner_seq, bypasses });
+            }
+            let other = if self.bypass && bypasses < MAX_HOL_BYPASS { self.fitting() } else { None };
+            let Some(other) = other else {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            };
+            if let Some(blocked) = &mut self.blocked {
+                blocked.bypasses += 1;
+            }
             // The head left behind is tried again at the next finish.
             self.starved = true;
-            id = other;
-        }
+            other
+        };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (_, read) = lane.reads.front()?;
-        let staging = staging_bytes(&read.request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
-        }
         let (seq, Read { request, note, file, destined }) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
@@ -4538,7 +4589,8 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
-            next: false,
+            bypass: false,
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -4627,7 +4679,7 @@ mod tests {
     fn a_head_too_big_for_staging_lets_the_next_lane_start() {
         for next in [false, true] {
             let mut l = lanes(100);
-            l.next = next;
+            l.bypass = next;
             l.lanes.insert(0, Lane::new(1, 64));
             l.lanes.insert(1, Lane::new(1, 64));
             read(&mut l, 0, ZLIB, 50);
@@ -4652,6 +4704,164 @@ mod tests {
             l.finish(first, Ok(()));
             assert_eq!(l.start().unwrap().lane, 0);
         }
+    }
+
+    // The bounded bypass: ported from larp (larpcity), commit a9a94f5.
+    // Adapted: reads are zlib (a plain read holds no staging here), and a
+    // bypass marks the lanes starved (so a finish wakes the other workers).
+    fn bypassing(staging: u64) -> Lanes {
+        let mut l = lanes(staging);
+        l.bypass = true;
+        l.lanes.insert(1, Lane::new(1, 64));
+        l.lanes.insert(2, Lane::new(0, 64));
+        l
+    }
+
+    fn push_read(l: &mut Lanes, id: u64, size: u32) {
+        read(l, id, ZLIB, size);
+        l.submit(id, false);
+    }
+
+    #[test]
+    fn start_bypasses_head_of_line_blocking_across_lanes_and_allows_first_large_request() {
+        let mut lanes = bypassing(16 << 20);
+
+        // First large request (> staging) is still allowed when staged == 0.
+        push_read(&mut lanes, 1, 20 << 20);
+        let large = lanes.start().expect("first large request allowed");
+        assert_eq!(large.lane, 1);
+        assert_eq!(lanes.staged, 20 << 20);
+        lanes.finish(large, Ok(()));
+        assert_eq!(lanes.staged, 0);
+
+        // Hold 10 MiB in flight; high-priority lane 1 wants 12 MiB (doesn't fit),
+        // normal-priority lane 2 wants 4 MiB (fits) -> lane 2 starts instead of HoL blocking.
+        push_read(&mut lanes, 2, 10 << 20);
+        let hold = lanes.start().expect("10 MiB request fits");
+        assert_eq!(lanes.staged, 10 << 20);
+
+        push_read(&mut lanes, 1, 12 << 20);
+        push_read(&mut lanes, 2, 4 << 20);
+
+        let small = lanes.start().expect("smaller lane 2 request bypasses HoL");
+        assert_eq!(small.lane, 2);
+        assert_eq!(lanes.staged, 14 << 20);
+
+        // Now only lane 1's 12 MiB remains and doesn't fit -> starved.
+        lanes.starved = false;
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(hold, Ok(()));
+        lanes.finish(small, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let now_fits = lanes.start().expect("lane 1 fits once staging freed");
+        assert_eq!(now_fits.lane, 1);
+        lanes.finish(now_fits, Ok(()));
+    }
+
+    #[test]
+    fn start_prevents_hol_starvation_under_sustained_small_requests() {
+        // 1. Sustained stream of small requests while a holding job keeps staging > 0.
+        let mut lanes = bypassing(16 << 20);
+
+        push_read(&mut lanes, 2, 10 << 20);
+        let hold = lanes.start().expect("10 MiB hold starts");
+        assert_eq!(lanes.staged, 10 << 20);
+
+        push_read(&mut lanes, 1, 12 << 20);
+        for _ in 0..8 {
+            push_read(&mut lanes, 2, 2 << 20);
+        }
+
+        let mut bypasses = 0usize;
+        for _ in 0..(MAX_HOL_BYPASS + 4) {
+            if let Some(job) = lanes.start() {
+                assert_eq!(job.lane, 2, "only small fitting requests may bypass hold");
+                bypasses += 1;
+                lanes.finish(job, Ok(()));
+                push_read(&mut lanes, 2, 2 << 20);
+            } else {
+                assert!(lanes.starved);
+                break;
+            }
+        }
+        assert_eq!(bypasses, MAX_HOL_BYPASS);
+
+        lanes.finish(hold, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let large = lanes.start().expect("blocked large winner starts immediately after drain");
+        assert_eq!(large.lane, 1);
+        assert_eq!(large.staging, 12 << 20);
+        lanes.finish(large, Ok(()));
+
+        // 2. Partial drain where hold finishes while a 6 MiB bypass stays in flight:
+        //    subsequent 6 MiB requests cannot keep staged >= 6 MiB forever.
+        let mut lanes = bypassing(16 << 20);
+
+        push_read(&mut lanes, 2, 8 << 20);
+        let hold = lanes.start().expect("8 MiB hold starts");
+        push_read(&mut lanes, 1, 12 << 20);
+        push_read(&mut lanes, 2, 6 << 20);
+        push_read(&mut lanes, 2, 6 << 20);
+
+        let mut in_flight = lanes.start().expect("first 6 MiB bypasses hold");
+        assert_eq!(in_flight.lane, 2);
+        lanes.finish(hold, Ok(()));
+        assert_eq!(lanes.staged, 6 << 20);
+
+        let mut total_bypasses = 1usize;
+        for _ in 0..MAX_HOL_BYPASS {
+            push_read(&mut lanes, 2, 6 << 20);
+            if let Some(next) = lanes.start() {
+                assert_eq!(next.lane, 2);
+                total_bypasses += 1;
+                lanes.finish(in_flight, Ok(()));
+                in_flight = next;
+            } else {
+                assert!(lanes.starved);
+                break;
+            }
+        }
+        assert_eq!(total_bypasses, MAX_HOL_BYPASS);
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(in_flight, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let large = lanes.start().expect("12 MiB winner starts once remaining bypass drains");
+        assert_eq!(large.lane, 1);
+        lanes.finish(large, Ok(()));
+
+        // 3. Oversized winner (> staging) still starts at staged == 0 even with small stream.
+        let mut lanes = bypassing(16 << 20);
+
+        push_read(&mut lanes, 2, 10 << 20);
+        let hold = lanes.start().expect("10 MiB hold starts");
+        push_read(&mut lanes, 1, 20 << 20);
+        for _ in 0..8 {
+            push_read(&mut lanes, 2, 2 << 20);
+        }
+
+        for _ in 0..MAX_HOL_BYPASS {
+            let job = lanes.start().expect("bypass within budget");
+            assert_eq!(job.lane, 2);
+            lanes.finish(job, Ok(()));
+            push_read(&mut lanes, 2, 2 << 20);
+        }
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(hold, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let oversized = lanes.start().expect("oversized request starts when staged == 0");
+        assert_eq!(oversized.lane, 1);
+        assert_eq!(lanes.staged, 20 << 20);
+        lanes.finish(oversized, Ok(()));
+
+        let resumed = lanes.start().expect("small stream resumes once oversized finishes");
+        assert_eq!(resumed.lane, 2);
+        lanes.finish(resumed, Ok(()));
     }
 
     #[test]
