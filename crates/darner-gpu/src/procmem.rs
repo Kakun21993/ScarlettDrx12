@@ -414,7 +414,9 @@ fn log() {
     TITLE_PRIVATE.store(census.private[0], Relaxed);
     WALKED.store(true, Relaxed);
     let walked = started.elapsed();
-    let card = crate::host::host().and_then(|h| h.video_memory_groups()).map_or(0, |[own, _]| own[1]);
+    // Telemetry never makes the host (D3D12) to read its counters: only a host made already
+    // is asked. Ported from larp (larpcity), commit cddf5b8.
+    let card = crate::host::made_host().and_then(|h| h.video_memory_groups()).map_or(0, |[own, _]| own[1]);
     CARD_MAPPED.store(census.write_combined + 1, Relaxed);
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
