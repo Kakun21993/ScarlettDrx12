@@ -655,6 +655,10 @@ impl HostPipeline {
                         slot == darner_shader::emit::SLOT_FAULTS || slot == darner_shader::emit::SLOT_SAMPLED
                             || slot == darner_shader::emit::SLOT_MEET
                             || slot == darner_shader::emit::SLOT_PAIR_MISSES
+                            // (hit-triangle positions, `DARNER_HW_RT_POSITIONS=1`)
+                            || slot == darner_shader::emit::SLOT_HIT_POOL
+                            || (darner_shader::emit::SLOT_HIT_ARRAYS..=darner_shader::emit::SLOT_TLAS_MAX)
+                                .contains(&slot)
                     } else {
                         slot == darner_shader::emit::SLOT_STRIDES
                             || slot == darner_shader::emit::SLOT_TABLE_STRIDES

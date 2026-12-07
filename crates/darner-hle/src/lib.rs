@@ -104,7 +104,7 @@ pub use darner_gpu::table_buffers;
 #[cfg(windows)]
 pub use darner_gpu::viewpages;
 /// The title's ray-tracing structure memory as host buffers
-/// (`DARNER_HW_RT_HOST=larp`; `apps/darner`'s `bvh_memory` detours tell it).
+/// (`DARNER_HW_RT_HOST=inplace`, off unless set;`apps/darner`'s `bvh_memory` detours tell it).
 #[cfg(windows)]
 pub use darner_gpu::hwrt::larp as rt_host;
 /// Streamed chunks' final ranges (`DARNER_STREAMED_FINAL`; `apps/darner`'s

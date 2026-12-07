@@ -3743,6 +3743,13 @@ impl State {
         if kind == darner_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // `DARNER_HW_RT_POSITIONS=1`: the pool of hit-triangle positions'
+        // bytes, 0 without it (the program then reads neither the pool nor
+        // the instance arrays, left unbound below).
+        #[cfg(windows)]
+        if kind == darner_shader::emit::USER_HIT_POSITIONS {
+            return crate::hwrt::hit_positions_bytes();
+        }
         // `DARNER_TABLE_BUFFERS=shader`: the table's title index as its bind
         // passed it (`table_binds`); not known, every table view is read as
         // before.
@@ -4354,6 +4361,11 @@ impl State {
                     }
                 }
             }
+            // `DARNER_HW_RT_POSITIONS=1`: the instance arrays of the top
+            // levels bound at the structures' slots, for the root UAVs
+            // beside them (`darner_shader::emit::SLOT_HIT_ARRAYS`).
+            #[cfg(windows)]
+            let mut hit_arrays = [None; (darner_shader::emit::SLOT_TLAS_MAX - darner_shader::emit::SLOT_TLAS_BASE + 1) as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased, one_view } in views {
                     if srv && crate::pipeline::host::table_cbv_register(slot) {
@@ -4422,7 +4434,17 @@ impl State {
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
                             .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
-                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        // (With the instance array beside it where the
+                        // program reads hit triangles, `DARNER_HW_RT_POSITIONS=1`.)
+                        let k = usize::from(slot - darner_shader::emit::SLOT_TLAS_BASE);
+                        let array_slot = darner_shader::emit::SLOT_HIT_ARRAYS + k as u8;
+                        let gpu = if stage.root_uavs.iter().any(|u| u.slot == array_slot) {
+                            let (gpu, array) = crate::hwrt::tlas_with_array(list, console_va);
+                            hit_arrays[k] = array;
+                            gpu
+                        } else {
+                            crate::hwrt::tlas_gpu_va(list, console_va)
+                        };
                         if gpu == 0 {
                             once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
                             return false;
@@ -4465,6 +4487,27 @@ impl State {
                 }
             }
             for &RootViewBinding { slot, param, .. } in &stage.root_uavs {
+                #[cfg(windows)]
+                if slot == darner_shader::emit::SLOT_HIT_POOL
+                    || (darner_shader::emit::SLOT_HIT_ARRAYS..=darner_shader::emit::SLOT_TLAS_MAX).contains(&slot)
+                {
+                    // Ours (`DARNER_HW_RT_POSITIONS=1`): the pool of
+                    // hit-triangle positions, or the instance array of the
+                    // top level bound beside it. Without the pool neither is
+                    // bound: the program reads them only where
+                    // `USER_HIT_POSITIONS` is not 0, which it then is.
+                    // (The pool lives as long as the process, the array while
+                    // the list holds it: `bind_with_array`.)
+                    let gpu = if slot == darner_shader::emit::SLOT_HIT_POOL {
+                        crate::hwrt::hit_positions_pool()
+                    } else {
+                        hit_arrays[usize::from(slot - darner_shader::emit::SLOT_HIT_ARRAYS)]
+                    };
+                    if let Some(gpu) = gpu {
+                        self.root_arg(l, compute, param, crate::root_args::Kind::Uav, gpu);
+                    }
+                    continue;
+                }
                 if slot == darner_shader::emit::SLOT_PAIR_MISSES {
                     // Ours: where a console wave's halves note a meeting that ran out.
                     // (The buffer lives as long as the process.)

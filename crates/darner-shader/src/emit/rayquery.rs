@@ -18,6 +18,11 @@
 //! and every post-loop BVH memory load accounted for) is left untouched so it
 //! safely falls back to the software `intersect.rs` lowering.
 //!
+//! A program that reads the hit triangle's three vertices from the structure
+//! gets a made-up triangle facing the ray (`AttrKind::SynthTriVertex`); with
+//! `DARNER_HW_RT_POSITIONS=1` it reads them from the host's pool of
+//! hit-triangle positions where there is a copy ([`pool_vertex`]).
+//!
 //! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c (hwrt branch 7fdb87fa);
 //! original by dakisback2/VIctory-Nvidia-Linux 85b0b11b (GPL-3.0). Adapted to
 //! this tree's lowering; their tests (which read the title's shader cache) are
@@ -25,9 +30,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, rq_op};
+use super::super::shader::{
+    SLOT_HIT_ARRAYS, SLOT_HIT_POOL, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, USER_HIT_POSITIONS,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRUCTURE, rq_op, view_start_remainder,
+};
 use super::super::{WalkLoop, WalkRefusal};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -42,6 +50,22 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_TRIANGLES: u32 = 0x100;
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+}
+
+/// The constant flags of an emitted ray query: `flags`, with
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` where the host's structures hold
+/// triangles alone ([`super::super::hw_rt_triangles_only`]), the drivers' faster
+/// triangle-only walk; not with `RAY_FLAG_SKIP_TRIANGLES`, which may not
+/// be given with it. (Ported from larp (larpcity), commit 7e0a7f0, which
+/// adds it always: its host builds triangles alone.)
+pub(in crate::emit) fn query_flags(flags: u32) -> u32 {
+    if super::super::hw_rt_triangles_only() && flags & ray_flag::SKIP_TRIANGLES == 0 {
+        flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES
+    } else {
+        flags
+    }
 }
 
 /// Whether diagnostic lifting logs are enabled (`DARNER_HW_RT_WHY=1`).
@@ -102,6 +126,12 @@ pub(super) enum LiveOutKind {
     IterOverflowZero,
     /// Provably dead outside the loop (only referenced by non-pruned dead SSA PHIs).
     DeadZero,
+    /// A register the walk uses for its own scratch (see
+    /// [`is_walk_scratch_with_node_copies`]): its value at the loop's entry
+    /// (the header PHI). A lane that never writes it inside the walk keeps
+    /// that value; for a lane that does, the register holds nothing the
+    /// program needs after the walk, so any value serves.
+    EntryValue(Value),
     /// Index into `Query::accumulators`.
     Accumulator(usize),
     /// `DARNER_HW_RT_CAP=1`: the walk's pass counter (its header PHI): its
@@ -930,6 +960,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut active: Vec<bool> = vec![true; candidates.len()];
     let mut final_results: Vec<Option<FinalizedCandidate>> = (0..candidates.len()).map(|_| None).collect();
     let mut skip_reasons: Vec<Option<(WalkRefusal, String)>> = vec![None; candidates.len()];
+    // The header PHIs whose entry values each lifted candidate reads
+    // ([`LiveOutKind::EntryValue`]): inputs of it as much as its ray.
+    let mut entry_reads: Vec<BTreeSet<Value>> = vec![BTreeSet::new(); candidates.len()];
 
     loop {
         let mut dropped_any = false;
@@ -991,6 +1024,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                     seed_input(&mut other_seeds, other.dir_vals[c]);
                 }
                 seed_input(&mut other_seeds, other.tmax_val);
+                for &hp in &entry_reads[j] {
+                    seed_input(&mut other_seeds, hp);
+                }
                 if let TMin::Value(v) = other.tri_info.tmin {
                     other_seeds.push((v, other.header));
                 }
@@ -1060,6 +1096,16 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                 &other_seeds,
             ) {
                 Ok(fin) => {
+                    // New inputs: the others are verified again with them. (The
+                    // sets only grow, a seed too many only keeps more live, so
+                    // the rounds end.)
+                    for &(_, k, _) in &fin.live_outs {
+                        if let LiveOutKind::EntryValue(hp) = k
+                            && entry_reads[idx].insert(hp)
+                        {
+                            dropped_any = true;
+                        }
+                    }
                     final_results[idx] = Some(fin);
                 }
                 Err(reason) => {
@@ -1251,7 +1297,28 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             })
             .collect();
     });
+    #[cfg(test)]
+    {
+        let rooted = |q: usize| matches!(plan.query_list[q].tlas, TlasSource::RootTable { .. });
+        let vertices = plan.attr_loads.values().filter(|a| matches!(a.kind, AttrKind::SynthTriVertex(_)));
+        TEST_TRI_VERTICES.set(vertices.fold((0, 0), |(n, r), a| {
+            let all = match a.source {
+                AttrSource::Single(q) => rooted(q),
+                AttrSource::Merged(i) => plan.merged_queries[i].queries.iter().all(|&q| rooted(q)),
+            };
+            (n + 1, r + usize::from(all))
+        }));
+    }
     plan
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's last [`analyze`]: the hit-triangle vertex loads, and of
+    /// those the ones every query of which traces a structure bound as a
+    /// root view (`DARNER_HW_RT_POSITIONS=1` reads those from the pool).
+    pub(in crate::emit) static TEST_TRI_VERTICES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]
@@ -1269,6 +1336,57 @@ thread_local! {
     /// accumulators are running minima of `t` ([`Accumulator::min_t`]).
     pub(in crate::emit) static TEST_MIN_T: std::cell::RefCell<Vec<Vec<bool>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: the header and blocks of the one loop of `p`.
+#[cfg(test)]
+fn test_the_loop(ir: &IrIndex<'_>) -> (usize, HashSet<usize>) {
+    (0..ir.p.blocks.len())
+        .find_map(|h| Some((h, ir.natural_loop(h)?)))
+        .expect("a loop")
+}
+
+/// Tests: each instruction of the one loop of `p` that writes a register,
+/// by name in order, and whether the live-out classification takes its
+/// value for a pass counter or a flag of one ([`IterVals`]).
+#[cfg(test)]
+pub(in crate::emit) fn test_iter_vals(p: &Program) -> Vec<(String, bool)> {
+    let ir = IrIndex::build(p);
+    let (header, loop_blocks) = test_the_loop(&ir);
+    let back: Vec<usize> =
+        (0..p.blocks[header].preds.len()).filter(|&i| loop_blocks.contains(&p.blocks[header].preds[i])).collect();
+    let iter = IterVals::find(&ir, header, &loop_blocks, &back, &HashSet::new());
+    let mut blocks: Vec<usize> = loop_blocks.iter().copied().collect();
+    blocks.sort_by_key(|&b| ir.rpo[b]);
+    let mut out = Vec::new();
+    for b in blocks {
+        for inst in &p.blocks[b].insts {
+            if let Some(w) = primary_write(inst) {
+                let hp = find_updated_header_phi(&ir, w, header, &loop_blocks);
+                out.push((inst.name().to_owned(), iter.holds(&ir, w, hp, header, &loop_blocks)));
+            }
+        }
+    }
+    out
+}
+
+/// Tests: whether the last value the one loop of `p` writes to `out` is the
+/// walk's scratch ([`is_walk_scratch_with_node_copies`]) with the loop's
+/// header as the hit block and the header PHI of `node` as the walk's node.
+#[cfg(test)]
+pub(in crate::emit) fn test_node_copy_scratch(p: &Program, node: Reg, out: Reg) -> bool {
+    let ir = IrIndex::build(p);
+    let (header, loop_blocks) = test_the_loop(&ir);
+    let node_phi = p.blocks[header].phis.iter().find(|phi| phi.reg == node).map(|phi| phi.value);
+    let mut blocks: Vec<usize> = loop_blocks.iter().copied().collect();
+    blocks.sort_by_key(|&b| ir.rpo[b]);
+    let last = blocks
+        .iter()
+        .flat_map(|&b| p.blocks[b].insts.iter())
+        .filter_map(|i| i.write(out))
+        .last()
+        .expect("a write");
+    is_walk_scratch_with_node_copies(&ir, last, header, &loop_blocks, &HashSet::from([header]), node_phi)
 }
 
 struct SurvivingMeta {
@@ -1296,6 +1414,9 @@ struct LoopCandidate {
     tri_info: TriHitInfo,
     const_ray_flags: u32,
     tlas_root_load: Option<Site>,
+    /// The wave-shared walk's current node (its header PHI, which starts at
+    /// the structure's root), for the pair form.
+    node_phi: Option<Value>,
     bvh32_preloop_regs: Vec<Value>,
     bvh32_preloop_dead: Vec<Site>,
 }
@@ -1338,7 +1459,27 @@ fn analyze_bvh64_structure(
         .filter(|i| i.name().starts_with("image_bvh"))
         .count();
     if bvh_count != 1 {
-        return Err(format!("loop contains {bvh_count} image_bvh instructions"));
+        // Node tests of other rays (another extent register): walks of
+        // several queries fused into one loop, which one host query is not.
+        let extent = |inst: &Inst| match &inst.fields {
+            Fields::Image { addr, .. } => addr
+                .iter()
+                .flat_map(|a| match *a {
+                    Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg + u16::from(k)).collect(),
+                    _ => Vec::new(),
+                })
+                .nth(2)
+                .and_then(|r| inst.read(Reg::V(r))),
+            _ => None,
+        };
+        let own = extent(ir.inst(bvh_site));
+        let fused = loop_blocks
+            .iter()
+            .flat_map(|&b| p.blocks[b].insts.iter())
+            .filter(|i| i.name().starts_with("image_bvh"))
+            .any(|i| extent(i) != own);
+        let what = if fused { ": walks of other rays fused into the loop" } else { "" };
+        return Err(format!("loop contains {bvh_count} image_bvh instructions{what}"));
     }
 
     // 2. Find loop entry preds and single exit edge `(latch -> exit)` in `st.exits`.
@@ -1497,6 +1638,7 @@ fn analyze_bvh64_structure(
         tri_info,
         const_ray_flags,
         tlas_root_load: None,
+        node_phi: None,
         bvh32_preloop_regs: Vec::new(),
         bvh32_preloop_dead: Vec::new(),
     })
@@ -1807,6 +1949,7 @@ fn analyze_bvh32_structure(
         tri_info,
         const_ray_flags,
         tlas_root_load,
+        node_phi: Some(s_node_phi),
         bvh32_preloop_regs,
         bvh32_preloop_dead,
     })
@@ -1841,6 +1984,7 @@ fn finalize_candidate(
         other_dead_sites,
         other_seeds,
         cand.tmax_phi,
+        cand.node_phi,
         &cand.tri_info,
     )
     .map_err(|e| (WalkRefusal::LiveOut, e))?;
@@ -4601,6 +4745,7 @@ fn classify_live_outs(
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
     tmax_phi: Option<Value>,
+    node_phi: Option<Value>,
     tri: &TriHitInfo,
 ) -> Result<
     (
@@ -4680,99 +4825,17 @@ fn classify_live_outs(
         back_to_header_phi.insert(phi.value, phi.value);
     }
 
-    // Identify iteration-overflow flag & counter values:
-    //  - `v_cndmask_b32(..., 0, -1, ...)`
-    //  - `s_add_i32 s_iter, s_iter, 1`
-    //  - `v_add_nc_u32 v_iter, 1, v_iter` (Template B per-lane iteration counter!)
-    let is_iter_inst = |v: Value| -> bool {
-        let vs = ir.strip_mov(v);
-        let Some(&site) = ir.def_inst.get(&vs) else {
-            return false;
-        };
-        let inst = ir.inst(site);
-        if inst.name() == "v_cndmask_b32"
-            && let Fields::Valu(val) = &inst.fields
-            && val.src.len() >= 2
-            && const_u32(&val.src[0]) == Some(0)
-            && const_u32(&val.src[1]) == Some(u32::MAX)
-        {
-            return true;
-        }
-        if inst.name() == "s_add_i32"
-            && let Fields::Sop { src, .. } = &inst.fields
-            && src.len() >= 2
-            && const_u32(&src[1]) == Some(1)
-        {
-            return true;
-        }
-        if inst.name() == "v_add_nc_u32"
-            && let Fields::Valu(val) = &inst.fields
-            && val.src.len() >= 2
-            && (const_u32(&val.src[0]) == Some(1) || const_u32(&val.src[1]) == Some(1))
-        {
-            return true;
-        }
-        false
-    };
     let cb_site_set: HashSet<Site> = tri
         .callback
         .as_ref()
         .map(|cb| callback_sites(p, cb).into_iter().collect())
         .unwrap_or_default();
-    let mut iter_counter_phis: HashSet<Value> = HashSet::new();
-    for phi in &p.blocks[header].phis {
-        if back_edge_indices
-            .iter()
-            .any(|&bi| is_iter_inst(phi.args[bi]))
-        {
-            iter_counter_phis.insert(phi.value);
-        }
-    }
-    // Also detect loop-carried iteration counters whose back-edge passes through
-    // inner-loop / box-join merge PHIs (`v_add_nc_u32 v_iter, 1, v_iter` or
-    // `s_add_i32 s_iter, s_iter, 1` outside callback, reading & feeding the same header PHI)!
-    // (Each increment's block and counter, for the pass cap.)
-    let mut increments: Vec<(usize, Value)> = Vec::new();
-    for &b in loop_blocks {
-        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            if cb_site_set.contains(&(b, i)) {
-                continue;
-            }
-            let src_val = match (inst.name(), &inst.fields) {
-                ("v_add_nc_u32", Fields::Valu(val)) if val.src.len() >= 2 => {
-                    if const_u32(&val.src[0]) == Some(1) {
-                        read_op(inst, &val.src[1])
-                    } else if const_u32(&val.src[1]) == Some(1) {
-                        read_op(inst, &val.src[0])
-                    } else {
-                        None
-                    }
-                }
-                ("s_add_i32", Fields::Sop { src, .. }) if src.len() >= 2 => {
-                    if const_u32(&src[1]) == Some(1) {
-                        read_op(inst, &src[0])
-                    } else if const_u32(&src[0]) == Some(1) {
-                        read_op(inst, &src[1])
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some(sv) = src_val
-                && let Some(w) = primary_write(inst)
-                && let Some(hp) = ir.trace_to_header_phi(sv, header, loop_blocks)
-                && find_updated_header_phi(ir, w, header, loop_blocks) == Some(hp)
-            {
-                iter_counter_phis.insert(hp);
-                increments.push((b, hp));
-            }
-        }
-    }
+    let iter = IterVals::find(ir, header, loop_blocks, &back_edge_indices, &cb_site_set);
+    let increments = &iter.increments;
 
     // `DARNER_HW_RT_CAP=1`: the pass counters, their bound and overflow flags.
     let cap = super::super::hw_rt_cap();
-    let pass = if cap { find_pass_counters(ir, header, loop_blocks, &cb_site_set, &increments) } else { PassCounters::default() };
+    let pass = if cap { find_pass_counters(ir, header, loop_blocks, &cb_site_set, increments) } else { PassCounters::default() };
 
     for v in live_out_vals {
         // Resolve `v` to a header PHI if it's carried around the loop.
@@ -4784,7 +4847,7 @@ fn classify_live_outs(
                 find_updated_header_phi(ir, v, header, loop_blocks)
             });
 
-        if is_iter_inst(v) || header_phi.is_some_and(|hp| iter_counter_phis.contains(&hp)) {
+        if iter.holds(ir, v, header_phi, header, loop_blocks) {
             let kind = if let Some((c, test)) = pass.flag(ir, v, header_phi, header, loop_blocks) {
                 LiveOutKind::PassFlag(c, test)
             } else if let Some(hp) = header_phi
@@ -4879,6 +4942,14 @@ fn classify_live_outs(
             live_outs.push((v, LiveOutKind::DeadZero, None));
             continue;
         }
+        // The same scratch, where the hit block also parks the walk's current
+        // node in the register: its value at the loop's entry.
+        if let Some(hp) = header_phi
+            && is_walk_scratch_with_node_copies(ir, v, header, loop_blocks, &tri.hit_and_cb_blocks, node_phi)
+        {
+            live_outs.push((v, LiveOutKind::EntryValue(hp), Some(hp)));
+            continue;
+        }
 
         let def_desc = match ir.def_inst.get(&v) {
             Some(&s) => format!("B{}:{} ({})", s.0, s.1, ir.inst(s).name()),
@@ -4965,6 +5036,109 @@ fn classify_live_outs(
     Ok((live_outs, accumulators, committed_inst_vals, committed_tri_vals, pass.cap))
 }
 
+/// A walk's pass counters and their overflow flags, which the host query
+/// has no counterpart of (`IterOverflowZero`, or with `DARNER_HW_RT_CAP=1`
+/// the query's steps).
+#[derive(Default)]
+struct IterVals {
+    /// Header PHIs carried by `v_add_nc_u32 x, 1` / `s_add_i32 x, 1` of
+    /// themselves (the pair form: a per-lane counter), on a back edge
+    /// directly or through inner-loop / box-join merge PHIs.
+    counters: HashSet<Value>,
+    /// Header PHIs of overflow flags: every back edge keeps the flag or sets
+    /// it by a test of a counter.
+    flags: HashSet<Value>,
+    /// Each increment outside the callback: its block and counter (for the pass cap).
+    increments: Vec<(usize, Value)>,
+}
+
+impl IterVals {
+    fn find(
+        ir: &IrIndex<'_>,
+        header: usize,
+        loop_blocks: &HashSet<usize>,
+        back_edge_indices: &[usize],
+        cb_sites: &HashSet<Site>,
+    ) -> Self {
+        let p = ir.p;
+        let mut it = Self::default();
+        for phi in &p.blocks[header].phis {
+            let counts_itself = |arg: Value| {
+                ir.def_inst
+                    .get(&ir.strip_mov(arg))
+                    .and_then(|&s| add_one_src(ir.inst(s)))
+                    .is_some_and(|src| ir.trace_to_header_phi(ir.strip_mov(src), header, loop_blocks) == Some(phi.value))
+            };
+            if back_edge_indices.iter().any(|&bi| counts_itself(phi.args[bi])) {
+                it.counters.insert(phi.value);
+            }
+        }
+        for &b in loop_blocks {
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                if cb_sites.contains(&(b, i)) {
+                    continue;
+                }
+                if let Some(sv) = add_one_src(inst)
+                    && let Some(w) = primary_write(inst)
+                    && let Some(hp) = ir.trace_to_header_phi(sv, header, loop_blocks)
+                    && find_updated_header_phi(ir, w, header, loop_blocks) == Some(hp)
+                {
+                    it.counters.insert(hp);
+                    it.increments.push((b, hp));
+                }
+            }
+        }
+        for phi in &p.blocks[header].phis {
+            let mut set = false;
+            let all = back_edge_indices.iter().all(|&bi| {
+                let arg = phi.args[bi];
+                let flag = it.is_counter_flag(ir, arg, header, loop_blocks);
+                set |= flag;
+                flag || ir.trace_to_header_phi(ir.strip_mov(arg), header, loop_blocks) == Some(phi.value)
+            });
+            if all && set {
+                it.flags.insert(phi.value);
+            }
+        }
+        it
+    }
+
+    /// A counter's value: a header PHI of one, a copy, or one more.
+    fn is_counter_value(&self, ir: &IrIndex<'_>, v: Value, header: usize, loop_blocks: &HashSet<usize>) -> bool {
+        let v = ir.strip_mov(v);
+        let of = |x: Value| ir.trace_to_header_phi(x, header, loop_blocks).is_some_and(|hp| self.counters.contains(&hp));
+        of(v) || ir.def_inst.get(&v).and_then(|&s| add_one_src(ir.inst(s))).is_some_and(|src| of(ir.strip_mov(src)))
+    }
+
+    /// An overflow flag of a counter: `v_cndmask_b32 0, -1` of a test of a
+    /// counter against a constant. Any other `v_cndmask_b32 0, -1` is a flag
+    /// of something else, classified as any other value.
+    fn is_counter_flag(&self, ir: &IrIndex<'_>, v: Value, header: usize, loop_blocks: &HashSet<usize>) -> bool {
+        let Some(&site) = ir.def_inst.get(&ir.strip_mov(v)) else { return false };
+        let inst = ir.inst(site);
+        let Fields::Valu(val) = &inst.fields else { return false };
+        if inst.name() != "v_cndmask_b32"
+            || val.src.len() < 3
+            || const_u32(&val.src[0]) != Some(0)
+            || const_u32(&val.src[1]) != Some(u32::MAX)
+        {
+            return false;
+        }
+        read_op(inst, &val.src[2])
+            .and_then(|m| ir.def_inst.get(&ir.strip_mov(m)))
+            .and_then(|&s| counter_test_of(ir.inst(s)))
+            .is_some_and(|x| self.is_counter_value(ir, x, header, loop_blocks))
+    }
+
+    /// Whether the live-out `v` (carried by the header PHI `hp`, if it is)
+    /// is a counter or one of its flags.
+    fn holds(&self, ir: &IrIndex<'_>, v: Value, hp: Option<Value>, header: usize, loop_blocks: &HashSet<usize>) -> bool {
+        self.is_counter_flag(ir, v, header, loop_blocks)
+            || self.is_counter_value(ir, v, header, loop_blocks)
+            || hp.is_some_and(|hp| self.counters.contains(&hp) || self.flags.contains(&hp))
+    }
+}
+
 /// `DARNER_HW_RT_CAP=1`: the pass counters of a walk loop that count at least
 /// one pass for every node test, their bound and the flags made of them.
 #[derive(Default)]
@@ -4980,6 +5154,35 @@ struct PassCounters {
     /// counter inside the loop ([`PassTest::of`]), the largest
     /// [`PassTest::limit`] (the latest end, should they differ).
     cap: Option<(Value, u32)>,
+}
+
+/// The `x` of an integer test of `x` against a constant (`v_cmp_*_{u,i}32`,
+/// `s_cmp[k]_*_{u,i}32`), as a walk tests its pass counter.
+fn counter_test_of(inst: &Inst) -> Option<Value> {
+    if let Some((_, x)) = PassTest::of(inst) {
+        return Some(x);
+    }
+    let name = inst.name();
+    let int = name.ends_with("_u32") || name.ends_with("_i32");
+    if !int || !(name.starts_with("v_cmp_") || name.starts_with("s_cmp")) {
+        return None;
+    }
+    match &inst.fields {
+        Fields::Valu(v) if v.src.len() >= 2 && v.neg == 0 && v.abs == 0 && v.sdwa.is_none() && v.dpp.is_none() => {
+            match (const_u32(&v.src[0]), const_u32(&v.src[1])) {
+                (Some(_), None) => read_op(inst, &v.src[1]),
+                (None, Some(_)) => read_op(inst, &v.src[0]),
+                _ => None,
+            }
+        }
+        Fields::Sop { src, imm: Some(_), .. } if src.len() == 1 && name.starts_with("s_cmpk") => read_op(inst, &src[0]),
+        Fields::Sop { src, .. } if src.len() >= 2 => match (const_u32(&src[0]), const_u32(&src[1])) {
+            (Some(_), None) => read_op(inst, &src[1]),
+            (None, Some(_)) => read_op(inst, &src[0]),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The `v_add_nc_u32 x, 1` / `s_add_i32 x, 1` of `inst`: the `x`.
@@ -5164,6 +5367,61 @@ fn is_pure_bvh_internal_scratch(
         }
     }
     saw_bvh_internal_def
+}
+
+/// [`is_pure_bvh_internal_scratch`], except that a definition inside
+/// `hit_and_cb_blocks` is allowed when it is a plain copy of the walk's
+/// current node (`node_phi`, a header PHI that starts at the structure's root):
+/// a node pointer of the console's structure is no hit result (the lift
+/// replaces the root load itself) and no callback state. Every value that
+/// reaches `start` through in-loop PHIs must come from such definitions or
+/// from before the loop.
+fn is_walk_scratch_with_node_copies(
+    ir: &IrIndex<'_>,
+    start: Value,
+    header: usize,
+    loop_blocks: &HashSet<usize>,
+    hit_and_cb_blocks: &HashSet<usize>,
+    node_phi: Option<Value>,
+) -> bool {
+    let Some(node_phi) = node_phi else { return false };
+    let node_copy = |inst: &Inst| -> bool {
+        let src = match (inst.name(), &inst.fields) {
+            ("v_mov_b32" | "v_readfirstlane_b32", Fields::Valu(val)) if val.src.len() == 1 => read_op(inst, &val.src[0]),
+            ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => read_op(inst, &src[0]),
+            _ => None,
+        };
+        src.is_some_and(|s| {
+            let s = ir.strip_mov(s);
+            s == node_phi || ir.trace_to_header_phi(s, header, loop_blocks) == Some(node_phi)
+        })
+    };
+    let mut visited = HashSet::new();
+    let mut work = vec![start];
+    let mut saw_def = false;
+    while let Some(v) = work.pop() {
+        if !visited.insert(v) {
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&v) {
+            if !loop_blocks.contains(&site.0) {
+                continue;
+            }
+            if hit_and_cb_blocks.contains(&site.0) && !node_copy(ir.inst(site)) {
+                return false;
+            }
+            saw_def = true;
+        } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if !loop_blocks.contains(&pb) {
+                continue;
+            }
+            if hit_and_cb_blocks.contains(&pb) {
+                return false;
+            }
+            work.extend(ir.p.blocks[pb].phis[pi].args.iter().copied());
+        }
+    }
+    saw_def
 }
 
 /// Checks if `v` has any data use outside `loop_blocks`.
@@ -7249,8 +7507,11 @@ impl<'a> Lower<'a> {
 
         // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        let rq = self.s.allocate_ray_query(self.s.entry, query_flags(q.const_ray_flags));
         self.rq_handles.insert(qidx, rq);
+        // `Some`: whether the heap slot shows a host structure; a lane whose
+        // slot does not skips the walk as a miss (below, with `active_guard`).
+        let mut structure = None;
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
             TlasSource::Heap { const_off, dynamic } => {
@@ -7262,6 +7523,18 @@ impl<'a> Lower<'a> {
                 }
                 let k5 = self.s.m.i32(5);
                 let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
+                // A slot read as a structure must show one: its word in the
+                // table of view kinds (`VIEW_STRUCTURE`, read through the
+                // table binding, which makes the host ready no buffers).
+                // (Ported from larp (larpcity), commit d6fd4bf.)
+                if view_start_remainder() {
+                    let slot = self.clamp_view_slot(idx);
+                    let word = self.load_slot_word(SLOT_TABLE_STRIDES, slot);
+                    let kind = self.s.m.i32(VIEW_INTEGER | VIEW_SIGNED);
+                    let kind = self.s.m.bin(c, Bin::And, word, kind);
+                    let shows = self.s.m.i32(VIEW_STRUCTURE);
+                    structure = Some(self.s.m.cmp(c, pred::EQ, kind, shows));
+                }
                 // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
                 self.s.heap_handle(c, idx, false, false, (16, 0))
             }
@@ -7324,19 +7597,41 @@ impl<'a> Lower<'a> {
                 pass_inits.insert(c, iv);
             }
         }
+        // The walk's scratch registers' values at the loop's entry.
+        let mut entry_vals: HashMap<Value, V> = HashMap::new();
+        for &(_, kind, _) in &q.live_outs {
+            if let LiveOutKind::EntryValue(hp) = kind
+                && !entry_vals.contains_key(&hp)
+            {
+                let iv = self.i32_of(hp).map_err(fail)?;
+                entry_vals.insert(hp, iv);
+            }
+        }
 
         // 3b. Optional per-lane active-mask guard (Template B wave-shared loops:
         //     skip `TraceRayInline` + `Proceed` for lanes whose bit in `s_active` is 0,
         //     preserving their pre-loop initial values in `merge_blk`!).
+        //     A lane whose heap slot shows no structure skips them the same way.
         let zero = self.s.m.i32(0);
-        let active_guard = if let Some(mask_v) = q.active_mask
+        let active = if let Some(mask_v) = q.active_mask
             && let Some(&b_node) = self.x.st.masks.get(&mask_v)
             && self.x.st.bools.meet_seen(
                 &[(self.x.st.reach[header_block], true), (b_node, false)],
                 &mut crate::structure::Meets::default(),
             )
         {
-            let active_cond = self.boolean(b_node, entry_blk).map_err(fail)?;
+            Some(self.boolean(b_node, entry_blk).map_err(fail)?)
+        } else {
+            None
+        };
+        let guard = match (active, structure) {
+            (Some(a), Some(s)) => {
+                let no = self.s.m.bool(false);
+                Some(self.s.m.select(entry_blk, a, s, no))
+            }
+            (a, s) => a.or(s),
+        };
+        let active_guard = if let Some(active_cond) = guard {
             // Capture pre-loop initial values for all live-outs before branching!
             let mut live_inits = Vec::with_capacity(q.live_outs.len());
             for &(_, kind, init_phi) in &q.live_outs {
@@ -7347,6 +7642,7 @@ impl<'a> Lower<'a> {
                     // A lane that does not walk: its counter as it came, no flag.
                     LiveOutKind::PassCount(c) => pass_inits[&c],
                     LiveOutKind::PassFlag(..) => zero,
+                    LiveOutKind::EntryValue(hp) => entry_vals[&hp],
                     _ => init_phi
                         .and_then(|hp| self.i32_of(hp).ok())
                         .unwrap_or(zero),
@@ -7803,6 +8099,7 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_blk, ff, k_fe, k_ff)
                 }),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
+                LiveOutKind::EntryValue(hp) => entry_vals[&hp],
                 LiveOutKind::Accumulator(idx) => acc_outs[idx],
                 LiveOutKind::PassCount(c) => {
                     let steps = steps.expect("counted").steps;
@@ -7853,9 +8150,35 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` in `self.cur`,
-    /// returning the 1, 3, or 4 `i32` words to store into `dst..dst+N`.
-    fn emit_rq_attr_words(&mut self, rq: V, candidate: bool, kind: AttrKind) -> Vec<V> {
+    /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` (of lifted
+    /// query `qidx`) in `self.cur`, returning the 1, 3, or 4 `i32` words to
+    /// store into `dst..dst+N`. (A hit vertex read from the pool,
+    /// [`pool_vertex`], leaves `self.cur` at the block after the read.)
+    fn emit_rq_attr_words(&mut self, rq: V, qidx: usize, candidate: bool, kind: AttrKind) -> Vec<V> {
+        if let AttrKind::SynthTriVertex(role) = kind {
+            let made = self.synth_tri_vertex(rq, candidate, role);
+            // `DARNER_HW_RT_POSITIONS=1`: the hit triangle's own vertex where
+            // the host has a copy of it, for a structure bound as a root view
+            // (one picked from the heap has no instance array beside it).
+            let TlasSource::RootTable { tlas_slot } = self.rq.query_list[qidx].tlas else {
+                return made.to_vec();
+            };
+            if !super::super::hw_rt_positions() {
+                return made.to_vec();
+            }
+            let ops = if candidate {
+                [rq_op::CANDIDATE_INSTANCE_INDEX, rq_op::CANDIDATE_GEOMETRY_INDEX, rq_op::CANDIDATE_PRIMITIVE_INDEX]
+            } else {
+                [rq_op::COMMITTED_INSTANCE_INDEX, rq_op::COMMITTED_GEOMETRY_INDEX, rq_op::COMMITTED_PRIMITIVE_INDEX]
+            };
+            let c = self.cur;
+            let ids = ops.map(|op| self.s.ray_query_state_i32(c, rq, op));
+            let size = self.host_word(RootType::Other(USER_HIT_POSITIONS), 0, 0);
+            let array = SLOT_HIT_ARRAYS + (tlas_slot - SLOT_TLAS_BASE);
+            let (end, words) = pool_vertex(&mut self.s, c, size, array, ids, role, made);
+            self.cur = end;
+            return words.to_vec();
+        }
         let c = self.cur;
         match kind {
             AttrKind::InstanceId => {
@@ -7914,11 +8237,20 @@ impl<'a> Lower<'a> {
                     .collect()
             }
             AttrKind::ConstU32(k) => vec![self.s.m.i32(k)],
-            AttrKind::SynthTriVertex(0) => {
+            AttrKind::SynthTriVertex(_) => unreachable!("made above"),
+        }
+    }
+
+    /// The made-up hit triangle's vertex `idx` (as `i32` words) in `self.cur`:
+    /// the origin, or one of two vectors whose cross product faces the ray.
+    fn synth_tri_vertex(&mut self, rq: V, candidate: bool, idx: u8) -> [V; 3] {
+        let c = self.cur;
+        match idx {
+            0 => {
                 let z = self.s.m.i32(0);
-                vec![z, z, z]
+                [z, z, z]
             }
-            AttrKind::SynthTriVertex(idx) => {
+            _ => {
                 // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
                 // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
                 // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
@@ -7973,7 +8305,7 @@ impl<'a> Lower<'a> {
                     let z = self.s.m.bin(c, Bin::Sub, k_zero, ny);
                     (b, y, z)
                 };
-                vec![self.as_int(vx), self.as_int(vy), self.as_int(vz)]
+                [self.as_int(vx), self.as_int(vy), self.as_int(vz)]
             }
         }
     }
@@ -7995,7 +8327,8 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), v, guard);
                 return Ok(());
             }
-            AttrKind::SynthTriVertex(0) => {
+            // (Read from the query with `DARNER_HW_RT_POSITIONS=1`.)
+            AttrKind::SynthTriVertex(0) if !super::super::hw_rt_positions() => {
                 let z = self.s.m.i32(0);
                 for comp in 0..3u8 {
                     self.write(inst, Reg::V(reg + u16::from(comp)), z, guard);
@@ -8011,7 +8344,7 @@ impl<'a> Lower<'a> {
                     .rq_handles
                     .get(&qidx)
                     .ok_or("RayQuery handle not yet allocated for attribute load")?;
-                let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
+                let words = self.emit_rq_attr_words(rq, qidx, al.candidate, al.kind);
                 for (comp, w) in words.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + comp as u16), w, guard);
                 }
@@ -8056,7 +8389,7 @@ impl<'a> Lower<'a> {
                         .ok_or("RayQuery handle not yet allocated for merged attribute load")?;
                     let is_last = pos + 1 == queries.len() && !has_none;
                     if is_last {
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(rq, qidx, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -8072,7 +8405,7 @@ impl<'a> Lower<'a> {
                             .m
                             .terminate(cur_blk, Term::CondBr(eq, hit_blk, next_blk));
                         self.cur = hit_blk;
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(rq, qidx, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -8167,4 +8500,107 @@ pub(in crate::emit) fn pass_flag(s: &mut Shader, block: usize, count: V, test: P
     let holds = s.m.cmp(block, if test.less { pred::IULT } else { pred::IUGT }, a, b);
     let (all, none) = (s.m.i32(u32::MAX), s.m.i32(0));
     s.m.select(block, holds, all, none)
+}
+
+/// `DARNER_HW_RT_POSITIONS=1`: vertex `role` (0 to 2) of a hit triangle as
+/// the host's pool of positions holds it ([`SLOT_HIT_POOL`]), as `i32` words,
+/// from `block` on. `ids` are the hit's instance, geometry and primitive
+/// indices, `size` the pool's bytes ([`USER_HIT_POSITIONS`]), `array` the root
+/// UAV of the instance array of the structure traced. Where there is no copy
+/// (no pool bound, an instance's dword of `u32::MAX`, a copy's header or
+/// triangle not inside the pool, a geometry or triangle past the copy's
+/// counts) the words are `made` (the made-up vertex, as without the switch).
+/// Nothing is read where `size` is 0; every pool read is clamped into the
+/// pool, so a wrong offset gives a wrong vertex, never a read past it. Returns
+/// the block after the read and the words.
+///
+/// The pool's layout and the way to a triangle are CNF-Larp's (`larp-gpu`'s
+/// `rt`, GPL-3.0, which its replacement programs read); written for this tree.
+pub(in crate::emit) fn pool_vertex(
+    s: &mut Shader,
+    block: usize,
+    size: V,
+    array: u8,
+    ids: [V; 3],
+    role: u8,
+    made: [V; 3],
+) -> (usize, [V; 3]) {
+    /// `n` dwords at byte `at` of `h` (raw), as `i32`; with `size`, an `at`
+    /// past `size - 4n` reads at 0.
+    fn load(s: &mut Shader, c: usize, h: V, at: V, n: u8, size: Option<V>) -> [V; 3] {
+        let at = match size {
+            Some(size) => {
+                let room = s.m.i32(4 * u32::from(n));
+                let last = s.m.bin(c, Bin::Sub, size, room);
+                let inside = s.m.cmp(c, pred::IULE, at, last);
+                let zero = s.m.i32(0);
+                s.m.select(c, inside, at, zero)
+            }
+            None => at,
+        };
+        let (res, i32t) = (s.t.res_ret, s.t.i32);
+        let (iu, mask, align) = (s.m.undef(i32t), s.m.i8((1 << n) - 1), s.m.i32(4));
+        let r = s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align]);
+        let mut w = [iu; 3];
+        for (k, w) in w.iter_mut().enumerate().take(usize::from(n)) {
+            let f = s.m.extract(c, r, k as u32);
+            *w = s.m.cast(c, Cast::Bitcast, f, i32t);
+        }
+        w
+    }
+    let zero = s.m.i32(0);
+    let bound = s.m.cmp(block, pred::NE, size, zero);
+    let (c, join) = (s.m.new_block(), s.m.new_block());
+    s.m.terminate(block, Term::CondBr(bound, c, join));
+    let pool = s.root_uav_handle(SLOT_HIT_POOL);
+    let array = s.root_uav_handle(array);
+    let [instance, geometry, primitive] = ids;
+    let (k2, k4, k8, k36) = (s.m.i32(2), s.m.i32(4), s.m.i32(8), s.m.i32(36));
+    // The copy of the instance's bottom level (an index DXR keeps inside the
+    // array): its header inside the pool (`u32::MAX` is not, the pool being
+    // under 4 GiB).
+    let at = s.m.bin(c, Bin::Shl, instance, k2);
+    let [offset, ..] = load(s, c, array, at, 1, None);
+    let last = s.m.bin(c, Bin::Sub, size, k8);
+    let copy = s.m.cmp(c, pred::IULE, offset, last);
+    let base = s.m.select(c, copy, offset, zero);
+    // dword 0: G, the geometries; dword 1 + g: geometry g's first triangle;
+    // dword G + 1: the triangles.
+    let [geometries, ..] = load(s, c, pool, base, 1, Some(size));
+    let has_geometry = s.m.cmp(c, pred::IULT, geometry, geometries);
+    let g = s.m.select(c, has_geometry, geometry, zero);
+    let g4 = s.m.bin(c, Bin::Shl, g, k2);
+    let at = s.m.bin(c, Bin::Add, base, k4);
+    let at = s.m.bin(c, Bin::Add, at, g4);
+    let [first, ..] = load(s, c, pool, at, 1, Some(size));
+    let header = s.m.bin(c, Bin::Shl, geometries, k2);
+    let header = s.m.bin(c, Bin::Add, base, header);
+    let at = s.m.bin(c, Bin::Add, header, k4);
+    let [triangles, ..] = load(s, c, pool, at, 1, Some(size));
+    let n = s.m.bin(c, Bin::Add, first, primitive);
+    let in_copy = s.m.cmp(c, pred::IULT, n, triangles);
+    let no_wrap = s.m.cmp(c, pred::IUGE, n, first);
+    // Triangle n at 4 * (G + 2) + 36 * n of the copy: three float3.
+    let tri = s.m.bin(c, Bin::Mul, n, k36);
+    let at = s.m.bin(c, Bin::Add, header, k8);
+    let at = s.m.bin(c, Bin::Add, at, tri);
+    let vertex = s.m.i32(12 * u32::from(role));
+    let at = s.m.bin(c, Bin::Add, at, vertex);
+    let k12 = s.m.i32(12);
+    let last = s.m.bin(c, Bin::Sub, size, k12);
+    let in_pool = s.m.cmp(c, pred::IULE, at, last);
+    let ok = s.m.bin(c, Bin::And, copy, has_geometry);
+    let ok = s.m.bin(c, Bin::And, ok, in_copy);
+    let ok = s.m.bin(c, Bin::And, ok, no_wrap);
+    let ok = s.m.bin(c, Bin::And, ok, in_pool);
+    let read = load(s, c, pool, at, 3, Some(size));
+    let words: [V; 3] = std::array::from_fn(|k| s.m.select(c, ok, read[k], made[k]));
+    s.m.terminate(c, Term::Br(join));
+    let i32t = s.t.i32;
+    let out = std::array::from_fn(|k| {
+        let phi = s.m.phi(join, i32t);
+        s.m.set_phi(phi, vec![(words[k], c), (made[k], block)]);
+        phi
+    });
+    (join, out)
 }

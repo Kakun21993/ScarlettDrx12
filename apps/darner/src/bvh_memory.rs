@@ -1,5 +1,5 @@
 //! The title's ray-tracing structure memory as host buffers
-//! (`DARNER_HW_RT_HOST=larp` with `DARNER_HW_RT=1`, off unless set): its two
+//! (`DARNER_HW_RT=1` with `DARNER_HW_RT_HOST=inplace`, off unless set): its two
 //! functions every block of structure memory comes from and goes back
 //! through (`xmem_alloc_wc_256_or_break`, `xmem_free_bvh`) are detoured into
 //! `darner_gpu::hwrt::larp` (`block`, `freed`), which builds the title's
@@ -50,13 +50,14 @@ extern "system" fn bvh_freed(memory: u64) -> u64 {
 /// layer the structure arena's global, the allocation-failure counts and the
 /// pager's window globals.
 /// Only when both are in place does the layer answer the builder's calls
-/// (`rt_host::memory_hooked`); otherwise hardware ray tracing keeps its own
-/// path. Call before the title runs.
+/// (`rt_host::memory_hooked`); otherwise hardware ray tracing is off for the
+/// run (`rt_host::refused`: the translated ray queries skip procedural
+/// primitives, which the earlier side builds). Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if !rt_host::wanted() {
         return;
     }
-    const WITHOUT: &str = "DARNER_HW_RT_HOST=larp is not used, hardware ray tracing keeps its own path";
+    const WITHOUT: &str = "hardware ray tracing, in place, is not used: hardware ray tracing is off for this run (leave DARNER_HW_RT_HOST unset, or legacy, for the legacy side)";
     let hooks = darner_game::hooks::hooks(blake3_hex);
     let (Some(alloc), Some(free), Some(arena)) =
         (hooks.and_then(|h| h.bvh_alloc), hooks.and_then(|h| h.bvh_free), hooks.and_then(|h| h.bvh_arena))
@@ -95,7 +96,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         // detour placed before the other fails runs the function as it was:
         // the layer answers nothing until both are placed.
         match unsafe { darner_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => log::info(format_args!("hook: {name} at title+{:#x} (DARNER_HW_RT_HOST=larp)", f.rva)),
+            Ok(()) => log::info(format_args!("hook: {name} at title+{:#x} (hardware ray tracing, in place)", f.rva)),
             Err(e) => {
                 log::say(true, format_args!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}", f.rva));
                 return;

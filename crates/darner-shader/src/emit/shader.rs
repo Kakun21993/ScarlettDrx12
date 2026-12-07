@@ -5,6 +5,14 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+#[cfg(test)]
+thread_local! {
+    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
+    /// ([`Shader::heap_handle`]), for tests. (Ported from larp (larpcity),
+    /// commit 0d2f75b.)
+    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -96,6 +104,17 @@ pub fn view_start_remainder() -> bool {
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: [`VIEW_SIGNED`] without [`VIEW_INTEGER`]
+/// (no buffer view has it), the word of a view heap slot that shows a host
+/// ray-tracing structure (`darner_gpu`'s `HostHeap::refresh_tlas`), and of
+/// no other slot: every other making of the slot writes its own word. A
+/// program that picks a structure from the view heap traces only a slot
+/// with it and takes any other as a miss: another descriptor read as a
+/// structure is undefined, and on AMD RDNA 2 the walk took its bytes as a
+/// node address and removed the device at the world's first frames. Only
+/// with [`view_start_remainder`] (where every making writes the word).
+/// (Ported from larp (larpcity), commit d6fd4bf, its `SHIFT_STRUCTURE`.)
+pub const VIEW_STRUCTURE: u32 = VIEW_SIGNED;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
@@ -152,6 +171,20 @@ pub const SLOT_PAIR_MISSES: u8 = 250;
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
+/// With `DARNER_HW_RT_POSITIONS=1` (`rayquery.rs`): the root UAV
+/// `u<SLOT_HIT_POOL>` in [`ROOT_CBV_SPACE`], read only, is the host's pool of
+/// hit-triangle positions (`darner-gpu`'s `hwrt::larp`), and the root UAV
+/// `u<SLOT_HIT_ARRAYS + k>` the instance array of the top level bound at
+/// `t<SLOT_TLAS_BASE + k>`: one dword an instance, the pool offset of the
+/// copy of the bottom level it names (`u32::MAX`: none). At such an offset:
+/// dword 0 the geometry count G, dwords 1..=G each geometry's first triangle,
+/// dword G + 1 the triangles in all; triangle `n` at byte `4 * (G + 2) + 36 *
+/// n`, three float3 positions, the geometry's transform applied. The user-data
+/// dword [`USER_HIT_POSITIONS`] gives the pool's size. (The layout is
+/// CNF-Larp's, `larp-gpu`'s `rt`, GPL-3.0.)
+pub const SLOT_HIT_POOL: u8 = 254;
+/// See [`SLOT_HIT_POOL`]: the first of twelve root UAVs, beside the structures'.
+pub const SLOT_HIT_ARRAYS: u8 = SLOT_TLAS_BASE;
 
 /// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
 pub const PAIR_MISS_ENTRIES: u32 = 256;
@@ -216,6 +249,11 @@ pub const USER_PIXEL_MASK: u32 = 0x108;
 /// not known. Unknown, the program reads every view of the table through the host's slots,
 /// as without the setting.
 pub const USER_TABLE_INDEX: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host computes: the bytes
+/// of the pool of hit-triangle positions bound at [`SLOT_HIT_POOL`] and the
+/// instance arrays beside it, 0 when they are not bound (no pool): the
+/// program then reads neither and keeps its made-up triangle.
+pub const USER_HIT_POSITIONS: u32 = 0x10A;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -531,6 +569,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -812,7 +852,9 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
-        let p = [self.m.i32(props0), self.m.i32(props1)];
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
+        let p =[self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
             block,
@@ -881,6 +923,8 @@ impl Shader {
             self.has_heap_uav = true;
         }
         self.nonuniform_handles += u32::from(nonuniform);
+        #[cfg(test)]
+        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -1492,4 +1536,30 @@ mod tests {
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    /// (Ported from larp (larpcity), commit 4e4e005.)
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }
