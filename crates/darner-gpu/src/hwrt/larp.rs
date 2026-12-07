@@ -449,10 +449,17 @@ unsafe impl Send for Structure {}
 /// The host structures by name, in address order: a card address in a
 /// [`Block`] for one the title allocates, a title address of streamed memory
 /// for a prebuilt one (the two never meet: [`structure_buffer`]).
-static MAP: Mutex<Option<BTreeMap<u64, Structure>>> = Mutex::new(None);
+/// A reader-writer lock: the lookups that only read the map share it
+/// ([`map_read`]; ported from larp (larpcity), commit da4376e).
+static MAP: std::sync::RwLock<Option<BTreeMap<u64, Structure>>> = std::sync::RwLock::new(None);
 
-fn map() -> std::sync::MutexGuard<'static, Option<BTreeMap<u64, Structure>>> {
-    MAP.lock().unwrap_or_else(|e| e.into_inner())
+fn map() -> std::sync::RwLockWriteGuard<'static, Option<BTreeMap<u64, Structure>>> {
+    MAP.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn map_read() -> std::sync::RwLockReadGuard<'static, Option<BTreeMap<u64, Structure>>> {
+    MAP.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Changes of what a top level's instance pass reads of the bottom levels in
@@ -483,6 +490,40 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     old
 }
 
+/// Appends bottom-level entries and their optional holds. The table and
+/// offsets have one item per bottom level; the lease list and the ranges
+/// contain only present values (ported from larp (larpcity), commit 33d3e0e,
+/// without its spans, which this tree has not).
+#[allow(clippy::type_complexity)]
+fn live_parts<'a, I, B, L, R>(items: I, count: usize) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<R>)
+where
+    I: IntoIterator<Item = (bool, u64, u64, u32, &'a B, Option<&'a L>, Option<&'a R>)>,
+    B: Clone + 'a,
+    L: Clone + 'a,
+    R: Clone + 'a,
+{
+    let mut table = Vec::with_capacity(count * 2);
+    let mut offsets = Vec::with_capacity(count);
+    let mut buffers = Vec::with_capacity(count);
+    let mut leases = Vec::with_capacity(count);
+    let mut ranges = Vec::with_capacity(count);
+    for (top, address, gpu, offset, buffer, lease, range) in items {
+        if top {
+            continue;
+        }
+        table.extend_from_slice(&[address, gpu]);
+        offsets.push(offset);
+        buffers.push(buffer.clone());
+        if let Some(lease) = lease {
+            leases.push(lease.clone());
+        }
+        if let Some(range) = range {
+            ranges.push(range.clone());
+        }
+    }
+    (table, offsets, buffers, leases, ranges)
+}
+
 /// The bottom levels alive, as a top level's instance pass reads them: the
 /// table of (name, card address) in the order of the names, beside each
 /// entry the pool offset of its copy, what a top level built from the table
@@ -504,34 +545,38 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// level changed since, else made here.
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    #[allow(clippy::type_complexity)]
-    let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>)>) = {
-        let m = map();
+    let (at, table, offsets, mut buffers, leases, ranges) = {
+        let m = map_read();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
         {
             return live.clone();
         }
-        let live = m
-            .as_ref()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, s)| !s.top)
-                    .map(|(&a, s)| (a, s.gpu, s.resource.clone(), s.range.clone(), s.lease.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        (at, live)
+        // The arrays straight from the map, with no list of clones between
+        // (ported from larp (larpcity), commit 33d3e0e).
+        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
+        let items = m.as_ref().into_iter().flat_map(|m| m.iter()).map(|(&address, s)| {
+            (
+                s.top,
+                address,
+                s.gpu,
+                s.range.as_ref().map_or(NONE, |r| r.at as u32),
+                &s.resource,
+                s.lease.as_ref(),
+                s.range.as_ref(),
+            )
+        });
+        let (table, offsets, buffers, leases, ranges) = live_parts(items, count);
+        (at, table, offsets, buffers, leases, ranges)
     };
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
+    // (in the order of the title addresses: the map's)
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let leases = live.iter().filter_map(|e| e.4.clone()).collect();
     let live = Arc::new(Live {
-        table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
-        offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
-        ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
+        table,
+        offsets,
+        ranges: Arc::new(ranges),
         holds: Arc::new(Holds { _buffers: buffers, _leases: leases }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -612,7 +657,7 @@ pub(crate) fn bind(list: &HostList, title: u64) -> u64 {
     let Some(mgr) = super::manager() else { return 0 };
     let top = (title != 0)
         .then(|| {
-            map()
+            map_read()
                 .as_ref()
                 .and_then(|m| m.get(&title))
                 .filter(|s| s.top)
@@ -642,7 +687,7 @@ pub(crate) fn view(title: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = super::manager()?;
     let first_run = title != 0 && shown().contains(&title);
     let top = first_run
-        .then(|| map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).map(|s| (s.gpu, s.resource.clone())))
+        .then(|| map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).map(|s| (s.gpu, s.resource.clone())))
         .flatten();
     if let Some(top) = top {
         add(C_BOUND_HOST, 1);
@@ -901,7 +946,7 @@ pub(crate) fn bind_with_array(list: &HostList, title: u64) -> Option<(u64, u64)>
     let pool = pool()?;
     let gpu = bind(list, title);
     let array = (title != 0)
-        .then(|| map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).and_then(|s| s.range.clone()))
+        .then(|| map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).and_then(|s| s.range.clone()))
         .flatten();
     let at = match array {
         Some(r) => {
@@ -1404,7 +1449,7 @@ pub(crate) fn built(list: crate::object::This, count: u32, descs: *const u8) {
             // source's bytes, not a full build's. An update with no
             // structure to update is made a full build ([`record_jobs`]).
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
@@ -1503,7 +1548,7 @@ pub(crate) fn rehydrated(list: crate::object::This, count: u32, descs: *const u8
         .collect();
     // A rehydrate where a structure stands: the title rehydrates a blob again
     // while its resource is loaded.
-    let over = map().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.1)).count());
+    let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.1)).count());
     add(C_REHYDRATE_OVER, over as u64);
     for (d, dest) in dests {
         if let Some(mut job) = job(dest, d + 8, &mut copies) {
@@ -1542,7 +1587,7 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
     // The compacted size when this copy compacts, read once (the card
     // writes it), and the bytes the copy needs: the map is not held over the
     // title's arena entries ([`placed`]).
-    let sized = map().as_ref().and_then(|m| m.get(&source)).map(|from| {
+    let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
                 if !from.compactable {
@@ -1615,13 +1660,17 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             } else {
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
             };
-            // SAFETY: an open list; both structures live while the list holds them.
+            // SAFETY: an open list; both structures live while the list holds
+            // them. The barriers name the structures (and the pool) rather
+            // than all of the list's writes (ported from larp (larpcity),
+            // commit 5b29228).
             unsafe {
-                l4.ResourceBarrier(&[uav_barrier()]);
+                l4.ResourceBarrier(&[crate::host::uav_barrier(&from_resource)]);
                 l4.CopyRaytracingAccelerationStructure(dest, from_gpu, how);
             }
             let mut pass = false;
-            if let (Some(f), Some(r), Some(copies)) = (&from_range, &range, passes().and_then(|p| p.copies.as_ref())) {
+            let pool = passes().and_then(|p| p.copies.as_ref());
+            if let (Some(f), Some(r), Some(copies)) = (&from_range, &range, pool) {
                 copies.copy.bind(l);
                 let quads = (f.len / 16) as u32;
                 let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
@@ -1637,8 +1686,17 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
                 pos(X_COPIED, 1);
                 pass = true;
             }
-            // SAFETY: an open list.
-            unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+            // SAFETY: an open list; the written structure (and the pool where
+            // its positions were copied) live while the list holds them.
+            unsafe {
+                match pool.filter(|_| pass) {
+                    Some(copies) => l4.ResourceBarrier(&[
+                        crate::host::uav_barrier(block),
+                        crate::host::uav_barrier(&copies._pool),
+                    ]),
+                    None => l4.ResourceBarrier(&[crate::host::uav_barrier(block)]),
+                }
+            }
             l.keep(&from_resource);
             l.keep(block);
             put(
@@ -2326,8 +2384,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         ready.instances.bind(l);
         // (without a pool the pass writes no array: its view is the counts
         // buffer, which it does not touch then)
-        // SAFETY: a live buffer.
-        let counts_gpu = unsafe { ready.counts.GetGPUVirtualAddress() };
+        let counts_gpu = ready.counts_gpu;
         let array_gpu = match (&array, copies) {
             (Some(array), Some(c)) => {
                 l.hold(Box::new(array.clone()));
@@ -2346,8 +2403,13 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             l.list.SetComputeRootUnorderedAccessView(5, counts_gpu);
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on
-            // this list that read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            // this list that read it (a barrier on the pool it lies in, or
+            // on the counts buffer its view is without one; ported from larp
+            // (larpcity), commit 5b29228).
+            match copies {
+                Some(c) => l.list.ResourceBarrier(&[crate::host::uav_barrier(&c._pool)]),
+                None => l.list.ResourceBarrier(&[crate::host::uav_barrier(&ready.counts)]),
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -2394,7 +2456,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         }
         // The structure mapped there now: the map is not locked over the
         // host's calls below.
-        let mapped = map()
+        let mapped = map_read()
             .as_ref()
             .and_then(|m| m.get(&job.dest))
             .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
@@ -2829,6 +2891,9 @@ struct Passes {
     /// Dword 0: instances that named no host structure (written by
     /// [`INSTANCES`], read for the report).
     counts: ID3D12Resource,
+    /// The counts buffer's card address, read once (ported from larp
+    /// (larpcity), commit da4376e).
+    counts_gpu: u64,
     counts_data: usize,
     /// The positions' pool and its passes (`DARNER_HW_RT_POSITIONS_MB`).
     copies: Option<Positions>,
@@ -2898,7 +2963,9 @@ fn passes() -> Option<&'static Passes> {
             // SAFETY: the mapping of a buffer of that many bytes.
             unsafe { std::ptr::write_bytes(data, 0, COUNTS_DWORDS * 4) };
             let copies = pool_bytes().and_then(|size| make_positions(mgr, size));
-            Some(Passes { decode, positions, instances, counts, counts_data: data as usize, copies })
+            // SAFETY: a live buffer, held for the process's life.
+            let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
+            Some(Passes { decode, positions, instances, counts, counts_gpu, counts_data: data as usize, copies })
         })
         .as_ref()
 }
@@ -3126,11 +3193,8 @@ uint index_of(uint k) {
     }
     return ib.Load(ibias + 4u * k);
 }
-float3 placed(float3 p) {
+float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
-    float4 r0 = asfloat(tf.Load4(tbias));
-    float4 r1 = asfloat(tf.Load4(tbias + 16u));
-    float4 r2 = asfloat(tf.Load4(tbias + 32u));
     return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
 [RootSignature(RS)]
@@ -3141,11 +3205,20 @@ void main(uint3 id : SV_DispatchThreadID) {
         outb.Store(4u + 4u * geometry, first);
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
     }
+    // The transform is the dispatch's: read once, not per vertex.
+    float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
+    if (transform != 0u && id.x < triangles) {
+        r0 = asfloat(tf.Load4(tbias));
+        r1 = asfloat(tf.Load4(tbias + 16u));
+        r2 = asfloat(tf.Load4(tbias + 32u));
+    }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)));
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)));
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)));
+        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
+        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
+        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
@@ -3204,7 +3277,7 @@ pub(crate) fn census_totals() -> super::census::Totals {
 pub(crate) fn report_line() {
     let (arena_n, arena, other_n, other) = block_counts();
     let (leases, leased, slab_n, slab_bytes) = slab_counts();
-    let structures = map().as_ref().map_or((0, 0), |m| m.values().fold((0, 0), |(b, t), s| if s.top { (b, t + 1) } else { (b + 1, t) }));
+    let structures = map_read().as_ref().map_or((0, 0), |m| m.values().fold((0, 0), |(b, t), s| if s.top { (b, t + 1) } else { (b + 1, t) }));
     tracing::info!(
         "host ray tracing (larp): calls build {} rehydrate {} copy {}; built {} updated {} rehydrated {} top levels {} \
          copies {}; live {} bottom {} top; updates without a structure {}; rehydrates over a structure {}; prebuilds \
@@ -3320,5 +3393,45 @@ pub(crate) fn report_line() {
         .collect();
     if !refused.is_empty() {
         tracing::info!("host ray tracing (larp) refused (builds/prebuilds answered 0): {}", refused.join(", "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TRIANGLES, live_parts};
+
+    /// The triangles pass reads its transform once, before its loop, and
+    /// still compiles (ported from larp (larpcity), commit 8a84753).
+    #[test]
+    fn triangles_shader_hoists_transform_loads_and_compiles() {
+        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
+        let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
+        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
+        assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
+        assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
+        let code = crate::host::compile(TRIANGLES, windows::core::s!("main"), windows::core::s!("cs_5_1"));
+        assert!(code.as_ref().is_ok_and(|c| !c.is_empty()), "TRIANGLES does not compile: {:?}", code.err());
+    }
+
+    /// The live table's arrays stay aligned, top levels left out, the
+    /// optional holds only where present (ported from larp (larpcity),
+    /// commit 33d3e0e, without its spans).
+    #[test]
+    fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
+        let buffers = [1u8, 2, 3, 4];
+        let leases = [10u8];
+        let ranges = [30u8, 40];
+        let items = [
+            (true, 0x01, 0x101, 99, &buffers[0], Some(&leases[0]), Some(&ranges[0])),
+            (false, 0x10, 0x110, 1, &buffers[1], None, None),
+            (false, 0x20, 0x220, 2, &buffers[2], Some(&leases[0]), Some(&ranges[0])),
+            (false, 0x30, 0x330, 3, &buffers[3], None, Some(&ranges[1])),
+        ];
+        let (table, offsets, buffers, leases, ranges) = live_parts(items, 3);
+        assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
+        assert_eq!(offsets, [1, 2, 3]);
+        assert_eq!(buffers, [2, 3, 4]);
+        assert_eq!(leases, [10]);
+        assert_eq!(ranges, [30, 40]);
     }
 }
