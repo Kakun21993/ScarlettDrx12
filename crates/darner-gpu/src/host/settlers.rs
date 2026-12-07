@@ -341,4 +341,28 @@ mod tests {
         let landed = BakeNeed::of(false, [9, 10], [4], 10);
         assert_eq!((landed.wait(false), landed.wait(true)), (BakeWait::Nothing, BakeWait::Nothing));
     }
+
+    #[test]
+    fn a_read_waits_for_the_highest_flight_that_writes_it() {
+        let flight = |number, ranges: &[(usize, usize)]| FlightWrites { number, ranges: ranges.to_vec(), undeclared: false };
+        let air = [flight(7, &[(0x100, 0x200)]), flight(8, &[(0x1000, 0x1100)]), flight(9, &[(0x180, 0x190), (0x5000, 0x6000)])];
+        // Touched by 7 and 9: until 9.
+        assert_eq!(reads_wait(&[(0x150, 0x160), (0x188, 0x189)], &air, false), ReadWait::Until(9));
+        // Touched by 8 alone (a read ending where a write begins does not touch).
+        assert_eq!(reads_wait(&[(0x0f00, 0x1000), (0x10ff, 0x1200)], &air, false), ReadWait::Until(8));
+        // Touched by none: no wait; nothing read, or nothing in the air, neither.
+        assert_eq!(reads_wait(&[(0x200, 0x1000), (0x6000, 0x7000)], &air, false), ReadWait::Nothing);
+        assert_eq!(reads_wait(&[], &air, false), ReadWait::Nothing);
+        assert_eq!(reads_wait(&[(0x100, 0x200)], &[], false), ReadWait::Nothing);
+        // An empty read touches nothing.
+        assert_eq!(reads_wait(&[(0x150, 0x150)], &air, false), ReadWait::Nothing);
+        // A flight that writes undeclared memory: everything, touched or not.
+        let undeclared = [flight(7, &[(0x100, 0x200)]), FlightWrites { undeclared: true, ..flight(8, &[]) }];
+        assert_eq!(reads_wait(&[(0x6000, 0x7000)], &undeclared, false), ReadWait::All(KeptFull::Undeclared));
+        // Flights being landed write it: at least until those before the
+        // first in the line, or everything with none in the line.
+        assert_eq!(reads_wait(&[(0x6000, 0x7000)], &air, true), ReadWait::Until(6));
+        assert_eq!(reads_wait(&[(0x150, 0x160)], &air, true), ReadWait::Until(7));
+        assert_eq!(reads_wait(&[(0x150, 0x160)], &[], true), ReadWait::All(KeptFull::Landing));
+    }
 }
