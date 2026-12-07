@@ -1,9 +1,10 @@
-# Table buffers: row layouts (`DARNER_TABLE_BUFFERS=rows`)
+# Table buffers: row layouts (`DARNER_TABLE_BUFFERS=rows`, `shader`)
 
 Card tables from which a translated shader resolves a buffer shader view of a
 descriptor table without a host view. Kept by
 `crates/darner-gpu/src/table_buffers/rows.rs` (which also carries this text);
-read by no shader yet. Words are little-endian `u32`.
+read by shaders with `DARNER_TABLE_BUFFERS=shader` (section "Shader" below).
+Words are little-endian `u32`.
 
 ## Fixed host view slots
 
@@ -87,3 +88,37 @@ submission.
   - Else `d = t - base` (base: header w2-w3) below `64 * 2^28`: slot
     `d >> 28`, offset `d & (2^28 - 1)`, `L` bytes.
 - Anything else: the host path.
+
+## Shader (`DARNER_TABLE_BUFFERS=shader`)
+
+Translated shaders read the rows (`crates/darner-shader/src/emit/lower/tablebuf.rs`).
+Only a load of a buffer shader view through a descriptor table at an entry the
+code names (a constant offset from the table, on 32 bytes) is resolved; typed
+views, unordered access, byte and 16-bit loads, constant buffers and entries the
+code computes per lane read the host's view as without the setting. What a
+shader reads, in order:
+
+1. At program entry, once per table parameter (root parameter `slot`): the
+   user-data dword `USER_TABLE_INDEX` (`0x109`) of that slot, the title address
+   of the table's first record over 32 (`u32::MAX`: not known). Known, the
+   header words w2-w6 and w8-w23 from the entry rows (`N - 2`); not known, the
+   same bytes of the null slot `N` (zeros: nothing resolves).
+2. Once per table parameter and entry `k`: the record `index + k`, known only
+   if `index < 2^27 - k`. Its title address `a = (index + k) * 32`; it lies in
+   the twin when w5 = 0 and `a - w4 < w6`: its 12 bytes `[tag, w1, w2]` from
+   the twin (`N - 3`) at `a - w4`, else from `N` (zeros).
+3. The record's row: tag `"vVIE"` and kind (`w2 >> 30`) 0 with `w1 < 2^21`:
+   entry row `w1` (byte `96 + 16 * w1` of `N - 2`); kind 2: shape row
+   `(w2 >> 8) & (2^22 - 1)` (byte `16 n` of `N - 1`); else `N` (zeros, HOST).
+4. DIRECT when the row's mode is DIRECT, its format code raw or structured, the
+   view slot below 112 and, for an entry row, its generation equals the
+   record's (`w2 & (2^30 - 1)`); for a placed record by the arithmetic above
+   (pools first). The view's host slot: `N - 67 + s` for a piece view `s` <
+   64, `N - 115 + (s - 64)` for a pool view.
+5. Per load: a uniform branch. DIRECT (and, for a load of an element of a
+   structured buffer, a structured row: its own stride), the dwords at
+   `offset + byte` of that view if `byte + 4 * count <= length`, else zeros;
+   otherwise the load through the host's view at the table's slot.
+
+The host keeps the rows and passes `USER_TABLE_INDEX` (`u32::MAX` until the
+bind slice).

@@ -43,6 +43,8 @@ pub(super) mod pair;
 
 mod minmax;
 mod viewstart;
+mod tablebuf;
+pub use tablebuf::{TableBufferSites, last_table_buffer_sites, table_buffer_totals};
 mod cube_array;
 use cube_array::cube_arrays;
 mod trips;
@@ -90,6 +92,10 @@ pub(crate) struct Lowered {
     pub ray_queries: super::RayQueries,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// With [`super::shader::table_buffers`]: its buffer accesses by how they
+    /// went (outside tests: [`last_table_buffer_sites`]).
+    #[cfg(test)]
+    pub table_buffers: TableBufferSites,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -545,6 +551,12 @@ struct Lower<'a> {
     strides: HashMap<(usize, Site, u8), V>,
     view_slots: HashMap<V, viewstart::ViewSlot>,
     view_bounds: HashMap<V, (V, V)>,
+    /// Table buffers ([`super::shader::table_buffers`]): per table parameter, what its
+    /// records are read against, and per parameter and record, what they resolve to; both
+    /// made at entry ([`tablebuf`]). And the program's buffer accesses by how they went.
+    table_heads: HashMap<usize, tablebuf::Head>,
+    table_direct: HashMap<(usize, u32), tablebuf::Direct>,
+    table_sites: TableBufferSites,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -1125,9 +1137,15 @@ pub fn sampled_marks_on() -> bool {
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// what it writes for the console's own hardware, and whether it reads table buffers.
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(super::shader::table_buffers()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1992,6 +2010,9 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             view_slots: HashMap::new(),
             view_bounds: HashMap::new(),
+            table_heads: HashMap::new(),
+            table_direct: HashMap::new(),
+            table_sites: TableBufferSites::default(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -2955,8 +2976,11 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         super::mesh_link::apply(&mut self.s);
+        tablebuf::note(self.table_sites);
         Ok(Lowered {
             wave_size,
+            #[cfg(test)]
+            table_buffers: self.table_sites,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -9776,36 +9800,7 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        let index = self.s.m.bin(c, Bin::LShr, at, shift);
-        Ok(self.table_listed(a.param, index, sampler))
-    }
-
-    /// The host slot of the view at heap index `index` through root parameter `param`: with
-    /// [`super::shader::table_lists`], a view through a table at an index past
-    /// [`super::shader::TABLE_LIST_BASE`] is the slot its list holds
-    /// ([`super::shader::SLOT_TABLE_LISTS`]); anything else is `index`.
-    fn table_listed(&mut self, param: usize, index: V, sampler: bool) -> V {
-        use super::shader::{SLOT_TABLE_LISTS, TABLE_LIST_BASE, table_lists};
-        if sampler || !table_lists() || self.x.native.layout.get(param).map(|p| p.root) != Some(RootType::Table) {
-            return index;
-        }
-        let c = self.cur;
-        let base = self.s.m.i32(TABLE_LIST_BASE);
-        let listed = self.s.m.cmp(c, pred::IUGE, index, base);
-        let at = self.s.m.bin(c, Bin::Sub, index, base);
-        // (Below the base the list's first dword is read, and not used.)
-        let zero = self.s.m.i32(0);
-        let at = self.s.m.select(c, listed, at, zero);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, at, two);
-        let h = self.s.root_srv_handle(SLOT_TABLE_LISTS);
-        let (u, mask, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
-        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, u, mask, align]);
-        // (The host writes the lists before the draw; shaders do not.)
-        self.s.m.tag(r, Tag::ViewMetadata);
-        let f = self.s.m.extract(c, r, 0);
-        let slot = self.as_int(f);
-        self.s.m.select(c, listed, slot, index)
+        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -9845,8 +9840,7 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
-        Ok(self.table_listed(a.param, index, sampler))
+        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -14185,17 +14179,30 @@ impl<'a> Lower<'a> {
         // bytes too. The host makes its buffer views raw (a raw read
         // through a structured view gives zeros on NVIDIA), and one kind
         // of view can then serve every shader that reads the buffer.
+        // (The element and the offset before it, for table buffers' own stride.)
+        let mut structured = None;
         if let (Some(element), Some(u)) = (index, used)
             && !typed
             && u.kind != ResourceType::Cbv
             && u.stride >= 4
             && u.stride.is_multiple_of(4)
         {
+            structured = Some((element, off));
             let k = self.s.m.i32(u.stride);
             let at = self.s.m.bin(c, Bin::Mul, element, k);
             off = self.s.m.bin(c, Bin::Add, at, off);
             index = None;
         }
+        // Table buffers: what the card tables resolve the view to, for a load
+        // that can be read from them (nothing without the setting).
+        let direct = self.table_buffer_site(
+            src,
+            used,
+            typed || format.is_some(),
+            store || atomic.is_some(),
+            narrow.is_some(),
+            index.is_some_and(|_| used.is_none_or(|u| u.stride != 1)),
+        );
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
             if store || atomic.is_some() {
                 return Err("a write through a constant buffer view");
@@ -14520,6 +14527,21 @@ impl<'a> Lower<'a> {
             if d16 {
                 xs = self.d16_channels(f, xs)?;
             }
+            for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
+            }
+            return Ok(());
+        }
+        if let Some(d) = direct {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            // (A raw buffer read by index: the index is the byte.)
+            let byte = match index {
+                Some(i) => self.s.m.bin(c, Bin::Add, i, off),
+                None => off,
+            };
+            let xs = self.table_buffer_load(site, src, d, byte, structured, count, u)?;
             for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u16), x, guard);
             }

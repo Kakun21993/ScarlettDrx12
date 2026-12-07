@@ -29,39 +29,46 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// With [`table_lists`] (`DARNER_TABLE_LISTS=1`): the root SRV `t<SLOT_TABLE_LISTS>` in
-/// [`ROOT_CBV_SPACE`], a raw buffer of host view slots, one dword each. A view a shader loads
-/// through a root parameter of type `Table` at heap index `i` (the table's user-data dword plus
-/// the code's offsets, over 32) is the view at slot `i` when `i` is below [`TABLE_LIST_BASE`]
-/// (a table the host mirrors in the title's order, as without the switch), and otherwise the
-/// view at the slot in dword `i - TABLE_LIST_BASE` of this buffer: a table the host made as a
-/// list of slots, one per entry, which need not be consecutive. Samplers and views picked from
-/// the heap itself are left alone.
-///
-/// The model is CNF-Larp's (<https://git.gtahub.st/recklessfish/CNF-Larp>, GPL-3.0-or-later):
-/// `larp-shader`'s `SLOT_TABLES`, there for every table. Here the mirrored tables keep their
-/// dword, and cost nothing more than a compare.
-pub const SLOT_TABLE_LISTS: u8 = 249;
-/// The first heap index that is a list's dword ([`SLOT_TABLE_LISTS`]): past every host slot
-/// (2^22 with the raw twins), with room below 2^27 so that the byte offset, times 32, fits in
-/// the user-data dword.
-pub const TABLE_LIST_BASE: u32 = 1 << 24;
+/// Table buffers (the host's `DARNER_TABLE_BUFFERS=shader`, off by default; told by
+/// [`set_table_buffers`]): a buffer shader view a program reads through a descriptor table at
+/// an entry it names in its code is resolved from the host's card tables of the title's views
+/// (`darner-gpu`'s `table_buffers::rows`, `docs/table-buffers.md`) and read through the view
+/// of the piece of memory that holds its bytes, when the tables say they can; else through the
+/// host's view at the table's slot, as without the setting. Off, no translation changes.
+static TABLE_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
-    /// [`table_lists`] for a test's thread alone.
-    pub(crate) static TABLE_LISTS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: the null slot [`table_buffers_null`] gives (the setting on).
+    pub(crate) static TABLE_BUFFERS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DARNER_TABLE_LISTS=1` (off by default): views through tables may be read through lists of
-/// host slots ([`SLOT_TABLE_LISTS`]). Keyed in the shader cache while on.
-pub fn table_lists() -> bool {
+/// See [`TABLE_BUFFERS`]: set by the host before its first translation.
+pub fn set_table_buffers(on: bool) {
+    TABLE_BUFFERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TABLE_BUFFERS`].
+pub fn table_buffers() -> bool {
+    TABLE_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Host view slots the table buffers take just below the null slot: 48 pool views, 64 piece
+/// views, the heap twin, the entry rows, the shape rows (`darner-gpu`'s
+/// `table_buffers::rows::FIXED`, layout `"tbr2"`).
+pub const TABLE_BUFFER_SLOTS: u32 = 115;
+
+/// With [`table_buffers`] and a view heap limit that leaves room for its slots: the null slot
+/// `N` they are counted from (pool view `v` at `N - 115 + v`, piece view `s` at `N - 67 + s`,
+/// the twin at `N - 3`, the entry rows at `N - 2`, the shape rows at `N - 1`). `None`: no
+/// translation reads them.
+pub(crate) fn table_buffers_null() -> Option<u32> {
     #[cfg(test)]
-    if let Some(on) = TABLE_LISTS_HERE.get() {
-        return on;
+    if let Some(null) = TABLE_BUFFERS_HERE.get() {
+        return Some(null);
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_TABLE_LISTS").is_some_and(|v| v == "1"))
+    let null = view_heap_limit();
+    (table_buffers() && null > TABLE_BUFFER_SLOTS).then_some(null)
 }
 
 /// Root SRV of guest buffer addresses by resource-heap slot. The first
@@ -203,6 +210,12 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host computes with [`table_buffers`]: for
+/// the descriptor table of root parameter `slot`, the title address of its first record over
+/// 32 (records are 32 bytes; the title's graphics heap lies below 4 GiB), or `u32::MAX` when
+/// not known. Unknown, the program reads every view of the table through the host's slots,
+/// as without the setting.
+pub const USER_TABLE_INDEX: u32 = 0x109;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

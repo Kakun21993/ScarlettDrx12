@@ -2,8 +2,10 @@
 //! card from which a translated shader is to resolve a buffer shader view of
 //! a descriptor table without a host view, by the record the title's slot
 //! holds. This slice makes and keeps them and checks them on the CPU
-//! (`DARNER_TABLE_BUFFERS_CHECK`); nothing reads them for drawing yet and no
-//! shader changes. Off, nothing here is allocated and no host slot moves.
+//! (`DARNER_TABLE_BUFFERS_CHECK`); with `rows` nothing reads them for
+//! drawing and no shader changes; with `shader` translated shaders read them
+//! (`docs/table-buffers.md`, "Shader"). Off, nothing here is allocated and
+//! no host slot moves.
 //!
 //! **Why.** The census (`DARNER_TABLE_BUFFERS=census`) counts the buffer
 //! entries of the title's tables; most of the shader views among them are
@@ -121,16 +123,24 @@ use super::{DIM_BUFFER, Form, form};
 use crate::descriptor::View;
 use crate::pieces::{CopyUp, LARGE};
 
-/// Whether the rows are kept (`DARNER_TABLE_BUFFERS=rows`, read once: the
-/// host heaps' slots are laid out by it).
+/// Whether translated shaders read the rows (`DARNER_TABLE_BUFFERS=shader`,
+/// which keeps them as `rows` does; read once: translations are made by it).
+pub(crate) fn shader() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_TABLE_BUFFERS").is_ok_and(|v| v.trim() == "shader"))
+}
+
+/// Whether the rows are kept (`DARNER_TABLE_BUFFERS=rows` or `shader`, read
+/// once: the host heaps' slots are laid out by it).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("DARNER_TABLE_BUFFERS").is_ok_and(|v| v.trim() == "rows");
+        let on = shader() || std::env::var("DARNER_TABLE_BUFFERS").is_ok_and(|v| v.trim() == "rows");
         if on {
             tracing::info!(
                 check_every = check_every(),
-                "table buffers rows: card tables of the title's buffer views are kept and checked, read by no shader yet (DARNER_TABLE_BUFFERS=rows)"
+                shaders = shader(),
+                "table buffers rows: card tables of the title's buffer views are kept and checked; read by translated shaders when shaders is true (DARNER_TABLE_BUFFERS=rows or shader)"
             );
         }
         on

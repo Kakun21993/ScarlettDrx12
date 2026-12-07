@@ -206,54 +206,6 @@ fn a_picked_texture_marks_its_slot_with_sampled_marks() {
     assert_ne!(on.dxil, off.dxil);
 }
 
-/// With `DARNER_TABLE_LISTS=1` a table whose dword is past [`super::TABLE_LIST_BASE`] reads
-/// its views at the slots its list holds (`t<SLOT_TABLE_LISTS>`): a list that swaps the two
-/// entries swaps the textures the lanes sample. A table below the base reads in place.
-#[test]
-fn a_listed_table_reads_its_views_at_the_slots_of_its_list() {
-    use crate::resource::tests::WATERFALL_JOINED_WAVE32;
-    super::shader::TABLE_LISTS_HERE.set(Some(true));
-    let shader = build(WATERFALL_JOINED_WAVE32, false);
-    super::shader::TABLE_LISTS_HERE.set(None);
-    // (And the table strides for the raw output's start, if asked: zeros, no bias.)
-    assert_eq!(shader.root_srvs[0], super::SLOT_TABLE_LISTS);
-    assert!(shader.root_srvs[1..].iter().all(|&s| s == super::SLOT_TABLE_STRIDES));
-    let (first, second) = ([[1.0f32, 0.0, 0.0, 1.0]], [[2.0f32, 0.0, 0.0, 1.0]]);
-    let views = [View::Texture(1, 1, &first), View::Texture(1, 1, &second), View::RawUav(32)];
-    let in_place: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
-    let swapped: Vec<f32> = in_place.iter().map(|&r| 3.0 - r).collect();
-    for (table, want) in [(0, &in_place), (super::TABLE_LIST_BASE * 32, &swapped)] {
-        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let Ok(host) = Host::new(warp) else { continue };
-            let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{label}: {e}"));
-            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-            for u in &shader.user_data {
-                ud[u.index as usize] = table;
-            }
-            let samplers = [D3D12_SAMPLER_DESC {
-                Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
-                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                MaxAnisotropy: 1,
-                MaxLOD: f32::MAX,
-                ..Default::default()
-            }];
-            // The list: entry 0 is slot 1, entry 1 slot 0, entry 2 (the output) slot 2.
-            let mut roots = vec![(0, Root::Constants(ud)), (1, Root::View { srv: true, data: vec![1, 0, 2] })];
-            if shader.root_srvs.len() > 1 {
-                roots.push((2, Root::View { srv: true, data: vec![0; 4] }));
-            }
-            let words = host
-                .dispatch(&root, &pso, &Dispatch { roots, views: &views, samplers: &samplers, groups: [1, 1, 1] })
-                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            let red: Vec<f32> = words.into_iter().next().unwrap().into_iter().map(f32::from_bits).collect();
-            assert_eq!(&red, want, "{label}, table dword {table:#x}");
-        }
-    }
-}
-
 #[test]
 fn lanes_sample_the_texture_their_arm_loaded_or_picked() {
     use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
