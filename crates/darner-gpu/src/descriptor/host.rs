@@ -9665,10 +9665,12 @@ pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 
 /// Whether the title's create of a placed view makes its slot again
 /// although the record is the one the slot shows ([`remake_same`]);
-/// `DARNER_SLOT_REMAKE_SAME=0`: left as it is, as before. Ported from larp
-/// (larpcity), commit a398502, where it is always on.
+/// only with `DARNER_SLOT_REMAKE_SAME=1`. Ported from larp (larpcity), commit
+/// a398502, where it is always on; OFF here since 2026-12-07: on the route it
+/// made textures flicker and come in late (every re-created placed view sent
+/// its slot through the making path again), gone with it off.
 pub(crate) fn slot_remake_same() -> bool {
-    crate::toggled!("DARNER_SLOT_REMAKE_SAME")
+    crate::asked_for!("DARNER_SLOT_REMAKE_SAME")
 }
 
 /// Slots made again at the title's create of a placed view although their
