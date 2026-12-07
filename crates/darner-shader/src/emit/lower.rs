@@ -639,6 +639,10 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// Per IR block whether every lane runs it ([`all_lane_blocks`]); None with an indirect
+    /// exit. A descriptor joined where a predecessor is not such a block can differ between
+    /// lanes ([`Self::joined_alike`]).
+    whole_blocks: Option<Vec<bool>>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -914,6 +918,27 @@ pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn half_meets() -> bool {
     HALF_MEETS.get()
+}
+
+thread_local! {
+    /// [`with_split_joins`].
+    static SPLIT_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a descriptor joined where lanes that took a per-lane branch meet again made
+/// each lane's own, a non-uniform handle ([`Lower::split_join`]), not asked of the retry that
+/// takes the branch wave-wide: the form after that retry failed. The setting before is back
+/// when `f` returns or unwinds (a compile worker that catches a panic goes on with it).
+/// (Ported from larp (larpcity), commits 0d2f75b and 214411c.)
+pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPLIT_JOINS.set(self.0);
+        }
+    }
+    let _restore = Restore(SPLIT_JOINS.replace(true));
+    f()
 }
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
@@ -2055,6 +2080,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => HashSet::new(),
             },
+            whole_blocks: all_lane_blocks(x.st),
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("DARNER_WAVE_WHY").is_some())
@@ -9484,8 +9510,9 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
+                let per_lane = self.split_join(src)?;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                Ok(self.source_heap_handle(src, phi, sampler, false, props, None))
+                Ok(self.source_heap_handle(src, phi, sampler, per_lane, props, None))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -9560,6 +9587,81 @@ impl<'a> Lower<'a> {
         let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         self.s.m.tag(index, Tag::Clamp);
         (self.s.m.bin(c, Bin::Or, index, first), true)
+    }
+
+    /// For a handle made from the scalar descriptor `src`: whether it can differ between lanes
+    /// ([`Self::joined_alike`]). Where it can, the console still holds one descriptor for the
+    /// wave: the per-lane branches whose lanes meet again at its joins run their regions for
+    /// the whole wave there. In a compute program [`super::widen`] can make them so: the
+    /// lowering names the joins' predecessors in such regions and stops with [`LANE_MASK`],
+    /// the retry takes those branches wave-wide, and the joins are then alike. That is done
+    /// only in a thread group of one console wave, where that wave is one host wave and the
+    /// program is lowered in its plain form. Elsewhere (another stage; a group of several
+    /// console waves; a wave64 program on a host of 32-lane waves, whose retries are the
+    /// forms of [`super::emit_strict`] for such programs; each host wave on its own, folded,
+    /// or halves meeting; a program with an indirect exit, whose per-lane regions are not
+    /// known; the wave-wide retry turned off for it), or where the retry failed
+    /// ([`with_split_joins`]), each lane keeps its own descriptor and the handle is
+    /// non-uniform (`NonUniformResourceIndex`).
+    /// (Ported from larp (larpcity), commits 0d2f75b and 214411c.)
+    fn split_join(&self, src: &Source) -> Result<bool, Why> {
+        if self.joined_alike(src) {
+            return Ok(false);
+        }
+        // (a group of one console wave: in a group of several the waves would decide the
+        // branch each on its own, and a group barrier in its region would wait for waves that
+        // never enter it, as [`super::widen`] says)
+        let wave = if self.x.native.wave64 { 64 } else { 32 };
+        let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
+            && !(self.x.native.wave64 && host_max_wave() == 32)
+            && !LOCAL_WAVES.get()
+            && !FOLDED.get()
+            && !PAIR_MEETINGS.get()
+            && !HALF_MEETS.get()
+            && self.whole_blocks.is_some()
+            && super::lane_mask_widens();
+        if !widenable || SPLIT_JOINS.get() {
+            return Ok(true);
+        }
+        fn split_preds(p: &Program, whole: Option<&[bool]>, src: &Source, out: &mut Vec<usize>) {
+            match src {
+                Source::Phi { block, args } => {
+                    for &q in &p.blocks[*block].preds {
+                        if !whole.is_some_and(|w| w.get(q).copied().unwrap_or(false)) {
+                            out.push(q);
+                        }
+                    }
+                    args.iter().for_each(|a| split_preds(p, whole, a, out));
+                }
+                Source::Select { args, .. } => args.iter().for_each(|a| split_preds(p, whole, a, out)),
+                _ => {}
+            }
+        }
+        let mut preds = Vec::new();
+        split_preds(self.x.p, self.whole_blocks.as_deref(), src, &mut preds);
+        preds.into_iter().for_each(need);
+        Err(LANE_MASK)
+    }
+
+    /// Whether every lane that reaches a use of the scalar descriptor `src`
+    /// holds the same one. The console keeps it in SGPRs, one for the wave,
+    /// but a branch on a lane mask (`s_cbranch_execz`, `vccz`) is the lane's
+    /// own branch here ([`crate::structure`]), so a descriptor joined where
+    /// such a branch's lanes meet again is the one each lane's own path
+    /// brought: that join counts only where every predecessor is a block all
+    /// lanes run (as for [`lane_uniform`]). The choice of a select is SCC,
+    /// the same in every lane. A handle made from a descriptor that is not
+    /// alike is marked non-uniform (`NonUniformResourceIndex`).
+    fn joined_alike(&self, src: &Source) -> bool {
+        match src {
+            Source::Phi { block, args } => {
+                let whole = |q: &usize| self.whole_blocks.as_ref().is_some_and(|w| w.get(*q).copied().unwrap_or(false));
+                self.x.p.blocks[*block].preds.iter().all(whole) && args.iter().all(|a| self.joined_alike(a))
+            }
+            Source::Select { args, .. } => args.iter().all(|a| self.joined_alike(a)),
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
+            Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => true,
+        }
     }
 
     /// The heap index a descriptor phi picks. Each predecessor computes its

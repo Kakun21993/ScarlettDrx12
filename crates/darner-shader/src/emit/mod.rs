@@ -131,6 +131,8 @@ mod rayquery_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
+mod split_join_tests;
+#[cfg(all(test, windows))]
 mod table_buffer_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
@@ -1526,20 +1528,19 @@ fn emit_strict(
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
+    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
+    // blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
-            if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
-                && std::env::var_os("DARNER_WAVE_WIDE").is_none_or(|v| v != "0")
-                // (not the reflections' and screen probes' programs: see `skipped` above)
-                && (!lower::wide_fallback_skipped() || std::env::var_os("DARNER_WAVE_WIDE").is_some_and(|v| v == "1")) =>
+            if native.stage == HwStage::Cs && what == lower::LANE_MASK && lane_mask_widens() =>
         {
             let again = widen(c, native, p, std::env::var_os("DARNER_WAVE_WHY").is_some(), WidenMode::All, false);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
+                // rather than no translation) (Ported from larp (larpcity), commit 0d2f75b.)
+                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
             }
         }
         other => other,
@@ -1568,7 +1569,31 @@ fn emit_strict(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    match emit_program(c, native, &p, &st, &io, &res) {
+        // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
+        // no translation)
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
+            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
+        }
+        r => r,
+    }
+    .and_then(supported)
+}
+
+/// Whether a compute program stopped with [`lower::LANE_MASK`] is lowered once more with the
+/// per-lane skips the lowering named taken wave-wide ([`widen`]): not with
+/// `DARNER_WAVE_WIDE=0`, nor for the programs of [`lower::wide_fallback_skipped`] unless
+/// `DARNER_WAVE_WIDE=1`.
+pub(super) fn lane_mask_widens() -> bool {
+    std::env::var_os("DARNER_WAVE_WIDE").is_none_or(|v| v != "0")
+        // (not the reflections' and screen probes' programs: see `skipped` in `emit_strict`)
+        && (!lower::wide_fallback_skipped() || std::env::var_os("DARNER_WAVE_WIDE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2110,6 +2135,8 @@ fn widen(
                     .collect();
                 eprintln!("WAVE64-WIDE {} branches taken wave-wide: [{}]", wide.len(), desc.join(", "));
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         let around = || lower::branches_around(&st, &needs);
@@ -2122,6 +2149,8 @@ fn widen(
             if why {
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         if let Some(rpo) = &rpo
