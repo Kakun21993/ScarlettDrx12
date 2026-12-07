@@ -201,8 +201,8 @@ if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.DARNER_LAND_THREADS = '12
 if ($env:NVIDIA_NO_TUNE -eq '1') { $more = @{}; Write-Host 'NVIDIA_NO_TUNE=1: default settings (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 if ($FaceMeshFix) {
-    $more.DARNER_LEAVE_OUT = $HEAT_HAZE_HASH
-    Write-Host "Face mesh relocation enabled (kept $FACE_MESH_RELOCATION_HASH; heat haze remains skipped)."
+    # (Both passes run by default now: the switch changes nothing.)
+    Write-Host "Heap defragmentation $FACE_MESH_RELOCATION_HASH and heat haze $HEAT_HAZE_HASH run by default."
 }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).

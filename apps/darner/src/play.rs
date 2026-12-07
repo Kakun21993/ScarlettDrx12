@@ -189,13 +189,17 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("DARNER_EARLY_DEPTH", "1"),
-    // Left out: the triangle clip's heap defragmentation (02384a60fda6f2d0, which earlier notes
-    // call face relocation). The heat-haze and in-scattering pass (731a39171b568298) runs again:
+    // Nothing left out. The triangle clip's heap defragmentation (02384a60fda6f2d0,
+    // `vfx_triangleClip:CS_DefragHeap_ComputeRelocations`, which earlier notes call face
+    // relocation) was left out for its cost, 11.85 ms of the card a frame (2026-11-26) in the form
+    // whose host waves met by spinning; it is folded now (two console waves of a group of 128 as
+    // two host waves), which the CPU model finds exact (darner-shader `folded_tests`), at a cost
+    // not measured yet. The heat-haze and in-scattering pass (731a39171b568298) runs again too:
     // it was left out for smeared blocks on character outlines (2026-11-26), whose cause was the
     // glass's depth and motion written behind characters without the early depth test
     // (DARNER_EARLY_DEPTH, on above since 2026-11-27); its own code needs no wave of 64 (three
     // first-lane reads of values the same in every lane, no LDS).
-    ("DARNER_LEAVE_OUT", "02384a60fda6f2d0"),
+    ("DARNER_LEAVE_OUT", ""),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
@@ -1124,13 +1128,14 @@ const ULTRA_OFF: &[&str] = &[
     "DARNER_PAINTED_EVERY",
     "DARNER_SHADOW_LIFT",
 ];
-/// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
-/// memory arenas, which go to the PC's memory past that) ...
 /// ... the switches it turns off that run when unset: the water light (crate `darner-gpu`,
 /// pipeline/make.rs) ...
 const ULTRA_SET: &[(&str, &str)] = &[("DARNER_WATER_LIGHT", "0")];
+/// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
+/// memory arenas, which go to the PC's memory past that) ...
 const ULTRA_MEMORY: &[(&str, &str)] = &[("DARNER_VRAM_BUDGET_MB", "6144"), ("DARNER_MEMORY_CARD_MB", "1536")];
-/// ... and the passes it leaves out: face relocation and heat haze (as the default does).
+/// ... and the passes it leaves out: the triangle heap's defragmentation and the heat haze
+/// (both run by default).
 const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
 
 /// The saved choices a safe start leaves out ([`safe_start`]).

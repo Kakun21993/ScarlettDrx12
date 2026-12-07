@@ -323,7 +323,7 @@
     "menu.option.dlss_model.auto": "自动（按模式）",
     "menu.option.dlss_model.default": "默认",
     "menu.option.face_relocation_heat_haze.02384a60fda6f2d0_731a39171b568298": "跳过",
-    "menu.option.face_relocation_heat_haze.default": "执行（较慢，可能拖影）",
+    "menu.option.face_relocation_heat_haze.default": "执行",
     "menu.option.frame_generation.6": "6 倍（最高）",
     "menu.option.frame_generation_type.fsr": "FSR 3（旧款显卡）",
     "menu.option.frame_generation_type.fsr4": "FSR 4.0.2（实验性）",

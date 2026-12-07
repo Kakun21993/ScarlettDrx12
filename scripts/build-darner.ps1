@@ -181,8 +181,8 @@ $settings = @{
     DARNER_AMBIENT = '0.8'
     # Pixel programs keep the console's early depth test
     DARNER_EARLY_DEPTH = '1'
-    # Left out: the triangle clip's heap defragmentation (the heat-haze pass runs: play.rs)
-    DARNER_LEAVE_OUT = '02384a60fda6f2d0'
+    # Nothing left out: the heap defragmentation and the heat-haze pass run (play.rs)
+    DARNER_LEAVE_OUT = ''
     # Pipelines the title makes are written down, so `darner warm` can make them ahead
     DARNER_PIPELINE_BOOK = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.

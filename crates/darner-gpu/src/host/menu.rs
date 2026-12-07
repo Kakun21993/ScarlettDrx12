@@ -685,7 +685,7 @@ const ITEMS: &[Item] = &[
     // Run by default (folded on 32-lane hosts, no dark blocks: pipeline::make); "0" (OFF)
     // leaves them out, as before (#739).
     Item { var: "DARNER_WATER_LIGHT", label: "menu.setting.water_light", values: &[("", "menu.value.on"), ("0", "menu.value.off")], live: false },
-    Item { var: "DARNER_LEAVE_OUT", label: "menu.setting.face_relocation_heat_haze", values: &[("02384a60fda6f2d0,731a39171b568298", "menu.option.face_relocation_heat_haze.02384a60fda6f2d0_731a39171b568298"), ("", "menu.option.face_relocation_heat_haze.default")], live: false },
+    Item { var: "DARNER_LEAVE_OUT", label: "menu.setting.face_relocation_heat_haze", values: &[("", "menu.option.face_relocation_heat_haze.default"), ("02384a60fda6f2d0,731a39171b568298", "menu.option.face_relocation_heat_haze.02384a60fda6f2d0_731a39171b568298")], live: false },
     Item { var: "DARNER_EARLY_DEPTH", label: "menu.setting.early_depth_test", values: ON_UNSET, live: false },
     Item { var: "DARNER_WC_NO_BACK", label: "menu.setting.skip_big_copy_backs", values: ON_UNSET, live: false },
     // The card reads the game's memory where it is, in place of a copy (crate::inplace).
