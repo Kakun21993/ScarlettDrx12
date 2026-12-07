@@ -15,18 +15,21 @@
 //! **Layouts** (also in `docs/table-buffers.md`; the translator slice is
 //! written against them). Words are little-endian `u32`.
 //!
-//! - *Entry rows*: one buffer, a 32-byte header, then one 16-byte row per
+//! - *Entry rows*: one buffer, a 96-byte header, then one 16-byte row per
 //!   index `i` of the table of views (`crate::descriptor`'s `Views`), at
-//!   byte `32 + 16 i`, for `i` below [`ENTRY_ROWS`] (2^21; an index past
-//!   them has no row: HOST). Header: w0 `"tbr1"`, w1 [`ENTRY_ROWS`], w2-w3
+//!   byte `96 + 16 i`, for `i` below [`ENTRY_ROWS`] (2^21; an index past
+//!   them has no row: HOST). Header: w0 `"tbr2"`, w1 [`ENTRY_ROWS`], w2-w3
 //!   the first address of the pieces' range (0: no range), w4-w5 the title
 //!   address the heap twin starts at, w6 the twin's bytes (0: no twin), w7
-//!   [`PIECE_VIEWS`].
+//!   [`PIECE_VIEWS`]; then for each of [`POOLS`] pool places `p`, at w`8 +
+//!   4p`: the pool's first title address (low, high), its bytes (0: no pool
+//!   there), its first view slot (`64 + 12p`); 24 words in all.
 //! - *Shape rows*: one buffer, one 16-byte row per shape number `n` of a
 //!   placed record, at byte `16 n`, for every `n` (2^22, [`SHAPE_ROWS`]).
 //! - *A row*: w0 bits 0-29 the generation (entry rows; 0 in shape rows and
 //!   in rows never written), bits 30-31 the mode ([`HOST`] 0, [`DIRECT`] 1).
-//!   w1 bits 0-7 the piece view slot (DIRECT entry rows; 0 in shape rows) or
+//!   w1 bits 0-7 the view slot (DIRECT entry rows: a piece view below 64, a
+//!   pool view from 64; 0 in shape rows) or
 //!   the reason (HOST rows, [`Reason`]), bits 8-19 the stride (structured;
 //!   0 otherwise), bits 20-31 the format code ([`FORMAT_RAW`] 0,
 //!   [`FORMAT_STRUCTURED`] 0xfff, else the host's typed DXGI format
@@ -36,22 +39,40 @@
 //!   have w2 = w3 = 0.
 //! - *Resolving*: an entry record `[tag, i, generation]` (kind 0) is DIRECT
 //!   when its row's mode is DIRECT and its generation equals the record's;
-//!   the bytes are `[w2, w2 + w3)` of piece view `w1 & 0xff`. A placed
-//!   record (kind 2: shape `n` = bits 40-61 of the payload, address `a` =
-//!   bits 0-39) is DIRECT when shape row `n` is DIRECT and `a + w2 - base`
-//!   (base from the header) is below `PIECE_VIEWS * 2^28`: slot `(a + w2 -
-//!   base) >> 28`, offset `(a + w2 - base) & (2^28 - 1)`, `w3` bytes.
-//!   Anything else takes the host path.
+//!   the bytes are `[w2, w2 + w3)` of view `w1 & 0xff`. A placed record
+//!   (kind 2: shape `n` = bits 40-61 of the payload, address `a` = bits
+//!   0-39) is DIRECT when shape row `n` is DIRECT and its bytes `[t, t + w3)`,
+//!   `t = a + w2`, are found by arithmetic alone, the pools first: if a
+//!   header pool `p` (bytes `B` > 0, base `P`) has `P <= t < P + B`, then
+//!   with `d = t - P` it is DIRECT only if `d + w3 <= B` and `(d & (2^28 -
+//!   1)) + w3 <= min(2^29, B - (d >> 28) 2^28)`: slot `first_p + (d >> 28)`,
+//!   offset `d & (2^28 - 1)`; else HOST. Outside every pool, `t - base`
+//!   (base from the header) below `PIECE_VIEWS * 2^28`: slot `(t - base) >>
+//!   28`, offset `(t - base) & (2^28 - 1)`, `w3` bytes. Anything else takes
+//!   the host path.
 //! - *Fixed host view slots*, as offsets from the null slot `N` every view
 //!   index is clamped to (`darner_shader::emit::view_heap_limit`), in every
-//!   host view heap: piece view `s` at `N - 67 + s` (`s` < 64), the heap
-//!   twin at `N - 3`, the entry rows at `N - 2`, the shape rows at `N - 1`
-//!   ([`FIXED`] = 67 slots, taken from the room the title's and the dynamic
-//!   slots have: `crate::descriptor::host`'s heap making sizes both against
-//!   `N - 67` with the switch on). All are raw views (`R32_TYPELESS`). Piece
-//!   view `s` is the large buffer of slot `s` whole (2^28 bytes), or for a
-//!   buffer of its own over slots `f..` the buffer from byte `(s - f) 2^28`
-//!   to its end (at most 2^29 bytes); a slot with no buffer is a null view.
+//!   host view heap: pool view `v` (view slot `64 + v`, `v` < 48) at `N - 115
+//!   + v`, piece view `s` at `N - 67 + s` (`s` < 64), the heap twin at `N -
+//!   3`, the entry rows at `N - 2`, the shape rows at `N - 1` ([`FIXED`] =
+//!   115 slots, taken from the room the title's and the dynamic slots have:
+//!   `crate::descriptor::host`'s heap making sizes both against `N - 115`
+//!   with the switch on). All are raw views (`R32_TYPELESS`). Piece view `s`
+//!   is the large buffer of slot `s` whole (2^28 bytes), or for a buffer of
+//!   its own over slots `f..` the buffer from byte `(s - f) 2^28` to its end
+//!   (at most 2^29 bytes); a slot with no buffer is a null view. Pool view
+//!   `12p + k` is pool `p`'s whole buffer from byte `k 2^28` to its end, at
+//!   most 2^29 bytes (a raw view reaches no further: one view per pool would
+//!   not cover a pool of 2.2 GB); a view of no pool is a null view.
+//!
+//! **Pools** (`crate::rebar_pool`, `DARNER_REBAR_POOLS=1`): the title's own
+//! bytes in card memory the CPU maps, never moved while the pool lives. A
+//! raw or structured buffer view whose bytes lie wholly in one live pool is
+//! DIRECT through the pool's view, whatever object or window it names. A
+//! pool made is given a place (its views and header entry) when the events
+//! are next applied; one freed has its views nulled, its header entry
+//! cleared and the entry rows naming it turned HOST before the next
+//! submission.
 //!
 //! **Keeping them.** Rows change only at events, never per draw: an entry
 //! made or freed (`crate::descriptor`, under its table's lock), a shape
@@ -60,7 +81,9 @@
 //! queued ([`EVENTS`], a lock nothing is taken under) and applied in order
 //! when the rows are next sent or checked ([`take`], [`check`]); a row is
 //! DIRECT only if, when applied, the view is a raw or structured buffer
-//! shader view whose bytes lie wholly in one live piece with a piece view.
+//! shader view whose bytes lie wholly in one live piece with a piece view,
+//! or wholly in one live pool within one of its views. A pool made or freed
+//! (`crate::rebar_pool`, under its registry's lock) is an event too.
 //! Changed rows go up ahead of the next submission's lists, behind the
 //! pieces' copies, on the same queue (`crate::host`'s `table_rows_send`),
 //! batched per submission from upload memory kept until it has finished.
@@ -80,7 +103,10 @@
 //! tables' entries is looked at, and if it is a buffer shader view, what a
 //! shader would resolve from its record through the rows is compared with
 //! the card bytes the host path's copy gives (`crate::shadow`'s copy of the
-//! buffer of pieces, its card address and length).
+//! buffer of pieces, its card address and length), or for a pool view the
+//! pool's own whole buffer at those bytes (`crate::rebar_pool::source`);
+//! pool views whose title buffer object's host copy is not placed in the
+//! pool are counted apart (the host path reads another copy there).
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -127,9 +153,19 @@ pub(crate) fn checking() -> bool {
 
 /// Piece views: one per slot of the pieces' range from its first.
 pub(crate) const PIECE_VIEWS: u32 = 64;
-/// Host view slots reserved below the null slot: the piece views, then the
-/// heap twin, the entry rows and the shape rows.
-pub(crate) const FIXED: u32 = PIECE_VIEWS + 3;
+/// ReBAR pools with views (`crate::rebar_pool`, which keeps 4 at most), and
+/// views per pool: one per 2^28 bytes of it (a raw view reaches 2^29 bytes at
+/// most, a pool up to 3 GiB).
+pub(crate) const POOLS: u32 = 4;
+pub(crate) const POOL_WINDOWS: u32 = 12;
+/// Pool views: view slots `POOL_SLOT0 + POOL_WINDOWS p + k` (pool `p`, its
+/// bytes from `k 2^28`).
+pub(crate) const POOL_VIEWS: u32 = POOLS * POOL_WINDOWS;
+pub(crate) const POOL_SLOT0: u32 = PIECE_VIEWS;
+/// Host view slots reserved below the null slot: the pool views, the piece
+/// views, then the heap twin, the entry rows and the shape rows.
+pub(crate) const PIECES_FROM_NULL: u32 = PIECE_VIEWS + 3;
+pub(crate) const FIXED: u32 = PIECES_FROM_NULL + POOL_VIEWS;
 pub(crate) const TWIN_FROM_NULL: u32 = 3;
 pub(crate) const ENTRY_ROWS_FROM_NULL: u32 = 2;
 pub(crate) const SHAPE_ROWS_FROM_NULL: u32 = 1;
@@ -138,8 +174,12 @@ pub(crate) const SHAPE_ROWS_FROM_NULL: u32 = 1;
 pub(crate) const ENTRY_ROWS: u32 = 1 << 21;
 pub(crate) const SHAPE_ROWS: u32 = 1 << 22;
 pub(crate) const ROW_BYTES: u64 = 16;
-pub(crate) const HEADER_BYTES: u64 = 32;
-const MAGIC: u32 = u32::from_le_bytes(*b"tbr1");
+pub(crate) const HEADER_BYTES: u64 = 96;
+const HEADER_WORDS: usize = (HEADER_BYTES / 4) as usize;
+/// The header's word of pool `p`'s entry (four words: base low and high,
+/// bytes, first view slot).
+const HEADER_POOLS: usize = 8;
+const MAGIC: u32 = u32::from_le_bytes(*b"tbr2");
 /// A row's mode, in w0's top two bits.
 pub(crate) const HOST: u32 = 0;
 pub(crate) const DIRECT: u32 = 1;
@@ -157,9 +197,45 @@ pub(crate) fn fixed_slots() -> u32 {
     if on() { FIXED } else { 0 }
 }
 
-/// The host view slot of piece view `slot` in a heap whose null slot is `null`.
+/// The host view slot of view slot `slot` (a piece view below
+/// [`POOL_SLOT0`], a pool view from it) in a heap whose null slot is `null`.
 pub(crate) fn piece_view_slot(null: u32, slot: u32) -> u32 {
-    null - FIXED + slot
+    if slot < POOL_SLOT0 { null - PIECES_FROM_NULL + slot } else { null - FIXED + (slot - POOL_SLOT0) }
+}
+
+/// A live ReBAR pool as the rows see it: its first title address, its
+/// bytes, its first view slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PoolAt {
+    pub(crate) base: u64,
+    pub(crate) bytes: u64,
+    pub(crate) first: u32,
+}
+
+/// The bytes pool view `k` of a pool of `bytes` reaches from its first
+/// byte `k 2^28` (0: none).
+pub(crate) fn pool_view_bytes(bytes: u64, k: u32) -> u64 {
+    if k >= POOL_WINDOWS {
+        return 0;
+    }
+    bytes.saturating_sub(u64::from(k) * LARGE).min(VIEW_MOST) & !3
+}
+
+/// The view slot and offset in it of `[at, at + len)` wholly in `pool`;
+/// none if the bytes leave the pool or the view their first byte falls in.
+pub(crate) fn pool_slot_of(at: u64, len: u64, pool: &PoolAt) -> Option<(u32, u64)> {
+    let from = at.checked_sub(pool.base)?;
+    if from.checked_add(len)? > pool.bytes {
+        return None;
+    }
+    let k = u32::try_from(from / LARGE).ok()?;
+    let offset = from % LARGE;
+    (offset + len <= pool_view_bytes(pool.bytes, k)).then_some((pool.first + k, offset))
+}
+
+/// The pool of `pools` whose range holds `at`.
+fn pool_holding(pools: &[Option<PoolAt>], at: u64) -> Option<PoolAt> {
+    pools.iter().flatten().find(|p| at >= p.base && at - p.base < p.bytes).copied()
 }
 
 /// Why a row is HOST (w1's low byte).
@@ -174,18 +250,21 @@ pub(crate) enum Reason {
     Typed = 2,
     /// In the pieces' range, its bytes not wholly in one live piece.
     NotOnePiece = 3,
-    /// Its bytes outside the pieces' range: a title buffer object or a
-    /// loose window of title memory.
+    /// Its bytes outside the pieces' range and every live ReBAR pool: a
+    /// title buffer object or a loose window of title memory.
     Window = 4,
     /// Its entry or resource or piece is gone.
     Released = 5,
-    /// No piece view covers it (a slot past [`PIECE_VIEWS`], a piece past
-    /// its buffer's view, a stride or offset past the row's fields).
+    /// No piece or pool view covers it (a slot past [`PIECE_VIEWS`], a piece
+    /// past its buffer's view, bytes past their pool view's reach, a stride
+    /// or offset past the row's fields).
     NoView = 6,
+    /// Its first byte in a live ReBAR pool, its last past the pool's end.
+    NotInOnePool = 7,
 }
-const REASONS: usize = 7;
+const REASONS: usize = 8;
 const REASON_NAMES: [&str; REASONS] =
-    ["unwritten", "not SRV", "typed", "not in one piece", "window-backed", "released", "no piece view"];
+    ["unwritten", "not SRV", "typed", "not in one piece", "window-backed", "released", "no view", "across a pool's end"];
 
 impl Reason {
     fn from_code(code: u32) -> Reason {
@@ -196,6 +275,7 @@ impl Reason {
             4 => Reason::Window,
             5 => Reason::Released,
             6 => Reason::NoView,
+            7 => Reason::NotInOnePool,
             _ => Reason::Unwritten,
         }
     }
@@ -269,6 +349,8 @@ pub(crate) struct Facts {
     /// The bytes the piece view of the first byte's slot reaches from the
     /// slot's first byte (0: none).
     pub(crate) view_bytes: u64,
+    /// Outside the pieces: the live ReBAR pool holding the first byte.
+    pub(crate) pool: Option<PoolAt>,
 }
 
 /// The entry row of a view at `generation` from `f`.
@@ -282,6 +364,20 @@ pub(crate) fn decide(generation: u32, f: &Facts) -> Row {
         return host(Reason::Typed);
     }
     let Some((at, len)) = f.range else { return host(Reason::Released) };
+    if !f.in_pieces
+        && let Some(pool) = f.pool
+    {
+        // The title's bytes where the card reads them: the pool is never moved while it lives.
+        if at.saturating_add(len) > pool.base + pool.bytes {
+            return host(Reason::NotInOnePool);
+        }
+        return match pool_slot_of(at, len, &pool) {
+            Some((slot, offset)) if stride <= 0xfff && len <= u64::from(u32::MAX) => {
+                Row::Direct { generation, slot, offset: offset as u32, length: len as u32, stride, format }
+            }
+            _ => host(Reason::NoView),
+        };
+    }
     let (Some(base), true) = (f.base, f.in_pieces) else { return host(Reason::Window) };
     let Some((start, bytes)) = f.piece else { return host(Reason::Released) };
     if at < start || at.saturating_add(len) > start + bytes {
@@ -326,20 +422,27 @@ pub(crate) fn resolve_entry(row: Row, generation: u32) -> Result<(u32, u64, u32)
 }
 
 /// What a shader resolves a placed record holding `address` to through its
-/// shape row, with the pieces' range from `base`.
-pub(crate) fn resolve_placed(row: Row, address: u64, base: Option<u64>) -> Result<(u32, u64, u32), Reason> {
+/// shape row, with the pieces' range from `base` and the live pools as the
+/// header gives them: the pools first (their ranges are exact), then the
+/// pieces' arithmetic.
+pub(crate) fn resolve_placed(row: Row, address: u64, base: Option<u64>, pools: &[Option<PoolAt>]) -> Result<(u32, u64, u32), Reason> {
     match row {
         Row::Host { reason, .. } => Err(reason),
         Row::Direct { offset, length, .. } => {
             let at = address + u64::from(offset);
+            if let Some(pool) = pool_holding(pools, at) {
+                let (slot, offset) = pool_slot_of(at, u64::from(length), &pool).ok_or(Reason::NotInOnePool)?;
+                return Ok((slot, offset, length));
+            }
             let (slot, offset) = base.and_then(|base| slot_of(at, base)).ok_or(Reason::Window)?;
             Ok((slot, offset, length))
         }
     }
 }
 
-/// The facts of a view, as the host finds them now.
-fn facts_of(view: &View, slots: &[Option<SlotView>]) -> Facts {
+/// The facts of a view, as the host finds them now, with the pools as the
+/// rows have them.
+fn facts_of(view: &View, slots: &[Option<SlotView>], pools: &[Option<PoolAt>]) -> Facts {
     let pc = |f: Form| match f {
         Form::Typed(format) => Form::Typed(crate::resource::pc_format(format)),
         f => f,
@@ -366,7 +469,11 @@ fn facts_of(view: &View, slots: &[Option<SlotView>]) -> Facts {
         }
         _ => (false, None, 0),
     };
-    Facts { srv, form, range, base, in_pieces, piece, view_bytes }
+    let pool = match range {
+        Some((at, _)) if !in_pieces && at != 0 => pool_holding(pools, at),
+        _ => None,
+    };
+    Facts { srv, form, range, base, in_pieces, piece, view_bytes, pool }
 }
 
 /// What happened, in order, for the rows ([`EVENTS`]).
@@ -383,6 +490,10 @@ enum Event {
     BufferEnded(u32, u32),
     /// The piece at this address was released.
     PieceLeft(u64),
+    /// A ReBAR pool at a title address, of so many bytes, its whole buffer.
+    PoolMade(u64, u64, ID3D12Resource),
+    /// The ReBAR pool at this title address was freed.
+    PoolFreed(u64),
     /// A host view heap: its CPU start, step and null slot.
     Heap(ID3D12DescriptorHeap, usize, u32, u32),
 }
@@ -437,6 +548,22 @@ pub(crate) fn piece_left(address: u64) {
     }
 }
 
+/// A ReBAR pool of `bytes` at title address `base` was made; `buffer` is
+/// its whole buffer (`crate::rebar_pool`, under its registry's lock).
+pub(crate) fn pool_made(base: u64, bytes: u64, buffer: &ID3D12Resource) {
+    if on() {
+        push(Event::PoolMade(base, bytes, buffer.clone()));
+    }
+}
+
+/// The ReBAR pool at `base` was freed: its rows turn HOST and its views
+/// null before the next submission.
+pub(crate) fn pool_freed(base: u64) {
+    if on() {
+        push(Event::PoolFreed(base));
+    }
+}
+
 /// A host view heap was made: its fixed slots are written at the next send.
 pub(crate) fn heap_made(heap: &ID3D12DescriptorHeap, cpu: usize, step: u32, null: u32) {
     if on() && null >= FIXED {
@@ -450,6 +577,14 @@ struct SlotView {
     resource: ID3D12Resource,
     first: u64,
     bytes: u64,
+    gpu: u64,
+}
+
+/// A live pool's views: where it is, its whole buffer, the card address of
+/// its first byte.
+struct PoolView {
+    at: PoolAt,
+    resource: ID3D12Resource,
     gpu: u64,
 }
 
@@ -478,26 +613,32 @@ struct Card {
 
 struct Rows {
     entries: Vec<[u32; 4]>,
-    /// The piece each DIRECT entry row names (0: none), and the entries by
-    /// piece (some may name another by now: checked when it leaves).
+    /// What each DIRECT entry row names, by its first address: a piece or a
+    /// pool (0: none); and the entries by it (some may name another by now:
+    /// checked when it leaves). Pieces and pools never share an address.
     entry_piece: Vec<u64>,
     by_piece: HashMap<u64, Vec<u32>>,
     shapes: Vec<[u32; 4]>,
     dirty_entries: Vec<u32>,
     dirty_shapes: Vec<u32>,
     slots: Vec<Option<SlotView>>,
+    /// The live pools, by their place in the header and view slots.
+    pools: [Option<PoolView>; POOLS as usize],
     heaps: Vec<HeapAt>,
     card: Option<Card>,
     /// The card buffers could not be made (said once).
     no_card: bool,
-    header: [u32; 8],
-    header_sent: Option<[u32; 8]>,
+    header: [u32; HEADER_WORDS],
+    header_sent: Option<[u32; HEADER_WORDS]>,
     twin: Option<(ID3D12Resource, u64, u64)>,
     staging: Vec<Staging>,
-    /// Entry rows written, DIRECT and HOST; shape rows written, DIRECT;
-    /// entries and shapes past the rows.
+    /// Entry rows written, DIRECT and HOST, DIRECT on a pool among the
+    /// first; shape rows written, DIRECT; entries and shapes past the rows;
+    /// pools made with no room among [`POOLS`].
     live_direct: u64,
     live_host: u64,
+    live_pool: u64,
+    pools_unseen: u64,
     shape_rows: u64,
     shape_direct: u64,
     past: u64,
@@ -527,15 +668,18 @@ impl Rows {
             dirty_entries: Vec::new(),
             dirty_shapes: Vec::new(),
             slots: (0..PIECE_VIEWS).map(|_| None).collect(),
+            pools: [const { None }; POOLS as usize],
             heaps: Vec::new(),
             card: None,
             no_card: false,
-            header: [0; 8],
+            header: [0; HEADER_WORDS],
             header_sent: None,
             twin: None,
             staging: Vec::new(),
             live_direct: 0,
             live_host: 0,
+            live_pool: 0,
+            pools_unseen: 0,
             shape_rows: 0,
             shape_direct: 0,
             past: 0,
@@ -556,19 +700,21 @@ impl Rows {
         for event in events {
             match event {
                 Event::Made(i, generation, view) => {
-                    let f = facts_of(&view, &self.slots);
+                    let pools = self.pool_ats();
+                    let f = facts_of(&view, &self.slots, &pools);
                     let row = decide(generation, &f);
-                    let piece = match (row, f.piece) {
-                        (Row::Direct { .. }, Some((start, _))) => start,
+                    let holder = match (row, f.piece, f.pool) {
+                        (Row::Direct { slot, .. }, _, Some(pool)) if slot >= POOL_SLOT0 => pool.base,
+                        (Row::Direct { .. }, Some((start, _)), _) => start,
                         _ => 0,
                     };
-                    self.set_entry(i, row, piece);
+                    self.set_entry(i, row, holder);
                 }
                 Event::Freed(i, generation) => {
                     self.set_entry(i, Row::Host { generation, reason: Reason::Released, stride: 0, format: 0 }, 0);
                 }
                 Event::Shape(n, view) => {
-                    let f = facts_of(&view, &[]);
+                    let f = facts_of(&view, &[], &[]);
                     self.set_shape(n, decide_shape(f.srv, f.form, f.range));
                 }
                 Event::BufferMade(first, slots, size, resource) => {
@@ -592,14 +738,30 @@ impl Rows {
                         }
                     }
                 }
-                Event::PieceLeft(start) => {
-                    for i in self.by_piece.remove(&start).unwrap_or_default() {
-                        if self.entry_piece.get(i as usize) != Some(&start) {
-                            continue;
-                        }
-                        let generation = self.entries[i as usize][0] & GENERATION_MASK;
-                        self.set_entry(i, Row::Host { generation, reason: Reason::Released, stride: 0, format: 0 }, 0);
+                Event::PieceLeft(start) => self.holder_left(start),
+                Event::PoolMade(base, bytes, resource) => {
+                    let Some(p) = self.pools.iter().position(Option::is_none) else {
+                        self.pools_unseen += 1;
+                        continue;
+                    };
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                    let at = PoolAt { base, bytes, first: POOL_SLOT0 + p as u32 * POOL_WINDOWS };
+                    for h in &self.heaps {
+                        write_pool(h, &at, Some(&resource));
                     }
+                    self.pools[p] = Some(PoolView { at, resource, gpu });
+                }
+                Event::PoolFreed(base) => {
+                    let Some(p) = self.pools.iter().position(|v| v.as_ref().is_some_and(|v| v.at.base == base)) else {
+                        continue;
+                    };
+                    if let Some(v) = self.pools[p].take() {
+                        for h in &self.heaps {
+                            write_pool(h, &v.at, None);
+                        }
+                    }
+                    self.holder_left(base);
                 }
                 Event::Heap(heap, cpu, step, null) => {
                     let h = HeapAt { _heap: heap, cpu, step, null };
@@ -608,6 +770,33 @@ impl Rows {
                 }
             }
         }
+    }
+
+    /// The piece or pool at `start` left: the entry rows naming it turn HOST.
+    fn holder_left(&mut self, start: u64) {
+        for i in self.by_piece.remove(&start).unwrap_or_default() {
+            if self.entry_piece.get(i as usize) != Some(&start) {
+                continue;
+            }
+            let generation = self.entries[i as usize][0] & GENERATION_MASK;
+            self.set_entry(i, Row::Host { generation, reason: Reason::Released, stride: 0, format: 0 }, 0);
+        }
+    }
+
+    /// The live pools' places, by their place in the header.
+    fn pool_ats(&self) -> [Option<PoolAt>; POOLS as usize] {
+        std::array::from_fn(|p| self.pools[p].as_ref().map(|v| v.at))
+    }
+
+    /// The card address of view slot `slot`'s first byte (a piece view or a
+    /// pool view), if it shows something.
+    fn view_gpu(&self, slot: u32) -> Option<u64> {
+        if slot < POOL_SLOT0 {
+            return self.slots.get(slot as usize)?.as_ref().map(|v| v.gpu);
+        }
+        let (p, k) = ((slot - POOL_SLOT0) / POOL_WINDOWS, (slot - POOL_SLOT0) % POOL_WINDOWS);
+        let v = self.pools.get(p as usize)?.as_ref()?;
+        (pool_view_bytes(v.at.bytes, k) != 0).then_some(v.gpu + u64::from(k) * LARGE)
     }
 
     fn set_entry(&mut self, i: u32, row: Row, piece: u64) {
@@ -625,12 +814,18 @@ impl Rows {
             return;
         }
         match Row::decode(self.entries[at]) {
-            Row::Direct { .. } => self.live_direct -= 1,
+            Row::Direct { slot, .. } => {
+                self.live_direct -= 1;
+                self.live_pool -= u64::from(slot >= POOL_SLOT0);
+            }
             Row::Host { generation: 0, reason: Reason::Unwritten, .. } => {}
             Row::Host { .. } => self.live_host -= 1,
         }
         match row {
-            Row::Direct { .. } => self.live_direct += 1,
+            Row::Direct { slot, .. } => {
+                self.live_direct += 1;
+                self.live_pool += u64::from(slot >= POOL_SLOT0);
+            }
             Row::Host { .. } => self.live_host += 1,
         }
         if piece != 0 && self.entry_piece[at] != piece {
@@ -664,6 +859,9 @@ impl Rows {
             if let Some(v) = v {
                 write_view(h, piece_view_slot(h.null, s as u32), Some((&v.resource, v.first, v.bytes)));
             }
+        }
+        for v in self.pools.iter().flatten() {
+            write_pool(h, &v.at, Some(&v.resource));
         }
         if let Some((twin, _, bytes)) = &self.twin {
             write_view(h, h.null - TWIN_FROM_NULL, Some((twin, 0, (*bytes).min(VIEW_MOST))));
@@ -704,16 +902,7 @@ impl Rows {
         }
         let base = crate::pieces::base().unwrap_or(0);
         let (twin_start, twin_bytes) = self.twin.as_ref().map_or((0, 0), |t| (t.1, t.2));
-        self.header = [
-            MAGIC,
-            ENTRY_ROWS,
-            base as u32,
-            (base >> 32) as u32,
-            twin_start as u32,
-            (twin_start >> 32) as u32,
-            twin_bytes as u32,
-            PIECE_VIEWS,
-        ];
+        self.header = header_words(base, twin_start, twin_bytes, &self.pool_ats());
     }
 
     /// Copies of the rows changed since the last batch, for submission
@@ -819,31 +1008,73 @@ impl Rows {
     fn line(&self) {
         let frames = self.frames.max(1) as f64;
         let take = |a: &AtomicU64| a.swap(0, Relaxed);
-        let (checks, direct, mismatches) = (take(&CHECKS[0]), take(&CHECKS[1]), take(&CHECKS[2]));
+        let [checks, by_piece, by_pool, mismatches, elsewhere] = CHECKS.each_ref().map(take);
         let reasons: Vec<String> =
             REASON_NAMES.iter().zip(&CHECK_HOST).map(|(name, n)| format!("{name} {}", take(n))).collect();
         let views = self.slots.iter().filter(|s| s.is_some()).count();
+        let pools = self.pools.iter().flatten().count();
         tracing::info!(
-            "table buffers rows (DARNER_TABLE_BUFFERS=rows): entry rows live {} (DIRECT {}, HOST {}), shape rows {} (DIRECT {}), \
-             piece views {views}, host heaps {}, row writes per frame (mean {:.1}, max {}), bytes uploaded per frame {:.0}, \
-             rows past the buffers {}; checks {checks}: direct {direct}, host {} by reason ({}), mismatches {mismatches}",
+            "table buffers rows (DARNER_TABLE_BUFFERS=rows): entry rows live {} (DIRECT {} of which on a ReBAR pool {}, HOST {}), \
+             shape rows {} (DIRECT {}), piece views {views}, ReBAR pools with views {pools} (made with no room {}), host heaps {}, \
+             row writes per frame (mean {:.1}, max {}), bytes uploaded per frame {:.0}, rows past the buffers {}; checks {checks}: \
+             direct by piece {by_piece}, direct by pool {by_pool} (the host path reading another copy {elsewhere}), host {} by \
+             reason ({}), mismatches {mismatches}",
             self.live_direct + self.live_host,
             self.live_direct,
+            self.live_pool,
             self.live_host,
             self.shape_rows,
             self.shape_direct,
+            self.pools_unseen,
             self.heaps.len(),
             self.writes_sum as f64 / frames,
             self.writes_most,
             self.bytes_sum as f64 / frames,
             self.past,
-            checks - direct,
+            checks - by_piece - by_pool,
             reasons.join(", "),
         );
     }
 }
 
 const LINE_EVERY: Duration = Duration::from_secs(5);
+
+/// The entry buffer's header: the pieces' first address, the heap twin's
+/// start and bytes, and per pool place its base, bytes (0: none) and first
+/// view slot.
+fn header_words(base: u64, twin_start: u64, twin_bytes: u64, pools: &[Option<PoolAt>]) -> [u32; HEADER_WORDS] {
+    let mut w = [0u32; HEADER_WORDS];
+    w[..8].copy_from_slice(&[
+        MAGIC,
+        ENTRY_ROWS,
+        base as u32,
+        (base >> 32) as u32,
+        twin_start as u32,
+        (twin_start >> 32) as u32,
+        twin_bytes as u32,
+        PIECE_VIEWS,
+    ]);
+    for (p, pool) in pools.iter().enumerate().take(POOLS as usize) {
+        if let Some(pool) = pool {
+            let at = HEADER_POOLS + 4 * p;
+            w[at..at + 4].copy_from_slice(&[pool.base as u32, (pool.base >> 32) as u32, pool.bytes as u32, pool.first]);
+        }
+    }
+    w
+}
+
+/// The views of pool `at` in every view slot it has, of `resource` (none:
+/// null views).
+fn write_pool(h: &HeapAt, at: &PoolAt, resource: Option<&ID3D12Resource>) {
+    for k in 0..POOL_WINDOWS {
+        let bytes = pool_view_bytes(at.bytes, k);
+        if bytes == 0 {
+            break;
+        }
+        let target = resource.map(|r| (r, u64::from(k) * LARGE, bytes));
+        write_view(h, piece_view_slot(h.null, at.first + k), target);
+    }
+}
 
 fn entry_bytes() -> u64 {
     HEADER_BYTES + u64::from(ENTRY_ROWS) * ROW_BYTES
@@ -892,8 +1123,14 @@ pub(crate) fn take(number: u64) -> Vec<CopyUp> {
     copies
 }
 
-/// Checks, DIRECT among them, mismatches; HOST by reason.
-static CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Checks; DIRECT by piece view, by pool view; mismatches; DIRECT by pool
+/// whose title buffer object's host copy is not in the pool. HOST by reason.
+static CHECKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const C_ALL: usize = 0;
+const C_PIECE: usize = 1;
+const C_POOL: usize = 2;
+const C_MISMATCH: usize = 3;
+const C_POOL_ELSEWHERE: usize = 4;
 static CHECK_HOST: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
 /// Mismatches logged.
 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -961,43 +1198,59 @@ pub(crate) fn check(record: Option<[u32; 3]>, view: Option<&View>) {
         } else if kind == crate::descriptor::RECORD_PLACED {
             let Some((n, address)) = crate::descriptor::placed_parts(record) else { return };
             let row = rows.shapes.get(n as usize).copied().unwrap_or([0; 4]);
-            resolve_placed(Row::decode(row), address, crate::pieces::base())
+            resolve_placed(Row::decode(row), address, crate::pieces::base(), &rows.pool_ats())
         } else {
             return;
         };
-        resolved.map(|(slot, offset, length)| {
-            (rows.slots.get(slot as usize).and_then(Option::as_ref).map(|v| v.gpu + offset), length)
-        })
+        resolved.map(|(slot, offset, length)| (slot, rows.view_gpu(slot).map(|gpu| gpu + offset), length))
     };
-    CHECKS[0].fetch_add(1, Relaxed);
-    let (card, length) = match resolved {
+    CHECKS[C_ALL].fetch_add(1, Relaxed);
+    let (slot, card, length) = match resolved {
         Err(reason) => {
             CHECK_HOST[reason as usize].fetch_add(1, Relaxed);
             return;
         }
         Ok(found) => found,
     };
-    CHECKS[1].fetch_add(1, Relaxed);
-    let host = host_bytes(view);
+    let by_pool = slot >= POOL_SLOT0;
+    CHECKS[if by_pool { C_POOL } else { C_PIECE }].fetch_add(1, Relaxed);
+    let range = match view {
+        View::Shader(r, None) => crate::resource::buffer_bytes(*r as crate::object::This).map(|(at, len)| (at as u64, len)),
+        _ => crate::descriptor::host::buffer_range(view),
+    };
+    let (host, live) = if by_pool {
+        // The pool's own whole buffer at the view's bytes: what a copy placed in the pool reads
+        // too. A title buffer object whose copy is not in the pool is counted: there the host
+        // path reads another copy.
+        if let Some((at, len)) = range
+            && crate::shadow::title_buffer_seen(at, len).is_some_and(|o| o.side != crate::shadow::ObjectSide::Pool)
+        {
+            CHECKS[C_POOL_ELSEWHERE].fetch_add(1, Relaxed);
+        }
+        let host = range.and_then(|(at, len)| Some((crate::rebar_pool::source(at as usize, len as usize)?.gpu, len)));
+        (host, range.is_some_and(|(at, len)| crate::rebar_pool::contains(at, len)))
+    } else {
+        // A DIRECT entry row names a live piece's bytes (a placed record's
+        // address is the title's, as on the host path).
+        let live = kind != 0
+            || range.is_some_and(|(at, len)| {
+                crate::pieces::piece_span(at).is_some_and(|(start, bytes)| at >= start && at + len <= start + bytes)
+            });
+        (host_bytes(view), live)
+    };
     let same = matches!((card, host), (Some(c), Some((h, len))) if c == h && u64::from(length) == len);
-    // A DIRECT entry row names a live piece's bytes (a placed record's
-    // address is the title's, as on the host path).
-    let live = kind != 0
-        || crate::descriptor::host::buffer_range(view).is_some_and(|(at, len)| {
-            crate::pieces::piece_span(at).is_some_and(|(start, bytes)| at >= start && at + len <= start + bytes)
-        });
     if same && live {
         return;
     }
-    CHECKS[2].fetch_add(1, Relaxed);
+    CHECKS[C_MISMATCH].fetch_add(1, Relaxed);
     if SAID.fetch_add(1, Relaxed) < 3 {
         tracing::warn!(
             record = format_args!("{:#x} {:#x}", record[1], record[2]),
-            rows = format_args!("{card:x?} {length} bytes"),
+            rows = format_args!("slot {slot} {card:x?} {length} bytes"),
             host = format_args!("{host:x?}"),
-            live_piece = live,
+            live,
             view = format_args!("{view:?}"),
-            "table buffers rows: a check differs: what the rows resolve against the host path's copy (DARNER_TABLE_BUFFERS=rows)"
+            "table buffers rows: a check differs: what the rows resolve against the host path's copy or the pool (DARNER_TABLE_BUFFERS=rows)"
         );
     }
 }
@@ -1015,7 +1268,74 @@ mod tests {
             in_pieces: true,
             piece,
             view_bytes: LARGE,
+            pool: None,
         }
+    }
+
+    const POOL_BASE: u64 = 0xd_8040_0000;
+    const POOL: PoolAt = PoolAt { base: POOL_BASE, bytes: 0x8c00_0000, first: POOL_SLOT0 + POOL_WINDOWS };
+
+    #[test]
+    fn pool_addresses_go_to_their_view_by_arithmetic() {
+        // 0x8c00_0000 bytes (2.19 GB): nine views of 2^28 bytes from their start, the last short.
+        assert_eq!(pool_view_bytes(POOL.bytes, 0), 1 << 29);
+        assert_eq!(pool_view_bytes(POOL.bytes, 8), 0x8c00_0000 - 8 * LARGE);
+        assert_eq!(pool_view_bytes(POOL.bytes, 9), 0);
+        assert_eq!(pool_view_bytes(3 << 30, POOL_WINDOWS - 1), LARGE);
+        assert_eq!(pool_view_bytes(3 << 30, POOL_WINDOWS), 0);
+        assert_eq!(pool_slot_of(POOL_BASE, 16, &POOL), Some((POOL.first, 0)));
+        assert_eq!(pool_slot_of(POOL_BASE + 3 * LARGE + 0x40, 0x100, &POOL), Some((POOL.first + 3, 0x40)));
+        // A view crossing into the next window is in the window of its first byte (it reaches 2^29).
+        assert_eq!(pool_slot_of(POOL_BASE + LARGE - 0x10, 0x100, &POOL), Some((POOL.first, LARGE - 0x10)));
+        // Below, past the end, across the end.
+        assert_eq!(pool_slot_of(POOL_BASE - 4, 4, &POOL), None);
+        assert_eq!(pool_slot_of(POOL_BASE + POOL.bytes, 4, &POOL), None);
+        assert_eq!(pool_slot_of(POOL_BASE + POOL.bytes - 4, 8, &POOL), None);
+        // Past its window's reach.
+        assert_eq!(pool_slot_of(POOL_BASE + 0x10, (1 << 29) - 0x8, &POOL), None);
+        let pools = [None, Some(POOL), None, None];
+        assert_eq!(pool_holding(&pools, POOL_BASE + 5), Some(POOL));
+        assert_eq!(pool_holding(&pools, POOL_BASE + POOL.bytes), None);
+        // Host slots: pool views below the piece views, both by the view slot field.
+        let null = (1 << 21) - 1;
+        assert_eq!(FIXED, 115);
+        assert_eq!(piece_view_slot(null, POOL_SLOT0), null - 115);
+        assert_eq!(piece_view_slot(null, POOL_SLOT0 + POOL_VIEWS - 1), null - 68);
+        assert!(POOL_SLOT0 + POOL_VIEWS <= 0x100);
+        // The header carries each pool's base, bytes and first view slot.
+        let h = header_words(0x10_0000_0000, 0, 0, &pools);
+        assert_eq!(h[0], u32::from_le_bytes(*b"tbr2"));
+        assert_eq!(&h[HEADER_POOLS..HEADER_POOLS + 4], &[0; 4]);
+        assert_eq!(&h[HEADER_POOLS + 4..HEADER_POOLS + 8], &[0x8040_0000, 0xd, 0x8c00_0000, POOL.first]);
+    }
+
+    #[test]
+    fn views_wholly_in_a_pool_are_direct_by_its_view() {
+        let pooled = |at: u64, len: u64| Facts {
+            in_pieces: false,
+            piece: None,
+            view_bytes: 0,
+            pool: Some(POOL),
+            ..facts((at, len), None)
+        };
+        let at = POOL_BASE + 2 * LARGE + 0x200;
+        assert_eq!(
+            decide(3, &pooled(at, 0x300)),
+            Row::Direct { generation: 3, slot: POOL.first + 2, offset: 0x200, length: 0x300, stride: 16, format: FORMAT_STRUCTURED }
+        );
+        let host = |row: Row| match row {
+            Row::Host { reason, .. } => reason,
+            Row::Direct { .. } => panic!("{row:?}"),
+        };
+        assert_eq!(host(decide(3, &pooled(POOL_BASE + POOL.bytes - 0x10, 0x20))), Reason::NotInOnePool);
+        assert_eq!(host(decide(3, &Facts { form: Form::Typed(41), ..pooled(at, 0x300) })), Reason::Typed);
+        assert_eq!(host(decide(3, &Facts { pool: None, ..pooled(at, 0x300) })), Reason::Window);
+        // A placed record in a pool: the pool's range first, by arithmetic from the header.
+        let shape = decide_shape(true, Form::Raw, Some((0x40, 0x80)));
+        let pools = [Some(POOL), None, None, None];
+        assert_eq!(resolve_placed(shape, POOL_BASE + LARGE, Some(0x10_0000_0000), &pools), Ok((POOL.first + 1, 0x40, 0x80)));
+        assert_eq!(resolve_placed(shape, POOL_BASE + POOL.bytes - 0x80, None, &pools), Err(Reason::NotInOnePool));
+        assert_eq!(resolve_placed(shape, POOL_BASE, None, &[None; 4]), Err(Reason::Window));
     }
 
     #[test]
@@ -1081,7 +1401,7 @@ mod tests {
         let null = (1 << 21) - 1;
         assert_eq!(piece_view_slot(null, 0), null - 67);
         assert_eq!(piece_view_slot(null, PIECE_VIEWS - 1), null - TWIN_FROM_NULL - 1);
-        assert_eq!(FIXED, 67);
+        assert_eq!(PIECES_FROM_NULL, 67);
         // An entry record resolves through a row of its own generation only.
         let row = Row::Direct { generation: 9, slot: 2, offset: 0x40, length: 0x80, stride: 0, format: FORMAT_RAW };
         assert_eq!(resolve_entry(row, 9), Ok((2, 0x40, 0x80)));
@@ -1090,9 +1410,9 @@ mod tests {
         assert_eq!(resolve_entry(freed, 9), Err(Reason::Released));
         // A placed record: its address plus the shape's offset, by arithmetic.
         let shape = decide_shape(true, Form::Structured(8), Some((0x100, 0x800)));
-        assert_eq!(resolve_placed(shape, base + LARGE + 0x1000, Some(base)), Ok((1, 0x1100, 0x800)));
-        assert_eq!(resolve_placed(shape, 0x1000, Some(base)), Err(Reason::Window));
-        assert_eq!(resolve_placed(shape, base, None), Err(Reason::Window));
+        assert_eq!(resolve_placed(shape, base + LARGE + 0x1000, Some(base), &[]), Ok((1, 0x1100, 0x800)));
+        assert_eq!(resolve_placed(shape, 0x1000, Some(base), &[]), Err(Reason::Window));
+        assert_eq!(resolve_placed(shape, base, None, &[]), Err(Reason::Window));
         assert_eq!(decide_shape(false, Form::Raw, Some((0, 4))), Row::Host { generation: 0, reason: Reason::NotSrv, stride: 0, format: 0 });
         assert!(matches!(decide_shape(true, Form::Raw, Some((1 << 33, 4))), Row::Host { reason: Reason::NoView, .. }));
     }

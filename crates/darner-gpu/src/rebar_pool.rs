@@ -455,6 +455,8 @@ pub(crate) fn make_on(device: &ID3D12Device, lowest: usize, highest: usize, size
                 ms,
                 "the title's write-combined pool is card memory the CPU maps: the title writes it where the card reads it, nothing copied or watched (DARNER_REBAR_POOLS)"
             );
+            // The table buffers' rows view the pool (`DARNER_TABLE_BUFFERS=rows`).
+            crate::table_buffers::rows::pool_made(base as u64, len as u64, &built.buffer);
             pools.push(Pool { base, len, built });
             // (Published before the caller hands the address on.)
             publish(&pools);
@@ -492,6 +494,8 @@ pub fn free(at: usize) -> bool {
     let pool = pools.remove(i);
     // (No placement is made in it from now on.)
     publish(&pools);
+    // Its rows turn HOST before the next submission (`DARNER_TABLE_BUFFERS=rows`).
+    crate::table_buffers::rows::pool_freed(at as u64);
     drop(pools);
     STATS[FREED].fetch_add(1, Ordering::Relaxed);
     tracing::info!(start = format_args!("{at:#x}"), mb = pool.len >> 20, "the title freed its pool in card memory (DARNER_REBAR_POOLS)");
