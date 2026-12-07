@@ -648,6 +648,9 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While a pipeline is bound (`State::bind`): whether the unordered views
+    /// of twins it names count as written ([`twin_uav_writes`]).
+    static TWIN_UAV_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// While a stage's tables are walked: whether small placed buffer views
     /// of them are read from copies on the card ([`crate::host::card_copy`]).
     static CARD_TABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -4112,6 +4115,12 @@ impl State {
         // dispatch first in a new recording sets its root signature, heaps
         // and pipeline instead of trusting the last recording's.
         self.follow_host_list(list);
+        // Whether the twins' unordered views this pipeline names count as
+        // written, for every `readable` of this bind (`DARNER_TWIN_READ_UAV`).
+        let _twin_uav = TwinUavWrites::set(twin_uav_writes(
+            twin_read_uav(),
+            p.stages.iter().map(|s| s.translated().writes),
+        ));
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]
@@ -9884,9 +9893,44 @@ fn bind_writes_depth(read_only: bool, pipeline: Option<bool>) -> bool {
     !read_only && pipeline != Some(false)
 }
 
+/// `DARNER_TWIN_READ_UAV=1`: an unordered view of a twin named by a pipeline
+/// none of whose programs store is a read of the twin, not a write the depth
+/// texture must be brought up to ([`readable`]). Off by default.
+pub(crate) fn twin_read_uav() -> bool {
+    crate::asked_for!("DARNER_TWIN_READ_UAV")
+}
+
+/// Whether the unordered views of twins a pipeline names count as written:
+/// always with `DARNER_TWIN_READ_UAV` off (`on`), else when any of its
+/// stages may store (`Translated::writes`, true when not known) or no stage
+/// is known.
+fn twin_uav_writes(on: bool, stages: impl IntoIterator<Item = bool>) -> bool {
+    if !on {
+        return true;
+    }
+    let mut stages = stages.into_iter().peekable();
+    stages.peek().is_none() || stages.any(|writes| writes)
+}
+
+/// Sets [`TWIN_UAV_WRITES`] for a bind; the value before it comes back
+/// when dropped.
+struct TwinUavWrites(bool);
+
+impl TwinUavWrites {
+    fn set(writes: bool) -> Self {
+        TwinUavWrites(TWIN_UAV_WRITES.replace(writes))
+    }
+}
+
+impl Drop for TwinUavWrites {
+    fn drop(&mut self) {
+        TWIN_UAV_WRITES.set(self.0);
+    }
+}
+
 #[cfg(test)]
 mod twin_tests {
-    use super::bind_writes_depth;
+    use super::{bind_writes_depth, twin_uav_writes};
 
     #[test]
     fn twin_a_bind_is_a_read_only_when_known_not_to_write() {
@@ -9895,6 +9939,14 @@ mod twin_tests {
         assert!(!bind_writes_depth(false, Some(false)));
         assert!(!bind_writes_depth(true, None));
         assert!(!bind_writes_depth(true, Some(true)));
+    }
+
+    #[test]
+    fn twin_a_view_is_a_read_only_when_no_stage_stores() {
+        assert!(twin_uav_writes(false, [false, false]));
+        assert!(twin_uav_writes(true, [false, true]));
+        assert!(twin_uav_writes(true, []));
+        assert!(!twin_uav_writes(true, [false, false]));
     }
 }
 
@@ -10688,10 +10740,15 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             list.texture_written(*resource as This);
             crate::readwatch::written(*resource as This, crate::readwatch::UAV);
             // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, true, crate::twintrace::Trigger::UnorderedView) {
+            // (`DARNER_TWIN_READ_UAV`: of a pipeline that never stores, a
+            // read: the twin brought up to date, not marked written.)
+            let write = TWIN_UAV_WRITES.get();
+            if !list.twin_use(*resource as This, true, write, crate::twintrace::Trigger::UnorderedView) {
                 crate::alias_rt::via(crate::alias_rt::Via::Bind, || {
                     crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
                 });
+            } else if !write {
+                crate::resource::TWINS[5].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.uav", &mut mark);

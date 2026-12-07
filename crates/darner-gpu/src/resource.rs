@@ -593,10 +593,12 @@ impl Drop for Twin {
 /// Colour twins alive, depth textures with unordered access left without
 /// one, and the copies recorded into depth textures and into twins since
 /// the last frame-rate line; then the marks left out since that line:
-/// depth targets bound only to test (`DARNER_TWIN_TEST_ONLY`).
+/// depth targets bound only to test (`DARNER_TWIN_TEST_ONLY`), unordered
+/// views of twins named by pipelines that never store
+/// (`DARNER_TWIN_READ_UAV`).
 #[cfg(windows)]
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Depth planes drawn from their twins by the pass since the last
 /// frame-rate line; and since the start, how often a depth plane's twin

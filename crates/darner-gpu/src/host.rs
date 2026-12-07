@@ -14670,7 +14670,8 @@ impl HostList {
     /// shortcut: every depth target bound for a draw counts as written
     /// (also when the draw only tests, unless `DARNER_TWIN_TEST_ONLY` and
     /// its view or pipeline cannot write), and every unordered access view a
-    /// shader names as written; views a shader picks from the heap by a
+    /// shader names as written (unless `DARNER_TWIN_READ_UAV` and no program
+    /// of the pipeline stores); views a shader picks from the heap by a
     /// computed index are not seen here at all. `trigger`: the use, for
     /// `DARNER_TWIN_TRACE` ([`crate::twintrace`]).
     pub(crate) fn twin_use(
@@ -20657,6 +20658,11 @@ impl Meter {
         let test_only = crate::resource::TWINS[4].swap(0, Ordering::Relaxed);
         if test_only > 0 || crate::draw::twin_test_only() {
             twin_marks += &format!(", marks left out: {:.1} depth binds that only test", test_only as f64 / frames);
+        }
+        let read_uav = crate::resource::TWINS[5].swap(0, Ordering::Relaxed);
+        if read_uav > 0 || crate::draw::twin_read_uav() {
+            twin_marks += if twin_marks.is_empty() { ", marks left out: " } else { ", " };
+            twin_marks += &format!("{:.1} unordered views of programs that never store", read_uav as f64 / frames);
         }
         // Depth planes drawn from their twins.
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
