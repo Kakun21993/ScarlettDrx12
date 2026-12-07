@@ -32,6 +32,13 @@
 //! No structure buffer has a card range that meets streamed memory's address
 //! range ([`structure_buffer`]), so a name is one kind or the other.
 //!
+//! The title's compacted-size asks are answered from the host structure's
+//! own post-build information (emitted into a buffer of ours at the build,
+//! copied into the host copy of the title's destination on the same list),
+//! and a compaction copy compacts the host structure to the size the card
+//! wrote there ([`copied`]). This is the compaction on this path;
+//! `DARNER_HW_RT_COMPACT` (`super`'s queue) is not used here.
+//!
 //! A top level is built from the title's instances with every bottom level's
 //! name replaced by its host structure's card address ([`INSTANCES`]: an
 //! instance naming no host structure gets mask 0 and no structure, counted).
@@ -238,8 +245,22 @@ const C_BOUND_EMPTY: usize = 41;
 /// Ours: index buffers clamped on the card, vertex buffers sanitised.
 const C_CLAMPED: usize = 42;
 const C_SANITISED: usize = 43;
+/// Compaction copies, the bytes before and after; compaction copies of a
+/// structure built without `ALLOW_COMPACTION`, of one whose compacted size
+/// the card had not written (both made clones); updates whose compacted
+/// size is not their build's; compacted sizes asked of a structure built
+/// without `ALLOW_COMPACTION`, asked where the call's post-build buffer could
+/// not be made (not answered).
+const C_COMPACTED: usize = 44;
+const C_COMPACTED_FROM: usize = 45;
+const C_COMPACTED_TO: usize = 46;
+const C_COMPACT_UNFLAGGED: usize = 47;
+const C_COMPACT_UNREAD: usize = 48;
+const C_UPDATE_RESIZED: usize = 49;
+const C_POST_UNFLAGGED: usize = 50;
+const C_POST_NO_BUFFER: usize = 51;
 /// Builds refused, by [`Refusal`]; then prebuilds answered 0, by the same.
-const C_REFUSED: usize = 44;
+const C_REFUSED: usize = 52;
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 const C_COUNT: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
 static C: [AtomicU64; C_COUNT] = [const { AtomicU64::new(0) }; C_COUNT];
@@ -337,7 +358,64 @@ struct Structure {
     updatable: bool,
     /// A top level: the bottom levels alive when it was built.
     holds: Option<Arc<Holds>>,
+    /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted
+    /// structure is not compacted again).
+    compactable: bool,
+    /// Where the card writes the compacted size of the full build it stands
+    /// on (a [`PostBuild`] and its qword), kept through its updates: the size
+    /// the title is given (only a full build asks) and sizes a compaction
+    /// copy's destination from.
+    compacted: Option<(Arc<PostBuild>, u32)>,
+    /// An updated structure: where the card writes its newest update's
+    /// compacted size.
+    updated: Option<(Arc<PostBuild>, u32)>,
 }
+
+impl Structure {
+    /// The qword of `slot` as the card wrote it; 0 until then (volatile:
+    /// written behind the CPU's back).
+    fn qword(slot: &(Arc<PostBuild>, u32)) -> u64 {
+        // SAFETY: the mapping of a buffer of at least `slot + 1` qwords, alive
+        // while `post` is; the card writes it whole.
+        unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) }
+    }
+
+    /// The size a compaction copy recorded now compacts it to, if the card
+    /// has written it: not 0 and no more than the structure. The copy reads
+    /// the structure as its newest update left it: that update's compacted
+    /// size once the card has run the update, else its full build's. The
+    /// title compacts two fills after the build and updates the structure
+    /// every fill in between, so the copy is recorded before the card has run
+    /// the last update; the build's size is written whenever the title has
+    /// read it. An update's size, written, that is larger than the range the
+    /// title gave refuses the copy, counted ([`placed`]); whether updates
+    /// change it at all is counted ([`Structure::resized`]).
+    fn compacted_size(&self) -> Option<u64> {
+        let n = [&self.updated, &self.compacted].into_iter().flatten().map(Self::qword).find(|&n| n != 0)?;
+        (n <= self.size).then_some(n)
+    }
+
+    /// Its newest update's compacted size, written, is not its full build's.
+    fn resized(&self) -> bool {
+        let written = |slot: &Option<(Arc<PostBuild>, u32)>| slot.as_ref().map(Self::qword).filter(|&n| n != 0);
+        matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
+    }
+}
+
+/// A buffer the host builds of one call write their compacted sizes into
+/// (D3D12 post-build information), a qword a structure built with
+/// `ALLOW_COMPACTION`: mapped, zero until the card has written it. Held by
+/// the structures whose sizes it has (read at a compaction copy) and by the
+/// list that writes it.
+struct PostBuild {
+    resource: ID3D12Resource,
+    data: *mut u8,
+}
+
+// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
+unsafe impl Send for PostBuild {}
+// SAFETY: as above.
+unsafe impl Sync for PostBuild {}
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Structure {}
@@ -1125,31 +1203,56 @@ pub(crate) fn rehydrated(list: crate::object::This, count: u32, descs: *const u8
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest,
-/// source, mode)`: a clone of the source's host structure, made at its
-/// destination, in its block, when its size fits the range the title gave it
-/// ([`placed`]).
+/// source, mode)`: a copy in the compacting mode (D3D12's, 1) of a source
+/// built with `ALLOW_COMPACTION` whose compacted size the card has written
+/// compacts the host structure to that size; any other copy is a clone,
+/// counted by why. The copy is made at its destination, in its block, when
+/// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u32) {
     if super::manager().is_none() {
         return;
     }
+    const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     add(C_CALL_COPIES, 1);
-    if mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
+    if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
         add(C_COPY_OTHER_MODE, 1);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.contains(&mode) {
             said.push(mode);
-            tracing::warn!(mode, "host ray tracing: a structure copy of a mode other than clone; made as a clone");
+            tracing::warn!(
+                mode,
+                "host ray tracing: a structure copy of a mode other than clone and compact; made as a clone"
+            );
         }
     }
-    // The bytes the copy needs: the map is not held over the title's arena
-    // entries ([`placed`]).
-    let Some(size) = map().as_ref().and_then(|m| m.get(&source)).map(|from| from.size) else {
+    // The compacted size when this copy compacts, read once (the card
+    // writes it), and the bytes the copy needs: the map is not held over the
+    // title's arena entries ([`placed`]).
+    let sized = map().as_ref().and_then(|m| m.get(&source)).map(|from| {
+        let compact = (mode == COMPACT)
+            .then(|| {
+                if !from.compactable {
+                    add(C_COMPACT_UNFLAGGED, 1);
+                    return None;
+                }
+                let n = from.compacted_size();
+                if n.is_none() {
+                    add(C_COMPACT_UNREAD, 1);
+                }
+                n
+            })
+            .flatten();
+        (compact, compact.unwrap_or(from.size))
+    });
+    let Some((compact, size)) = sized else {
         add(C_COPY_WITHOUT, 1);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
     };
-    let Some(block) = placed(dest, size, "a copy") else { return };
+    let Some(block) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+        return;
+    };
     let block = Carried(block);
     let recorded = crate::list::external(
         list,
@@ -1162,21 +1265,54 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
                 gone(m, dest);
                 return false;
             };
-            let (from_gpu, top, holds, updatable) = (from.gpu, from.top, from.holds.clone(), from.updatable);
+            let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+            // A compacted structure takes updates as its source did (the title
+            // updates it in place, in the range of the compacted size) and is
+            // not compacted again; a clone keeps the source's flags and
+            // compacted size.
+            let (updatable, compactable, compacted, updated) = match compact {
+                Some(_) => (from.updatable, false, None, None),
+                None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+            };
+            if let Some(n) = compact {
+                add(C_COMPACTED, 1);
+                add(C_COMPACTED_FROM, from.size);
+                add(C_COMPACTED_TO, n);
+            }
             let from_resource = from.resource.clone();
             let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
                 gone(m, dest);
                 return false;
             };
+            let how = if compact.is_some() {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
+            } else {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+            };
             // SAFETY: an open list; both structures live while the list holds them.
             unsafe {
                 l4.ResourceBarrier(&[uav_barrier()]);
-                l4.CopyRaytracingAccelerationStructure(dest, from_gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+                l4.CopyRaytracingAccelerationStructure(dest, from_gpu, how);
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
             l.keep(&from_resource);
             l.keep(block);
-            put(m, dest, Structure { resource: block.clone(), gpu: dest, size, lease: None, top, updatable, holds });
+            put(
+                m,
+                dest,
+                Structure {
+                    resource: block.clone(),
+                    gpu: dest,
+                    size,
+                    lease: None,
+                    top,
+                    updatable,
+                    holds,
+                    compactable,
+                    compacted,
+                    updated,
+                },
+            );
             add(C_COPIES, 1);
             if top && shown().insert(dest) {
                 show_from(l, dest, block.clone());
@@ -1709,6 +1845,13 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     // lease (an offset in it).
     let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
     let mut scratch_len = 0u64;
+    // A qword of the call's post-build buffer for each structure built with
+    // ALLOW_COMPACTION (one taken by a structure skipped below stays unused).
+    let post = {
+        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
+        (compactable > 0).then(|| post_build(compactable)).flatten()
+    };
+    let mut slots = 0u32;
     // The top levels built for the first time: heap slots show them once
     // their list is submitted.
     let mut firsts: Vec<(u64, ID3D12Resource)> = Vec::new();
@@ -1787,10 +1930,35 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
         if job.top && job.block.is_some() && shown().insert(job.dest) {
             firsts.push((job.dest, resource.clone()));
         }
+        // Its compacted size's qword.
+        let compactable = flags & ALLOW_COMPACTION != 0;
+        let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            slots += 1;
+            (p.clone(), slots - 1)
+        });
+        let at = slot.as_ref().map(|s| s.1);
+        // (an update keeps the full build's qword of the structure it updates,
+        // and its own is its newest update's, [`Structure::compacted_size`])
+        if updating && m.get(&job.dest).is_some_and(Structure::resized) {
+            add(C_UPDATE_RESIZED, 1);
+        }
+        let (compacted, updated) =
+            if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
         put(
             m,
             job.dest,
-            Structure { resource, gpu, size, lease, top: job.top, updatable: flags & 0x1 != 0, holds },
+            Structure {
+                resource,
+                gpu,
+                size,
+                lease,
+                top: job.top,
+                updatable: flags & 0x1 != 0,
+                holds,
+                compactable,
+                compacted,
+                updated,
+            },
         );
         descs.push((
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -1800,6 +1968,8 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
                 ScratchAccelerationStructureData: 0,
             },
             job.dest,
+            k,
+            at,
         ));
         let counter = match (rehydrate, job.top, updating) {
             (true, ..) => C_REHYDRATES,
@@ -1826,7 +1996,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             // The structures stay unbuilt this time: they are taken out.
             add(C_NO_MEMORY, 1);
             let mut m = map();
-            for (_, dest) in &descs {
+            for (_, dest, ..) in &descs {
                 m.as_mut().and_then(|m| gone(m, *dest));
             }
             if !written.is_empty() {
@@ -1841,18 +2011,28 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     // this list (skinned vertices, our passes).
     let mut before = vec![uav_barrier()];
     before.extend(readable(true));
-    // SAFETY: an open list; our leases are in unordered access.
+    if let Some(p) = &post {
+        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
+    // SAFETY: an open list; our leases are in unordered access, the
+    // post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
     l.used_pipeline("[layer: host ray-tracing builds]");
     // SAFETY: an open list; the structures, scratch and inputs live while
     // the list holds them; the geometry descriptions live through the calls.
     unsafe {
-        for ((desc, _), at) in descs.iter_mut().zip(&scratch_at) {
+        // (the post-build buffer's GPU address: a live buffer)
+        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
+        for ((desc, _, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            l4.BuildRaytracingAccelerationStructure(desc, None);
+            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: post_gpu + 8 * u64::from(s),
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            });
+            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         let mut after = vec![uav_barrier()];
         after.extend(readable(false));
@@ -1861,25 +2041,62 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
     for (dest, resource) in firsts {
         show_from(l, dest, resource);
     }
-    give_sizes(l, &jobs);
+    let answered: Vec<(usize, Option<u32>)> = descs.iter().map(|d| (d.2, d.3)).collect();
+    give_sizes(l, post.as_ref(), &jobs, &answered);
     drop(jobs);
     passes
 }
 
-/// After the builds of [`record_jobs`] on `l`, each title ask for a
-/// compacted size of a structure built here is answered with the size the
-/// structure has now (no compaction: a compaction copy is a clone of that
-/// size): written into the host copy of the title's destination, declared
-/// written, as `super`'s answers are.
-fn give_sizes(l: &HostList, jobs: &[Job]) {
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
-    let sizes: BTreeMap<u64, u64> = {
-        let m = map();
-        let Some(m) = m.as_ref() else { return };
-        jobs.iter().filter(|j| !j.posts.is_empty()).filter_map(|j| m.get(&j.dest).map(|s| (j.dest, s.size))).collect()
+/// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build
+/// flag.
+const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer)
+/// when it cannot be made, and then the call's structures have no compacted
+/// size.
+fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
+    let made = crate::host::host().and_then(|h| h.shared_buffer_own(qwords * 8));
+    let Some((resource, data)) = made else {
+        add(C_NO_MEMORY, 1);
+        return None;
     };
-    for job in jobs.iter().filter(|j| !j.posts.is_empty()) {
-        let Some(&size) = sizes.get(&job.dest) else { continue };
+    crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
+    // SAFETY: the mapping of a buffer of that many bytes.
+    unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
+    Some(Arc::new(PostBuild { resource, data }))
+}
+
+/// After the builds of [`record_jobs`] on `l` (their post-build information
+/// written into `post`, in unordered access), each title ask for a compacted
+/// size of a structure built here (`built`: the job and its qword, if any) is
+/// answered: the qword copied from `post` into the host copy of the title's
+/// destination, declared written, so that the title reads it where it reads
+/// it (the title's own copy into its readback buffer reads the host copy). A
+/// destination that has no copy is not answered (counted).
+fn give_sizes(l: &HostList, post: Option<&Arc<PostBuild>>, jobs: &[Job], built: &[(usize, Option<u32>)]) {
+    if let Some(post) = post {
+        // SAFETY: an open list; the buffer was written by this list's builds.
+        unsafe {
+            l.list.ResourceBarrier(&[
+                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                uav_barrier(),
+            ]);
+        }
+        l.keep(&post.resource);
+        l.hold(Box::new(post.clone()));
+    }
+    for &(k, slot) in built {
+        let job = &jobs[k];
+        if job.posts.is_empty() {
+            continue;
+        }
+        let (Some(post), Some(slot)) = (post, slot) else {
+            // Built without ALLOW_COMPACTION, or the call's post-build buffer
+            // could not be made.
+            let why = if job.flags & ALLOW_COMPACTION == 0 { C_POST_UNFLAGGED } else { C_POST_NO_BUFFER };
+            add(why, job.posts.len() as u64);
+            continue;
+        };
         for &dest in &job.posts {
             let Some(copy) = crate::shadow::find(dest, 8).filter(|c| c.left(dest) >= 8) else {
                 add(C_POST_NO_COPY, 1);
@@ -1888,15 +2105,12 @@ fn give_sizes(l: &HostList, jobs: &[Job]) {
             copy.refresh(l, dest, 8);
             copy.gpu_writes(l, dest, 8);
             l.keep(&copy.buffer);
-            // SAFETY: a live buffer.
-            let at = unsafe { copy.buffer.GetGPUVirtualAddress() } + copy.offset(dest);
-            let words = [(0u64, size as u32), (4, (size >> 32) as u32)]
-                .map(|(k, v)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + k, Value: v });
-            // SAFETY: an open list; the copy is written as `super`'s answers
-            // write it (promoted from the common state, and back).
+            // SAFETY: an open list; both buffers live while the list holds
+            // them; the copy goes back to the common state after (as `super`'s
+            // answers leave it).
             unsafe {
-                l4.WriteBufferImmediate(2, words.as_ptr(), None);
-                l4.ResourceBarrier(&[transition(
+                l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(slot), 8);
+                l.list.ResourceBarrier(&[transition(
                     &copy.buffer,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COMMON,
@@ -1905,6 +2119,8 @@ fn give_sizes(l: &HostList, jobs: &[Job]) {
             add(C_POST_GIVEN, 1);
         }
     }
+    // SAFETY: an open list.
+    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -2067,8 +2283,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// The census's totals ([`super::census::Totals`]) on this path: bottom
 /// levels built (builds and rehydrates), updated, top levels built, nothing
 /// deferred, evicted or rebuilt (none is), top-level look-ups that found no
-/// host structure, then compaction's counts, the bytes of structure memory
-/// alive (blocks and slabs).
+/// host structure, compaction copies and their bytes before and after
+/// (none deferred), the bytes of structure memory alive (blocks and slabs).
 pub(crate) fn census_totals() -> super::census::Totals {
     let (_, arena, _, other) = block_counts();
     let (_, _, _, slabs) = slab_counts();
@@ -2081,14 +2297,14 @@ pub(crate) fn census_totals() -> super::census::Totals {
             0,
             0,
             got(C_BOUND_EMPTY),
-            0,
-            0,
-            0,
+            got(C_COMPACTED),
+            got(C_COMPACTED_FROM),
+            got(C_COMPACTED_TO),
             0,
         ],
         waiting: 0,
         bytes: arena + other + slabs,
-        compacting: false,
+        compacting: true,
         awaiting: 0,
     }
 }
@@ -2159,6 +2375,19 @@ pub(crate) fn report_line() {
         got(C_NO_LIST),
         got(C_CLAMPED),
         got(C_SANITISED),
+    );
+    tracing::info!(
+        "host ray tracing (larp) compaction: copies {} ({} MB to {} MB), of a structure without ALLOW_COMPACTION {}, \
+         before the card wrote its size {} (both cloned); updates whose compacted size moved {}; sizes asked of a \
+         structure without ALLOW_COMPACTION {}, without a post-build buffer {}",
+        got(C_COMPACTED),
+        got(C_COMPACTED_FROM) >> 20,
+        got(C_COMPACTED_TO) >> 20,
+        got(C_COMPACT_UNFLAGGED),
+        got(C_COMPACT_UNREAD),
+        got(C_UPDATE_RESIZED),
+        got(C_POST_UNFLAGGED),
+        got(C_POST_NO_BUFFER),
     );
     let refused: Vec<String> = Refusal::ALL
         .iter()
