@@ -2399,6 +2399,17 @@ fn create() -> anyhow::Result<Host> {
                 Err(e) => tracing::warn!(error = %e, "the driver's shader cache could not be switched off"),
             }
         }
+        // The card's maker, for the translator's AMD lowering switches (`DARNER_LOOP_EXIT`,
+        // `DARNER_JOIN_EDGES`: on by default on AMD cards; ported from CNF-Larp 2026-12-06e).
+        let vendor = crate::indirect::vendor(&device).unwrap_or(0);
+        darner_shader::emit::set_host_vendor(vendor);
+        if vendor == 0x1002 {
+            tracing::info!(
+                loop_exit = darner_shader::emit::loop_exit(),
+                join_edges = darner_shader::emit::join_edges(),
+                "AMD card: the translator's AMD lowering switches (DARNER_LOOP_EXIT, DARNER_JOIN_EDGES) on unless 0"
+            );
+        }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();

@@ -729,6 +729,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// `DARNER_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to a
+    /// counted header) whose one predecessor counted the iteration and folded the limit into
+    /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
+    latch_next: HashMap<usize, V>,
     particle_knee: Option<f32>,
     small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
@@ -1263,8 +1267,11 @@ pub fn sampled_marks_on() -> bool {
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware, whether it reads table buffers, and
 /// whether the host's ray-tracing structures hold triangles alone
-/// ([`super::hw_rt_triangles_only`], from `DARNER_HW_RT` and `DARNER_HW_RT_HOST`).
-pub fn host_settings() -> [u32; 6] {
+/// ([`super::hw_rt_triangles_only`], from `DARNER_HW_RT` and `DARNER_HW_RT_HOST`), and the
+/// AMD lowering switches as this host takes them ([`super::loop_exit`] bit 0,
+/// [`super::join_edges`] bit 1: their default follows the host's vendor, which the switches'
+/// names in the key do not see).
+pub fn host_settings() -> [u32; 7] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
@@ -1272,6 +1279,7 @@ pub fn host_settings() -> [u32; 6] {
         host_rdna(),
         u32::from(super::shader::table_buffers()),
         u32::from(super::hw_rt_triangles_only()),
+        u32::from(super::loop_exit()) | u32::from(super::join_edges()) << 1,
     ]
 }
 
@@ -2223,6 +2231,7 @@ impl<'a> Lower<'a> {
             small_particle_weight: None,
             particle_source_scale: None,
             counters: HashMap::new(),
+            latch_next: HashMap::new(),
             trips: HashMap::new(),
             #[cfg(test)]
             loop_caps: Vec::new(),
@@ -15463,6 +15472,13 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.latch_next.contains_key(&b) => {
+                // (`DARNER_LOOP_EXIT`: counted and limited by the branch that led here)
+                let next = self.latch_next[&b];
+                let c = self.cur;
+                self.counters.get_mut(&t).expect("header").1.push((next, c));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 if self.exit_caps.values().any(|&(h, _)| h == t) {
                     // The loop's exit stops it (`find_exit_caps`).
@@ -15506,7 +15522,17 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                // (`DARNER_LOOP_EXIT`: a latch of its own behind this branch is counted here,
+                // and the limit leaves through the branch's other side, the loop's exit)
+                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                    let (ok, next) = self.count_ahead(h, pred::IULT);
+                    self.latch_next.insert(taken, next);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
+                    let (stop, next) = self.count_ahead(h, pred::IUGE);
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -15656,6 +15682,60 @@ impl<'a> Lower<'a> {
         let t = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(t, Tag::Counter);
         t
+    }
+
+    /// `DARNER_LOOP_EXIT` ([`super::loop_exit`]): the loop header `latch` jumps back to, when IR
+    /// block `latch` is a latch whose only predecessor is `from` (branching to it or to
+    /// `other`) and `other` lies outside the loop. `from` then counts the iteration and leaves
+    /// through `other` at the limit, as a branch straight back to a header does: the loop keeps
+    /// its one exit, where the latch's own count would add a second one, a return from the
+    /// program ([`Self::abort_block`]). That second exit (a return inside each loop) is what
+    /// made AMD's compiler keep the values of the whole program live through its loops
+    /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144). Ported from CNF-Larp 2026-12-06e
+    /// (`larp-shader` `Lower::folded_latch`, cool_fox 6becc5fc2).
+    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+        // (Not where the other side is itself a back edge, "continue" of an outer loop: that
+        // edge must keep its own count, `count_iteration`, which the fold would skip.)
+        if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
+            return None;
+        }
+        let LaneExit::Jump(h) = self.x.st.exits[latch] else { return None };
+        if !self.counters.contains_key(&h) || self.rpo[h] > self.rpo[latch] || h == latch {
+            return None;
+        }
+        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        if preds(latch).any(|q| q != from) {
+            return None;
+        }
+        // the natural loop of the back edge latch -> h
+        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut work = vec![latch];
+        // (`h` starts inside, so the walk never goes past it)
+        while let Some(n) = work.pop() {
+            for q in preds(n) {
+                if inside.insert(q) {
+                    work.push(q);
+                }
+            }
+        }
+        (!inside.contains(&other)).then_some(h)
+    }
+
+    /// The count of loop `to`'s next iteration and its comparison with the limit by `p`, made
+    /// in the current block; the caller hands the count to the header's phi
+    /// ([`Self::folded_latch`]). Ported from CNF-Larp 2026-12-06e (`Lower::count_ahead`).
+    fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
+        let c = self.cur;
+        let (phi, _) = self.counters[&to];
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, phi, one);
+        self.s.m.tag(phi, Tag::Counter);
+        self.s.m.tag(next, Tag::Counter);
+        let limit = self.loop_cap(to);
+        let limit = self.s.m.i32(limit);
+        let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        (over, next)
     }
 
     /// A forward edge into loop header `to` (from DXIL block `via`) starts

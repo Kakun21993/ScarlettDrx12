@@ -1472,3 +1472,66 @@ fn a_scalar_memory_load_that_may_cross_a_page_reads_each_part_through_its_own_pa
     };
     assert_eq!(memory_masks(&load(8)), (x8, vec![1, 1, 1, 1]));
 }
+
+/// A loop whose test sits at its header and whose back edge is a block of its own (a latch
+/// reached only from the header's branch, whose other side leaves the loop): lanes run while
+/// v5 < v0, v5 counting up ([`super::super::loop_exit`]).
+const LATCH_LOOP: [u32; 8] = [
+    0x7E0A_0280, // v_mov_b32 v5, 0
+    0xBE90_047E, // s_mov_b64 s[16:17], exec
+    0x7DA8_0B00, // loop: v_cmpx_gt_u32 exec, v0, v5
+    0xBF88_0002, // s_cbranch_execz done
+    0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+    0xBF82_FFFC, // s_branch loop
+    0xBEFE_0410, // done: s_mov_b64 exec, s[16:17]
+    S_ENDPGM,
+];
+
+/// [`LATCH_LOOP`] lowered with `DARNER_LOOP_EXIT` and `DARNER_JOIN_EDGES` as `amd` says
+/// (`None`: as the host and the environment say).
+fn lower_latch_loop(wave64: bool, amd: Option<(bool, bool)>) -> Lowered {
+    let before = super::super::AMD_LOWER_HERE.replace(amd);
+    let out = lower_wave(&LATCH_LOOP, vec![], vec![], wave64);
+    super::super::AMD_LOWER_HERE.set(before);
+    out.expect("the latch loop lowers")
+}
+
+/// `DARNER_LOOP_EXIT` (ported from CNF-Larp 2026-12-06e): off, the latch counts the
+/// iteration and leaves the program from the abort block at the limit; on, the header's
+/// branch counts it and leaves through the loop's own exit, so no abort block is made.
+#[test]
+fn loop_exit_folds_the_latch_count_into_the_loops_exit() {
+    for wave64 in [false, true] {
+        let off = lower_latch_loop(wave64, Some((false, false)));
+        assert!(off.has_abort, "off: the latch leaves at the limit (wave64 {wave64})");
+        let on = lower_latch_loop(wave64, Some((true, false)));
+        assert!(!on.has_abort, "on: the loop's exit takes the limit (wave64 {wave64})");
+        // (the count's compare moves from the latch to the header's branch: no compare more)
+        assert_eq!(off.cmp_preds, on.cmp_preds, "wave64 {wave64}");
+        assert_ne!(off.dxil, on.dxil);
+    }
+}
+
+/// `DARNER_LOOP_EXIT` and `DARNER_JOIN_EDGES` off (the default off AMD cards: the tests' host
+/// is told of no card) leave a translation as it was before they were ported: the latch loop
+/// as the tree before the port wrote it (BLAKE3 of the DXIL, recorded there).
+#[test]
+fn amd_lowering_off_changes_no_translation() {
+    for wave64 in [false, true] {
+        let unset = lower_latch_loop(wave64, None);
+        let off = lower_latch_loop(wave64, Some((false, false)));
+        assert_eq!(unset.dxil, off.dxil, "wave64 {wave64}");
+        let both = lower_latch_loop(wave64, Some((true, true)));
+        assert!(!both.has_abort);
+    }
+    let hex = |b: &[u8]| blake3::hash(b).to_hex().to_string();
+    let got = [false, true].map(|w| hex(&lower_latch_loop(w, Some((false, false))).dxil));
+    assert_eq!(got, BEFORE_THE_PORT, "the latch loop's translation changed with the AMD switches off");
+}
+
+/// [`amd_lowering_off_changes_no_translation`]'s DXIL hashes (wave32, wave64), from the tree
+/// before the AMD lowering port.
+const BEFORE_THE_PORT: [&str; 2] = [
+    "da668285663a083993a4a0b11314800950e163b6c4e84ed47a046f97880ab8ed",
+    "9c91c2bf4b6eb8352ec5e0e532299a0c61241536cf115b3c38f8eb52662be61c",
+];

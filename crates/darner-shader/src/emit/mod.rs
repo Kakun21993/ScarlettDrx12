@@ -631,6 +631,111 @@ pub fn builder_fences() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
+/// Whether this runs under Wine (its ntdll exports `wine_get_version`), for the AMD switches'
+/// default ([`amd_default`]). Ported from CNF-Larp 2026-12-06e (`larp-shader` `emit::on_wine`).
+fn on_wine_amd() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// The host GPU's PCI vendor id (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel; 0 not known): set by
+/// `darner-gpu` when the host device is made, before the first translation.
+static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator the host GPU's PCI vendor id, for the AMD switches below.
+pub fn set_host_vendor(id: u32) {
+    HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The default of a switch for AMD's D3D12 shader compiler: what is asked (`1` / `0`), else on
+/// where the host GPU is AMD's on Windows (never measured under vkd3d-proton), off elsewhere.
+/// Ported from CNF-Larp 2026-12-06e (`larp-shader` `emit::amd_default`).
+fn amd_default(asked: Option<bool>, vendor: u32, wine: bool) -> bool {
+    asked.unwrap_or(vendor == AMD && !wine)
+}
+
+/// A switch for AMD's compiler ([`amd_default`]); `asked` keeps what the environment says.
+fn amd_switch(asked: &std::sync::OnceLock<Option<bool>>, name: &str) -> bool {
+    let asked = *asked.get_or_init(|| match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    amd_default(asked, HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed), on_wine_amd())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`loop_exit`] and [`join_edges`] for a test's thread alone.
+    pub(crate) static AMD_LOWER_HERE: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
+/// branch whose other side leaves the loop) meets its iteration limit in that branch and
+/// leaves through the loop's own exit, as a loop whose branch goes straight back already does,
+/// instead of returning from the program at the latch. That return inside each loop made AMD's
+/// compiler keep the values of the whole program live through its loops
+/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
+/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
+/// AMD cards on Windows (measured on an RX 7900 XT by CNF-Larp; [`amd_default`]); `0` / `1`
+/// say otherwise. Part of the translation: the shader cache keys on it (by name, and its value
+/// as this host takes it in `lower::host_settings`). Ported from CNF-Larp 2026-12-06e
+/// (cool_fox 6becc5fc2, homie amd-test ca64b8f7f).
+pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some((on, _)) = AMD_LOWER_HERE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch(&ASKED, "DARNER_LOOP_EXIT")
+}
+
+/// `DARNER_JOIN_EDGES`: empty edge blocks are left out of the module
+/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
+/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
+/// Exact: no instruction moves. On by default on AMD cards on Windows (measured on an RX
+/// 7900 XT by CNF-Larp; [`amd_default`]); `0` / `1` say otherwise. Part of the translation:
+/// the shader cache keys on it. Ported from CNF-Larp 2026-12-06e (cool_fox 1e316adbe, homie
+/// amd-test ca64b8f7f).
+pub fn join_edges() -> bool {
+    #[cfg(test)]
+    if let Some((_, on)) = AMD_LOWER_HERE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch(&ASKED, "DARNER_JOIN_EDGES")
+}
+
+#[cfg(test)]
+#[test]
+fn amd_switches_default_on_amd_windows_only() {
+    assert!(amd_default(None, AMD, false));
+    assert!(!amd_default(None, AMD, true));
+    assert!(!amd_default(None, 0x10DE, false));
+    assert!(!amd_default(None, 0x8086, false));
+    assert!(!amd_default(None, 0, false));
+    assert!(amd_default(Some(true), 0x10DE, false));
+    assert!(!amd_default(Some(false), AMD, false));
+}
+
 /// Whether a load by address in a program that walks the title's structures
 /// takes the copy an earlier load of the same 64 KiB page found, without a
 /// look in the directory of its own (`lower.rs` `memory_near`;

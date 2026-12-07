@@ -103,6 +103,30 @@ fn split_wave_lds_loop() {
     translate_tile(true).expect("translate the LDS loop on a wave32 host");
 }
 
+/// The LDS loop with the AMD lowering switches (`DARNER_LOOP_EXIT`, `DARNER_JOIN_EDGES`,
+/// ported from CNF-Larp 2026-12-06e) on: it translates, and passes the DXIL validator where
+/// there is one.
+#[test]
+fn split_wave_lds_loop_with_the_amd_lowering() {
+    let off = translate_tile(true).expect("off").dxil;
+    for amd in [(true, false), (false, true), (true, true)] {
+        let before = super::AMD_LOWER_HERE.replace(Some(amd));
+        let shader = translate_tile(true);
+        super::AMD_LOWER_HERE.set(before);
+        let shader = shader.unwrap_or_else(|e| panic!("{amd:?}: {e}"));
+        if amd.0 {
+            assert_ne!(shader.dxil, off, "{amd:?}");
+        }
+        match super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            Ok(mut v) => {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).unwrap_or_else(|e| panic!("{amd:?}: DXIL validation failed: {e}"));
+            }
+            Err(_) => eprintln!("no dxil.dll; validation skipped"),
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires a wave32-capable D3D12 device (SM 6.6)"]

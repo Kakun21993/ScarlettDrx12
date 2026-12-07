@@ -1340,6 +1340,12 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`DARNER_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // to one join, as DXC writes them; before the latches are made one.
+        // Ported from CNF-Larp 2026-12-06e.)
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
