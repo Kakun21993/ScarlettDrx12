@@ -1,0 +1,241 @@
+//! `image_load` of integer textures as integers (`DARNER_INT_IMAGE_LOAD=1`,
+//! `lower/int_image.rs`). Ported from larp (larpcity), commit 0a53b79.
+
+use super::lower;
+use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+use crate::{io, ir, resource, structure};
+
+const S_ENDPGM: u32 = 0xBF81_0000;
+
+const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+    0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+}
+
+const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+    [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+}
+
+const fn s_load_dwordx8(dst: u8, base: u8) -> [u32; 2] {
+    [0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+}
+
+const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+    0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+}
+
+const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+    (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+}
+
+const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+    [
+        0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+        ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+    [
+        0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+        0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+    ]
+}
+
+fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
+    // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = aux)
+    // s4: UAV output table -> s[8:11]
+    // s6: SRV image table  -> s[16:23]
+    let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(&s_load_dwordx8(16, 6));
+    for i in 0..4u8 {
+        words.push(vop1(0x001, i + 1, i as u16));
+    }
+    words.extend_from_slice(&image_load_2d(5, 1, 16, 1));
+    words.extend_from_slice(body);
+    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.push(S_ENDPGM);
+
+    let table = |user_data: u8, slot: u8| RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let used = |kind: ResourceType, dwords: u8, user_data: u8, slot: u8| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords,
+        user_data,
+        slot,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            table(4, 1),
+            table(6, 2),
+        ],
+        used: vec![used(ResourceType::Uav, 4, 4, 1), used(ResourceType::Srv, 8, 6, 2)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let stage_io = io::raise(&p, &native).expect("io::raise");
+    lower::int_image::TEST_ON.set(true);
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &stage_io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    lower::int_image::TEST_ON.set(false);
+    lowered.expect("lower").dxil
+}
+
+/// Extract symbol and named-struct strings from a DXIL bitcode stream
+/// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
+fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
+    let start = dxil.windows(4).position(|w| w == b"BC\xc0\xde").expect("BC magic in DXIL");
+    let bc = &dxil[start + 4..];
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl Bits<'_> {
+        fn read(&mut self, n: usize) -> u64 {
+            let mut v = 0u64;
+            for i in 0..n {
+                let byte = self.data[self.pos / 8];
+                let bit = (byte >> (self.pos % 8)) & 1;
+                v |= u64::from(bit) << i;
+                self.pos += 1;
+            }
+            v
+        }
+        fn vbr(&mut self, width: usize) -> u64 {
+            let mask = (1u64 << (width - 1)) - 1;
+            let mut v = 0u64;
+            let mut shift = 0;
+            loop {
+                let chunk = self.read(width);
+                v |= (chunk & mask) << shift;
+                if chunk >> (width - 1) == 0 {
+                    return v;
+                }
+                shift += width - 1;
+            }
+        }
+        fn align32(&mut self) {
+            let rem = self.pos % 32;
+            if rem != 0 {
+                self.pos += 32 - rem;
+            }
+        }
+    }
+    let mut b = Bits { data: bc, pos: 0 };
+    let mut stack: Vec<(u64, usize)> = Vec::new();
+    let mut names = Vec::new();
+    while b.pos + 2 <= bc.len() * 8 {
+        let width = stack.last().map_or(2, |s| s.1);
+        let abbrev = b.read(width);
+        match abbrev {
+            0 => {
+                b.align32();
+                if stack.pop().is_none() {
+                    break;
+                }
+            }
+            1 => {
+                let id = b.vbr(8);
+                let new_width = b.vbr(4) as usize;
+                b.align32();
+                let _len_words = b.read(32);
+                stack.push((id, new_width));
+            }
+            3 => {
+                let code = b.vbr(6);
+                let n = b.vbr(6) as usize;
+                let mut ops = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ops.push(b.vbr(6));
+                }
+                let blk = stack.last().map(|s| s.0);
+                if blk == Some(14) && code == 1 && ops.len() > 1 {
+                    // VALUE_SYMTAB_BLOCK: [val_id, chars...]
+                    let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    names.push(s);
+                } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+                    // TYPE_BLOCK STRUCT_NAME: [chars...]
+                    let s: String = ops.iter().map(|&c| c as u8 as char).collect();
+                    names.push(s);
+                }
+            }
+            _ => break,
+        }
+    }
+    names
+}
+
+#[test]
+fn int_image_load_emits_texture_load_i32() {
+    // v_cvt_f32_u32 v0, v5
+    let names = dxil_names(&emit_image_load_cs(&[vop1(0x006, 0, 256 + 5)]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    assert!(names.iter().any(|n| n == "dx.types.ResRet.i32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+}
+
+#[test]
+fn int_image_load_through_bitwise_mask_emits_texture_load_i32() {
+    // v_and_b32 v6, 0xff, v5 (literal); v_cvt_f32_u32 v0, v6
+    let names = dxil_names(&emit_image_load_cs(&[vop2(0x1b, 6, 5, 255), 0xff, vop1(0x006, 0, 256 + 6)]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+}
+
+#[test]
+fn float_image_load_stays_texture_load_f32() {
+    // v_add_f32 v0, v5, v3
+    let names = dxil_names(&emit_image_load_cs(&[vop2(0x03, 0, 3, 256 + 5)]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+}
+
+#[test]
+fn float_abs_bit_hack_stays_texture_load_f32() {
+    // v_and_b32 v6, 0x7fffffff, v5; v_add_f32 v0, v6, v3
+    let names = dxil_names(&emit_image_load_cs(&[vop2(0x1b, 6, 5, 255), 0x7fff_ffff, vop2(0x03, 0, 3, 256 + 6)]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+}
+
+#[test]
+fn mixed_shift_and_float_stays_texture_load_f32() {
+    // v_lshrrev_b32 v6, 16, v5; v_add_f32 v0, v5, v6
+    let names = dxil_names(&emit_image_load_cs(&[vop2(0x16, 6, 5, 128 + 16), vop2(0x03, 0, 6, 256 + 5)]));
+    assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+}

@@ -178,6 +178,8 @@ const KEYED: [&str; 64] = [
     "DARNER_FAR_EARLY_OUTS",
     // (hit-triangle vertices read from the host's pool of positions)
     "DARNER_HW_RT_POSITIONS",
+    // (integer textures loaded as integers, `lower/int_image.rs`)
+    "DARNER_INT_IMAGE_LOAD",
 ];
 
 /// What identifies a translation beside its container: the translator
