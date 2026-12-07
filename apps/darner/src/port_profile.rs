@@ -8,9 +8,9 @@
 //! why, is in `docs/port-profile.md`; that table and [`SWITCHES`] are kept together.
 //!
 //! Left out on purpose (`docs/port-profile.md`, "Held out"): `DARNER_PORTED_HOOKS` (it brings the
-//! port source's stream pager, which is `DARNER_STREAM_ARENA`'s question), `DARNER_TEX_DISCARD`,
-//! `DARNER_STREAM_ARENA`, `DARNER_INPLACE_VIEW`, the kept-mip cap and card-only mips, the idle
-//! window drop and the low-RAM copy refusal.
+//! port source's stream pager, which is `DARNER_STREAM_ARENA`'s question), `DARNER_STREAM_ARENA`,
+//! `DARNER_INPLACE_VIEW` (D3D12 refuses tiles on title memory), `DARNER_ALIAS_ON_CARD` and
+//! `DARNER_WC_ON_DEMAND` (bench crashes).
 
 use std::collections::BTreeMap;
 
@@ -23,10 +23,20 @@ pub(crate) const SWITCHES: &[(&str, &str)] = &[
     // Windows in card memory the CPU maps (GPU_UPLOAD heap), up to 4096 MB, while the card's use
     // stays under its 80 % line, as the port source's `WINDOW_MAPPED_MOST` with `may_place`.
     ("DARNER_WINDOWS_BAR_MB", "4096"),
-    // The title's alias (scene) pool left uncommitted, a touched page committed on fault.
-    ("DARNER_ALIAS_ON_CARD", "1"),
-    // The write-combined (render-target) heap reserved, its pages committed as handed out.
-    ("DARNER_WC_ON_DEMAND", "1"),
+    // Left out after bench runs (2026-12-07): `DARNER_ALIAS_ON_CARD` was on in every run that
+    // crashed a few minutes into the route and off in the runs that did not; `DARNER_WC_ON_DEMAND`
+    // saved nothing (the title takes 2048 of the heap's 2199 MB at once) and was on in those
+    // crashes too.
+    // Streamed texture pages given back once on the card (with the guards' take-back), mips kept
+    // on the card only under the port source's kept-mip cap.
+    ("DARNER_TEX_DISCARD", "1"),
+    ("DARNER_PORTED_CARD_ONLY_MIPS", "1"),
+    // Idle windows let go after the port source's 10 s (2-5 s when RAM or the card is short),
+    // and no new card copies while the PC has under 768 MB of RAM free.
+    ("DARNER_PORTED_WINDOW_IDLE_MS", "10000"),
+    ("DARNER_PORTED_RAM_FLOOR_MB", "768"),
+    // Page-buffer tiles over title memory the title freed are given back (every 60 frames).
+    ("DARNER_PAGE_BUFFERS_TRIM", "1"),
     // Host textures placed in 64 MiB heaps (D3D12 Memory Allocator), grown by the port's rule.
     ("DARNER_TEXHEAP", "1"),
     ("DARNER_PORTED_TEXHEAP_GROW", "1"),
@@ -309,7 +319,7 @@ mod tests {
     fn held_out_switches_are_not_in_the_profile() {
         for held in [
             "DARNER_PORTED_HOOKS",
-            "DARNER_TEX_DISCARD",
+            "DARNER_ALIAS_ON_CARD",
             "DARNER_STREAM_ARENA",
             "DARNER_INPLACE_VIEW",
             "DARNER_KEPT_MIPS_MB",
