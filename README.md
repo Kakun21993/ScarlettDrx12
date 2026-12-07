@@ -920,7 +920,7 @@ For logs and tests:
 
 </details>
 
-<details><summary><b>Memory and VRAM</b> (80 settings)</summary>
+<details><summary><b>Memory and VRAM</b> (82 settings)</summary>
 
 | Setting | Values | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
@@ -1026,6 +1026,8 @@ For logs and tests:
 | `DARNER_RT_HEAP_MB` | a number of MB, above the game's own and at most 24576 | the game's own: 2199 MB on Series X, 1277 MB on Series S | Makes the game's render-target memory bigger: on Series X so a full-size 3840x2160 scene fits (it otherwise stops at its out-of-memory check), on Series S for a picture larger than 1920x1080 (set by itself to 2199 MB with a 3840x2160 output). 8000 ran on an RTX 5090; 12000 upset the game. Only for the known retail build. |
 | `DARNER_SCENE_POOL_MB` | a number of MB, above 710 and below 4096 (Series S: above 297, at most 710) | the game's own 710 MB (Series S: 297 MB) | Makes the game's scene memory pool bigger, needed with DARNER_RT_HEAP_MB for a full-size 3840x2160 scene on Series X, or a 3840x2160 output on Series S. Only for the known retail build. |
 | `DARNER_TILE_HEAP_MB` | a number of MiB, 1024 to 6236 | the game's own 6236 MiB | Series X only: makes the game's streaming heap smaller, for a PC with little RAM (all game memory is pinned RAM here). The author of the change (Simo) reports on 16 GB of RAM, RX 9070 and Ryzen 7 5700X3D: the stock size was OOM-killed, 3977 ran through with at least 1.8 GB of RAM free and a p99 frame time of 80 ms against 150-238 ms; not measured by us. Below 1024 the game stops at start. Only for the known retail build. | Less room for what the game streams in. |
+| `DARNER_GPU_UPLOAD` | 0 = off | on where the PC has it (not set) | *For testing.* 0 runs as if the PC had no Resizable BAR (no GPU upload heaps), to measure those paths on a PC that has it: the heap twin, ReBAR pools, windows, game buffers and list scratch in card memory the CPU writes, the strides table on the card and shared aliases all take their ways without it, and the launcher's AMD guard sees the same. The log says `card memory the CPU maps supported=false forced=true`; no start notice. | Slower, as on such a PC. |
+| `DARNER_GPU_UPLOAD_MB` | a number of MiB | no budget (not set) | *For testing.* Holds what Darner keeps in card memory the CPU writes (Resizable BAR) to this many MiB at once; past it, each request takes the way it takes without such memory. 256 is about the size of the BAR when Resizable BAR is off. The log says when requests are refused. | Slower the lower it is. |
 
 </details>
 

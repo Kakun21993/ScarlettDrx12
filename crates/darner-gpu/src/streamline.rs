@@ -1213,9 +1213,12 @@ pub fn card_hardware_rt() -> Option<bool> {
 
 /// Whether the game's card offers GPU upload heaps (memory of its own the CPU maps: Resizable
 /// BAR, and a Windows and driver that have them), asked of a device of our own; `None`: no
-/// device.
+/// device. No with `DARNER_GPU_UPLOAD=0` (for testing, `crate::barcap`), as the game's host says.
 pub fn card_upload_heaps() -> Option<bool> {
     let device = game_device()?;
+    if crate::barcap::forced_off() {
+        return Some(false);
+    }
     let mut options = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: writes `options` of the given size.
     let ok = unsafe {

@@ -189,12 +189,19 @@ pub(crate) fn heap_private(at: usize, len: usize) {
 fn make(start: usize, end: usize) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
     if !host.mapped_card_memory() {
+        if crate::barcap::forced_off() {
+            return Err("GPU upload heaps taken away for testing (DARNER_GPU_UPLOAD=0)".into());
+        }
         return Err("the driver has no GPU upload heaps".into());
     }
     if !crate::watch::can_track(start, end, false) {
         return Err("the kernel does not watch its writes".into());
     }
     let len = end - start;
+    // (`DARNER_GPU_UPLOAD_MB`, for testing: past the budget, as if there were no such memory.)
+    if !crate::barcap::take(len as u64) {
+        return Err(format!("{} MB is over the budget of card memory the CPU maps (DARNER_GPU_UPLOAD_MB)", len >> 20));
+    }
     // (A heap's memory starts zeroed, as the title's fresh memory is.)
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: len as u64,
@@ -204,8 +211,16 @@ fn make(start: usize, end: usize) -> Result<(), String> {
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    unsafe { host.device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("no GPU upload heap of {} MB: {e}", len >> 20))?;
-    let heap = heap.ok_or("no heap")?;
+    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+    let Some(heap) = heap.filter(|_| made.is_ok()) else {
+        crate::barcap::give_back(len as u64);
+        return Err(match made {
+            Err(e) => format!("no GPU upload heap of {} MB: {e}", len >> 20),
+            Ok(()) => "no heap".into(),
+        });
+    };
+    // (From here on the budget's bytes go back when the heap goes, on every path.)
+    crate::barcap::hang(&heap, len as u64);
     // (`DARNER_RESIDENCY_PRIORITY`: card memory the CPU maps.)
     crate::host::prioritise(&host.device, &heap);
     let buffer = place_plain(&host.device, &heap, 0, len as u64).map_err(|e| format!("no buffer: {e}"))?;

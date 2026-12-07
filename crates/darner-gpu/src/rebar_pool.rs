@@ -423,7 +423,13 @@ pub fn make(lowest: usize, highest: usize, size: usize, align: usize) -> Option<
     let host = crate::host::host()?;
     if !host.mapped_card_memory() {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!("ReBAR pool: the driver has no GPU upload heaps (DARNER_REBAR_POOLS)"));
+        SAID.call_once(|| {
+            if crate::barcap::forced_off() {
+                tracing::warn!("ReBAR pool: GPU upload heaps taken away for testing (DARNER_GPU_UPLOAD=0; DARNER_REBAR_POOLS)");
+            } else {
+                tracing::warn!("ReBAR pool: the driver has no GPU upload heaps (DARNER_REBAR_POOLS)");
+            }
+        });
         return None;
     }
     let base = make_on(&host.device, lowest, highest, size, align)?;
@@ -442,9 +448,19 @@ pub(crate) fn make_on(device: &ID3D12Device, lowest: usize, highest: usize, size
         STATS[MISSED].fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    // (`DARNER_GPU_UPLOAD_MB`, for testing: past the budget, the title's pool is reserved as
+    // before. Taken here, not in `build`: nothing allocates while `steer` holds the stretches.)
+    if !crate::barcap::take(len as u64) {
+        STATS[MISSED].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     let started = std::time::Instant::now();
     let steered = steer(lowest, highest, len, align, || build(device, len));
     let ms = started.elapsed().as_secs_f64() * 1000.0;
+    match &steered.result {
+        Ok((_, built)) => crate::barcap::hang(&built.heap, len as u64),
+        Err(_) => crate::barcap::give_back(len as u64),
+    }
     match steered.result {
         Ok((base, built)) => {
             let mut pools = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());

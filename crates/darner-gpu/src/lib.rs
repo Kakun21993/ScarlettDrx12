@@ -242,6 +242,10 @@ mod port;
 mod port_cbv;
 #[cfg(windows)]
 mod heap_twin;
+/// For testing: no card memory the CPU maps (`DARNER_GPU_UPLOAD=0`), or a budget for it
+/// (`DARNER_GPU_UPLOAD_MB`).
+#[cfg(windows)]
+mod barcap;
 /// The title's announcements of graphics heap writes (`DARNER_HEAP_ANNOUNCE`), for the
 /// heap's twin; told by `apps/darner`'s detours.
 #[cfg(windows)]

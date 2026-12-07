@@ -23226,10 +23226,22 @@ impl Host {
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
-    /// that offer it); logged once.
+    /// that offer it); logged once. No with `DARNER_GPU_UPLOAD=0` (for testing,
+    /// `crate::barcap`): every user of such memory asks here first.
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
+            if crate::barcap::forced_off() {
+                // (No start notice: the player asked for it.)
+                // (The line as the plain one, then why: logs are read for "supported=".)
+                tracing::info!(
+                    supported = false,
+                    forced = true,
+                    why = "DARNER_GPU_UPLOAD=0, for testing: the heap twin, ReBAR pools, windows, title buffers and list scratch in BAR, the strides table on the card and shared aliases take their ways without it",
+                    "card memory the CPU maps"
+                );
+                return false;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: writes `options` of the given size.
             let ok = unsafe {
@@ -23280,6 +23292,11 @@ impl Host {
         if !self.mapped_card_memory() {
             return None;
         }
+        // (`DARNER_GPU_UPLOAD_MB`, for testing: past the budget, as if there were no such memory.)
+        let held = crate::barcap::committed(size);
+        if !crate::barcap::take(held) {
+            return None;
+        }
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -23327,12 +23344,18 @@ impl Host {
         });
         match made {
             Ok(()) => {
-                let buffer = buffer?;
+                let Some(buffer) = buffer else {
+                    crate::barcap::give_back(held);
+                    return None;
+                };
+                crate::barcap::hang(&buffer, held);
                 crate::residency::placed(&buffer, size);
                 crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::OtherMapped);
                 Some((buffer, data.cast()))
             }
             Err(e) => {
+                // (A buffer made before the failure goes with `buffer`, holding nothing of the budget.)
+                crate::barcap::give_back(held);
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
             }

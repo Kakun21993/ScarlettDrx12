@@ -1961,11 +1961,17 @@ fn amd_loss_guard(guard: Option<&str>, upload_heaps: impl FnOnce() -> bool) -> V
 }
 
 /// Whether the game's card has GPU upload heaps, asked by a process of our own (`darner
-/// hardware-rt`, as [`card_has_hardware_rt`]). `false` when it cannot tell.
+/// hardware-rt`, as [`card_has_hardware_rt`]). `false` when it cannot tell. `gpu_upload` is
+/// `DARNER_GPU_UPLOAD` from the settings (`0`: taken away for testing), passed on so that the
+/// question is answered as the game's host will answer it.
 #[cfg(windows)]
-fn card_has_upload_heaps() -> bool {
+fn card_has_upload_heaps(gpu_upload: Option<&str>) -> bool {
     let Ok(program) = std::env::current_exe() else { return false };
-    std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    if let Some(v) = gpu_upload {
+        command.env("DARNER_GPU_UPLOAD", v);
+    }
+    command
         .arg("hardware-rt")
         .env_remove("DARNER_LOG_FILE")
         .stdin(std::process::Stdio::null())
@@ -1975,7 +1981,7 @@ fn card_has_upload_heaps() -> bool {
 }
 
 #[cfg(not(windows))]
-fn card_has_upload_heaps() -> bool {
+fn card_has_upload_heaps(_gpu_upload: Option<&str>) -> bool {
     false
 }
 
@@ -2816,7 +2822,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && darner_hle::streamline::adapter_name().is_some_and(|c| amd_card(&c))
     {
         let guard = s.get("DARNER_AMD_LOSS_GUARD").cloned().or_else(|| std::env::var("DARNER_AMD_LOSS_GUARD").ok());
-        for (k, v) in amd_loss_guard(guard.as_deref(), card_has_upload_heaps) {
+        // (`DARNER_GPU_UPLOAD=0`, for testing: the guard sees the card as the game will.)
+        let gpu_upload = s.get("DARNER_GPU_UPLOAD").cloned().or_else(|| std::env::var("DARNER_GPU_UPLOAD").ok());
+        for (k, v) in amd_loss_guard(guard.as_deref(), || card_has_upload_heaps(gpu_upload.as_deref())) {
             s.insert(k.to_owned(), v.to_owned());
             println!("{}", tr_format("play.amd_loss_guard", &[&k, &v]));
         }
