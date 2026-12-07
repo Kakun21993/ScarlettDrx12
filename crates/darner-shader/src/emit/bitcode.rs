@@ -377,6 +377,32 @@ impl Module {
         })
     }
 
+    /// Each typed buffer load and store: its function, its handle's
+    /// annotation (kind, format) and a store's mask. (Ported from larp
+    /// (larpcity), commit ca51378.)
+    #[cfg(test)]
+    pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
+        self.insts.iter().filter_map(move |inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            let name = self.funcs[*func as usize].name.as_str();
+            let store = name.starts_with("dx.op.bufferStore.");
+            if !store && !name.starts_with("dx.op.bufferLoad.") {
+                return None;
+            }
+            let V::Inst(handle) = *args.get(1)? else { return None };
+            let Op::Call(annotate, props) = &self.insts[handle as usize].op else { return None };
+            if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+                return None;
+            }
+            let V::Const(props) = *props.get(2)? else { return None };
+            let Const::Aggregate(values) = &self.consts[props as usize].1 else { return None };
+            let [kind, format] = values.as_slice() else { return None };
+            let props = [self.int_value(V::Const(*kind))?, self.int_value(V::Const(*format))?];
+            let mask = if store { self.int_value(*args.last()?) } else { None };
+            Some((name, props, mask))
+        })
+    }
+
     /// Whether `v` is computed from a value masked with `!3` (a test's look at an address).
     #[cfg(test)]
     pub(super) fn clears_low_bits(&self, v: V) -> bool {

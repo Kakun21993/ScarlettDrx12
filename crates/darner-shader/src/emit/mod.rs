@@ -105,6 +105,8 @@ mod filter3d_tests;
 mod heap_atomic_tests;
 #[cfg(test)]
 mod int_image_load_tests;
+#[cfg(test)]
+mod uint_view_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
@@ -1005,6 +1007,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
     lower::intersect::note_program(container);
+    // (whether its typed accesses through the classifiers' view are unsigned)
+    lower::uint_view::note_program(container);
     with_program_loop_limit(container, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

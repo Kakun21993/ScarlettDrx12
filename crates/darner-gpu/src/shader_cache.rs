@@ -112,7 +112,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 65] = [
+const KEYED: [&str; 66] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -180,6 +180,8 @@ const KEYED: [&str; 65] = [
     "DARNER_HW_RT_POSITIONS",
     // (integer textures loaded as integers, `lower/int_image.rs`)
     "DARNER_INT_IMAGE_LOAD",
+    // (the classifiers' typed accesses unsigned, `lower/uint_view.rs`)
+    "DARNER_UINT_CLASSIFIERS",
 ];
 
 /// What identifies a translation beside its container: the translator

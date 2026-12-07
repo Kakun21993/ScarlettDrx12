@@ -49,6 +49,7 @@ mod cube_array;
 use cube_array::cube_arrays;
 mod trips;
 pub(super) mod int_image;
+pub(super) mod uint_view;
 pub(crate) mod keep_old;
 pub(crate) mod lds_batch;
 
@@ -126,6 +127,10 @@ pub(crate) struct Lowered {
     pub cmp_preds: Vec<u8>,
     #[cfg(test)]
     pub selects: usize,
+    /// Each typed buffer load and store: function, handle annotation and a
+    /// store's mask ([`bitcode::Module::typed_buffer_accesses`]).
+    #[cfg(test)]
+    pub typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
     /// Each loop's iteration limit, by header in block order.
     #[cfg(test)]
     #[allow(dead_code, reason = "kept for tests that check loop caps; none reads it yet")]
@@ -3059,6 +3064,13 @@ impl<'a> Lower<'a> {
             cmp_preds: self.s.m.cmp_preds(),
             #[cfg(test)]
             selects: self.s.m.select_count(),
+            #[cfg(test)]
+            typed_buffer_accesses: self
+                .s
+                .m
+                .typed_buffer_accesses()
+                .map(|(name, props, mask)| (name.to_owned(), props, mask))
+                .collect(),
             #[cfg(test)]
             loop_caps: self.loop_caps,
             dxil: self.s.finish(),
@@ -14412,6 +14424,9 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
+        // The classifiers' scalar unsigned view ([`uint_view`]): typed
+        // accesses through it are unsigned, the bits as they are.
+        let scalar_uint = self.scalar_uint(src, used, typed, d16);
         // The element the console's range check sees, before the host's
         // byte offset is made from it.
         let asked = index;
@@ -14762,12 +14777,21 @@ impl<'a> Lower<'a> {
                 if count != 4 || *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                args.push(self.handle(site, src, false, (10 | u, 0x409))?);
-                args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                for x in vals {
-                    args.push(self.as_float(x));
+                if scalar_uint {
+                    // Unsigned integers, as they are (DXIL asks a full mask
+                    // of a scalar view's typed store too).
+                    args.push(self.handle(site, src, false, (10 | u, 0x105))?);
+                    args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                    args.extend(vals);
+                    (69, "bufferStore.i32")
+                } else {
+                    args.push(self.handle(site, src, false, (10 | u, 0x409))?);
+                    args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                    for x in vals {
+                        args.push(self.as_float(x));
+                    }
+                    (69, "bufferStore.f32")
                 }
-                (69, "bufferStore.f32")
             } else {
                 match index {
                     // A raw buffer (stride 1) written by index: the index is the byte.
@@ -14846,16 +14870,24 @@ impl<'a> Lower<'a> {
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let h = self.handle(site, src, false, (10 | u, 0x409))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
-                c,
-                "bufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                68,
-                &[h, index, iu],
-            )
+            if scalar_uint {
+                // Unsigned integers.
+                let h = self.handle(site, src, false, (10 | u, 0x105))?;
+                let i32t = self.s.t.i32;
+                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
+            } else {
+                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                self.s.op(
+                    c,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h, index, iu],
+                )
+            }
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -14939,7 +14971,8 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = self.as_int(x);
+            // (Integers already through the unsigned view.)
+            let x = if scalar_uint { x } else { self.as_int(x) };
             self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
