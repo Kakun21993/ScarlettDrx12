@@ -139,6 +139,34 @@ This section is the plan. The sections below it are kept as they were written.
 
 Unchanged: the lowest frame time, the card at its power limit, as little CPU overhead as possible, on machines from 2 cores to many. Two things were added by the user on this date: the streamed data that stays in PC memory is a priority, and the console's instruction set is to be handled properly instead of by faults.
 
+### Roadmap as of 2026-12-07, 03:30 (supersedes the order lists below; the sections below keep the reasons)
+
+**Where the frame stands** (route at native 2560x1440, quiet machine, medians): frame 23.4-27.2 ms across passes (22.1-24.2 with eight recording threads), 150-290 frames over 40 ms in a three-minute pass, the card's lists 21-25 ms a frame at 185-202 W and 99 % busy, list translation 105-140 ms of processor time a frame. The target is 16.67 ms with the card near 360 W. The card sets the frame.
+
+**Settled by measurement tonight (do not reopen without new data)**
+- Late textures: the "stuck slots" and the minute-long waits are counting artifacts or 1x1 textures nobody draws; the "out of time or bytes" figures are overstated by a sticky mark; the pass serves a due slot within about a frame. Memory pressure in our runs came from the editor's language server. `DARNER_STAND_LANDED`, `DARNER_FLIP_REQUEUE`, `DARNER_TEXTURE_CATCHUP_PRESSURED`: no gain. `DARNER_TEXSPK_PASS_MS=auto` works.
+- CPU per draw: no existing switch gains. The game's transient view pool turns over 94-96 of 216 pages a frame (no one-to-one host heap), and a table is bound 1.05 times per fill (nothing to gain from writing it once). 84 % of table entries are buffer views; of those 71 % are the game's own buffer objects, 17 % streamed pieces, 12 % loose windows.
+- Card: `DARNER_CLOSE_LEAN=2`, `DARNER_INDIRECT_BATCH=3`, `DARNER_UAV_FOLD`, `DARNER_GROUP_WAITS=ended` (breaks the picture), `DARNER_TEXBACK_LAST`, `DARNER_TWIN_READ_UAV`: nothing. `DARNER_TWIN_TEST_ONLY`: one copy of 14.
+- Memory: pipelines made ahead and let go are now really freed (6,925 in a run). `DARNER_TEX_DISCARD` frees nothing and is not worth repairing. `DARNER_STREAM_WINDOWS=fill` is correct but costs frame time while nothing binds from it.
+- Placement: `DARNER_PROCESS_CORES=reserve` crashed in the driver's pipeline compile twice: not usable. Eight recording threads (`DARNER_RECORDING_THREADS=8`): about 2.5 ms better on the mean in three pairs.
+- Sources read: Ocean Drive is CNF-Larp's engine; Gimzzy-Larp 3.0.0 is a re-cut, not a successor of 2.0.0; CNF-Larp's replacement shaders restate the game's programs and cannot be shipped; our translator's own lift (`emit/rayquery.rs`) is the form to keep.
+
+**Order of work**
+1. Slow frames (most of the frames over 40 ms): one clock per frame for the texture pass and no doubled or tripled cap under `auto` (`DARNER_TEXSPK_SHARED_CLOCK`, `DARNER_TEXSPK_AUTO_FLAT`; 206 of 254 slow frames carry 15 ms or more of pass); decoration-bake settles (`DARNER_BAKE_FLUSH_NARROW`; 364 settles a pass, up to 12 in a frame); then the existing `DARNER_SETTLE_UNLOCKED` and `DARNER_SWEEP_AHEAD` in one pass. Both fixes are built and compiling.
+2. Eight recording threads as the default once the user has driven with it.
+3. CPU per draw: `DARNER_TABLE_BUFFERS`: buffer entries resolved by the shader from card-side rows (rows built; the game's own buffer objects that live in card memory being added; the shader part being built; then the bind part). Estimate 12,000-15,000 of 50,000 instructions a draw. Then runs of draws as one indirect call.
+4. The card: a capture with markers (markers exist; the capture is not taken) to see what precedes each idle stretch; then the waits that the known bindings of item 3 allow to be dropped; a compute queue of its own last (high risk).
+5. Ray tracing (track R): the one translator batch (page-crossing fix, a refusal reason per loop, the pass cap, later the table-buffers shader part and exact mesh counts) compiled offline once; then three route passes (off, the game's builder, `DARNER_HW_RT=1`) with `DARNER_HW_RT_CENSUS=1`; then hit positions, a fallback for refused loops, compaction, and a check mode that runs walk and query side by side.
+6. Memory: the stream windows' bind slice, textures from the window, PC copies of final chunks dropped (estimate 2-3 GB); a like-for-like reading of the old and the current exe at a standstill (the working set grows when the PC has room: compare the same column).
+7. Stability and stutter: the record-set guard is in (from Gimzzy-Larp 3.0.0); buffers of more sizes made ahead and one maker per pool (estimate 10-25 % of frames over 40 ms); the pipeline made at first draw (one frame of 937 ms).
+8. Archives (tool side): the reader works with the key found in the user's own executable; next, what the graphics-heavy resource kinds are (one kind holds 118 GB of graphics with 200-byte descriptions), then the detiling converter and decode on the card.
+9. Cleanup when the above is in: remove `DARNER_STAND_LANDED`, `DARNER_FLIP_REQUEUE`, `DARNER_TWIN_READ_UAV`, `DARNER_TEXBACK_LAST`, `DARNER_TEXTURE_CATCHUP_PRESSURED`, `DARNER_TRANSIENT_PAGES`, the parked `DARNER_TABLE_LISTS`.
+
+**Rules learned for measuring**
+- A pass whose frame times are read runs with the agents' compilers held (builds beside a pass tripled its slow frames) and with the editor's language server off.
+- A change in `crates/darner-shader/src` rekeys every shader: collect such changes and compile offline once (`darner preload --all` with the same switches) before any run.
+- In-run switching (`DARNER_AB`) resolves 0.1 ms of card time; frame and CPU figures still need a quiet machine.
+
 ### Update of 2026-12-07: what the measurements since changed, and the order now
 
 **Late textures: the cause is in our own bookkeeping, not in decoding or uploading.** On the route at native 1440p the textures that become ready wait 15 ms at the median (with the texture pass at 16 ms a frame; 29 ms at 8). The lateness is 800-1,150 slots that wait more than 10 s, the oldest for the whole run, all with one signature: the game writes a placed view into the slot before the texture's bytes are streamed, the slot is put off ("later"), the bytes arrive afterwards, and the pass over textures picked by index never sees the slot again ("never seen" for 1,140 of 1,146). The draws that "read a stand-in" through tables are all the game's own null views and targets: no lateness there. A study of why such slots are never revisited is under way; the fix (a landed stream write over a waiting slot's memory makes it due) is the first item below. Decoding on the card would not change this.
