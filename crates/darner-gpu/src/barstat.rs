@@ -73,26 +73,83 @@ fn bucket(run: u32) -> usize {
 ///
 /// # Safety
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
+///
+/// With barriers queued on the list (`DARNER_BARRIER_BATCH`, `crate::barq`), these go after them, in
+/// the same call.
 pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    // SAFETY: the caller's.
+    unsafe { record(list, barriers, false) };
+}
+
+/// [`rb`], the barriers counted as `cause`'s; with `DARNER_BARRIER_BATCH=1` they wait in the list's
+/// queue for its next piece of work.
+///
+/// # Safety
+/// As [`rb`]; the resources live until the list's next piece of work.
+pub(crate) unsafe fn rb_for(cause: Cause, list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    let _cause = because(cause);
+    // SAFETY: the caller's.
+    unsafe { record(list, barriers, true) };
+}
+
+/// [`rb_for`] with the cause set around the caller (a texture moved to a state for its use).
+///
+/// # Safety
+/// As [`rb_for`].
+pub(crate) unsafe fn rb_queued(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    // SAFETY: the caller's.
+    unsafe { record(list, barriers, true) };
+}
+
+/// Whether `DARNER_BARRIER_BATCH` queues barriers now (`1`, or `check`; `DARNER_AB` may flip `1`).
+fn batching() -> bool {
+    check_mode() || crate::asked_for!("DARNER_BARRIER_BATCH")
+}
+
+/// `DARNER_BARRIER_BATCH=check` (`crate::barq::check`).
+fn check_mode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_BARRIER_BATCH").is_some_and(|v| v == "check"))
+}
+
+/// # Safety
+/// As [`rb`].
+unsafe fn record(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER], may_queue: bool) {
+    if engaged() {
+        let (cause, bind) = (CAUSE.get(), BIND.get());
+        let done = homed(list, |s| {
+            let mut inner = s.inner();
+            if on() {
+                inner.tally.call(barriers, cause, bind);
+            }
+            let queue = may_queue && batching();
+            if !queue && inner.queue.is_empty() {
+                return false;
+            }
+            for b in barriers {
+                inner.push(b);
+            }
+            if queue {
+                s.queued_now(&inner, list);
+            } else {
+                // SAFETY: the caller's.
+                unsafe { s.flush(&mut inner, list) };
+            }
+            true
+        });
+        if done == Some(true) {
+            return;
+        }
+    }
     if on() {
-        count_call(list, barriers);
+        count_kinds(barriers);
     }
     // SAFETY: the caller's.
     unsafe { list.ResourceBarrier(barriers) };
 }
 
-/// [`rb`], the barriers counted as `cause`'s.
-///
-/// # Safety
-/// As [`rb`].
-pub(crate) unsafe fn rb_for(cause: Cause, list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
-    let _cause = because(cause);
-    // SAFETY: the caller's.
-    unsafe { rb(list, barriers) };
-}
-
-/// One `ResourceBarrier` call of ours, counted: by kind, and in the tally of the list it is homed on.
-fn count_call(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+/// One `ResourceBarrier` call recorded, counted by kind.
+fn count_kinds(barriers: &[D3D12_RESOURCE_BARRIER]) {
     add(CALLS, 1);
     for b in barriers {
         match b.Type {
@@ -108,8 +165,6 @@ fn count_call(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRI
             _ => {}
         }
     }
-    let (cause, bind) = (CAUSE.get(), BIND.get());
-    homed(list, |s| s.inner().tally.call(barriers, cause, bind));
 }
 
 /// Whether `b` is the UAV barrier on every resource.
