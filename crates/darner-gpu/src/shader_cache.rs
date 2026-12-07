@@ -112,7 +112,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 62] = [
+const KEYED: [&str; 63] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -175,6 +175,8 @@ const KEYED: [&str; 62] = [
     "DARNER_MOVREL_WATERFALL",
     "DARNER_LICM_CBUF",
     "DARNER_MESH_COUNTS",
+    // (hit-triangle vertices read from the host's pool of positions)
+    "DARNER_HW_RT_POSITIONS",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -1362,7 +1364,8 @@ mod tests {
     #[test]
     fn every_switch_of_the_translator_is_in_the_key() {
         // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
-        // `DARNER_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
+        // `DARNER_BVH_BUILDER` too), and `host_settings` (`host_rdna`; and
+        // `DARNER_HW_RT_HOST` beside `DARNER_HW_RT`: `hw_rt_triangles_only`).
         const ELSEWHERE: &[&str] = &[
             "DARNER_SHADER_LOOP_LIMIT",
             "DARNER_GROUP_SYNC",
@@ -1385,6 +1388,8 @@ mod tests {
             "DARNER_HW_RT_LIFT",
             // Keyed only when 1 and hardware ray tracing is on (the pass cap).
             "DARNER_HW_RT_CAP",
+            // In `host_settings` (triangles only, with DARNER_HW_RT=1).
+            "DARNER_HW_RT_HOST",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

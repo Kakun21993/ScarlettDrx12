@@ -923,7 +923,7 @@ pub fn run(
         // kept from passing their 16-bit capacity, which writes below their
         // buffer (`record_guard`, from Gimzzy-Larp 3.0.0).
         crate::record_guard::install(hash.as_str(), image.base());
-        // `DARNER_HW_RT_HOST=larp` with `DARNER_HW_RT=1` (off unless set): the
+        // `DARNER_HW_RT=1` with `DARNER_HW_RT_HOST=inplace` (off unless set): the
         // title's ray-tracing structure memory is host buffers, the
         // structures built in it (`bvh_memory`, from CNF-Larp).
         crate::bvh_memory::install(hash.as_str(), image.base());

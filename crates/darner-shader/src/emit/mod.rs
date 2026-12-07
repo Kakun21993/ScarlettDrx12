@@ -102,6 +102,8 @@ mod diff_tests;
 #[cfg(all(test, windows))]
 mod filter3d_tests;
 #[cfg(all(test, windows))]
+mod heap_atomic_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -129,6 +131,8 @@ mod rayquery_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
+mod split_join_tests;
+#[cfg(all(test, windows))]
 mod table_buffer_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
@@ -153,8 +157,8 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    USER_TABLE_INDEX, TABLE_BUFFER_SLOTS, set_table_buffers, table_buffers,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    USER_TABLE_INDEX, TABLE_BUFFER_SLOTS, SLOT_HIT_ARRAYS, SLOT_HIT_POOL, USER_HIT_POSITIONS, set_table_buffers, table_buffers,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
     SLOT_TABLE_CBV_BASE, SLOT_TABLE_CBV_MAX, TABLE_CBV_STAGE_MAX, table_cbv_root,
 };
@@ -340,6 +344,43 @@ pub fn hw_rt() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT").is_some_and(|v| v == "1"))
 }
 
+/// The host side of hardware ray tracing is the in-place one (`darner-gpu`'s
+/// `hwrt/larp.rs`): only with `DARNER_HW_RT_HOST=inplace` (or its old
+/// spelling `larp`); unset or `legacy` is the legacy side, the default (the
+/// in-place side bound the empty top level for every ray in a drive). Read
+/// here so the offline compile and the game agree on
+/// [`hw_rt_triangles_only`]; `darner_gpu::hwrt::larp::wanted` reads it too.
+pub fn hw_rt_ported_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_HW_RT_HOST").is_ok_and(|v| matches!(v.trim(), "inplace" | "larp")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_triangles_only`], for its thread only.
+    pub(super) static TEST_TRIANGLES_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host's ray-tracing structures hold triangles alone: `DARNER_HW_RT=1`
+/// with the in-place host side ([`hw_rt_ported_host`]; not the legacy
+/// `hwrt.rs` path, which builds boxes). Emitted ray queries then skip
+/// procedural primitives (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), the
+/// drivers' triangle-only walk. From the switches alone, so `darner preload`
+/// keys as the game does; the host turns ray tracing off for a run whose
+/// in-place side cannot be placed rather than trace boxes with it. Part of
+/// [`host_settings`], so the shader cache keys on it. (Ported from larp
+/// (larpcity), commit 7e0a7f0.)
+pub(super) fn hw_rt_triangles_only() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TRIANGLES_ONLY.get() {
+        return on;
+    }
+    // (The variable itself, not [`hw_rt`]'s test override: a test's
+    // ray queries keep their flags unless it says otherwise.)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT").is_some_and(|v| v == "1") && hw_rt_ported_host())
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`hw_rt_lift`], for its thread only.
@@ -386,6 +427,31 @@ pub fn hw_rt_cap() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_CAP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_positions`], for its thread only.
+    pub(crate) static TEST_HW_RT_POSITIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_HW_RT_POSITIONS=1` (off unless 1): with [`hw_rt`], a lifted query
+/// whose program reads the hit triangle's vertices from the structure (to
+/// make its normal) reads them from the host's pool of hit-triangle
+/// positions ([`SLOT_HIT_POOL`]), where the host has a copy of that
+/// triangle; elsewhere, and without the pool, it keeps the made-up triangle
+/// it got before (one facing the ray). Only for queries of a structure bound
+/// as a root view (`lower/rayquery.rs`, `pool_vertex`). The host makes the
+/// pool when it is on (`darner-gpu`'s `hwrt::larp`, with
+/// `DARNER_HW_RT_HOST=inplace`). Part of the translation: the shader cache keys
+/// on it.
+pub fn hw_rt_positions() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_POSITIONS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_POSITIONS").is_some_and(|v| v == "1"))
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].
@@ -1524,20 +1590,19 @@ fn emit_strict(
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
+    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
+    // blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
-            if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
-                && std::env::var_os("DARNER_WAVE_WIDE").is_none_or(|v| v != "0")
-                // (not the reflections' and screen probes' programs: see `skipped` above)
-                && (!lower::wide_fallback_skipped() || std::env::var_os("DARNER_WAVE_WIDE").is_some_and(|v| v == "1")) =>
+            if native.stage == HwStage::Cs && what == lower::LANE_MASK && lane_mask_widens() =>
         {
             let again = widen(c, native, p, std::env::var_os("DARNER_WAVE_WHY").is_some(), WidenMode::All, false);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
+                // rather than no translation) (Ported from larp (larpcity), commit 0d2f75b.)
+                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
             }
         }
         other => other,
@@ -1566,7 +1631,31 @@ fn emit_strict(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    match emit_program(c, native, &p, &st, &io, &res) {
+        // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
+        // no translation)
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
+            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
+        }
+        r => r,
+    }
+    .and_then(supported)
+}
+
+/// Whether a compute program stopped with [`lower::LANE_MASK`] is lowered once more with the
+/// per-lane skips the lowering named taken wave-wide ([`widen`]): not with
+/// `DARNER_WAVE_WIDE=0`, nor for the programs of [`lower::wide_fallback_skipped`] unless
+/// `DARNER_WAVE_WIDE=1`.
+pub(super) fn lane_mask_widens() -> bool {
+    std::env::var_os("DARNER_WAVE_WIDE").is_none_or(|v| v != "0")
+        // (not the reflections' and screen probes' programs: see `skipped` in `emit_strict`)
+        && (!lower::wide_fallback_skipped() || std::env::var_os("DARNER_WAVE_WIDE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2108,6 +2197,8 @@ fn widen(
                     .collect();
                 eprintln!("WAVE64-WIDE {} branches taken wave-wide: [{}]", wide.len(), desc.join(", "));
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         let around = || lower::branches_around(&st, &needs);
@@ -2120,6 +2211,8 @@ fn widen(
             if why {
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         if let Some(rpo) = &rpo

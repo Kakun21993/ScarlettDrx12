@@ -8127,6 +8127,13 @@ impl HostHeap {
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
             self.put(index);
+            // Marked as showing a structure: programs that pick one from
+            // the heap trace only such a slot (every other making of the
+            // slot writes its own word). (Ported from larp (larpcity),
+            // commit d6fd4bf.)
+            if darner_shader::emit::view_start_remainder() {
+                self.write_stride(index, darner_shader::emit::VIEW_STRUCTURE);
+            }
             self.keep(index, Some(kept.clone()));
         }
     }
