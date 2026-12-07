@@ -222,6 +222,7 @@ impl Sparse {
     /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
+        let _timed = crate::makestall::begin(crate::makestall::Kind::SparseBuffer, size);
         let host = crate::host::host()?;
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
@@ -714,6 +715,7 @@ pub(crate) fn tiles(device: &ID3D12Device, len: u64) -> Option<Tiles> {
 }
 
 fn make_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let _timed = crate::makestall::begin(crate::makestall::Kind::SparseHeap, HEAP);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },

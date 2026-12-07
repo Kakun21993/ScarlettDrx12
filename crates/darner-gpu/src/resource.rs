@@ -7113,6 +7113,10 @@ fn host_texture_as(
     reserved: bool,
     alias: Option<(usize, u64)>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<(crate::alias_rt::AliasFootprint, crate::alias_rt::OverflowLease)>)> {
+    let _timed = crate::makestall::begin(
+        crate::makestall::Kind::TexHostCopy,
+        desc.width.saturating_mul(u64::from(desc.height)).saturating_mul(u64::from(desc.depth_or_array_size)),
+    );
     try_host_texture(desc, state, clear, reserved, alias)
         .inspect_err(|err| {
             if let TextureAllocError::D3d(e) = err {

@@ -1385,6 +1385,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
     let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
+    crate::makestall::stock(size, ahead.is_some());
     let buffer = ahead.or_else(|| host.uav_buffer(size));
     match &buffer {
         Some(buffer) => crate::cardledger::retag(buffer, crate::cardledger::Kind::BufferCopy),
@@ -12621,11 +12622,49 @@ impl BufferIndex {
 /// written when a buffer comes, goes or gets its copy: readers share it.
 static BUFFERS: std::sync::RwLock<Buffers> = std::sync::RwLock::new(Buffers::new());
 
-fn buffers() -> std::sync::RwLockWriteGuard<'static, Buffers> {
+fn buffers() -> BuffersWrite {
+    // (`DARNER_MAKE_STALLS`: how long the lock is waited for and held)
+    let asked = crate::makestall::on().then(std::time::Instant::now);
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
-    map
+    let since = asked.map(|asked| {
+        let now = std::time::Instant::now();
+        crate::makestall::table_taken(now.duration_since(asked));
+        now
+    });
+    BuffersWrite { guard: std::mem::ManuallyDrop::new(map), since }
+}
+
+/// [`BUFFERS`] taken to be changed. With `DARNER_MAKE_STALLS` the hold is timed, and what the
+/// report has to say is said once the lock is let go, not while others wait for it.
+struct BuffersWrite {
+    guard: std::mem::ManuallyDrop<std::sync::RwLockWriteGuard<'static, Buffers>>,
+    since: Option<std::time::Instant>,
+}
+
+impl std::ops::Deref for BuffersWrite {
+    type Target = Buffers;
+    fn deref(&self) -> &Buffers {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for BuffersWrite {
+    fn deref_mut(&mut self) -> &mut Buffers {
+        &mut self.guard
+    }
+}
+
+impl Drop for BuffersWrite {
+    fn drop(&mut self) {
+        let held = self.since.map(|since| since.elapsed());
+        // SAFETY: dropped once, here, and never used after.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.guard) };
+        if let Some(held) = held {
+            crate::makestall::table_let_go(held);
+        }
+    }
 }
 
 /// How often [`BUFFERS`] was taken to be changed.
@@ -12802,6 +12841,7 @@ pub(crate) fn with_read_only_parent(host: &crate::host::Host, start: u64, len: u
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
+    let _timed = crate::makestall::begin(crate::makestall::Kind::CopyLetGo, 0);
     buffers().remove(resource, start);
 }
 
@@ -13363,7 +13403,12 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
-        let Some((buffer, data, cpu)) = buffer_sides(size, card_for, &CARD_BYTES[0], false) else {
+        let made = {
+            // (`DARNER_MAKE_STALLS`: both sides, with the table's write lock held)
+            let _timed = crate::makestall::begin(crate::makestall::Kind::TitleCopy, size);
+            buffer_sides(size, card_for, &CARD_BYTES[0], false)
+        };
+        let Some((buffer, data, cpu)) = made else {
             return BufferHit::Found(None);
         };
         let card = cpu.map(|(staging, on_card)| {
