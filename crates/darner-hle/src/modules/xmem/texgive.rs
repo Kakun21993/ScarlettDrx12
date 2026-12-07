@@ -685,6 +685,53 @@ fn refusal(title: bool, code: u32, bytes: u64) {
     LAST_ERROR[usize::from(!title)].store(u64::from(code), Relaxed);
 }
 
+/// `DARNER_PORTED_CARD_ONLY_MIPS`: tells the GPU side of [`content_name`],
+/// once, if on.
+pub(crate) fn register_ported() {
+    static ONCE: Once = Once::new();
+    if on() && darner_gpu::ported_card_only_mips_on() {
+        ONCE.call_once(|| darner_gpu::use_content_name(content_name));
+    }
+}
+
+/// `DARNER_PORTED_CARD_ONLY_MIPS`: a name of what title memory
+/// `[at, at + len)` holds, if every byte of it is in the book: the
+/// requests that wrote it ([`Replay::identity`]), which of their bytes and
+/// where in the range each lies. The same name is the same bytes for the
+/// whole run (the title's packages do not change). Read only.
+pub(crate) fn content_name(at: usize, len: usize) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if !on() || len == 0 {
+        return None;
+    }
+    let end = at.checked_add(len)?;
+    let held = physical();
+    let pieces = pieces(&held, at, end);
+    drop(held);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut h);
+    let book = book();
+    let mut next = at;
+    for (p, slice, lo, hi) in &pieces {
+        // A gap: bytes no view shows.
+        if *p != next {
+            return None;
+        }
+        next = p + (hi - lo);
+        let spans = book.spans.get(&key(slice))?;
+        if !covered(spans, *lo, *hi) {
+            return None;
+        }
+        let mut parts: Vec<&Span> = spans.iter().filter(|s| s.lo < *hi && *lo < s.hi).collect();
+        parts.sort_by_key(|s| s.lo);
+        for s in parts {
+            let (from, to) = (s.lo.max(*lo), s.hi.min(*hi));
+            (p - at + (from - lo), to - from, s.replay.identity(), s.from + (from - s.lo)).hash(&mut h);
+        }
+    }
+    (next == end).then(|| h.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SUB, covered, inside, meeting, runs};

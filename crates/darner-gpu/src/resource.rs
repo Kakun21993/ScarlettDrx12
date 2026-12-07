@@ -6951,6 +6951,11 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    /// The bytes the host gives it (`crate::ported_mips`).
+    pub(crate) fn host_bytes(&self) -> u64 {
+        self.bytes
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
@@ -7996,6 +8001,9 @@ impl Drop for Resource {
                 crate::pagemap::undeclare(at, len);
             }
         }
+        // `DARNER_PORTED_CARD_ONLY_MIPS`: a host copy holding its given-up
+        // memory's named bytes goes to the kept side instead.
+        let made = crate::ported_mips::released(std::ptr::from_ref::<Resource>(self) as usize, made);
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {

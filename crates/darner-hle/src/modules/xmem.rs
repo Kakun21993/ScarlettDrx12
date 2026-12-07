@@ -2207,6 +2207,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     darner_gpu::procmem::section_made(size as u64);
     texgive::register();
+    texgive::register_ported();
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);

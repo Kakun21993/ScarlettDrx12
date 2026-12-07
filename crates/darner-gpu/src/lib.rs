@@ -418,6 +418,11 @@ mod shadow;
 mod tiles;
 #[cfg(windows)]
 mod texdiscard;
+/// `DARNER_PORTED_CARD_ONLY_MIPS`: streamed textures on the card only, and their kept side.
+#[cfg(windows)]
+mod ported_mips;
+#[cfg(windows)]
+pub use ported_mips::{ContentName as TextureContentName, ported_card_only_mips_on, use_content_name};
 mod memhook;
 #[cfg(windows)]
 pub use texdiscard::{

@@ -2801,6 +2801,18 @@ impl Replay {
         Some(Replay { request: *request, _file: HeldFile::new(request) })
     }
 
+    /// What names the bytes it makes for the whole run
+    /// (`DARNER_PORTED_CARD_ONLY_MIPS`, `xmem::texgive::content_name`): its
+    /// file's path, where in the file, its sizes and its decoding.
+    pub(crate) fn identity(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let r = &self.request;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        source_path(r).hash(&mut h);
+        (r.offset, r.source_size, r.destination_size, r.options & (ZLIB | BCPACK)).hash(&mut h);
+        h.finish()
+    }
+
     /// The bytes it puts in its destination ([`execute`]).
     pub(crate) fn len(&self) -> usize {
         let r = &self.request;

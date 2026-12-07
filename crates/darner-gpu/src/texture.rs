@@ -1906,6 +1906,15 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             return;
         }
     }
+    // `DARNER_PORTED_CARD_ONLY_MIPS`: a host copy not filled yet whose
+    // title memory names a kept texture is filled from it on the card.
+    if crate::ported_mips::on() {
+        crate::ported_mips::submission();
+        if crate::ported_mips::any_kept() && !staged_with(resource, copy.serial) && from_kept(list, resource, &copy, first) {
+            UPLOAD_STAGED.set(true);
+            return;
+        }
+    }
     let texture = &copy.texture;
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
@@ -2808,6 +2817,77 @@ mod movie_plane_tests {
     }
 }
 
+/// Whether `resource` has a staging buffer for host copy `serial`.
+fn staged_with(resource: This, serial: u64) -> bool {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|m| m.get(&(resource as usize))).is_some_and(|s| s.serial == serial)
+}
+
+/// `DARNER_PORTED_CARD_ONLY_MIPS`: fills `resource`'s host copy `copy`,
+/// read from level `first` on as [`staging`] would, by a copy on the card
+/// from the kept texture its title memory names (`crate::ported_mips`), if
+/// there is one; its title memory is then given up and the copy kept
+/// (`crate::texdiscard`). False: nothing recorded.
+fn from_kept(list: &HostList, resource: This, copy: &Arc<crate::resource::HostTexture>, first: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    if copy.tiled.is_some() || copy.aliased_rt.is_some() || BAKING.get() {
+        return false;
+    }
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return false };
+    let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone()) else {
+        return false;
+    };
+    if layout.desc.swizzle.xor() {
+        return false;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    let level0 = copy.base;
+    let mips = level0 + u32::from(d.MipLevels);
+    let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    let len = layout.bytes_from(first) as usize;
+    let start = memory as usize;
+    let Some(name) = crate::ported_mips::name_of(start, len, first, level0) else { return false };
+    let Some(kept) = crate::ported_mips::take(name, &layout, &d) else { return false };
+    if crate::pool::is_pooled(&copy.texture) {
+        let aliasing = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: std::mem::ManuallyDrop::new(None),
+                    // SAFETY: a borrowed pointer the barrier never releases.
+                    pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                }),
+            },
+        };
+        // SAFETY: an open list and a live texture.
+        unsafe { crate::barstat::rb(&list.list, &[aliasing]) };
+    }
+    crate::list::ensure_state(list, resource, COPY_DEST);
+    // The list's states hold the kept texture until the list is reset.
+    list.settle(&kept, COPY_SOURCE);
+    {
+        let _m = crate::marks::copy(&*list.list, "ours: kept mip levels");
+        // SAFETY: an open list; two live textures of one description.
+        unsafe { list.list.CopyResource(&copy.texture, &kept.texture) };
+    }
+    drop(kept);
+    if first == level0 && copy.grown.swap(false, Relaxed) {
+        let at = start as u64;
+        list.defer_host(move || crate::descriptor::host::levels_changed_after(at));
+    }
+    // On the card only from here: its title memory goes, the copy is kept.
+    let end = start + len;
+    let asked = crate::watch::writes_since(start, end, true, u64::MAX).map_or(0, |(now, _)| now);
+    let _ = crate::texdiscard::give_up(start, len);
+    crate::texdiscard::keep(resource as usize, copy.serial, first, start, end, asked);
+    crate::ported_mips::named(resource as usize, copy.serial, name, layout);
+    true
+}
+
 /// Frames a staging buffer must go undetiled before its texture's title
 /// memory may be given up (`crate::texdiscard`): two of the guarded
 /// textures' 64-frame hash turns, so a texture still streaming in its
@@ -2892,6 +2972,7 @@ fn give_up_staging(resource: usize, staging: &Arc<Staging>, once: bool) {
     crate::texdiscard::gate(15);
     staging.given.store(true, Relaxed);
     crate::texdiscard::keep(resource, staging.serial, staging.first, start, end, asked);
+    crate::ported_mips::given(resource, staging.serial, &staging.layout, start, len, staging.first, staging.level0);
     drop(last);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut()
@@ -2906,6 +2987,18 @@ fn give_up_staging(resource: usize, staging: &Arc<Staging>, once: bool) {
 /// texture still streaming in its levels is written again meanwhile and
 /// left alone.
 const ONCE_GIVE_UP_MS: u64 = 3000;
+
+/// [`GIVE_UP_AFTER_FRAMES`] and [`ONCE_GIVE_UP_MS`], none with
+/// `DARNER_PORTED_CARD_ONLY_MIPS=1`: as the port source gives a streamed
+/// texture's pages up once its bytes are on the card, the first upload's
+/// submission is enough.
+fn give_up_after_frames() -> u64 {
+    if crate::ported_mips::ported_card_only_mips_on() { 0 } else { GIVE_UP_AFTER_FRAMES }
+}
+
+fn once_give_up_ms() -> u64 {
+    if crate::ported_mips::ported_card_only_mips_on() { 0 } else { ONCE_GIVE_UP_MS }
+}
 
 /// Textures picked by index uploaded once, waiting for [`ONCE_GIVE_UP_MS`]:
 /// when they may be given up (`crate::host::now_ms`), the resource, the
@@ -2923,7 +3016,7 @@ fn once_uploaded(resource: usize, staging: &Arc<Staging>) {
     let (start, len) = staging.memory();
     crate::texdiscard::pending(resource, staging.serial, start, start + len);
     let mut due = ONCE_DUE.lock().unwrap_or_else(|e| e.into_inner());
-    due.push_back((crate::host::now_ms() + ONCE_GIVE_UP_MS, resource, staging.clone(), true));
+    due.push_back((crate::host::now_ms() + once_give_up_ms(), resource, staging.clone(), true));
     ONCE_DUE_N.store(due.len(), Relaxed);
 }
 
@@ -3004,7 +3097,7 @@ impl Staging {
             3
         } else if at == 0 {
             4
-        } else if crate::frame::current() < at + GIVE_UP_AFTER_FRAMES {
+        } else if crate::frame::current() < at + give_up_after_frames() {
             5
         } else {
             17
@@ -3020,7 +3113,7 @@ impl Staging {
             && !self.once.load(Relaxed)
             && !self.exact.load(Relaxed)
             && at != 0
-            && crate::frame::current() >= at + GIVE_UP_AFTER_FRAMES
+            && crate::frame::current() >= at + give_up_after_frames()
     }
 
     /// Levels on demand: what says, beside the mapping, which levels of
