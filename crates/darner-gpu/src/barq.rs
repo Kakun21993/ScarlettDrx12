@@ -10,19 +10,28 @@
 //!
 //! The queue lives with the host list (`crate::barstat::Shared`) and is reached through the thread
 //! that records into the list now (`crate::barstat::home`, set where a title call takes its host
-//! list). What queues: the title's barriers and waits, textures moved for a use (`ensure_state`),
-//! the clamp's barriers and the depth twins' (`crate::barstat::rb_for`). Any other barrier of ours
-//! on the list takes the queue with it, in order, in one call (`crate::barstat::rb`). Every piece of
-//! work on a host list is preceded by `crate::barstat::work`, which records the queue first: draws,
-//! dispatches, indirect executions, copies (`crate::marks::copy` stands before each of ours), clears,
-//! resolves, queries, predication, discards, enhanced barriers, the layer's work in the title's list
-//! (`crate::list::run_external`), and the list's close. A reset drops the queue with the recording.
+//! list). What queues: the title's barriers and waits (always), and, only inside the scope of a
+//! title draw, dispatch, mesh dispatch or indirect execution (`crate::barstat::queue_here`, taken
+//! by `crate::draw::State`), textures moved for a use (`ensure_state`), the clamp's barriers and
+//! the depth twins' (`crate::barstat::rb_for`). Outside that scope these, and any other barrier of
+//! ours on the list, are recorded at once with the queue before them, in order, in one call
+//! (`crate::barstat::rb`), so the queue is empty after them; inside the layer's own work in the
+//! title's list (`crate::list::run_external`: DLSS, frame generation's inputs, ray-tracing
+//! structures) nothing queues at all (`crate::barstat::unqueued`): those libraries record into the
+//! list themselves. Every piece of work on a host list that can follow queued barriers is preceded
+//! by `crate::barstat::work`, which records the queue first: draws, dispatches, indirect
+//! executions, copies (`crate::marks::copy` stands before each of ours), clears, resolves, queries,
+//! predication, discards, enhanced barriers, the layer's work in the title's list, and the list's
+//! close. A reset drops the queue with the recording.
 //!
 //! Merging (no work lies between queued barriers): A->B then B->A of one subresource is dropped,
 //! leaving a UAV barrier on the resource if A is unordered access; A->B then B->C becomes A->C; a
-//! global UAV barrier after another is dropped. Nothing merges across another barrier on the same
-//! resource, so barriers on one resource keep their order. Two transitions of one subresource that
-//! are left (or one of all subresources and one of a part) go into two calls.
+//! global UAV barrier after another is dropped; a UAV barrier on one resource is dropped where a
+//! global one (no flags) is queued before or after it (the global one orders every UAV access before
+//! the next work after every one since the last, which is all the other did). Nothing else merges
+//! across another barrier on the same resource, so barriers on one resource keep their order. Two
+//! transitions of one subresource that are left (or one of all subresources and one of a part) go
+//! into two calls.
 //!
 //! `DARNER_BARRIER_BATCH=check`: batched as with `1`, and the methods of the host lists' command
 //! lists that record work (and `ResourceBarrier`, `Close`) are watched (their method table entries
@@ -156,6 +165,18 @@ impl Queue {
                     self.merged += 1;
                     return;
                 }
+                if flags == 0 {
+                    // It covers the UAV barriers on single resources queued before it.
+                    let before = self.bars.len();
+                    self.bars.retain(|q| !matches!(q, Bar::Uav { res, flags: 0 } if *res != 0));
+                    self.merged += (before - self.bars.len()) as u32;
+                }
+            }
+            // (A resource's own: the arm above takes the one on every resource.)
+            Bar::Uav { flags: 0, .. } if self.bars.contains(&Bar::Uav { res: 0, flags: 0 }) => {
+                // A UAV barrier on every resource is queued: it covers this one.
+                self.merged += 1;
+                return;
             }
             Bar::Transition { res, sub, before, after, flags: 0 } if res != 0 => {
                 // The last barrier on the same resource, if it is this subresource's move into `before`.
@@ -445,6 +466,25 @@ mod tests {
         for call in calls {
             std::mem::forget(call);
         }
+    }
+
+    #[test]
+    fn a_global_uav_barrier_covers_those_on_single_resources_before_and_after_it() {
+        let mut q = Queue::default();
+        q.push(Bar::Uav { res: 1, flags: 0 });
+        q.push(t(2, R, U));
+        q.push(Bar::Uav { res: 0, flags: 0 });
+        q.push(Bar::Uav { res: 3, flags: 0 });
+        assert_eq!(q.bars(), [t(2, R, U), Bar::Uav { res: 0, flags: 0 }]);
+        assert_eq!(q.take_merged(), 2);
+        // A split one is not a plain wait: kept.
+        q.push(Bar::Uav { res: 4, flags: 1 });
+        assert_eq!(q.len(), 3);
+        // Without a global one, a resource's own stays.
+        let mut q = Queue::default();
+        q.push(Bar::Uav { res: 1, flags: 0 });
+        q.push(Bar::Uav { res: 2, flags: 0 });
+        assert_eq!(q.len(), 2);
     }
 
     #[test]

@@ -78,28 +78,107 @@ fn bucket(run: u32) -> usize {
 /// the same call.
 pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
     // SAFETY: the caller's.
-    unsafe { record(list, barriers, false) };
+    unsafe { record(list, barriers, Ask::Now) };
 }
 
 /// [`rb`], the barriers counted as `cause`'s; with `DARNER_BARRIER_BATCH=1` they wait in the list's
-/// queue for its next piece of work.
+/// queue for its next piece of work: the title's waits and barriers always, the others only inside
+/// a [`queue_here`] scope ([`may_wait`]).
 ///
 /// # Safety
 /// As [`rb`]; the resources live until the list's next piece of work.
 pub(crate) unsafe fn rb_for(cause: Cause, list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
     let _cause = because(cause);
+    let ask = if matches!(cause, Cause::TitleWait | Cause::TitleBarrier) { Ask::Title } else { Ask::Scoped };
     // SAFETY: the caller's.
-    unsafe { record(list, barriers, true) };
+    unsafe { record(list, barriers, ask) };
 }
 
-/// [`rb_for`] with the cause set around the caller (a texture moved to a state for its use).
+/// [`rb_for`] with the cause set around the caller (a texture moved to a state for its use): it
+/// waits in the queue only inside a [`queue_here`] scope.
 ///
 /// # Safety
 /// As [`rb_for`].
 pub(crate) unsafe fn rb_queued(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
     // SAFETY: the caller's.
-    unsafe { record(list, barriers, true) };
+    unsafe { record(list, barriers, Ask::Scoped) };
 }
+
+/// Whether barriers asked for may wait in a list's queue (`DARNER_BARRIER_BATCH`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ask {
+    /// Recorded now ([`rb`]), with what the queue holds before them.
+    Now,
+    /// The title's own waits and barriers: they wait for the next piece of work, whatever title
+    /// call records it (every one that records work calls [`work`] first).
+    Title,
+    /// Ours (a texture moved for its use, the clamp's, the depth twins'): they wait only inside a
+    /// [`queue_here`] scope, whose work is recorded through [`work`] by construction.
+    Scoped,
+}
+
+/// Whether barriers asked as `ask` wait in the queue, with `here` [`queue_here`] scopes and
+/// `unqueued` [`unqueued`] scopes open on this thread. Outside the scopes ours are recorded at once
+/// (with the queue before them, in one call): what follows them may record work that does not go
+/// through [`work`] (the upscaler's library, which records straight into the list), so nothing of
+/// ours may be left waiting there. Inside an [`unqueued`] scope nothing waits.
+fn may_wait(ask: Ask, here: u32, unqueued: u32) -> bool {
+    unqueued == 0
+        && match ask {
+            Ask::Now => false,
+            Ask::Title => true,
+            Ask::Scoped => here > 0,
+        }
+}
+
+thread_local! {
+    /// Open [`queue_here`] scopes on this thread.
+    static HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Open [`unqueued`] scopes on this thread.
+    static UNQUEUED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// An open [`queue_here`] or [`unqueued`] scope: closed when dropped.
+pub(crate) struct Scope(Option<&'static std::thread::LocalKey<std::cell::Cell<u32>>>);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if let Some(key) = self.0 {
+            key.set(key.get().saturating_sub(1));
+        }
+    }
+}
+
+fn open(key: &'static std::thread::LocalKey<std::cell::Cell<u32>>) -> Scope {
+    if !engaged() {
+        return Scope(None);
+    }
+    key.set(key.get() + 1);
+    Scope(Some(key))
+}
+
+/// A title draw, dispatch, mesh dispatch or indirect execution is being recorded: until the result
+/// is dropped, our barriers for it (textures moved for their use, the clamp's, the twins') may wait
+/// in the queue (`DARNER_BARRIER_BATCH`). Every piece of work recorded inside goes through [`work`]
+/// (the draw or dispatch itself, our copies through `crate::marks::copy`, our passes).
+pub(crate) fn queue_here() -> Scope {
+    open(&HERE)
+}
+
+/// The layer's own work in a title list (`crate::list::run_external`: the upscaler, frame
+/// generation's inputs, ray-tracing structures) is being recorded: until the result is dropped,
+/// every barrier is recorded at once, so the libraries that record into the list themselves never
+/// find barriers waiting (`DARNER_BARRIER_BATCH=check` found DLSS's clear doing so, `bb-check-1`).
+pub(crate) fn unqueued() -> Scope {
+    open(&UNQUEUED)
+}
+
+/// `DARNER_BARRIER_BATCH`'s own counts (any setting, with or without the statistics): barrier
+/// calls asked for, calls recorded, barriers merged away.
+const ASKED: usize = 0;
+const RECORDED: usize = 1;
+const BATCH_MERGED: usize = 2;
+static BATCH: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Whether `DARNER_BARRIER_BATCH` queues barriers now (`1`, or `check`; `DARNER_AB` may flip `1`).
 fn batching() -> bool {
@@ -114,15 +193,21 @@ fn check_mode() -> bool {
 
 /// # Safety
 /// As [`rb`].
-unsafe fn record(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER], may_queue: bool) {
+unsafe fn record(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER], ask: Ask) {
     if engaged() {
+        let batching = batching();
+        // (Counted whenever it can be on, so that the off phases of `DARNER_AB` count too.)
+        let counting = batch_asked();
+        if counting {
+            BATCH[ASKED].fetch_add(1, Relaxed);
+        }
         let (cause, bind) = (CAUSE.get(), BIND.get());
         let done = homed(list, |s| {
             let mut inner = s.inner();
             if on() {
                 inner.tally.call(barriers, cause, bind);
             }
-            let queue = may_queue && batching();
+            let queue = batching && may_wait(ask, HERE.get(), UNQUEUED.get());
             if !queue && inner.queue.is_empty() {
                 return false;
             }
@@ -139,6 +224,9 @@ unsafe fn record(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BA
         });
         if done == Some(true) {
             return;
+        }
+        if counting {
+            BATCH[RECORDED].fetch_add(1, Relaxed);
         }
     }
     if on() {
@@ -230,12 +318,18 @@ impl Drop for Because {
 #[inline]
 pub(crate) fn engaged() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() || batch_asked())
+}
+
+/// Whether the batching of barriers can be on (`DARNER_BARRIER_BATCH` set, or named by `DARNER_AB`).
+fn batch_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         #[cfg(any(feature = "diagnostics", feature = "ab"))]
         let named = crate::ab::bit("DARNER_BARRIER_BATCH").is_some();
         #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
         let named = false;
-        on() || named || std::env::var_os("DARNER_BARRIER_BATCH").is_some()
+        named || std::env::var_os("DARNER_BARRIER_BATCH").is_some()
     })
 }
 
@@ -327,8 +421,11 @@ impl Shared {
         if inner.queue.is_empty() {
             return;
         }
-        add_cause(MERGED, u64::from(inner.queue.take_merged()));
+        let merged = u64::from(inner.queue.take_merged());
+        add_cause(MERGED, merged);
+        BATCH[BATCH_MERGED].fetch_add(merged, Relaxed);
         let calls = inner.queue.calls();
+        BATCH[RECORDED].fetch_add(calls.len() as u64, Relaxed);
         crate::barq::check::FLUSHING.set(true);
         for call in &calls {
             if on() {
@@ -745,8 +842,26 @@ impl Drop for Track {
     }
 }
 
-/// The line of the frame-rate report: since the last, per frame.
+/// The lines of the frame-rate report: since the last, per frame.
 pub(crate) fn log(frames: f64) {
+    if !engaged() {
+        return;
+    }
+    let misses = crate::barq::check::MISSES.swap(0, Relaxed) as f64 / frames;
+    if batch_asked() {
+        let b: Vec<f64> = BATCH.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "barrier batching per frame (DARNER_BARRIER_BATCH, now {}): ResourceBarrier calls asked for {:.0}, \
+             recorded {:.0} (saved {:.0}), barriers merged away {:.0}, check misses {:.1} (barriers found queued at a \
+             work call or close that did not record them; must be 0)",
+            if batching() { "on" } else { "off" },
+            b[ASKED],
+            b[RECORDED],
+            b[ASKED] - b[RECORDED],
+            b[BATCH_MERGED],
+            misses,
+        );
+    }
     if !on() {
         return;
     }
@@ -805,7 +920,7 @@ pub(crate) fn log(frames: f64) {
         k[APART],
         k[FLUSHES],
         k[MERGED],
-        crate::barq::check::MISSES.swap(0, Relaxed) as f64 / frames,
+        misses,
     );
 }
 
@@ -821,6 +936,20 @@ mod tests {
 
     fn counter(slot: usize) -> u64 {
         COUNT[slot].load(Relaxed)
+    }
+
+    #[test]
+    fn ours_wait_only_inside_a_draw_scope_the_titles_always_and_nothing_inside_our_own_work() {
+        // Outside every scope: the title's wait for the next work, ours are recorded at once.
+        assert!(may_wait(Ask::Title, 0, 0));
+        assert!(!may_wait(Ask::Scoped, 0, 0));
+        assert!(!may_wait(Ask::Now, 0, 0));
+        // A title draw or dispatch is being recorded.
+        assert!(may_wait(Ask::Scoped, 1, 0));
+        assert!(!may_wait(Ask::Now, 2, 0));
+        // The layer's own work in the title's list, even inside a draw's scope.
+        assert!(!may_wait(Ask::Title, 0, 1));
+        assert!(!may_wait(Ask::Scoped, 1, 1));
     }
 
     #[test]

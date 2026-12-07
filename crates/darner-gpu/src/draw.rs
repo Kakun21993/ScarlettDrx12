@@ -6992,6 +6992,8 @@ impl State {
             self.clear_miss_image(list, p);
             return;
         }
+        // Our barriers for the dispatch wait for it (`DARNER_BARRIER_BATCH`).
+        let _queue = crate::barstat::queue_here();
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -7821,6 +7823,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", groups[0], 0);
+        // Our barriers for the dispatch wait for it (`DARNER_BARRIER_BATCH`).
+        let _queue = crate::barstat::queue_here();
         let ran = if let Some(([x, y, z], _total)) = grid
             && mesh_test() != 1
             && mesh_kept(self.pipeline)
@@ -9210,6 +9214,8 @@ impl State {
         if crate::streamline::hudless_wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
+        // Our barriers for the draw wait for it (`DARNER_BARRIER_BATCH`).
+        let _queue = crate::barstat::queue_here();
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -9445,6 +9451,8 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
+        // Our barriers for the draw wait for it (`DARNER_BARRIER_BATCH`).
+        let _queue = crate::barstat::queue_here();
         let ran = !lost && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -9712,6 +9720,8 @@ impl State {
         // records around it are not followed argument by argument, so what
         // the host list held before it and after it is not known.)
         self.root_args.clear();
+        // Our barriers for it (its textures, the clamp's) wait for it (`DARNER_BARRIER_BATCH`).
+        let _queue = crate::barstat::queue_here();
         if ref_stats() {
             note_ref(REF_INDIRECT, arguments, 16, false);
         }

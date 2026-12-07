@@ -255,6 +255,11 @@ fn run_external(this: This, work: External) {
         // What it records (the upscaler's own commands among it) is work: the barriers before it go
         // first (`crate::barstat`).
         crate::barstat::work(&host.list, crate::barstat::Work::Other);
+        // Nothing waits in the queue meanwhile: the upscaler's library
+        // records into the list itself, past `crate::barstat::work`
+        // (`DARNER_BARRIER_BATCH=check`, `bb-check-1`: DLSS's clear found the
+        // move of its input waiting).
+        let _unqueued = crate::barstat::unqueued();
         // The layer's own work in the title's list (the upscaler, frame
         // generation's inputs): its uses of aliased textures are the
         // layer's, `crate::alias_rt::Via::Layer`.
