@@ -937,7 +937,7 @@ pub fn run(
         // the rain collision range copied with its view at the phase's
         // prepare (`rain_range`, from CNF-Larp / larp).
         crate::rain_range::install(hash.as_str(), image.base());
-        // `DARNER_HW_RT=1` with `DARNER_HW_RT_HOST=inplace` (off unless set): the
+        // `DARNER_HW_RT=1` (the in-place host is the default; `=legacy` for the other): the
         // title's ray-tracing structure memory is host buffers, the
         // structures built in it (`bvh_memory`, from CNF-Larp).
         crate::bvh_memory::install(hash.as_str(), image.base());
