@@ -388,7 +388,11 @@ pub(super) fn record(
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget_gpu);
         crate::barstat::work(l, crate::barstat::Work::Other);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        // `DARNER_GPU_SKIP`: the commands that read it are left out with it
+        // (`crate::gpuskip::skip_guarded`).
+        if !crate::gpuskip::skip(crate::gpuskip::Class::Clamps) {
+            l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        }
         // `dst`'s transition makes the clamped records visible to
         // `ExecuteIndirect`; `budget_buf` is ordered by the next clamp's
         // scoped UAV barrier or `card_budget_out`'s copy transition.

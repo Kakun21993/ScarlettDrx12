@@ -870,9 +870,10 @@ pub(crate) fn collect() {
     // recorded at (`crate::ab::card_read`), once the lock is let go.
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     let mut by_phase: Option<Vec<(u64, u64)>> = crate::ab::active().then(Vec::new);
+    // `DARNER_GPU_SKIP`: the lists read, by the Present count they were recorded at
+    // (`crate::gpuskip::card_read`), once the lock is let go.
+    let mut by_step: Option<Vec<(u64, u64, bool)>> = crate::gpuskip::wants_card().then(Vec::new);
     while let Some(&(pair, kind, at, recorded)) = m.pending.front() {
-        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
-        let _ = recorded;
         if now.duration_since(at) < AFTER {
             break;
         }
@@ -894,6 +895,11 @@ pub(crate) fn collect() {
         let us = micros(begin, end, m.frequency);
         if timing && !matches!(kind, Kind::Pipeline) && us > 0 {
             spans.push((begin, end));
+        }
+        if let Some(by_step) = by_step.as_mut()
+            && matches!(kind, Kind::Sync | Kind::Check | Kind::Lists)
+        {
+            by_step.push((recorded, us, matches!(kind, Kind::Lists)));
         }
         match kind {
             Kind::Sync => {
@@ -1006,6 +1012,9 @@ pub(crate) fn collect() {
         }
     }
     drop(meter);
+    if let Some(by_step) = by_step {
+        crate::gpuskip::card_read(&by_step);
+    }
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(by_phase) = by_phase {
         crate::ab::card_read(&by_phase);

@@ -1590,6 +1590,7 @@ extern "system" fn present(
         frame_ends();
         #[cfg(all(feature = "ab", not(feature = "diagnostics")))]
         ab_frame_ends();
+        crate::gpuskip::presented();
         crate::frame::pace_pause_idle();
         return S_OK;
     }
@@ -1640,6 +1641,8 @@ extern "system" fn present(
     frame_ends();
     #[cfg(all(windows, feature = "ab", not(feature = "diagnostics")))]
     ab_frame_ends();
+    #[cfg(windows)]
+    crate::gpuskip::presented();
     #[cfg(windows)]
     crate::frame::pace_pause_idle();
     S_OK

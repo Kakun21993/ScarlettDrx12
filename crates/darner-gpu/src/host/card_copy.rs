@@ -278,7 +278,9 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, ring: &ID3D12Resource, co
     unsafe {
         crate::barstat::rb(&list,&first);
         for (from, offset, at, len) in copies {
-            list.CopyBufferRegion(ring, *at, from, *offset, *len);
+            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                list.CopyBufferRegion(ring, *at, from, *offset, *len);
+            }
         }
         crate::barstat::rb(&list,&[transition(ring, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)]);
     }

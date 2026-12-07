@@ -4052,7 +4052,9 @@ fn record_plane_pass(
                 list.IASetPrimitiveTopology(
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
                 );
-                list.DrawInstanced(3, 1, 0, 0);
+                if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                    list.DrawInstanced(3, 1, 0, 0);
+                }
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
@@ -4093,7 +4095,7 @@ fn record_twin_copy(
     let Some(through) = &twin.through else {
         // SAFETY: an open list and two live textures.
         crate::texcopy::resource(crate::texcopy::Cause::Twin, to, from);
-        { let _m = crate::marks::copy(list, "ours: texture twin, whole"); unsafe { list.CopyResource(to, from) }; }
+        if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(list, "ours: texture twin, whole"); unsafe { list.CopyResource(to, from) }; }
         return;
     };
     // The plane is copied through it, both ways: a use, for the card ledger's
@@ -4158,14 +4160,14 @@ fn record_twin_copy(
             let index = first_from + i as u32;
             let (into, out) = (placed(row), subresource(from, index));
             crate::texcopy::region(crate::texcopy::Cause::Twin, &into, &out, None);
-            { let _m = crate::marks::copy(list, "ours: texture twin, out to rows"); list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
+            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(list, "ours: texture twin, out to rows"); list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
         }
         crate::barstat::rb(list, &[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
             let (into, out) = (subresource(to, index), placed(row));
             crate::texcopy::region(crate::texcopy::Cause::Twin, &into, &out, None);
-            { let _m = crate::marks::copy(list, "ours: texture twin, in from rows"); list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
+            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(list, "ours: texture twin, in from rows"); list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
         }
         crate::barstat::rb(list, &[transition(through, source, common)]);
     }
@@ -10489,7 +10491,7 @@ impl Host {
                         if own.is_none() && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
-                                    { let _m = crate::marks::copy(&*list, "ours: buffer refresh from staging"); list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64); }
+                                    if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(&*list, "ours: buffer refresh from staging"); list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64); }
                                 }
                             } else {
                                 self.snapshot_private_ranges(list, &shadow.buffer, |a, to, n| {
@@ -10525,7 +10527,9 @@ impl Host {
                     // go to the queue ahead of this list (`pages_map` below).
                     for (shadow, plan) in &pages {
                         for copy in &plan.hot_copies {
-                            list.CopyBufferRegion(&shadow.buffer, copy.dst, &copy.src, copy.src_offset, copy.len);
+                            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                                list.CopyBufferRegion(&shadow.buffer, copy.dst, &copy.src, copy.src_offset, copy.len);
+                            }
                         }
                     }
                     if !sent.is_empty() {
@@ -10961,7 +10965,7 @@ impl Host {
                 // SAFETY: the ranges are inside the copy and the new mapping fits their sum.
                 unsafe {
                     source(a, mapped.add(offset), b - a);
-                    { let _m = crate::marks::copy(list, "ours: private ranges snapshot"); list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64); }
+                    if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(list, "ours: private ranges snapshot"); list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64); }
                 }
                 offset += b - a;
             }
@@ -10996,7 +11000,7 @@ impl Host {
                 // SAFETY: the pieces are inside the copy and the new mapping fits their sum.
                 unsafe {
                     source(a, mapped.add(offset), b - a);
-                    { let _m = crate::marks::copy(list, "ours: private ranges snapshot"); list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64); }
+                    if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(list, "ours: private ranges snapshot"); list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64); }
                 }
                 offset += b - a;
             }
@@ -12628,7 +12632,9 @@ impl Host {
                     }
                 };
                 for c in copies {
-                    list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len);
+                    if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                        list.CopyBufferRegion(&c.to, c.at, &c.from, c.offset, c.len);
+                    }
                 }
                 list.Close()?;
                 before_send(&self.queue);

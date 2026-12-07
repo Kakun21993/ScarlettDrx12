@@ -360,7 +360,9 @@ pub(crate) fn record_tile(list: &ID3D12GraphicsCommandList, d: &Detiler, linear:
         for job in jobs {
             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
             crate::barstat::work(list, crate::barstat::Work::Other);
-            list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
+            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
+            }
         }
         crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON), all]);
     }
@@ -522,7 +524,9 @@ pub(crate) fn record_from(list: &ID3D12GraphicsCommandList, d: &Detiler, tiled: 
         for job in jobs {
             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
             crate::barstat::work(list, crate::barstat::Work::Other);
-            list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
+            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
+            }
         }
         crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
     }

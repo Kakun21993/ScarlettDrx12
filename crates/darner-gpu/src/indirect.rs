@@ -732,7 +732,11 @@ fn record_clamp(
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootUnorderedAccessView(4, budget);
             crate::barstat::work(l, crate::barstat::Work::Other);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+            // `DARNER_GPU_SKIP`: the commands that read it are left out with it
+            // (`crate::gpuskip::skip_guarded`).
+            if !crate::gpuskip::skip(crate::gpuskip::Class::Clamps) {
+                l.Dispatch(records.div_ceil(64), 1, 1);
+            }
         }
         crate::barstat::rb_for(crate::barstat::Cause::ClampAfter, l, &[after]);
     }

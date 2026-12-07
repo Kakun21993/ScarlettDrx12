@@ -7038,8 +7038,10 @@ impl State {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
         crate::barstat::work(&list.list, crate::barstat::Work::Dispatch);
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        if !crate::gpuskip::skip_pipeline(self.pipeline as This, true) {
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
@@ -7840,8 +7842,10 @@ impl State {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
                     crate::barstat::work(&list.list, crate::barstat::Work::Other);
-                    // SAFETY: an open list with the pipeline bound and a grid within host limits.
-                    unsafe { l6.DispatchMesh(x, y, z) };
+                    if !crate::gpuskip::skip_pipeline(self.pipeline as This, false) {
+                        // SAFETY: an open list with the pipeline bound and a grid within host limits.
+                        unsafe { l6.DispatchMesh(x, y, z) };
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
@@ -9242,11 +9246,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             crate::barstat::work(&list.list, crate::barstat::Work::Other);
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            if !crate::gpuskip::skip_pipeline(self.pipeline as This, false) {
+                // SAFETY: an open list with everything set.
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -9458,11 +9464,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             crate::barstat::work(&list.list, crate::barstat::Work::Other);
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            if !crate::gpuskip::skip_pipeline(self.pipeline as This, false) {
+                // SAFETY: an open list with everything set.
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             crate::tally::add(&DRAWN, 1);
@@ -9964,6 +9972,11 @@ impl State {
                 (bounded, 0, step, true)
             }
         };
+        // `DARNER_GPU_SKIP`: left out with its render stage, or with the
+        // clamp it reads from; nothing recorded or held back.
+        if crate::gpuskip::skip_guarded(self.pipeline as This, kind == DISPATCH, !direct) {
+            return true;
+        }
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
         use crate::indirect::merge;

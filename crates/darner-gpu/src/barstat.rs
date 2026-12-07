@@ -275,8 +275,12 @@ unsafe fn record(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BA
     if on() {
         count_kinds(barriers);
     }
-    // SAFETY: the caller's.
-    unsafe { list.ResourceBarrier(barriers) };
+    // `DARNER_GPU_SKIP`: UAV and aliasing barriers may be left out, transitions stay.
+    let barriers = crate::gpuskip::barriers(barriers);
+    if !barriers.is_empty() {
+        // SAFETY: the caller's.
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
 }
 
 /// One `ResourceBarrier` call recorded, counted by kind.
@@ -479,8 +483,12 @@ impl Shared {
                 count_kinds(call);
             }
             add_cause(FLUSHES, 1);
-            // SAFETY: the caller's; `keep` holds every resource named.
-            unsafe { list.ResourceBarrier(call) };
+            // `DARNER_GPU_SKIP`: UAV and aliasing barriers may be left out, transitions stay.
+            let call = crate::gpuskip::barriers(call);
+            if !call.is_empty() {
+                // SAFETY: the caller's; `keep` holds every resource named.
+                unsafe { list.ResourceBarrier(&call) };
+            }
         }
         crate::barq::check::FLUSHING.set(false);
         inner.keep.clear();

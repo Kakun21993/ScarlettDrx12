@@ -533,6 +533,10 @@ struct Pipeline {
     /// Process-local creation ID for correlating a trace across pointer reuse.
     #[cfg(windows)]
     trace_creation: u64,
+    /// Its render stage for `DARNER_GPU_SKIP` (`crate::gpuskip::Class` as a byte), from its
+    /// programs' names when the switch is on.
+    #[cfg(windows)]
+    skip_stage: u8,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -587,6 +591,22 @@ pub(crate) fn may_write_depth(this: This) -> Option<bool> {
         return None;
     }
     pipeline(this).host.graphics.as_deref().map(host::GraphicsState::may_write_depth)
+}
+
+/// The render stage of the title's pipeline `this` for `DARNER_GPU_SKIP` (`crate::gpuskip`); with
+/// none, the other draws or dispatches by `compute`.
+#[cfg(windows)]
+pub(crate) fn skip_stage(this: This, compute: bool) -> crate::gpuskip::Class {
+    use crate::gpuskip::Class;
+    let other = if compute { Class::OtherCompute } else { Class::OtherDraws };
+    if this.is_null() {
+        return other;
+    }
+    match Class::from_u8(pipeline(this).skip_stage) {
+        // A pipeline made while the switch was off, or of the other kind.
+        Class::OtherDraws | Class::OtherCompute => other,
+        stage => stage,
+    }
 }
 
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
@@ -823,6 +843,12 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    #[cfg(windows)]
+    let skip_stage = if crate::gpuskip::on() {
+        crate::gpuskip::stage_class(shaders.iter().map(|s| (s.stage, s.container.as_slice())))
+    } else {
+        crate::gpuskip::Class::OtherDraws as u8
+    };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -838,6 +864,8 @@ fn hand_out(
         bound: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
         trace_creation: trace.as_ref().map_or(0, loose_trace::Created::seq),
+        #[cfg(windows)]
+        skip_stage,
     });
     // Drawn under a sample mask in an earlier run: its masked variant is started now too.
     #[cfg(windows)]

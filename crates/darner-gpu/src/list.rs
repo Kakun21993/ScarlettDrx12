@@ -1422,8 +1422,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                         crate::marks::wait_text("barrier on a buffer, narrowed", enhanced_bufs.len(), false)
                     });
                     crate::barstat::work(&list.list, crate::barstat::Work::Other);
-                    // SAFETY: open list; buffer resources are kept alive on `list` and in `enhanced_bufs`.
-                    unsafe { list7.Barrier(&group) };
+                    if !crate::gpuskip::skip(crate::gpuskip::Class::Barriers) {
+                        // SAFETY: open list; buffer resources are kept alive on `list` and in `enhanced_bufs`.
+                        unsafe { list7.Barrier(&group) };
+                    }
                     true
                 } else {
                     false
@@ -1651,6 +1653,11 @@ unsafe fn twin_record(
     buffer: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
 ) {
     use windows::Win32::Graphics::Direct3D12::*;
+    // `DARNER_GPU_SKIP`: the title's copy into a twin, left out whole (the
+    // buffer's moves go back to where they began).
+    if crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) {
+        return;
+    }
     let [x, y, z] = at;
     match (plan, buffer) {
         (TwinPlan::Direct, _) => {
@@ -1810,7 +1817,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             crate::texcopy::resource(crate::texcopy::Cause::Title, to, from);
-            { let _m = crate::marks::copy(&*list.list, "title: copy resource"); unsafe { list.list.CopyResource(to, from) }; }
+            if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) {
+                let _m = crate::marks::copy(&*list.list, "title: copy resource");
+                unsafe { list.list.CopyResource(to, from) };
+            }
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format
@@ -1852,7 +1862,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 if alike {
                     // SAFETY: an open list; live textures laid out alike.
                     crate::texcopy::resource(crate::texcopy::Cause::Twin, other, from);
-                    { let _m = crate::marks::copy(&*list.list, "title: copy resource, placed twin"); unsafe { list.list.CopyResource(other, from) }; }
+                    if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) {
+                        let _m = crate::marks::copy(&*list.list, "title: copy resource, placed twin");
+                        unsafe { list.list.CopyResource(other, from) };
+                    }
                     continue;
                 }
                 use windows::Win32::Graphics::Direct3D12::{
@@ -1871,7 +1884,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     // SAFETY: an open list; live textures of one format
                     // family whose two subresources are the same size
                     // (`crate::resource::host_target`).
-                    unsafe { list.list.CopyTextureRegion(&dest, 0, 0, 0, &source, None) };
+                    if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) {
+                        unsafe { list.list.CopyTextureRegion(&dest, 0, 0, 0, &source, None) };
+                    }
                 }
             }
         } else if let (Some((to, a)), Some((from, b))) = (
@@ -2112,18 +2127,20 @@ extern "system" fn copy_texture_region(
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
         crate::texcopy::region(crate::texcopy::Cause::Title, (&raw const to_location).cast(), (&raw const from).cast(), host_box);
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
-        // SAFETY: an open list; both locations in the host's layout, naming
-        // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) {
+            // SAFETY: an open list; both locations in the host's layout, naming
+            // live resources; the box is the title's (same layout).
+            unsafe {
+                list.list.CopyTextureRegion(
+                    (&raw const to_location).cast(),
+                    x,
+                    y,
+                    z,
+                    (&raw const from).cast(),
+                    host_box,
+                )
+            };
+        }
         // Views placed over the destination before this copy have resources
         // of their own (`crate::resource::placed_twins`): they get the copy too.
         let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
@@ -2301,11 +2318,13 @@ fn read_back(
     // the list keeps until it is reset; the box is the title's.
     crate::texcopy::region(crate::texcopy::Cause::Title, (&raw const to).cast(), (&raw const from).cast(), host_box);
     crate::barstat::work(&list.list, crate::barstat::Work::Other);
-    // SAFETY: as above.
-    unsafe {
-        list.list
-            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
-    };
+    if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) {
+        // SAFETY: as above.
+        unsafe {
+            list.list
+                .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+        };
+    }
     list.defer_read_back(buffer, data, shape);
     Ok(())
 }
@@ -2364,6 +2383,9 @@ extern "system" fn resolve(
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
+        if crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) {
+            return;
+        }
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
@@ -2477,7 +2499,9 @@ extern "system" fn clear_rtv(
             }
             list.flush_activations();
             crate::barstat::work(&list.list, crate::barstat::Work::Other);
-            list.list.ClearRenderTargetView(rtv, color, rects);
+            if !crate::gpuskip::skip(crate::gpuskip::Class::OtherDraws) {
+                list.list.ClearRenderTargetView(rtv, color, rects);
+            }
         }
         list.target_written(record.resource);
     }
@@ -2536,11 +2560,13 @@ extern "system" fn clear_dsv(
         }
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags), depth, stencil, rects)
-        };
+        if !crate::gpuskip::skip(crate::gpuskip::Class::OtherDraws) {
+            // SAFETY: an open list, a fresh view of a live texture.
+            unsafe {
+                list.list
+                    .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags), depth, stencil, rects)
+            };
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -2762,6 +2788,7 @@ pub(crate) fn clear_uav_on_host(
         list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
         match values {
+            _ if crate::gpuskip::skip(crate::gpuskip::Class::OtherDraws) => {}
             ClearValues::Uint(values) => list
                 .list
                 .ClearUnorderedAccessViewUint(gpu, cpu, &texture, &values, rects),
@@ -4367,8 +4394,10 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
             crate::marks::wait_text("barrier group, narrowed, enhanced", g.globals.len() + g.buffers.len(), false)
         });
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
-        // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
-        unsafe { list7.Barrier(&g.groups) };
+        if !crate::gpuskip::skip(crate::gpuskip::Class::Barriers) {
+            // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
+            unsafe { list7.Barrier(&g.groups) };
+        }
         emitted_enhanced = true;
     }
     if !emitted_enhanced && (!g.globals.is_empty() || !g.buffers.is_empty()) {

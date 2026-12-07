@@ -435,8 +435,10 @@ pub(crate) fn record(this: This, entries: &[Entry]) {
         }];
         crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, enhanced global", host.len(), false));
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
-        // SAFETY: an open list; global barriers name no resource.
-        unsafe { list7.Barrier(&group) };
+        if !crate::gpuskip::skip(crate::gpuskip::Class::Barriers) {
+            // SAFETY: an open list; global barriers name no resource.
+            unsafe { list7.Barrier(&group) };
+        }
     } else {
         STATS[5].fetch_add(1, Relaxed);
         // SAFETY: the same layout; no resource named.
