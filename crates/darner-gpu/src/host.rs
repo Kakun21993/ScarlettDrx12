@@ -9248,6 +9248,7 @@ pub(crate) use menu::{followed as followed_link, merged_settings, presets as men
 mod pace;
 mod low_commit;
 mod panel;
+pub use panel::panels_open;
 mod overlay;
 mod specs;
 pub(crate) mod place;

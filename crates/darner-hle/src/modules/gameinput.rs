@@ -3974,7 +3974,8 @@ mod host {
                 super::native_mouse_enabled(),
                 super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
                 focused.is_some(),
-                in_menu,
+                // The F2 and F3 panels free the pointer as a game menu does.
+                in_menu || darner_gpu::panels_open(),
             );
             if super::CAPTURED.load(Ordering::Relaxed) != (want && super::native_mouse_enabled()) {
                 // Why the capture changes (#189: released at random until a click, no reason logged).

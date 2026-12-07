@@ -464,6 +464,8 @@ mod root_args;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// The F3 stats panel or the F2 advisor is shown: the window shows the pointer meanwhile.
+pub use host::panels_open;
 /// Host HDR display luminance `[min, max, max_full_frame]` in nits when `DARNER_HDR=1`.
 #[cfg(windows)]
 pub use host::hdr_display_info;

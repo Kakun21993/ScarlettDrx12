@@ -1554,6 +1554,12 @@ pub(super) fn advisor_shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(crate::switch::on("DARNER_ADVISOR")))
 }
 
+/// Whether the stats panel (F3) or the advisor (F2) is asked for: the window then shows the
+/// pointer, as it does while F1 is open (the first start's automatic minute does not count).
+pub fn panels_open() -> bool {
+    shown().load(Ordering::Relaxed) || advisor_shown().load(Ordering::Relaxed)
+}
+
 /// The lines [`advice`] may fill; the first start's two ([`FIRST_START`]) come under them.
 const ADVICE_LINES: usize = 7;
 /// The longest line of the advisor, in characters.
