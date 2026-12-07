@@ -4,7 +4,8 @@
 //! `DARNER_SHADER_REPLACE=<folder>` names a folder of `<hash>.<stage>.dxil`
 //! files: the 16 lower-case hex digits the log prints for a program (`hash=`
 //! in "first bind" and "shader translated") and `vertex`, `pixel`, `compute`
-//! or `mesh`. Unset, empty or `0`: off, nothing is read and nothing changes.
+//! or `mesh`. Unset, empty, `0`, `off` or `none` (any case, spaces around
+//! it left out): off, nothing is read and nothing changes.
 //!
 //! Only the code is replaced. The translation still runs (or comes from the
 //! shader cache, which therefore never holds a replacement) and its binding
@@ -94,10 +95,25 @@ type Files = HashMap<(String, &'static str), File>;
 /// folder cannot be read.
 static FILES: OnceLock<Files> = OnceLock::new();
 
-/// The folder `DARNER_SHADER_REPLACE`'s value names; `None` when it is
-/// unset, empty or `0` (off).
+/// The folder `DARNER_SHADER_REPLACE`'s value names, the spaces around it
+/// left out (a cmd line's `set X=<folder> && ...` keeps the one before `&&`,
+/// and no Windows name ends in a space); `None` when it is unset, empty,
+/// spaces alone or an off value ([`off_value`]). Ported from larp
+/// (larpcity), commit 6091bab.
 fn folder(value: Option<&OsStr>) -> Option<PathBuf> {
-    value.filter(|v| !v.is_empty() && v.to_str() != Some("0")).map(PathBuf::from)
+    let value = value?;
+    match value.to_str() {
+        Some(text) => Some(text.trim()).filter(|t| !t.is_empty() && !off_value(t)).map(PathBuf::from),
+        None => Some(PathBuf::from(value)),
+    }
+}
+
+/// Whether a `DARNER_SHADER_REPLACE` value is an off value: `0`, `off` or
+/// `none`, in any case, the spaces around it left out (`OFF` was taken for
+/// a folder of that name).
+fn off_value(value: &str) -> bool {
+    let value = value.trim();
+    ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
 }
 
 /// The usable files, read once.
@@ -105,7 +121,7 @@ fn files() -> &'static Files {
     FILES.get_or_init(|| {
         let value = std::env::var_os("DARNER_SHADER_REPLACE");
         let Some(dir) = folder(value.as_deref()) else {
-            if value.is_some_and(|v| v == "0") {
+            if value.as_deref().and_then(OsStr::to_str).is_some_and(off_value) {
                 tracing::info!(
                     "shader replacements: off (DARNER_SHADER_REPLACE=0), every shader is the translation's"
                 );
@@ -464,6 +480,29 @@ mod tests {
         assert_eq!(folder(Some(OsStr::new(""))), None);
         assert_eq!(folder(Some(OsStr::new("0"))), None);
         assert_eq!(folder(Some(OsStr::new(r"C:\replace"))), Some(PathBuf::from(r"C:\replace")));
+    }
+
+    /// Ported from larp (larpcity), commit 6091bab.
+    #[test]
+    fn the_off_values_are_read_whatever_their_case_and_spaces() {
+        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+            assert!(off_value(v), "{v:?} turns the replacements off");
+            assert_eq!(folder(Some(OsStr::new(v))), None, "{v:?} names no folder");
+        }
+        for v in ["1", r"D:\shaders", "offline"] {
+            assert!(!off_value(v), "{v:?} is not an off value");
+        }
+    }
+
+    /// Ported from larp (larpcity), commit 6091bab.
+    #[test]
+    fn a_named_folder_is_taken_without_the_spaces_around_it() {
+        // `set DARNER_SHADER_REPLACE=D:\x && darner ...` in cmd keeps the space
+        // before `&&`; Windows names never end in a space.
+        assert_eq!(folder(Some(OsStr::new(r"D:\darner\shader-replace "))), Some(PathBuf::from(r"D:\darner\shader-replace")));
+        assert_eq!(folder(Some(OsStr::new(r"D:\darner\shader-replace"))), Some(PathBuf::from(r"D:\darner\shader-replace")));
+        // Only spaces: as if unset.
+        assert_eq!(folder(Some(OsStr::new("  "))), None);
     }
 
     #[test]
