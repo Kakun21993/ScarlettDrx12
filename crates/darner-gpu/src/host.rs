@@ -21519,6 +21519,28 @@ impl Host {
         wait_sent();
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
+        // The window the swap chain was made for can be destroyed after it
+        // (the title's first window gone at frame 3, another in its place).
+        // Presents to a dead window show nothing, so the visible one stayed
+        // white: make the swap chain again for the current window. Ported
+        // from larp (larpcity), commit 95df338.
+        if let Some(p) = presenter.as_ref()
+            && !window_alive(p.hwnd)
+        {
+            tracing::warn!(
+                hwnd = format_args!("{:p}", p.hwnd.0),
+                frame,
+                "swap chain: its window was destroyed; making it again for the title's current window"
+            );
+            // As before a resize: nothing of ours still holds a back buffer.
+            settle_now(WHY_SYNC);
+            if present_aside::on() {
+                present_aside::wait();
+            }
+            crate::streamline::resizing();
+            crate::streamline::fsr::resizing();
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match retry.attempt(Instant::now(), || self.presenter(width, height, format))? {
                 Ok(p) => Some(p),
@@ -22270,6 +22292,12 @@ fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
         .find(|c| c.hooked)
         .or_else(|| candidates.iter().find(|c| c.sized))
         .map(|c| c.hwnd)
+}
+
+/// Whether `hwnd` still names a window (`IsWindow`).
+fn window_alive(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` takes any handle and only asks whether it is a window.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
 /// A visible top-level window of this process: the one the title made, if
