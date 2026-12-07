@@ -1,0 +1,8 @@
+# name: cam-still
+# what: ours (2026-12-04): the free camera held still at cam-city's start (S1 at -690, 300, 8 m over the street, looking south) for cam-city's 172 s; for flight-vs-still A/Bs
+# over-street: 8.0
+# part: still 5.0 170.1
+# shots: 15 40 64 106 152
+0.00 -690.00 300.50 10.10 8.0   # half a metre north, so the heading is south
+1.00 -690.00 300.00 10.10 8.0
+172.09 -690.00 300.00 10.10 8.0   # hold

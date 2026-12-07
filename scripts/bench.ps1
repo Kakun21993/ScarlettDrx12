@@ -5,6 +5,12 @@ the launcher's own settings), drives the menus into the world and summarises
 frame times, so runs on different machines or with different switches can be
 compared.
 
+Frame rates for an issue or a pull request (benchmarks, A/B results) come
+from the bench kit instead: tools\bench-kit (its README.md has the one
+command). It flies the same route from your own save on every run and
+records every frame. This script stays for menu walks, first-boot saves,
+flicker detection and summary.json.
+
 .DESCRIPTION
 Each run gets a folder of its own (default: <cache_dir's parent>\bench\<time>-<label>)
 holding the log, frames captured every -CaptureEvery seconds, the load
@@ -51,6 +57,33 @@ data_dir, or -Seed) is copied for the run, so the run's autosaves never reach
 it and two runs load the same checkpoint. The shader and pipeline caches are
 shared: the first run of a build translates and compiles, later runs measure.
 
+With -Soak the window is two hours (-Seconds 7200, after the same -Warmup)
+and the run keeps moving: the -Route it needs is repeated until past the
+window's end. A repetition starts when the one before has let go of its last
+key (a pause before the first key comes back each time), and its times are
+the route's own plus a whole number of those periods, so they do not drift.
+It all goes to DARNER_KEYS, on the command line: the script stops before the
+start when that would pass 32,000 characters (about one entry for every 3 s
+of route) and never cuts a route short. The summary then gives the slope of
+memory over the window (least squares on the samples' own times, MiB an
+hour) for the title's private bytes (private_gb), the PC's commit charge
+(commit_gb) and the card's used memory (vram_mb: nvidia-smi's figure for the
+whole card, not Darner's own), each with its first, last and peak, R2, and
+the slopes of the window's first and second halves and of its last 30
+minutes. A slope is growth seen, not a leak found: growth that is gone by
+the last 30 minutes is caches and pools filling up to a bound; memory that
+falls in them, ending below its peak, is being given back; growth that holds
+is sustained; a low R2 is memory going up and down, where a slope says little.
+A soak that measured less than asked (the title exited or left a crash
+record, the script was stopped, the samples or the route ran out) is
+partial: the summary says why and what it measured, and the script exits 1.
+-Seconds with -Soak measures that long instead and is never called a
+two-hour soak. (The roadmap's goal: private bytes and commit under 0.1 GB,
+102.4 MiB, an hour.) A new build or graphics driver makes `play` preload the
+shaders before the game starts, which can take longer than -BootTimeout's
+900 s (a soak smoke test on 2026-12-06 stopped there); the examples below
+give it three hours.
+
 Until the world starts (a 5-second frame line with 500 draws or more) the
 script looks at a captured frame every two seconds and presses what that
 screen needs: Down to "Next" on the legal notices, A on each unticked box of
@@ -73,6 +106,11 @@ or pass -Build.
 # The same walk in every run, from the world's first frame: 5 s ahead, turn
 # right for 2 s, 6 s ahead (DARNER_KEYS_FROM=world).
 .\scripts\bench.ps1 -Label walk -Route '5-10:W,10-12:L,12-18:W'
+
+.EXAMPLE
+# The same walk over and over for two hours, and how fast memory grows; a 10-minute try first.
+.\scripts\bench.ps1 -Label soak-try -Soak -Seconds 600 -BootTimeout 10800 -Dlss off -RayTracing on -CaptureEvery 0 -Route '5-10:W,10-12:L,12-18:W'
+.\scripts\bench.ps1 -Label soak -Soak -BootTimeout 10800 -Dlss off -RayTracing on -CaptureEvery 0 -Route '5-10:W,10-12:L,12-18:W'
 
 .EXAMPLE
 # No saves yet: make one, then measure from it.
@@ -119,6 +157,9 @@ param(
     [switch]$AllowMenuFile,
     # Seconds measured, after -Warmup, from the world's first frame.
     [int]$Seconds = 180,
+    # Two hours measured (7200 s, unless -Seconds says otherwise) with -Route repeated all the
+    # way, and the summary's memory slopes an hour (see the description).
+    [switch]$Soak,
     # Seconds of world frames left out first (pipelines still being made).
     [int]$Warmup = 30,
     # Give up if the world has not started after this many seconds.
@@ -173,6 +214,14 @@ if ($Switches -isnot [hashtable]) {
     }
     $Switches = $table
 }
+# -Soak: 7200 s, or what -Seconds says (said here, and never called a two-hour soak); the route repeats.
+if ($Soak -and -not $PSBoundParameters.ContainsKey('Seconds')) { $Seconds = 7200 }
+if ($Soak -and -not $From -and -not $Compare) {
+    if (-not $Route) { throw '-Soak repeats a route: give one with -Route (bench has no built-in route yet)' }
+    if ($Seconds -le 0) { throw "-Soak with -Seconds $Seconds measures nothing" }
+    if ($Switches.Keys -match '^DARNER_KEYS(_FROM)?$') { throw '-Soak sets DARNER_KEYS from -Route: leave it out of -Switches' }
+    if ($Seconds -ne 7200) { Write-Warning "-Soak with -Seconds ${Seconds}: $Seconds s measured, not the two-hour soak" }
+}
 
 # The summary's columns: the frame line's fields, per frame.
 $metrics = @(
@@ -214,9 +263,9 @@ $bands = @(@(500, 2000), @(2000, 3000), @(3000, 4500), @(4500, 7000), @(7000, [i
 # The load sampled while the title runs (samples.csv, every -SampleEvery s).
 $sampleHead = 'at,cpu_pct,private_gb,commit_gb,gpu_pct,vram_mb,power_w'
 
-function Format-Number($value) {
+function Format-Number($value, [string]$format = '0.#') {
     if ($null -eq $value) { return '-' }
-    return ([double]$value).ToString('0.#', $invariant)
+    return ([double]$value).ToString($format, $invariant)
 }
 
 function Show-Compare([string[]]$dirs) {
@@ -265,6 +314,41 @@ function Show-Compare([string[]]$dirs) {
     }
     ''
     'fps of the median frame line by draws per frame (frame lines in the band; interquartile range of ms/frame).'
+    if (@($runs | Where-Object { $_.soak }).Count) {
+        ''
+        '| run | soak | measured s | private MiB/h (R2) | commit MiB/h (R2) | card MiB/h (R2) |'
+        '|---|---|---|---|---|---|'
+        foreach ($r in $runs) {
+            if (-not $r.soak) { ('| ' + $r.label + ' | no (-From <run> -Soak works the slopes out) | - | - | - | - |'); continue }
+            $cells = foreach ($k in 'private_gb', 'commit_gb', 'vram_mb') {
+                $g = $r.soak.memory.$k
+                if ($null -eq $g.slope_mib_per_h) { '-' } else { (Format-Number $g.slope_mib_per_h) + ' (' + (Format-Number $g.r2 '0.###') + ')' }
+            }
+            ('| ' + $r.label + ' | ' + $r.soak.status + ', ' + $r.soak.requested_s + ' s asked | ' + (Format-Number $r.soak.measured_s) + ' | ' +
+                ($cells -join ' | ') + ' |')
+        }
+        ''
+        'Least-squares slopes of memory over each window (a partial run''s: of what it measured); card: nvidia-smi, the whole card.'
+    }
+    # Runs not set up alike are not compared as if they were: say where they differ.
+    $traits = [ordered]@{
+        window   = { param($r) $r.window }
+        route    = { param($r) $r.config.route }
+        setup    = { param($r) if ($r.config) { ($r.config.ray_tracing, $r.config.dlss, $r.config.frame_generation, $r.config.pipeline_book, $r.config.flicker_detect) -join '/' } }
+        switches = { param($r) (@($r.switches.PSObject.Properties | Sort-Object Name | ForEach-Object { $_.Name + '=' + $_.Value }) -join ' ') }
+        gpu      = { param($r) $r.gpu }
+    }
+    $differ = foreach ($name in $traits.Keys) {
+        $values = @($runs | ForEach-Object { $v = & $traits[$name] $_; if ("$v") { "$v" } else { '-' } })
+        if (@($values | Sort-Object -Unique).Count -gt 1) {
+            '- ' + $name + ': ' + ((0..($runs.Count - 1) | ForEach-Object { $runs[$_].label + ' ' + $values[$_] }) -join '; ')
+        }
+    }
+    if ($differ) {
+        ''
+        'These runs differ in (weigh their numbers with that in mind):'
+        $differ
+    }
 }
 
 # A log line for the notes, with absolute paths (user and machine names) left out.
@@ -416,6 +500,102 @@ function Get-Median([double[]]$values) {
     return ($sorted[$mid - 1] + $sorted[$mid]) / 2
 }
 
+# The least-squares line through points (t, v): its slope and R2 (null when v does not vary), or
+# $null with fewer than 3 points or no spread in t. Sums taken about the means, so large values
+# (60,000 MiB) with a small slope keep their precision.
+function Get-Trend($t, $v) {
+    $n = $t.Count
+    if ($n -lt 3) { return $null }
+    $mt = 0.0; $mv = 0.0
+    for ($i = 0; $i -lt $n; $i++) { $mt += $t[$i]; $mv += $v[$i] }
+    $mt /= $n; $mv /= $n
+    $stt = 0.0; $stv = 0.0; $svv = 0.0
+    for ($i = 0; $i -lt $n; $i++) {
+        $dt = $t[$i] - $mt; $dv = $v[$i] - $mv
+        $stt += $dt * $dt; $stv += $dt * $dv; $svv += $dv * $dv
+    }
+    if ($stt -le 0) { return $null }
+    return @{ slope = $stv / $stt; r2 = $(if ($svv -gt 0) { $stv * $stv / ($stt * $svv) } else { $null }) }
+}
+
+# One memory counter over the window: t in hours from the window's start, v in MiB, in sample order.
+# The overall slope is the figure; the halves and the last 30 minutes tell filling that levels off
+# from growth that holds.
+function Get-Growth($t, $v) {
+    $n = $t.Count
+    $g = [ordered]@{ samples = $n; hours = $null; slope_mib_per_h = $null; r2 = $null; first_mib = $null; last_mib = $null
+        change_mib = $null; peak_mib = $null; first_half_mib_per_h = $null; second_half_mib_per_h = $null; last_30min_mib_per_h = $null }
+    if (-not $n) { return $g }
+    $peak = $v[0]
+    foreach ($x in $v) { if ($x -gt $peak) { $peak = $x } }
+    $g.hours = [math]::Round($t[$n - 1] - $t[0], 3)
+    $g.first_mib = [math]::Round($v[0], 1); $g.last_mib = [math]::Round($v[$n - 1], 1)
+    $g.change_mib = [math]::Round($v[$n - 1] - $v[0], 1); $g.peak_mib = [math]::Round($peak, 1)
+    # The slope of the points from hour $lo to hour $hi.
+    $slopeOf = {
+        param([double]$lo, [double]$hi)
+        $ts = [Collections.Generic.List[double]]::new(); $vs = [Collections.Generic.List[double]]::new()
+        for ($i = 0; $i -lt $n; $i++) { if ($t[$i] -ge $lo -and $t[$i] -le $hi) { $ts.Add($t[$i]); $vs.Add($v[$i]) } }
+        $fit = Get-Trend $ts $vs
+        if ($fit) { [math]::Round($fit.slope, 1) } else { $null }
+    }
+    $fit = Get-Trend $t $v
+    if ($fit) {
+        $g.slope_mib_per_h = [math]::Round($fit.slope, 1)
+        $g.r2 = if ($null -ne $fit.r2) { [math]::Round($fit.r2, 3) } else { $null }
+    }
+    $t0 = $t[0]; $t1 = $t[$n - 1]; $mid = ($t0 + $t1) / 2
+    $g.first_half_mib_per_h = & $slopeOf $t0 $mid
+    $g.second_half_mib_per_h = & $slopeOf $mid $t1
+    # Only where it is a part of the window, not all of it.
+    if ($t1 - $t0 -ge 1) { $g.last_30min_mib_per_h = & $slopeOf ($t1 - 0.5) $t1 }
+    return $g
+}
+
+function Format-Decimal([decimal]$value) { return $value.ToString('0.############################', $invariant) }
+
+# -Soak: the route's entries repeated to cover $cover seconds from the route's start. The period is
+# the last release (a press without <to> is held 0.2 s); repetition k is each written time plus k
+# periods, in decimal from the text, so fractions stay exact and nothing drifts. Each entry is checked
+# as the title reads it (gameinput.rs, `scripted` and `key_code`), which skips a bad one without a word.
+function Expand-Route([string[]]$entries, [double]$cover) {
+    $parsed = @(foreach ($e in $entries) {
+        $m = [regex]::Match($e, '^(?<from>\d+(?:\.\d+)?)(?:-(?<to>\d+(?:\.\d+)?))?:(?<key>\w+)$')
+        if (-not $m.Success) { throw "-Route: '$e' is not <seconds>:<key> or <from>-<to>:<key>" }
+        $key = $m.Groups['key'].Value
+        if ($key -cnotmatch '^(?:Enter|Esc|Tab|Back|Up|Down|Left|Right|[A-Za-z0-9])$') {
+            throw "-Route: '$e': the title has no key '$key' (a letter, a digit, Enter, Esc, Tab, Back, Up, Down, Left or Right)"
+        }
+        $from = 0d; $to = 0d
+        $timed = $m.Groups['to'].Success
+        if (-not [decimal]::TryParse($m.Groups['from'].Value, [Globalization.NumberStyles]::Number, $invariant, [ref]$from) -or
+            ($timed -and -not [decimal]::TryParse($m.Groups['to'].Value, [Globalization.NumberStyles]::Number, $invariant, [ref]$to))) {
+            throw "-Route: '$e': a time too large"
+        }
+        if ($timed -and $to -le $from) { throw "-Route: '$e' holds its key for no time (<to> must be after <from>)" }
+        [pscustomobject]@{ from = $from; to = $(if ($timed) { $to } else { $null }); key = $key; end = $(if ($timed) { $to } else { $from + 0.2d }) }
+    })
+    if (-not $parsed.Count) { throw '-Route: no entries' }
+    $period = 0d
+    foreach ($p in $parsed) { if ($p.end -gt $period) { $period = $p.end } }
+    # Every entry takes 4 characters or more ('9:W,'): past 10,000 it cannot fit the command line.
+    if ([decimal]$cover / $period * $parsed.Count -gt 10000) {
+        throw ("-Route: repeated for $cover s it is over 10,000 entries, too many for the command line; " +
+            'a route with fewer entries for its length, or a shorter -Seconds')
+    }
+    $count = [int][math]::Ceiling([decimal]$cover / $period)
+    $out = [Collections.Generic.List[string]]::new()
+    for ($k = 0; $k -lt $count; $k++) {
+        $shift = $k * $period
+        foreach ($p in $parsed) {
+            $at = Format-Decimal ($p.from + $shift)
+            if ($null -ne $p.to) { $at += '-' + (Format-Decimal ($p.to + $shift)) }
+            $out.Add($at + ':' + $p.key)
+        }
+    }
+    return [pscustomobject]@{ keys = $out -join ','; period = $period; count = $count }
+}
+
 # The seed may already hold crashes from another run, even one with the same PID.
 # The play log's name gives the UTC start and PID; each crash record gives its UTC time and PID.
 function Get-RunCrashCount([string]$dir, [long]$observedUntil) {
@@ -464,6 +644,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $smoothLines = New-Object System.Collections.Generic.List[object]
     $flickerLines = New-Object System.Collections.Generic.List[object]
     $first = $null
+    $worldSince = $null
+    $samples = @()
+    $short = $false
     # Opened sharing writes: a title that did not exit when stopped still holds
     # its log open, and ReadLines then threw and the run had no summary (2 of
     # 18 walking runs, 2026-11-30).
@@ -540,6 +723,9 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             $rows.Add([pscustomobject]$row)
         } elseif ($line -match 'shader does not translate.*?([0-9a-f]{16})') {
             $untranslated[$Matches[1]] = 1
+        } elseif (-not $worldSince -and $line -match '^(\S+Z)\s+INFO \S+: the world: the first frame of 500 draws') {
+            # (lib.rs `world_frame`: what DARNER_KEYS_FROM=world counts the route from.)
+            $worldSince = [datetime]::Parse($Matches[1], $invariant).ToUniversalTime()
         } elseif ($line -match 'host (mesh )?pipeline refused.*shaders=(\[.*?\])') {
             $refused[$Matches[2]] = 1
         } elseif ($line -match 'device removed|DEVICE_REMOVED|DEVICE_HUNG|unhandled exception|slow driver compile') {
@@ -598,7 +784,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         # A frame line lands every 5 to 6 s (the log is due after 5 s and looked at once a second): fewer, or
         # none near the window's end, means the run stopped early.
         $lastAt = if ($window.Count) { $window[-1].at } else { $from }
-        if ($window.Count -lt $Seconds / 7 -or $lastAt -lt $to.AddSeconds(-14)) {
+        $short = $window.Count -lt $Seconds / 7 -or $lastAt -lt $to.AddSeconds(-14)
+        if ($short) {
             $notes.Insert(0, ('incomplete run: ' + $window.Count + ' frame lines in the window, about ' +
                 (Format-Number ($Seconds / 5.5)) + ' expected'))
         }
@@ -723,6 +910,99 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $crashes = Get-RunCrashCount $dir $facts.crash_cutoff_unix
     if ($null -eq $crashes) { $notes.Add('crash records found, but the play log name for this run is unknown') }
     if ($crashes -and $facts.crash_cutoff_from_file) { $notes.Add('old run: crash attribution uses the saved summary file time as its upper bound') }
+    # A soak: memory's slope over the window, and whether it measured all of it.
+    $soak = $null
+    if ($facts.soak) {
+        $why = New-Object System.Collections.Generic.List[string]
+        $memory = [ordered]@{}
+        $measured = $null
+        $routeFacts = $facts.soak.route
+        $route = $null
+        if ($routeFacts) {
+            $route = [ordered]@{ period_s = $routeFacts.period_s; repetitions = $routeFacts.repetitions; covers_s = $routeFacts.covers_s
+                keys_chars = $routeFacts.keys_chars; command_line_chars = $routeFacts.command_line_chars; s_at_window_start = $null }
+        } else {
+            $why.Add('not run with -Soak: the route was not repeated')
+        }
+        if (-not $world) {
+            $why.Add('the world never started')
+        } else {
+            # Each counter in MiB (private_gb and commit_gb are GiB, nvidia-smi's vram_mb MiB) against hours from the
+            # window's start, by the samples' own times. A cell that is not a number, or not a size, is left out, never 0.
+            $scale = [ordered]@{ private_gb = 1024; commit_gb = 1024; vram_mb = 1 }
+            $points = @{}
+            foreach ($k in $scale.Keys) { $points[$k] = @{ t = [Collections.Generic.List[double]]::new(); v = [Collections.Generic.List[double]]::new() } }
+            $lastSample = $null
+            foreach ($s in $samples) {
+                $at = [datetime]::Parse($s.at, $invariant).ToUniversalTime()
+                $lastSample = $at
+                foreach ($k in $scale.Keys) {
+                    $x = Get-Num $s.$k
+                    # (Over 1 TB is no card's memory, a counter that underflowed as for the load above, nor this PC's.)
+                    if ($null -eq $x -or [double]::IsNaN($x) -or [double]::IsInfinity($x) -or $x -lt 0 -or $x * $scale[$k] -gt 1048576) { continue }
+                    $points[$k].t.Add(($at - $from).TotalHours)
+                    $points[$k].v.Add($x * $scale[$k])
+                }
+            }
+            foreach ($k in $scale.Keys) { $memory[$k] = Get-Growth $points[$k].t $points[$k].v }
+            $tolerance = [math]::Max(15, 3 * $SampleEvery)
+            if ($lastSample) {
+                $measured = [math]::Round(($lastSample - $from).TotalSeconds, 1)
+                if ($measured -lt $Seconds - $tolerance) {
+                    $why.Add("the samples end $measured s into the window")
+                } else {
+                    # A counter that stopped answering partway is as short as its last reading (the card's is optional).
+                    foreach ($k in 'private_gb', 'commit_gb') {
+                        $ts = $points[$k].t
+                        if (-not $ts.Count) { $why.Add("no $k readings"); continue }
+                        if ($null -eq $memory[$k].slope_mib_per_h) { $why.Add("too few $k readings for a slope"); continue }
+                        $until = [math]::Round(3600 * $ts[$ts.Count - 1])
+                        if ($until -lt $Seconds - $tolerance) { $why.Add("$k was read only until $until s into the window") }
+                    }
+                }
+            } else {
+                $why.Add('no samples of the load in the window')
+                # How far a run got that ended before its window: the log's last line (2026-12-06: two device losses 15 s in).
+                for ($i = $logLines.Count - 1; $i -ge 0; $i--) {
+                    if (($logLines[$i] -replace "$([char]27)\[[0-9;]*m", '') -match '^(\S+Z)\s') {
+                        $logEnd = [datetime]::Parse($Matches[1], $invariant).ToUniversalTime()
+                        if ($logEnd -lt $from) {
+                            $measured = 0
+                            $why.Insert(0, "the run ended $([math]::Round(($logEnd - $world.at).TotalSeconds, 1)) s after the world's first frame, before the window opened at $Warmup s")
+                        }
+                        break
+                    }
+                }
+            }
+            # A run that ended early is weighed by the part it measured: its frame lines end with it (2026-12-06: 299 lines in 1551.7 s).
+            $span = if ($null -ne $measured -and $measured -lt $Seconds - $tolerance) { $measured } else { $Seconds }
+            $lastLine = if ($window.Count) { $window[-1].at } else { $from }
+            $linesShort = if ($span -lt $Seconds) { $window.Count -lt $span / 7 -or $lastLine -lt $from.AddSeconds($span - 14) } else { $short }
+            if ($linesShort) {
+                $why.Add("the frame lines end early ($($window.Count) in the window, about $(Format-Number ($span / 5.5)) expected" +
+                    $(if ($span -lt $Seconds) { " in the $(Format-Number $span) s measured" }) + ')')
+            }
+            if ($route -and $worldSince) {
+                $route.s_at_window_start = [math]::Round(($from - $worldSince).TotalSeconds, 1)
+                $end = $worldSince.AddSeconds([double]$route.covers_s)
+                if ($end -lt $to) { $why.Add("the route ran out $([math]::Round(($end - $from).TotalSeconds)) s into the window") }
+            } elseif ($route) {
+                $notes.Add("soak: the log does not say when the world's first frame was, so the route's reach is not checked")
+            }
+        }
+        if ("$($facts.exit)" -ne 'stopped by the script') { $why.Add("the run ended early (exit: $($facts.exit))") }
+        if ($crashes) { $why.Add("$crashes crash record" + $(if ($crashes -ne 1) { 's' })) }
+        $soak = [ordered]@{
+            status             = $(if ($why.Count) { 'partial' } else { 'complete' })
+            two_hours          = -not $why.Count -and $Seconds -ge 7200
+            requested_s        = $Seconds
+            warmup_s           = $Warmup
+            measured_s         = $measured
+            incomplete_because = @($why)
+            route              = $route
+            memory             = $memory
+        }
+    }
     $summary = [ordered]@{
         label           = $facts.label
         switches        = $facts.switches
@@ -756,6 +1036,10 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         crash_cutoff_unix = $facts.crash_cutoff_unix
         crash_cutoff_from_file = $facts.crash_cutoff_from_file
         notes           = $notes
+    }
+    if ($soak) {
+        $summary.Insert($summary.Count - 1, 'soak', $soak)
+        if ($soak.status -ne 'complete') { $notes.Insert(0, 'partial soak: ' + ($soak.incomplete_because -join '; ')) }
     }
     $summary | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $dir 'summary.json')
 
@@ -854,6 +1138,30 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             (Format-Number $load.gpu_pct) + ' % (busy share, not proof of a GPU limit), video memory ' + (Format-Number $load.vram_mb) +
             ' MB (peak ' + (Format-Number $load.vram_peak_mb) + '), ' + (Format-Number $load.power_w) + ' W')
     }
+    if ($soak) {
+        $state = if ($soak.status -ne 'complete') { 'PARTIAL (' + ($soak.incomplete_because -join '; ') + ')' }
+            elseif ($soak.two_hours) { 'complete two-hour run' } else { 'complete, but not a two-hour soak' }
+        $repeat = if ($soak.route) {
+            '; route repeated ' + $soak.route.repetitions + ' times every ' + (Format-Decimal $soak.route.period_s) + ' s, ' +
+                (Format-Decimal $soak.route.covers_s) + ' s from the world''s first frame'
+        } else { '' }
+        $md.Add('- soak: ' + $state + '; ' + (Format-Number $soak.measured_s) + ' of ' + $soak.requested_s + ' s measured' + $repeat)
+        $names = [ordered]@{ private_gb = 'private (the title)'; commit_gb = 'commit (the PC)'; vram_mb = 'card (nvidia-smi, the whole card)' }
+        $over = if ($soak.status -ne 'complete' -and $null -ne $soak.measured_s) { 'the ' + (Format-Number $soak.measured_s) + ' s of the window measured' } else { 'the window' }
+        $md.Add('- memory growth over ' + $over + ', least squares (MiB an hour; R2; samples): ' + (($names.Keys | ForEach-Object {
+            $g = $soak.memory[$_]
+            $names[$_] + ' ' + $(if ($null -ne $g.slope_mib_per_h) { (Format-Number $g.slope_mib_per_h) + ' (' + (Format-Number $g.r2 '0.###') + '; ' + $g.samples + ')' } else { '- (' + $g.samples + ' samples)' })
+        }) -join ', '))
+        foreach ($k in $names.Keys) {
+            $g = $soak.memory[$k]
+            if (-not $g.samples) { continue }
+            $md.Add('- ' + $names[$k] + ': ' + (Format-Number $g.first_mib) + ' MiB first, ' + (Format-Number $g.last_mib) + ' last (' +
+                (Format-Number $g.change_mib) + '), peak ' + (Format-Number $g.peak_mib) + '; MiB an hour in the first half ' +
+                (Format-Number $g.first_half_mib_per_h) + ', the second ' + (Format-Number $g.second_half_mib_per_h) + ', the last 30 minutes ' +
+                $(if ($null -ne $g.last_30min_mib_per_h) { Format-Number $g.last_30min_mib_per_h } else { '- (under an hour measured)' }))
+        }
+        $md.Add('- (a slope is growth seen, not a leak: gone by the last 30 minutes is filling that levels off, falling then is memory given back, holding is sustained, a low R2 is memory going up and down)')
+    }
     if ($notes.Count) {
         $md.Add('')
         $md.Add('Notes:')
@@ -862,7 +1170,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     }
     $md | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $dir 'summary.md')
     $md | ForEach-Object { Write-Host $_ }
-    return [bool]$world
+    return [bool]$world -and (-not $soak -or $soak.status -eq 'complete')
 }
 
 if ($Compare) {
@@ -879,6 +1187,15 @@ if ($From) {
         label = $old.label; switches = $switchTable; commit = $old.commit; gpu = $old.gpu; driver = $old.driver
         exit = $old.exit; peak_private_gb = $old.peak_private_gb; config = $old.config; effective = $old.effective
         crash_cutoff_unix = $old.crash_cutoff_unix; crash_cutoff_from_file = $old.crash_cutoff_from_file
+    }
+    # A soak is summarised again as one, over its own window unless -Seconds or -Warmup say otherwise;
+    # -Soak works the slopes out for any run (one without it says the route was not repeated).
+    if ($old.soak) {
+        if (-not $PSBoundParameters.ContainsKey('Seconds')) { $Seconds = $old.soak.requested_s }
+        if (-not $PSBoundParameters.ContainsKey('Warmup')) { $Warmup = $old.soak.warmup_s }
+        $facts.soak = @{ route = $old.soak.route }
+    } elseif ($Soak) {
+        $facts.soak = @{ route = $null }
     }
     if ($null -eq $facts.crash_cutoff_unix) {
         # Older runs recorded no process-exit time. Keep this upper bound stable across later -From calls.
@@ -971,6 +1288,7 @@ if ($Flicker) {
     $playSet['DARNER_FLICKER_DIR'] = Join-Path $Out 'flicker'
 }
 $routeHash = $null
+$soakRoute = $null
 if ($Route) {
     $text = if (Test-Path -LiteralPath $Route -PathType Leaf) { Get-Content -Raw -LiteralPath $Route } else { $Route }
     $entries = @($text -split "`r?`n" | ForEach-Object { $_ -replace '#.*$', '' } | ForEach-Object { $_ -split ',' } |
@@ -982,12 +1300,38 @@ if ($Route) {
     $playSet['DARNER_KEYS_FROM'] = 'world'
     $sha = [Security.Cryptography.SHA256]::Create()
     $routeHash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($playSet['DARNER_KEYS'])) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
+    if ($Soak) {
+        # (The hash above is of the route as written, so a soak and a plain run of one route match.) The loop
+        # stops 9 s past the window, counted from when it saw the first world frame line; the route counts
+        # from the first world frame, a few seconds before: 120 s more covers that.
+        $grown = Expand-Route $entries ($Warmup + $Seconds + 9 + 120)
+        $playSet['DARNER_KEYS'] = $grown.keys
+        $soakRoute = [ordered]@{
+            period_s = [double]$grown.period; repetitions = $grown.count; covers_s = [double]($grown.period * $grown.count)
+            keys_chars = $grown.keys.Length; command_line_chars = $null
+        }
+    }
 }
 foreach ($k in $Switches.Keys) { $playSet[$k] = [string]$Switches[$k] }
 $playArgs = @('play', "`"$Exe`"", '--dlss', $Dlss)
 if ($FrameGen -eq 'off') { $playArgs += '--no-framegen-ready' }
 elseif ($FrameGen -ne 'ready') { $playArgs += @('--framegen', $FrameGen) }
 foreach ($k in $playSet.Keys) { $playArgs += @('--set', "`"$k=$($playSet[$k])`"") }
+# CreateProcessW takes 32,767 characters, and `play` keeps every --set again in DARNER_MENU_ARGS (its restart
+# line, a variable with the same limit): stop here, with room to spare, rather than cut anything short.
+$commandLine = ('"{0}" ' -f $darner) + ($playArgs -join ' ')
+# (Windows PowerShell's Start-Process puts a space after every argument, the last one too.)
+if ($PSVersionTable.PSVersion.Major -lt 6) { $commandLine += ' ' }
+if ($commandLine.Length -gt 32000) {
+    throw ("the command line to darner would be $($commandLine.Length) characters, over the 32,000 that fit" +
+        $(if ($Soak) { ' (the route repeated for the soak): a route with fewer entries for its length, or a shorter -Seconds' } else { '' }))
+}
+if ($soakRoute) {
+    $soakRoute.command_line_chars = $commandLine.Length
+    Write-Host ('soak: the route repeated {0} times, every {1} s, {2} s from the world''s first frame ({3} characters of DARNER_KEYS)' -f
+        $soakRoute.repetitions, (Format-Decimal $grown.period), (Format-Decimal ($grown.period * $grown.count)), $soakRoute.keys_chars)
+    if ($CaptureEvery -gt 0) { Write-Host "soak: a frame is also captured every $CaptureEvery s for the whole run (-CaptureEvery 0: none)" }
+}
 $config = [ordered]@{
     ray_tracing      = $RayTracing
     dlss             = $Dlss
@@ -1220,23 +1564,41 @@ $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
 $cores = [Environment]::ProcessorCount
 $lastSample = 0
 $lastCpu = $null
+$smiLeft = $null
 function Add-Sample($title) {
     $now = Get-Date
+    # A reading that fails (the title gone between two reads, WMI busy) leaves its cell empty, never 0,
+    # and the run goes on: one bad reading must not end a two-hour run without a summary.
     $cpu = ''
+    $private = ''
     if ($title) {
-        $used = $title.TotalProcessorTime.TotalSeconds
-        if ($script:lastCpu -and $script:lastCpu.id -eq $title.Id) {
-            $cpu = (100 * ($used - $script:lastCpu.used) / (($now - $script:lastCpu.at).TotalSeconds * $cores)).ToString('0.0', $invariant)
-        }
-        $script:lastCpu = @{ id = $title.Id; used = $used; at = $now }
+        try {
+            $used = $title.TotalProcessorTime.TotalSeconds
+            if ($script:lastCpu -and $script:lastCpu.id -eq $title.Id) {
+                $cpu = (100 * ($used - $script:lastCpu.used) / (($now - $script:lastCpu.at).TotalSeconds * $cores)).ToString('0.0', $invariant)
+            }
+            $script:lastCpu = @{ id = $title.Id; used = $used; at = $now }
+            $private = ($title.PrivateMemorySize64 / 1GB).ToString('0.00', $invariant)
+        } catch { }
     }
-    $private = if ($title) { ($title.PrivateMemorySize64 / 1GB).ToString('0.00', $invariant) } else { '' }
-    $os = Get-CimInstance Win32_OperatingSystem
-    $commit = (($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1MB).ToString('0.00', $invariant)
+    $commit = ''
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem
+        $commit = (($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1MB).ToString('0.00', $invariant)
+    } catch { }
     $card = @('', '', '')
-    if ($smi) {
-        $answer = & $smi.Source --query-gpu=utilization.gpu,memory.used,power.draw --format=csv,noheader,nounits 2>$null |
-            Select-Object -First 1
+    # nvidia-smi can hang while the card is in trouble: it gets 5 s, and one still running is waited
+    # for (the card's cells left empty), not started again every sample.
+    if ($smi -and -not ($script:smiLeft -and -not $script:smiLeft.HasExited)) {
+        $answer = $null
+        try {
+            $info = [Diagnostics.ProcessStartInfo]::new($smi.Source, '--query-gpu=utilization.gpu,memory.used,power.draw --format=csv,noheader,nounits')
+            $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+            $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+            $p = [Diagnostics.Process]::Start($info)
+            $read = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
+            if ($p.WaitForExit(5000)) { $answer = ($read.Result -split "`r?`n")[0]; $p.Dispose() } else { $script:smiLeft = $p }
+        } catch { }
         if ($answer) {
             # Numbers only: a field the card does not report ([N/A], text) stays empty.
             $parts = @("$answer" -split ',')
@@ -1250,9 +1612,60 @@ function Add-Sample($title) {
         }
     }
     $row = @($now.ToUniversalTime().ToString('o', $invariant), $cpu, $private, $commit) + $card
-    Add-Content -Encoding ASCII -LiteralPath $samplesPath -Value ($row -join ',')
+    # (A file held by another program, a spreadsheet open on it, costs this row, not the run.)
+    try { Add-Content -Encoding ASCII -LiteralPath $samplesPath -Value ($row -join ',') } catch { Write-Warning "a sample not written: $_" }
 }
 if ($SampleEvery -gt 0) { Set-Content -Encoding ASCII -LiteralPath $samplesPath -Value $sampleHead }
+
+# The facts of the run, once the title is stopped, and its summary (true when it measured what was asked).
+function Complete-Run {
+    $crashCutoff = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    # What `play` finally used: the header of its own log file (named on its console, `Log: <file>`).
+    $effective = [ordered]@{}
+    try {
+        $named = @(Get-Content -LiteralPath $stdout -ErrorAction SilentlyContinue | Where-Object { $_ -match '^Log: (.+)$' })
+        if ($named.Count) {
+            $playLog = ($named[0] -replace '^Log: ', '').Trim()
+            $header = Get-Content -LiteralPath $playLog -TotalCount 1
+            foreach ($token in ($header -split '\s+')) {
+                $kv = $token -split '=', 2
+                # (Names of folders and files are left out: user and machine names.)
+                if ($kv.Count -eq 2 -and $kv[0] -cmatch '^DARNER_[A-Z0-9_]+$' -and $kv[1] -notmatch '[\\/:]' -and
+                    $kv[0] -notmatch '_(DIR|FILE|PLAY|ARGS)$') { $effective[$kv[0]] = $kv[1] }
+            }
+        }
+    } catch { Write-Warning "play's log header: $_" }
+    if ($effective.Count -eq 0) {
+        $menuNotes.Add("play's switches could not be read from its log header")
+    } else {
+        $bvh = $effective['DARNER_BVH_BUILDER']
+        if ($RayTracing -eq 'on' -and $bvh -ne '1') { $menuNotes.Add("ray tracing was asked on but play's DARNER_BVH_BUILDER is '$bvh'") }
+        if ($RayTracing -eq 'off' -and $bvh -eq '1') { $menuNotes.Add("ray tracing was asked off but play's DARNER_BVH_BUILDER is 1") }
+    }
+    $cards = @(Get-CimInstance Win32_VideoController)
+    # `-dirty`: the build may hold changes that are not in the commit. No git (or
+    # an error on stderr, which 'Stop' turns into a throw) leaves it empty.
+    $commit = $null
+    try { $commit = git -C $root describe --always --dirty 2>$null } catch { }
+    $facts = @{
+        label           = $Label
+        switches        = $Switches
+        commit          = $commit
+        gpu             = ($cards | Select-Object -ExpandProperty Name) -join '; '
+        driver          = ($cards | Select-Object -ExpandProperty DriverVersion) -join '; '
+        exit            = $exit
+        crash_cutoff_unix = $crashCutoff
+        crash_cutoff_from_file = $false
+        peak_private_gb = [math]::Round($peak / 1GB, 1)
+        config          = $config
+        effective       = $effective
+        notes           = $menuNotes
+        soak            = $(if ($Soak) { @{ route = $soakRoute } } else { $null })
+    }
+    return (Write-Summary $Out $facts)
+}
+
+$ended = $false
 try {
     foreach ($k in $set.Keys) {
         $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
@@ -1307,6 +1720,7 @@ try {
         # A frame line lands every 5 to 6 s: run past the window's end for the last one.
         if (((Get-Date) - $worldAt).TotalSeconds -ge $Warmup + $Seconds + 9) { break }
     }
+    $ended = $true
 } finally {
     # Stopping the title must not keep the variables from being put back.
     try {
@@ -1321,48 +1735,12 @@ try {
     } finally {
         foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
     }
+    # A soak stopped on the way (Ctrl+C, which runs only this block, or an error) still gets its
+    # summary, as partial: two hours of samples are worth their slopes.
+    if (-not $ended -and $Soak) {
+        $exit = 'interrupted'
+        try { $null = Complete-Run } catch { Write-Warning "summarising the interrupted run: $_" }
+    }
 }
 
-$crashCutoff = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-# What `play` finally used: the header of its own log file (named on its console, `Log: <file>`).
-$effective = [ordered]@{}
-try {
-    $named = @(Get-Content -LiteralPath $stdout -ErrorAction SilentlyContinue | Where-Object { $_ -match '^Log: (.+)$' })
-    if ($named.Count) {
-        $playLog = ($named[0] -replace '^Log: ', '').Trim()
-        $header = Get-Content -LiteralPath $playLog -TotalCount 1
-        foreach ($token in ($header -split '\s+')) {
-            $kv = $token -split '=', 2
-            # (Names of folders and files are left out: user and machine names.)
-            if ($kv.Count -eq 2 -and $kv[0] -cmatch '^DARNER_[A-Z0-9_]+$' -and $kv[1] -notmatch '[\\/:]' -and
-                $kv[0] -notmatch '_(DIR|FILE|PLAY|ARGS)$') { $effective[$kv[0]] = $kv[1] }
-        }
-    }
-} catch { Write-Warning "play's log header: $_" }
-if ($effective.Count -eq 0) {
-    $menuNotes.Add("play's switches could not be read from its log header")
-} else {
-    $bvh = $effective['DARNER_BVH_BUILDER']
-    if ($RayTracing -eq 'on' -and $bvh -ne '1') { $menuNotes.Add("ray tracing was asked on but play's DARNER_BVH_BUILDER is '$bvh'") }
-    if ($RayTracing -eq 'off' -and $bvh -eq '1') { $menuNotes.Add("ray tracing was asked off but play's DARNER_BVH_BUILDER is 1") }
-}
-$cards = @(Get-CimInstance Win32_VideoController)
-# `-dirty`: the build may hold changes that are not in the commit. No git (or
-# an error on stderr, which 'Stop' turns into a throw) leaves it empty.
-$commit = $null
-try { $commit = git -C $root describe --always --dirty 2>$null } catch { }
-$facts = @{
-    label           = $Label
-    switches        = $Switches
-    commit          = $commit
-    gpu             = ($cards | Select-Object -ExpandProperty Name) -join '; '
-    driver          = ($cards | Select-Object -ExpandProperty DriverVersion) -join '; '
-    exit            = $exit
-    crash_cutoff_unix = $crashCutoff
-    crash_cutoff_from_file = $false
-    peak_private_gb = [math]::Round($peak / 1GB, 1)
-    config          = $config
-    effective       = $effective
-    notes           = $menuNotes
-}
-if (-not (Write-Summary $Out $facts)) { exit 1 }
+if (-not (Complete-Run)) { exit 1 }

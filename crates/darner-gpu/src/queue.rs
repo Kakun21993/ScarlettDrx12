@@ -254,7 +254,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false);
+    release_held_or_leave();
 }
 
 /// A submission to a queue that honours waits, list by list ([`split`]).
@@ -340,7 +340,7 @@ fn submit_split(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
-    release_held(false);
+    release_held_or_leave();
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -365,7 +365,18 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    release_where(&|_| all);
+    release_where(&|_| all, false);
+}
+
+/// [`release_held`]`(false)` for a queue's own calls (a submission, a
+/// queue's wait): with `DARNER_RELEASE_HELD=1` (off by default; larp's
+/// `LARP_OPT_RELEASE_HELD`), a caller that finds another thread running
+/// what queues hold leaves it to that thread instead of waiting for it.
+/// Only on the path without [`behind`]'s line, which takes no lock here.
+/// Fences, presents, `SuspendX` and forced passes still wait.
+#[cfg(windows)]
+fn release_held_or_leave() {
+    release_where(&|_| false, crate::asked_for!("DARNER_RELEASE_HELD"));
 }
 
 /// How many entries each queue's line has given up so far: a queue whose
@@ -408,7 +419,7 @@ fn release_at_present(this: This) {
                     "a present runs what queues held since the present before (their waits were not met)"
                 );
             }
-            release_where(&|q| stuck.contains(&q));
+            release_where(&|q| stuck.contains(&q), false);
         }
     }
     let now = lock(&WAITING).iter().map(|&(q, _)| (q, progress(q))).collect();
@@ -425,21 +436,57 @@ fn stuck_since(
     waiting.iter().copied().filter(|&q| before.get(&q) == Some(&progress(q))).collect()
 }
 
-/// [`release_held`], running all that queue `q` holds where `force(q)`.
+/// One caller at a time runs what queues hold, so a queue's submissions
+/// keep their order.
 #[cfg(windows)]
-fn release_where(force: &dyn Fn(usize) -> bool) {
+static RELEASING: Mutex<()> = Mutex::new(());
+/// Set by a caller that left the run to whoever holds [`RELEASING`]
+/// ([`release_held_or_leave`]): the holder looks once more after letting go.
+#[cfg(windows)]
+static RECHECK: AtomicBool = AtomicBool::new(false);
+
+/// [`release_held`], running all that queue `q` holds where `force(q)`.
+/// `try_only`: if another thread holds [`RELEASING`], leave the run to it
+/// ([`RECHECK`]) instead of waiting. Whoever holds it looks again after
+/// letting go while [`RECHECK`] is set (whatever its own `try_only`), and
+/// that look forces nothing: what was left to it was not asked to be forced.
+/// (larp's recheck after a forced pass forces again.)
+#[cfg(windows)]
+fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
         return;
     }
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
-    let _looking = crate::timeline::span("looking at what queues hold");
-    let _one = lock(&RELEASING);
+    // Set before trying, so a holder that lets go after the try failed
+    // still sees it.
+    let try_one = || {
+        RECHECK.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(one) => Some(one),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    };
+    // A caller that leaves the run records no look; one that waits counts
+    // its wait, as before.
+    let _looking;
+    let mut one = if try_only {
+        let Some(one) = try_one() else {
+            return;
+        };
+        _looking = crate::timeline::span("looking at what queues hold");
+        one
+    } else {
+        _looking = crate::timeline::span("looking at what queues hold");
+        lock(&RELEASING)
+    };
+    RECHECK.store(false, Ordering::SeqCst);
+    let never = |_: usize| false;
+    let mut force = force;
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
@@ -554,7 +601,17 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
             }
         }
         if !moved {
-            break;
+            drop(one);
+            if !RECHECK.load(Ordering::SeqCst) {
+                break;
+            }
+            // Busy again: the new holder looks.
+            one = match try_one() {
+                Some(one) => one,
+                None => break,
+            };
+            RECHECK.store(false, Ordering::SeqCst);
+            force = &never;
         }
     }
 }
@@ -897,7 +954,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
-        release_held(false);
+        release_held_or_leave();
         return;
     }
     let _ = this;
@@ -1143,7 +1200,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         if behind && waits() {
             register(this);
             // The fence may have got there meanwhile.
-            release_held(false);
+            release_held_or_leave();
         }
     }
     let _ = (this, value);
@@ -2422,6 +2479,76 @@ mod tests {
         let _also = none.clone();
         drop(none);
         title_release(f);
+    }
+
+    /// `DARNER_RELEASE_HELD`: a call that may leave the run returns at once
+    /// when another thread holds it, and asks that thread to look again; a
+    /// call that waits still waits, then runs what is free.
+    #[cfg(windows)]
+    #[test]
+    fn a_caller_finding_the_run_busy_leaves_it_or_waits() {
+        let _one = crate::watch::one_view_test();
+        let (q, gate) = (new_queue(), new_fence());
+        assert_eq!(wait(q, gate, 1), S_OK);
+        crate::fence::set(gate, 1);
+        RECHECK.store(false, Ordering::SeqCst);
+        let busy = lock(&RELEASING);
+        std::thread::scope(|s| s.spawn(|| release_where(&|_| false, true)).join().unwrap());
+        assert!(RECHECK.load(Ordering::SeqCst), "left to the holder");
+        assert_eq!(lock(&queue(q).held.commands).len(), 1, "not run");
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| release_held(false));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!waiting.is_finished(), "waits for the holder");
+            drop(busy);
+            waiting.join().unwrap();
+        });
+        assert!(lock(&queue(q).held.commands).is_empty(), "run once it had the lock");
+        assert!(!RECHECK.load(Ordering::SeqCst));
+        title_release(q);
+        title_release(gate);
+    }
+
+    /// The holder looks again after letting go when a caller left the run to
+    /// it, and runs what that caller found free, in the order its queue was
+    /// given it. Without the second look `first` stays held when the
+    /// holder's pass was past it before its wait was met. Nothing here
+    /// asserts that it was past it (a slow holder, or another test's
+    /// release taking the lock first, runs `first` in its own pass), so the
+    /// test cannot fail by timing; it catches a missing second look whenever
+    /// the holder got there within the sleep, as it does on an idle machine.
+    #[cfg(windows)]
+    #[test]
+    fn the_holder_runs_what_a_caller_left_to_it() {
+        let _one = crate::watch::one_view_test();
+        let (first, second) = (new_queue(), new_queue());
+        let (gate, never, done) = (new_fence(), new_fence(), new_fence());
+        assert_eq!(wait(first, gate, 1), S_OK);
+        assert_eq!(signal(first, done, 5), S_OK);
+        assert_eq!(signal(first, done, 6), S_OK);
+        assert_eq!(wait(second, never, 1), S_OK);
+        RECHECK.store(false, Ordering::SeqCst);
+        // The holder stops at `second`'s line, after finding `first`'s wait unmet.
+        let stall = lock(&queue(second).held.commands);
+        std::thread::scope(|s| {
+            let holder = s.spawn(|| release_held(false));
+            while RELEASING.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            crate::fence::set(gate, 1);
+            release_where(&|_| false, true);
+            drop(stall);
+            holder.join().unwrap();
+        });
+        assert_eq!(crate::fence::completed(done), 6, "run by the second look, in order");
+        assert!(lock(&queue(first).held.commands).is_empty());
+        assert!(!RECHECK.load(Ordering::SeqCst));
+        title_release(first);
+        title_release(second);
+        for f in [gate, never, done] {
+            title_release(f);
+        }
     }
 
     #[test]

@@ -1,0 +1,3 @@
+0 other (holds, links, climbs)
+1 fast
+2 slow
