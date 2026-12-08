@@ -155,6 +155,28 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
+/// `DARNER_PORTED_CORE_PAGER_TELL=1` (off by default): the arena's commits and decommits are told
+/// to the rest of the layer as Darner's own stream arena tells them (`darner_hle::pager`): a
+/// commit by `crate::title_memory_allocated` after it, a decommit by `crate::title_memory_freed`
+/// before it. Without it, what the write watch noted of a block (guarded and clean, read as
+/// absent), what the GPU owned there, the reservation probes' cached spans and the protections
+/// and host textures over the range outlive the decommit and are taken for true of the next
+/// hand-out at the address: its writes go unseen where the old pages were guarded (the new
+/// pages come back writable), and its bytes read as the zeros of an absent block.
+fn tells() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_PORTED_CORE_PAGER_TELL").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "streamed memory: the arena's commits and decommits are told to the write watch and the host copies \
+                 (DARNER_PORTED_CORE_PAGER_TELL=1)"
+            );
+        }
+        on
+    })
+}
+
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in
@@ -559,6 +581,9 @@ impl State {
         }
         add(COMMITS, 1);
         COMMITTED.fetch_add(len as u64, Relaxed);
+        if tells() {
+            crate::title_memory_allocated(at, len);
+        }
         true
     }
 
@@ -571,6 +596,9 @@ impl State {
         let _zone = darner_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        if tells() {
+            crate::title_memory_freed(at, len);
+        }
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
