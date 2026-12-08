@@ -307,12 +307,13 @@ mod tests {
 
     #[test]
     fn the_arena_counts_name_every_figure() {
-        let counts: [AtomicU64; 4] = std::array::from_fn(|i| AtomicU64::new(i as u64 * 1_000_000));
+        let set = [5u64, 1_000_000, 2, 3_000_000];
+        let counts: [AtomicU64; 4] = std::array::from_fn(|i| AtomicU64::new(set[i]));
         let ever: [u64; 4] = std::array::from_fn(|i| ARENA_EVER[i].load(Ordering::Relaxed));
         let text = arena_text(&counts, true);
         // (Taken into the run's counts.)
-        assert!((0..4).all(|i| ARENA_EVER[i].load(Ordering::Relaxed) >= ever[i] + i as u64 * 1_000_000));
-        assert_eq!(text, "0 asks of the streaming arena with no piece (1.00 MB asked), 2 generic reads in it that failed (3.00 MB)");
+        assert!((0..4).all(|i| ARENA_EVER[i].load(Ordering::Relaxed) >= ever[i] + set[i]));
+        assert_eq!(text, "5 asks of the streaming arena with no piece (1.00 MB asked), 2 generic reads in it that failed (3.00 MB)");
         assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 0));
     }
 
