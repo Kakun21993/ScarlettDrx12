@@ -19,6 +19,25 @@
 //!   the host heaps keep the title's descriptor order. The root signature
 //!   needs `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` and
 //!   `SAMPLER_HEAP_DIRECTLY_INDEXED`.
+//!   - (From the port source, where the lowering reads views through the view
+//!     tables.) The view table scheme:
+//!      - A view descriptor loaded through a root parameter of type `Table` is
+//!        the view at the heap slot the host wrote in dword (address / 32) of
+//!        the raw buffer `t<`[`SLOT_TABLES`]`>` in [`ROOT_CBV_SPACE`] (listed
+//!        in [`HostShader::root_srvs`]): the stage's lists of host view slots,
+//!        one per view table.
+//!      - A table's constant view is no descriptor of its own: the dword of
+//!        its list says where its constants lie, in the raw view of the title
+//!        memory the card reads in place ([`heap_view_slot`], by offset:
+//!        [`CONSTANTS_IN_HEAP`]) or at the start of a raw view the host made
+//!        for them, and the scalar loads of the console code read raw bytes
+//!        there.
+//!      - A sampler descriptor through a table, and any descriptor through the
+//!        heap itself (root types `ResourceHeap`, `SamplerHeap`: an index the
+//!        program computes), is at the index the console address gives: the
+//!        host heaps keep the title's order for the title's own slots. A
+//!        computed view index is clamped to [`view_title_limit`], the null
+//!        slot that ends the title's slots in the host heap.
 //! * **Immediate samplers** as static samplers `s<n>, space 0`, `n` the
 //!   position in [`HostShader::samplers`] (the console sampler words) and
 //!   [`HostShader::static_samplers`] (the same decoded into a D3D12 static
@@ -102,6 +121,12 @@ mod diff_tests;
 #[cfg(all(test, windows))]
 mod filter3d_tests;
 #[cfg(all(test, windows))]
+mod heap_atomic_tests;
+#[cfg(test)]
+mod int_image_load_tests;
+#[cfg(test)]
+mod uint_view_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -110,6 +135,8 @@ mod lds;
 mod lds_loop_tests;
 mod lower;
 mod own_bits;
+#[cfg(all(test, windows))]
+mod page_cross_tests;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
@@ -127,6 +154,10 @@ mod rayquery_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
+mod split_join_tests;
+#[cfg(all(test, windows))]
+mod table_buffer_tests;
+#[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
 mod water_tiles_tests;
@@ -136,6 +167,19 @@ mod waterfall_tests;
 mod wave64_tests;
 #[cfg(all(test, windows))]
 mod folded_tests;
+// (from the port source)
+mod alike;
+/// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
+#[cfg(test)]
+mod buffer_tests;
+/// (ported) Translation vs the port source's replacement on the host GPU, per program (ignored by default).
+#[cfg(all(test, windows))]
+mod ported_match_tests;
+pub(crate) mod by_hash;
+pub use by_hash::{code_key, rules_for};
+pub mod sites;
+mod counted;
+mod made;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -144,14 +188,22 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{TableBufferSites, host_settings, host_uses_wave32, last_table_buffer_sites, table_buffer_totals, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
+pub use lower::{pin_droppable, set_host_min_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
-    VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_remainder,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    VIEW_START_FAR, VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, view_start_fast, view_start_remainder,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    USER_TABLE_INDEX, TABLE_BUFFER_SLOTS, SLOT_HIT_ARRAYS, SLOT_HIT_POOL, USER_HIT_POSITIONS, set_table_buffers, table_buffers,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_TABLE_CBV_BASE, SLOT_TABLE_CBV_MAX, TABLE_CBV_STAGE_MAX, table_cbv_root,
 };
+// (from the port source: the view tables, the quad mask, group bases, loop reports)
+pub use shader::{
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, SLOT_SHIFTS, SLOT_TABLES, USER_GROUP_BASE, USER_QUAD_MASK, heap_view_slot, set_view_title_limit, view_title_limit,
+};
+pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -322,9 +374,7 @@ thread_local! {
 /// title's `XboxBvhBuilder` calls (`darner-gpu` `hwrt.rs`) and reads this
 /// same variable (`darner_gpu::hwrt::requested`). Not with
 /// `DARNER_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
-/// the translation: the shader cache keys on it. (Ported from
-/// Leslie-d-a and contributors 570a7f7c/61e389e0; original by dakisback2
-/// 85b0b11b, ecc49d5b and 72f8316a.)
+/// the translation: the shader cache keys on it. (Ported from a contributor's fork.)
 pub fn hw_rt() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HW_RT.get() {
@@ -332,6 +382,44 @@ pub fn hw_rt() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT").is_some_and(|v| v == "1"))
+}
+
+/// The host side of hardware ray tracing is the in-place one (`darner-gpu`'s
+/// `hwrt/larp.rs`): the default since 2026-12-07 (it builds and binds on the
+/// route: 339,570 binds answered, 87 empty; the picture at the standstill is
+/// sound); `DARNER_HW_RT_HOST=legacy` (or its old spelling `own`) is the
+/// legacy side. Read
+/// here so the offline compile and the game agree on
+/// [`hw_rt_triangles_only`]; `darner_gpu::hwrt::larp::wanted` reads it too.
+pub fn hw_rt_ported_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_HW_RT_HOST").map_or(true, |v| !matches!(v.trim(), "legacy" | "own")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_triangles_only`], for its thread only.
+    pub(super) static TEST_TRIANGLES_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host's ray-tracing structures hold triangles alone: `DARNER_HW_RT=1`
+/// with the in-place host side ([`hw_rt_ported_host`]; not the legacy
+/// `hwrt.rs` path, which builds boxes). Emitted ray queries then skip
+/// procedural primitives (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), the
+/// drivers' triangle-only walk. From the switches alone, so `darner preload`
+/// keys as the game does; the host turns ray tracing off for a run whose
+/// in-place side cannot be placed rather than trace boxes with it. Part of
+/// [`host_settings`], so the shader cache keys on it. (Ported from larp
+/// (larpcity), commit 7e0a7f0.)
+pub(super) fn hw_rt_triangles_only() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TRIANGLES_ONLY.get() {
+        return on;
+    }
+    // (The variable itself, not [`hw_rt`]'s test override: a test's
+    // ray queries keep their flags unless it says otherwise.)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT").is_some_and(|v| v == "1") && hw_rt_ported_host())
 }
 
 #[cfg(test)]
@@ -358,6 +446,108 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !std::env::var_os("DARNER_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_cap`], for its thread only.
+    pub(crate) static TEST_HW_RT_CAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_HW_RT_CAP=1` (off unless 1): with [`hw_rt`], a lifted query
+/// carries its walk's pass cap. The console's walk counts its passes and ends
+/// a ray when the count reaches a bound (the title's: 65535); the lifted
+/// query counted none and gave the count as 0. With the switch, the host
+/// query counts its candidate steps (`Proceed` returning true), stops at the
+/// walk's bound, and gives the count (the counter's value at the loop's entry
+/// plus the steps) and the walk's overflow flag where the program reads them
+/// after the loop (`lower/rayquery.rs`, `PassCap`). Part of the
+/// translation: the shader cache keys on it when on.
+pub fn hw_rt_cap() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_CAP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_CAP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_own_lane`], for its thread only.
+    pub(crate) static TEST_HW_RT_OWN_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_HW_RT_OWN_LANE` (off unless `1`): with [`hw_rt`], a first-lane read
+/// (`v_readfirstlane_b32`) inside a lifted query's candidate callback gives the
+/// lane's own value, and a scalar descriptor load at an address made from such
+/// a read is indexed non-uniformly (`NonUniformResourceIndex`). On the console
+/// the wave walks the top level together, so every lane in the callback sits
+/// on the same candidate and the first lane's material is everyone's; each
+/// host lane's `Proceed` loop has a candidate of its own, and the first lane's
+/// material alpha-tested the other lanes' triangles (dark stripes in the
+/// distant ray-traced shadows of trees and grass). `rayquery::own_lane`. Part
+/// of the translation: the shader cache keys on it.
+pub fn hw_rt_own_lane() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_OWN_LANE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_OWN_LANE").is_some_and(|v| v == "1"))
+}
+
+/// `DARNER_HW_RT_FORM` (`auto`, the default; `folded`: as before): with
+/// [`hw_rt`], a console wave64 compute program that the ladder folds for a
+/// 32-lane host ([`crate::fold`]) and one of whose structure walks the
+/// recogniser then refuses (the folded loop carries the rays of console lanes
+/// t and t+32 at once) is given the wave-wide branches instead ([`widen`]:
+/// each console wave two host waves of one group, meeting at group barriers)
+/// where that form translates for 32-lane waves and lifts every walk. Any
+/// other program keeps the form it had. Part of the translation: the shader
+/// cache keys on it.
+pub fn hw_rt_form_auto() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_HW_RT_FORM").ok().is_none_or(|v| !v.trim().eq_ignore_ascii_case("folded")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_positions`], for its thread only.
+    pub(crate) static TEST_HW_RT_POSITIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_HW_RT_POSITIONS` (on by default with the in-place host side,
+/// [`hw_rt_ported_host`], as Larp has its pool on by default; `=0` turns it
+/// off; off with the legacy side, which has no pool, unless `=1`): with
+/// [`hw_rt`], a lifted query
+/// whose program reads the hit triangle's vertices from the structure (to
+/// make its normal) reads them from the host's pool of hit-triangle
+/// positions ([`SLOT_HIT_POOL`]), where the host has a copy of that
+/// triangle; elsewhere, and without the pool, it keeps the made-up triangle
+/// it got before (one facing the ray). Only for queries of a structure bound
+/// as a root view (`lower/rayquery.rs`, `pool_vertex`). The host makes the
+/// pool when it is on (`darner-gpu`'s `hwrt::larp`, with
+/// `DARNER_HW_RT_HOST=inplace`): the one place the default is decided for
+/// the translator and the host. Part of the translation: the shader cache
+/// keys on it (on its value, and on it being on where unset).
+pub fn hw_rt_positions() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_POSITIONS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| positions_on(std::env::var_os("DARNER_HW_RT_POSITIONS").as_deref(), hw_rt_ported_host()))
+}
+
+/// [`hw_rt_positions`] of the switch's value (`None`: unset) and whether the
+/// in-place host side is asked for: `1` on, any other value off, unset the
+/// in-place side's default (on). Pure, for testing.
+fn positions_on(value: Option<&std::ffi::OsStr>, in_place: bool) -> bool {
+    match value {
+        Some(v) => v == "1",
+        None => in_place,
+    }
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {
@@ -375,6 +565,110 @@ pub struct RayQueries {
     pub lifted: [u16; 2],
     /// Why the first loop not lifted was not (short).
     pub why: Option<String>,
+    /// Every traversal loop found, in the order found (the per-lane ones
+    /// first): whether it was lifted, and why not. At most [`WALK_LOOPS_KEPT`];
+    /// the rest only counted in `loops_more`.
+    pub loops: Vec<WalkLoop>,
+    /// Loops found past the first [`WALK_LOOPS_KEPT`].
+    pub loops_more: u16,
+}
+
+/// The most traversal loops a [`RayQueries`] keeps one by one.
+pub const WALK_LOOPS_KEPT: usize = 16;
+
+/// One traversal loop of a program ([`RayQueries::loops`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkLoop {
+    /// The wave-shared pair form (`image_bvh_intersect_ray`), not the
+    /// per-lane one (`image_bvh64_intersect_ray`).
+    pub bvh32: bool,
+    /// `None`: lifted to a host ray query.
+    pub refused: Option<WalkRefusal>,
+}
+
+/// Why a traversal loop keeps the software walk: where its recognition
+/// stopped. The numbers are stored in the shader cache: never renumber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum WalkRefusal {
+    LoopShape = 1,
+    Overlap = 2,
+    RayInputs = 3,
+    TlasSource = 4,
+    LeafFetch = 5,
+    Instance = 6,
+    Triangle = 7,
+    Callback = 8,
+    LiveOut = 9,
+    NodeLoad = 10,
+    Unpaired = 11,
+    TlasSlots = 12,
+    LiftOff = 13,
+    Lowering = 14,
+}
+
+impl WalkRefusal {
+    pub const ALL: [WalkRefusal; 14] = [
+        Self::LoopShape,
+        Self::Overlap,
+        Self::RayInputs,
+        Self::TlasSource,
+        Self::LeafFetch,
+        Self::Instance,
+        Self::Triangle,
+        Self::Callback,
+        Self::LiveOut,
+        Self::NodeLoad,
+        Self::Unpaired,
+        Self::TlasSlots,
+        Self::LiftOff,
+        Self::Lowering,
+    ];
+
+    /// Short and stable, for logs and counts.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::LoopShape => "loop-shape",
+            Self::Overlap => "overlap",
+            Self::RayInputs => "ray-inputs",
+            Self::TlasSource => "tlas-source",
+            Self::LeafFetch => "leaf-fetch",
+            Self::Instance => "instance",
+            Self::Triangle => "triangle",
+            Self::Callback => "callback",
+            Self::LiveOut => "live-out",
+            Self::NodeLoad => "node-load",
+            Self::Unpaired => "unpaired",
+            Self::TlasSlots => "tlas-slots",
+            Self::LiftOff => "lift-off",
+            Self::Lowering => "lowering",
+        }
+    }
+
+    /// What the code means.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::LoopShape => "the loop's blocks, exits or latch are not the walk's form",
+            Self::Overlap => "the loop shares blocks with one already taken",
+            Self::RayInputs => "the node test's operands or the ray are not traced to the loop's entry",
+            Self::TlasSource => "where the top-level structure comes from is not recognised",
+            Self::LeafFetch => "the leaf or instance node fetch is not recognised",
+            Self::Instance => "the instance mask or the cull and opacity flags are not recognised",
+            Self::Triangle => "the triangle hit (distance, minimum distance) is not recognised",
+            Self::Callback => "the non-opaque candidate code is not a region that can be lifted",
+            Self::LiveOut => "a value of the loop read after it is not one a ray query gives",
+            Self::NodeLoad => "a load of node memory (vertex positions, say) has no ray query getter",
+            Self::Unpaired => "a 32-bit node test outside the paired loop form",
+            Self::TlasSlots => "more than 12 top-level structures in one program",
+            Self::LiftOff => "DARNER_HW_RT_LIFT=0: no loop lifted",
+            Self::Lowering => "the program's lifted form did not lower: every loop kept the software walk",
+        }
+    }
+
+    /// The refusal of number `n` (`self as u8`).
+    pub fn from_u8(n: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|&r| r as u8 == n)
+    }
 }
 
 impl RayQueries {
@@ -387,6 +681,20 @@ impl RayQueries {
     pub fn lifted(&self) -> u32 {
         u32::from(self.lifted[0]) + u32::from(self.lifted[1])
     }
+
+    /// The refusals of the loops kept ([`Self::loops`]) by count, the most
+    /// frequent first (ties in code order).
+    pub fn refusals(&self) -> Vec<(WalkRefusal, u32)> {
+        let mut counts: Vec<(WalkRefusal, u32)> = Vec::new();
+        for r in self.loops.iter().filter_map(|l| l.refused) {
+            match counts.iter_mut().find(|(c, _)| *c == r) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((r, 1)),
+            }
+        }
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        counts
+    }
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -395,6 +703,111 @@ impl RayQueries {
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_BVH_FENCES").is_none_or(|v| v != "0"))
+}
+
+/// Whether this runs under Wine (its ntdll exports `wine_get_version`), for the AMD switches'
+/// default ([`amd_default`]). Ported from CNF-Larp 2026-12-06e (`larp-shader` `emit::on_wine`).
+fn on_wine_amd() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// The host GPU's PCI vendor id (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel; 0 not known): set by
+/// `darner-gpu` when the host device is made, before the first translation.
+static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator the host GPU's PCI vendor id, for the AMD switches below.
+pub fn set_host_vendor(id: u32) {
+    HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The default of a switch for AMD's D3D12 shader compiler: what is asked (`1` / `0`), else on
+/// where the host GPU is AMD's on Windows (never measured under vkd3d-proton), off elsewhere.
+/// Ported from CNF-Larp 2026-12-06e (`larp-shader` `emit::amd_default`).
+fn amd_default(asked: Option<bool>, vendor: u32, wine: bool) -> bool {
+    asked.unwrap_or(vendor == AMD && !wine)
+}
+
+/// A switch for AMD's compiler ([`amd_default`]); `asked` keeps what the environment says.
+fn amd_switch(asked: &std::sync::OnceLock<Option<bool>>, name: &str) -> bool {
+    let asked = *asked.get_or_init(|| match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    amd_default(asked, HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed), on_wine_amd())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`loop_exit`] and [`join_edges`] for a test's thread alone.
+    pub(crate) static AMD_LOWER_HERE: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
+/// branch whose other side leaves the loop) meets its iteration limit in that branch and
+/// leaves through the loop's own exit, as a loop whose branch goes straight back already does,
+/// instead of returning from the program at the latch. That return inside each loop made AMD's
+/// compiler keep the values of the whole program live through its loops
+/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
+/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
+/// AMD cards on Windows (measured on an RX 7900 XT by CNF-Larp; [`amd_default`]); `0` / `1`
+/// say otherwise. Part of the translation: the shader cache keys on it (by name, and its value
+/// as this host takes it in `lower::host_settings`). Ported from CNF-Larp 2026-12-06e
+/// (cool_fox 6becc5fc2, homie amd-test ca64b8f7f).
+pub fn loop_exit() -> bool {
+    #[cfg(test)]
+    if let Some((on, _)) = AMD_LOWER_HERE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch(&ASKED, "DARNER_LOOP_EXIT")
+}
+
+/// `DARNER_JOIN_EDGES`: empty edge blocks are left out of the module
+/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
+/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
+/// Exact: no instruction moves. On by default on AMD cards on Windows (measured on an RX
+/// 7900 XT by CNF-Larp; [`amd_default`]); `0` / `1` say otherwise. Part of the translation:
+/// the shader cache keys on it. Ported from CNF-Larp 2026-12-06e (cool_fox 1e316adbe, homie
+/// amd-test ca64b8f7f).
+pub fn join_edges() -> bool {
+    #[cfg(test)]
+    if let Some((_, on)) = AMD_LOWER_HERE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch(&ASKED, "DARNER_JOIN_EDGES")
+}
+
+#[cfg(test)]
+#[test]
+fn amd_switches_default_on_amd_windows_only() {
+    assert!(amd_default(None, AMD, false));
+    assert!(!amd_default(None, AMD, true));
+    assert!(!amd_default(None, 0x10DE, false));
+    assert!(!amd_default(None, 0x8086, false));
+    assert!(!amd_default(None, 0, false));
+    assert!(amd_default(Some(true), 0x10DE, false));
+    assert!(!amd_default(Some(false), AMD, false));
 }
 
 /// Whether a load by address in a program that walks the title's structures
@@ -452,12 +865,96 @@ pub(crate) fn bvh_no_hit_for(
     no_hit_env.is_some_and(|v| v == "1") && builder_env.is_none_or(|v| v != "1")
 }
 
+/// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
+/// with the `diagnostics` feature and `DARNER_LOOP_REPORT` set (not `0`),
+/// the back edge that stops it stores the program's hash and the loop
+/// header's console offset into the host's report buffer
+/// ([`loop_report_slot`], `shader::Shader::report_loop`), and the host says
+/// each loop once (`darner-gpu`'s `loopreport`). So one run names every
+/// program whose loop ends at the limit and not by its own test: a
+/// translation that does not end (a value two host waves do not share), or
+/// a count read from data the host has not got. The store changes the
+/// translation, so the switch is part of the shader cache's key
+/// ([`crate::SWITCHES`]); a pixel program with it writes a view, which the
+/// card may run without early depth tests.
+pub fn loop_report() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && std::env::var_os("DARNER_LOOP_REPORT").is_some_and(|v| v != "0")
+    })
+}
+
+/// (ported) `DARNER_PORTED_SITES=1` (off by default): the programs [`sites`] lists by hash have
+/// their inlined structure walks replaced by host ray queries before they are translated
+/// (the port source's form of hardware ray tracing; Darner's own is [`hw_rt`], `DARNER_HW_RT`). As
+/// before if that form does not translate. Part of the translation: the shader cache keys
+/// on it ([`SWITCHES`]).
+pub fn ported_sites() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SITES").is_some_and(|v| v == "1"))
+}
+
+/// (ported) `DARNER_PORTED_SHADERS=1` (off by default): the port source's replacement shaders, made at run
+/// time: the programs the port source replaces by hand get the change the port source made, from the title's own
+/// program, where the rule's check holds (else translated as before). Part of the
+/// translation: the shader cache keys on it ([`SWITCHES`]).
+pub fn ported_shaders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SHADERS").is_some_and(|v| v == "1"))
+}
+
+/// (ported) `DARNER_PORTED_LIVE_QUADS=1` (off by default): a pixel program's killed lanes go on
+/// with their quad where the console's whole-quad mode keeps them
+/// ([`structure::live_quad_sources`]); a program that does not translate so is translated
+/// with them leaving at the kill, as without the switch ([`live_quads_fell_back`]). Off,
+/// every program is translated with them leaving at the kill
+/// ([`structure::without_live_quads`]), as Darner always has.
+pub fn ported_live_quads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_LIVE_QUADS").is_some_and(|v| v == "1"))
+}
+
+/// (ported) `DARNER_PORTED_BY_HASH=1` (off by default): the port source's rules for programs named by hash
+/// ([`by_hash`]: forms tried first, lowering details, stripped-gone waves, idle LDS reads)
+/// apply to the programs they name. Off, those programs translate as every other.
+pub fn ported_by_hash() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_BY_HASH").is_some_and(|v| v == "1")) || ported_misc::by_hash_here()
+}
+
+/// (ported) `DARNER_PORTED_LOCAL_AS_IS=1` (off by default): in [`emit`]'s wave64 forms, each
+/// host wave as a wave of its own (`lower::with_local_waves`) is tried on the program as it
+/// is before its forms without early-outs and skips, as the port source does: a host wave on its own
+/// may leave at an early-out as the console's wave does.
+fn ported_local_as_is() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_LOCAL_AS_IS").is_some_and(|v| v == "1"))
+}
+
+/// (ported) `DARNER_PORTED_STALL_GUARD=1` (off by default): a wave64 compute program every
+/// form left at 64 lanes on a host of 32-lane waves (refused, so it never runs) is tried
+/// once more without the cautious half of `ir::without_skips`' stall guard
+/// ([`ir::without_stall_guard`]).
+fn ported_stall_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_STALL_GUARD").is_some_and(|v| v == "1"))
+}
+
+/// (ported) `DARNER_PORTED_PSV_INTERP=1` (off by default): signature interpolation modes are
+/// taken from the console container's PSV0 for every element first ([`psv_interps`]),
+/// DXC's defaults only where it gives none, as the port source does; Darner's own PSV0 passes
+/// ([`vertex_output_interpolation`], [`signature_interpolation`]) are left out then.
+fn ported_psv_interp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_PSV_INTERP").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `DARNER_SHADER_OPT`:
-/// - unset: every pass (`511`).
+/// - unset: every pass but 512 (`511`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -465,9 +962,10 @@ pub(crate) fn bvh_no_hit_for(
 ///   thread-private store forwarding, and non-aliasing local/shared read reuse, 32 a first-lane read of two host
 ///   waves without the round that asks which half has a lane (where every lane
 ///   has one), 64 the dwords of one console load read by one call for every
-///   four (not on unless asked: `511` is every pass with it), 128 pure
-///   loop-invariant code motion, 256 adjacent and read-after-read redundant
-///   barrier elimination.
+///   four, 128 pure loop-invariant code motion, 256 adjacent and
+///   read-after-read redundant barrier elimination, 512 (from the port source, its bit
+///   64) one read for one place of a buffer the program cannot change, over
+///   the blocks above it (not on unless asked: `1023` is every pass).
 ///
 /// Part of the translation: the shader cache keys on it (`darner-gpu`'s
 /// does).
@@ -563,15 +1061,19 @@ pub fn program_loop_limits() -> &'static [(String, u32)] {
     })
 }
 
-/// `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index range
-/// whose loop ran toward the compute cap (4,096 rounds) on a frame of the boat scene; at 1,024
-/// (4 times what the scene needed: 256 drew the same) an RTX 2080 Ti's replayed frame took
-/// 0.88 ms less, picture unchanged (2026-12-02).
-const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "7b2c3c1db2298f44:1024";
+/// None. The shadow tiles' ray cost balance (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index
+/// range whose loop ran toward the compute cap (4,096 rounds) on a frame of the boat scene; at
+/// 1,024 an RTX 2080 Ti's replayed frame took 0.88 ms less, picture unchanged (2026-12-02), so
+/// it was named here at 1,024. That held for one standstill scene only: the range grows over a
+/// run (it reached the 4,096 cap every frame by 2026-12-04), and the port source (2026-12-06e) saw the
+/// sun shadow in 16 x 16 tile staircases that grew over the run with the cap on, and turned
+/// it off. The stage's 4,096 applies again; `DARNER_SHADER_LOOP_LIMIT_OF=7b2c3c1db2298f44:1024`
+/// brings the cap back.
+const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "";
 
 /// The loop limit of its own `DARNER_SHADER_LOOP_LIMIT_OF` names for the program in `container`.
 pub fn program_loop_limit(container: &[u8]) -> Option<u32> {
-    program_loop_limit_in(program_loop_limits(), container)
+    program_loop_limit_in(program_loop_limits(), container).or_else(|| ported_water::loop_limit(container)).or_else(|| ported_misc2::loop_limit(container))
 }
 
 /// `DARNER_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16 hex digits and a
@@ -655,6 +1157,13 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// The digest D3D12 checks in a DXBC container's header (bytes 4..20): the
+/// hash of the container's bytes from 20 on, as translations carry it
+/// (`container::hash`). For containers made elsewhere (shader replacement).
+pub fn container_digest(container: &[u8]) -> [u8; 16] {
+    container::hash(container.get(20..).unwrap_or_default())
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -682,7 +1191,91 @@ pub struct HostShader {
     /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
     /// without any).
     pub ray_queries: RayQueries,
+    /// Table descriptors (root parameter, dword in the table), in order,
+    /// whose buffer the shader moves sixteen bits a channel through as
+    /// unsigned integers, through an unsigned handle: every access through
+    /// the place is a d16
+    /// typed access (`buffer_load_format_d16_*`, `buffer_store_format_d16_*`)
+    /// or a format load whose result the code reads only as halves, and the
+    /// program picks nothing from that table at run time. On the console
+    /// those 16 bits move as they are through a 16-bit integer view (the
+    /// title's `R16G16B16A16_UINT` and `R16_UINT` buffers) and a 16-bit
+    /// float one alike; an unsigned view carries them unchanged, and the
+    /// host shows a 16-bit float or signed buffer view at these places as
+    /// the unsigned format of the same layout.
+    pub half_views: Vec<(u8, u32)>,
+    /// The accesses lowered so, for the log.
+    pub half_accesses: u32,
+    /// A console wave64 compute program run as two host waves of 32 that meet at a group
+    /// barrier around its LDS accesses (`lower::Lower::split_lds`): the meetings made, and
+    /// those left out where no LDS write can lie since the halves last met
+    /// (`lower::lds_left_out`). Zero for every other program.
+    pub lds_meetings: [u32; 2],
+    /// The tables' constant views the program reads, each one it loads from
+    /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
+    /// the view in its table, the end of the bytes it reads there at
+    /// offsets fixed in its code, and the number of its reads at offsets
+    /// the code computes. For the host's diagnostics: the reads past a
+    /// view's size.
+    pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// The table entries (root parameter, entry) whose dword the program
+    /// takes as a view's heap slot alone: it reads the view's descriptor as
+    /// numbers (its size), or reads or writes the view through a handle that
+    /// is no raw shader view's. With
+    /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
+    /// the table for such a use at a place its code does not fix). At
+    /// every other entry the host may name a buffer view's bytes where they
+    /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
+    /// raw handles of it, which take the dword either way, or none.
+    pub slot_views: Vec<(u8, u32)>,
+    /// With [`table_cbv_root`]: the constant buffers it reads through tables
+    /// as root SRVs (each register also in `root_srvs`); empty otherwise.
+    pub table_cbvs: Vec<TableCbv>,
+    /// With [`shader::table_buffers`]: per table parameter it reads, which
+    /// entries the shader resolves itself and which it reads through the
+    /// host's views (sorted by slot); empty otherwise.
+    pub table_reads: Vec<TableReads>,
 }
+
+/// How a program reads the entries of one descriptor table with table
+/// buffers on (`docs/table-buffers.md`, "Bind"): what the host may leave out
+/// of its per-entry work. An entry is a record offset from the table, in
+/// 32-byte records (its descriptor's dword over 8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableReads {
+    /// Root parameter of the table in the title's root signature.
+    pub slot: u8,
+    /// Entries every access of which the shader resolves from the card rows
+    /// (it reads the host's view only when the rows say HOST); sorted.
+    pub resolved: Vec<u32>,
+    /// Entries at least one access of which reads the host's view at the
+    /// table's slot (byte and 16-bit loads, typed and unordered accesses,
+    /// textures, constant buffers, ray-tracing structures); sorted, none of
+    /// them in `resolved`.
+    pub host: Vec<u32>,
+    /// Some access reads an entry the code computes (per lane or by a
+    /// register): any entry may be read through the host's view.
+    pub computed: bool,
+}
+
+/// A constant buffer a shader reads through a descriptor table, read from a
+/// root SRV the host binds instead ([`table_cbv_root`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableCbv {
+    /// `t<register>` in [`ROOT_CBV_SPACE`], in [`SLOT_TABLE_CBV_BASE`]'s range.
+    pub register: u8,
+    /// Root parameter of the table in the title's root signature.
+    pub slot: u8,
+    /// Dword of the table that holds the constant buffer's descriptor.
+    pub dword: u32,
+    /// Bytes from the view's start the shader's loads reach (all at offsets
+    /// the code names): what the host binds must hold that many.
+    pub reach: u32,
+}
+
+/// The entry of [`HostShader::slot_views`] that stands for every entry of
+/// its table.
+pub const EVERY_ENTRY: u32 = u32::MAX;
 
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
@@ -727,6 +1320,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
     lower::intersect::note_program(container);
+    // (whether its typed accesses through the classifiers' view are unsigned)
+    lower::uint_view::note_program(container);
     with_program_loop_limit(container, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -735,8 +1330,21 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     })
 }
 
-/// Runs `f`, which translates the program in `container` (stage by stage, as `victory
-/// translate` does, or with [`translate`]), with the loop limit of its own
+/// [`translate`] as the retry after the host refused the program's pipeline: the same
+/// translation, bindings and all, without the `WaveSize` pin where every host wave has that
+/// size anyway ([`pin_droppable`]), so the pin cannot be what a driver refuses. The same
+/// bytes as [`translate`]'s where nothing is left out. (Ported from the port source, 2026-12-06e.)
+pub fn translate_conservative(container: &[u8]) -> Result<HostShader, ShaderError> {
+    conservatively(|| translate(container))
+}
+
+/// Runs `f` (translations on this thread) as [`translate_conservative`] translates.
+pub fn conservatively<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_unpinned(f)
+}
+
+/// Runs `f`, which translates the program in `container` (stage by stage, as an earlier
+/// `translate` command did, or with [`translate`]), with the loop limit of its own
 /// `DARNER_SHADER_LOOP_LIMIT_OF` names for it.
 pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
     let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
@@ -745,13 +1353,74 @@ pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R 
     r
 }
 
+/// (ported) [`translate`] of a pixel program's container, as the variant that takes the
+/// quad sample mask: the program begins by killing every pixel whose bit of the
+/// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
+/// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
+pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_quad_mask(|| translate(container))
+}
+
+/// (ported) The pixel stage of the quad mask variant of a pipeline that has none (depth or
+/// stencil only): it reads the position the first stage writes (`first`, its
+/// translation's container, at the same row of its signature), kills the pixels
+/// whose bit of the [`USER_QUAD_MASK`] dword is clear and writes no target.
+pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(first)?;
+    let outputs = match c.part(FourCC::OSG1) {
+        Some(part) => signature(part.data)?,
+        None => Vec::new(),
+    };
+    let mut position = outputs
+        .into_iter()
+        .find(|e| e.kind == 3)
+        .ok_or(ShaderError::Malformed("a first stage that writes no position"))?;
+    position.interp = 4;
+    position.usage = 0;
+    let mut s = shader::Shader::new(true);
+    s.inputs = vec![position];
+    let b = s.entry;
+    let h = s.user_data_handle();
+    s.user_data = 1;
+    let row = s.m.i32(0);
+    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    let mask = s.m.extract(b, r, 0);
+    s.kill_by_quad_mask(b, 0, mask);
+    s.m.terminate(b, bitcode::Term::Ret);
+    Ok(HostShader {
+        stage: HwStage::Ps,
+        dxil: s.finish(),
+        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        ray_queries: RayQueries::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        lds_meetings: [0; 2],
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
+    })
+}
+
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod water_tile_append;
+use lower::ported_misc;
+mod ported_rt;
+pub use ported_rt::{set_host_ray_queries, set_host_structure_views};
+mod ported_water;
+mod ported_misc2;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let _zone = darner_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -774,13 +1443,138 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
+    // (the port source, `DARNER_PORTED_SHADERS=1`) the port source's ray-tracing programs: their walks lifted ([`ported_rt`]).
+    let _ported_rt = ported_rt::enter(&c);
+    // (the port source, `DARNER_PORTED_SITES=1`) Host ray queries in place of listed structure walks
+    // ([`sites`]); as before if that form does not translate.
+    if ported_sites()
+        && let Some(q) = sites::substituted(&c, &native, &p)
+    {
+        match translate_built(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+        }
+    }
+    translate_built(&c, &native, &p)
+}
+
+/// (ported) The program of `c` that [`translate`] translates: its vertex, pixel, compute or
+/// mesh program (as `translate_plain` finds it, before Darner's rewrites of it).
+fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
+    let dxil = c
+        .part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    crate::native_programs(dxil.data)?
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+            )
+        })
+        .ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a vertex, pixel, compute or mesh program",
+        })
+}
+
+/// (ported) Whether [`translate`] of `container` can differ between builds with and without
+/// the `diagnostics` feature: in a diagnostics build, with [`ported_sites`], for a program with
+/// a site with a candidate body in [`sites`]' table, which such a build counts
+/// ([`sites::counted`], for no other program). The shader cache keys on it.
+pub fn differs_by_diagnostics(container: &[u8]) -> bool {
+    ported_sites()
+        && sites::counted()
+        && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
+}
+
+/// [`translate`] of the program built. Without [`ported_live_quads`] (Darner's default) every
+/// program is translated with a pixel program's killed lanes leaving at the kill
+/// ([`structure::without_live_quads`]). (the port source, with it) A pixel program whose killed lanes go
+/// on with their quad ([`structure::live_quad_sources`]) and does not translate so is
+/// translated with them leaving at the kill, as before they went on.
+fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    FELL_BACK.with(|f| f.set(None));
+    if native.stage != HwStage::Ps || !ported_live_quads() {
+        // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    match translate_structured(c, native, p) {
+        Err(e) if !structure::live_quad_sources(p).is_empty() => {
+            FELL_BACK.with(|f| f.set(Some(e)));
+            structure::without_live_quads(|| translate_structured(c, native, p))
+        }
+        r => r,
+    }
+}
+
+thread_local! {
+    /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
+    /// kill, if it did ([`live_quads_fell_back`]).
+    static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+}
+
+/// (ported) Whether the last translation on this thread fell back to killed lanes leaving at
+/// the kill, with the error of the attempt that had them go on; taken once.
+pub fn live_quads_fell_back() -> Option<ShaderError> {
+    FELL_BACK.take()
+}
+
+/// (ported) The kills of the last emission on this thread ([`emit`]) whose branch a lane takes
+/// by its quad ([`structure::live_quad_sources`]): those where a quad with no live lane
+/// leaves, and those where every lane goes on (the kill sits where a quad's lanes may be
+/// apart).
+pub fn live_quads_lowered() -> [u32; 2] {
+    lower::take_live_quads()
+}
+
+/// (ported) The kills of `container`'s pixel program whose killed lanes go on with their quad
+/// ([`structure::live_quad_sources`]): mask operations whose result an `s_wqm` reads and whose
+/// SCC a branch reads. Zero for any other program, and for one that does not build.
+pub fn live_quad_kills(container: &[u8]) -> usize {
+    let Ok(c) = Container::parse(container) else { return 0 };
+    let Ok(native) = translated_program(&c) else { return 0 };
+    if native.stage != HwStage::Ps {
+        return 0;
+    }
+    let Ok(p) = crate::spill::build(&native) else { return 0 };
+    let sources = structure::live_quad_sources(&p);
+    let read: std::collections::HashSet<_> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.name().starts_with("s_cbranch_scc"))
+        .filter_map(|i| i.read(ir::Reg::Scc))
+        .collect();
+    p.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.write(ir::Reg::Scc).is_some_and(|s| read.contains(&s)))
+        .filter(|i| i.writes.iter().any(|&(r, v)| matches!(r, ir::Reg::S(_)) && sources.contains(&v)))
+        .count()
+}
+
+/// (ported) The instructions of `container`'s program that read other lanes as the console's
+/// lanes: [pixel reads within a quad, compute samples with implicit derivatives,
+/// `ds_bpermute_b32` in a compute wave of 64] ([`lower::lane_reads`]). Zeros for a program
+/// that does not build.
+pub fn lane_reads(container: &[u8]) -> [usize; 3] {
+    let Ok(c) = Container::parse(container) else { return [0; 3] };
+    let Ok(native) = translated_program(&c) else { return [0; 3] };
+    let Ok(p) = crate::spill::build(&native) else { return [0; 3] };
+    lower::lane_reads(&p, native.stage, native.wave64)
+}
+
+/// [`translate_built`] of one structurisation.
+fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = structure::structure(p);
+    let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, p, &st, &io, &res)
 }
 
 /// Meet sites the face-relocation compute emitted, or 0 before it is translated.
@@ -799,6 +1593,30 @@ pub fn defrag_lds_sites() -> (u32, u32) {
 /// underwater picture's program (`926c46bab3b86bd6`) translated before it and no longer did, so
 /// its dispatch was dropped and diving showed a field of white flares (#539, #570).
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let _zone = darner_tracy::zone!("shader: emit");
+    let _ported_misc = ported_misc::enter(c); // (the port source, `DARNER_PORTED_SHADERS=1`: [`ported_misc`])
+    // (the port source, with [`ported_by_hash`]) waves whose lanes all left are gone in the programs
+    // `by_hash` names ([`ir::with_gone`]).
+    let gone = ported_by_hash() && by_hash::stripped_gone(c);
+    ir::with_gone(gone, || match emit_tries(c, native, p, st, io, res) {
+        // (ported) A descriptor only measured: once more with eight-dword loads taken for 2D
+        // images ([`lower::with_measured_descriptors`]).
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+            lower::with_measured_descriptors(|| emit_tries(c, native, p, st, io, res))
+        }
+        r => r,
+    })
+}
+
+/// [`emit`]'s tries (Darner's ladder: loop retry, known write-only LDS kernels).
+fn emit_tries(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -831,12 +1649,12 @@ const NO_WAVE32_LOWERING: &str = "no wave32 lowering for this wave64 program";
 fn known_write_only_kernel(digest: [u8; 16]) -> bool {
     matches!(
         digest,
-              [0x2c, 0xf2, 0x1c, 0x78, 0xc9, 0x05, 0xae, 0xb6, 0xee, 0x3a, 0xe5, 0x6d, 0xed, 0x94, 0xa6, 0xf5] // CS_Classification_Water
-            | [0x49, 0x98, 0xaa, 0xd0, 0x74, 0x54, 0x01, 0x59, 0x85, 0x96, 0x0a, 0x4e, 0x1f, 0x56, 0x67, 0x85] // CS_ProjDecalReduceClassification_Scalarized
-            | [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57] // CS_Tree_BatchCull
-            | [0xfa, 0xf2, 0xf5, 0x39, 0xe1, 0x4d, 0x98, 0x63, 0x1b, 0x0b, 0xd8, 0x4a, 0x99, 0xbd, 0x3b, 0x83] // CS_VarianceFilterAlpha
-            | [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82] // CS_Tree_BatchCull_ImposterOnly
-            | [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9] // CS_CollisionRaytraced
+              [0x2c, 0xf2, 0x1c, 0x78, 0xc9, 0x05, 0xae, 0xb6, 0xee, 0x3a, 0xe5, 0x6d, 0xed, 0x94, 0xa6, 0xf5] // the water classification
+            | [0x49, 0x98, 0xaa, 0xd0, 0x74, 0x54, 0x01, 0x59, 0x85, 0x96, 0x0a, 0x4e, 0x1f, 0x56, 0x67, 0x85] // the decals' classification reduction
+            | [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57] // the tree culling
+            | [0xfa, 0xf2, 0xf5, 0x39, 0xe1, 0x4d, 0x98, 0x63, 0x1b, 0x0b, 0xd8, 0x4a, 0x99, 0xbd, 0x3b, 0x83] // the light probes' variance filter
+            | [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82] // the tree culling, impostors only
+            | [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9] // the ray-traced collision
     )
 }
 
@@ -939,6 +1757,31 @@ fn emit_strict(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    lower::take_live_quads();
+    // (the port source, with [`ported_by_hash`]) the rules of this one program, for every form of it
+    // tried below, and its lowering details by its own hash ([`by_hash::Lowering`])
+    let by_hash_on = ported_by_hash();
+    let _rules = by_hash_on.then(|| by_hash::enter(by_hash::rules(c)));
+    let _hash = by_hash_on.then(|| by_hash::enter_hash(by_hash::hash(c)));
+    let _lowering = by_hash_on.then(|| by_hash::enter_lowering(by_hash::lowering(c)));
+    // (ported) A program named in [`by_hash`]: each host wave as a wave of its own, where its
+    // wave-wide values are the allocation idiom's ([`lower::wave_local`]), before the form
+    // that has the two host waves exchange them.
+    if by_hash_on
+        && by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && lower::wave_local(p, st).is_ok()
+    {
+        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            return local.map(|(shader, _)| shader);
+        }
+    }
+    // (the port source, `DARNER_PORTED_SHADERS=1`) the console wave whole, for the water programs [`ported_water`] names
+    if let Some(shader) = ported_water::whole_wave(c, native, p) { return Ok(shader); }
+    if let Some(shader) = ported_misc2::whole_wave(c, native, p) { return Ok(shader); }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -968,6 +1811,35 @@ fn emit_strict(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        // (the port source, with [`ported_by_hash`]) A program named in [`by_hash`]: as the console runs
+        // it, two console lanes to a host thread ([`lane_pairs`]).
+        if ported_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
+            let paired = lane_pairs(c, native, p);
+            report("lane pairs (by hash)", &paired);
+            if done(&paired) {
+                return paired.map(|(shader, _)| shader);
+            }
+        }
+        // (the port source, with [`ported_by_hash`]) A program named in [`by_hash`]: as the console runs
+        // it. No skip is left out (a lane the console keeps out of a region stays out of it),
+        // the per-lane branches around its cross-lane code are the whole wave's ([`widen`]),
+        // and the two host waves exchange there.
+        if ported_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
+            let again = widen(c, native, p, why, WidenMode::All, false, false);
+            report("wave-wide branches (by hash)", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+        // (the port source, with [`ported_by_hash`]) Likewise, and first-lane reads of values made of
+        // scalars need no exchange ([`lower::with_made`]).
+        if ported_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
+            let again = lower::with_made(|| widen(c, native, p, why, WidenMode::All, false, false));
+            report("wave-wide branches, made (by hash)", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
         let try_fold = || {
             let r = folded(c, native, why);
             if why {
@@ -1061,21 +1933,69 @@ fn emit_strict(
         // Off unless asked for (`DARNER_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
+        // (the particle light atlas, sprites and trails). The 32-lane programs' form below, which
         // has no barrier, stays on.
         let wide_option = std::env::var_os("DARNER_WAVE_WIDE");
+        // A folded program with a structure walk the recogniser refused (two console lanes to a
+        // host lane: the loop carries two rays, `TraceShadowRays_Fullres` and
+        // `CS_TraceShadowRays_Full` of the title, 1.0.2.1) in the wave-wide branches instead, if
+        // that form lifts every walk ([`hw_rt_form_auto`]); else as it was. Not for the programs
+        // kept from the wave-wide forms (`skipped`, `DARNER_WAVE_WIDE=0`).
+        let walks_form = |shader: HostShader| -> HostShader {
+            let rq = &shader.ray_queries;
+            if !hw_rt() || !hw_rt_form_auto() || rq.lifted() == rq.found() || skipped || wide_option.as_ref().is_some_and(|v| v == "0") {
+                return shader;
+            }
+            let deep_on = std::env::var_os("DARNER_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            let Some(base) = bases.into_iter().flatten().next() else { return shader };
+            let again = widen(c, native, base, why, WidenMode::All, true, false);
+            report("wave-wide branches, for the walks (DARNER_HW_RT_FORM)", &again);
+            let digest: String = c.digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            let rt_why = lower::rayquery::why_enabled();
+            let before = format!("folded lifts {} of {} walks", rq.lifted(), rq.found());
+            match again {
+                Ok((two, wave)) if wave != Some(64) && two.ray_queries.found() > 0 && two.ray_queries.lifted() == two.ray_queries.found() => {
+                    if rt_why {
+                        eprintln!(
+                            "HWRT-FORM {digest}: wave-wide branches taken ({before}; wave-wide lifts {} of {}, group barriers)",
+                            two.ray_queries.lifted(),
+                            two.ray_queries.found()
+                        );
+                    }
+                    two
+                }
+                other => {
+                    if rt_why {
+                        let what = match &other {
+                            Ok((_, Some(64))) => "needs 64-lane waves".to_owned(),
+                            Ok((two, _)) => format!("lifts {} of {} walks", two.ray_queries.lifted(), two.ray_queries.found()),
+                            Err(e) => format!("does not translate: {e}"),
+                        };
+                        eprintln!("HWRT-FORM {digest}: folded kept ({before}; wave-wide {what})");
+                    }
+                    shader
+                }
+            }
+        };
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
-        // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
-        // and `_Tiled_LocalLights`, the game, build 1.0.2.1) are of that shape too: groups of 64,
+        // The volumetric light's two tiled programs (the tiled one
+        // and its local-light pass, the game, build 1.0.2.1) are of that shape too: groups of 64,
         // an LDS read and write in one lane-branch region, so no other form translates
         // them on 32-lane hosts and their dispatches were dropped (no volumetric light
         // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
-        // The underwater one (`CS_TransmissionVolumetricsSubmerged`) likewise (29 branches).
-        // The triangle clip's heap defragmentation (`vfx_triangleClip:CS_DefragHeap_
-        // ComputeRelocations`, groups of 128) holds two console waves, which walk the heap
+        // The underwater one likewise (29 branches).
+        // The triangle clip's heap defragmentation (its relocation
+        // pass, groups of 128) holds two console waves, which walk the heap
         // each its own way: their host waves meet per console wave ([`widen`]). (Its
-        // `CS_CollectTriangles_Meshlets`, groups of 1024, does not fit that way: its own LDS
+        // meshlet gathering, groups of 1024, does not fit that way: its own LDS
         // is the host group's whole 32 KiB.)
         let threads = match &native.io {
             crate::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
@@ -1089,7 +2009,7 @@ fn emit_strict(
             && c.digest == [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             && threads == 64;
         let wide_on = WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
-        // CS_DefragHeap_ComputeRelocations: a group of two console waves. Its
+        // The heap defragmentation: a group of two console waves. Its
         // divergent LDS is read and written in one region, so it only lowers
         // once that region is taken by both halves of a wave. The other wave
         // of the group does not wait (`with_half_meets`). Not the global switch.
@@ -1114,7 +2034,7 @@ fn emit_strict(
         // branches that are outside any divergent (per-lane) loop never puts a
         // barrier inside a divergent loop and keeps both 32-lane halves in
         // lockstep. This prevents critical 64-lane shaders such as
-        // `CS_GenerateShaderBinOffsets` and `CS_IrradianceCache_IntegrateIrradianceSH`
+        // the shader bin offsets and the irradiance cache's SH integration
         // from falling back to `local waves (APPROXIMATE, any mask)`, which
         // breaks cross-half prefix sums, LDS reductions, and lane-63 broadcasts.
         // `DARNER_SAFE_SINGLE_WAVE=0` leaves these to the forms before #1006 (a test while
@@ -1159,7 +2079,7 @@ fn emit_strict(
                     Some(p),
                 ];
                 if several && let Some(base) = bases.into_iter().flatten().next() {
-                    let again = widen(c, native, base, why, WidenMode::All, true);
+                    let again = widen(c, native, base, why, WidenMode::All, true, false);
                     report("wave-wide branches, halves meeting on their own (DARNER_PAIR_FIRST)", &again);
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
@@ -1180,7 +2100,7 @@ fn emit_strict(
                         }
                     }
                     if let Ok(shader) = r {
-                        return Ok(shader);
+                        return Ok(walks_form(shader));
                     }
                 }
                 // Before anything approximate, the exact forms that cost group barriers.
@@ -1197,6 +2117,18 @@ fn emit_strict(
                         return again.map(|(shader, _)| shader);
                     }
                 }
+                // (the port source, with [`ported_by_hash`]) A program named in [`by_hash`]: as the console
+                // runs it. The branches around its wave-wide values are taken by the whole
+                // console wave ([`widen`], on the program as it is: no skip is left out, so a
+                // wave with no lane left for a region stays out of it as on the console), and
+                // the two host waves exchange those values there.
+                if ported_by_hash() && by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
+                    let again = lower::with_console_branches(|| widen(c, native, p, why, WidenMode::All, false, true));
+                    report("console branches (by hash)", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 // Two console lanes per host lane (`crate::fold`) before `widen`:
                 // exact 64-lane semantics without wave-wide barrier transformations
                 // that break reflections/screen-probe passes (`WIDE_SKIP_DEFAULT`),
@@ -1206,7 +2138,7 @@ fn emit_strict(
                     && (crate::fold::fits_host_regs(native.vgprs) || fold_first(c))
                     && let Ok(shader) = try_fold()
                 {
-                    return Ok(shader);
+                    return Ok(walks_form(shader));
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
@@ -1227,9 +2159,9 @@ fn emit_strict(
                             WidenMode::SafeSingleWave
                         };
                         let again = if defrag {
-                            lower::with_half_meets(|| widen(c, native, base, why, mode, wide_on))
+                            lower::with_half_meets(|| widen(c, native, base, why, mode, wide_on, false))
                         } else {
-                            widen(c, native, base, why, mode, wide_on)
+                            widen(c, native, base, why, mode, wide_on, false)
                         };
                         report("wave-wide branches", &again);
                         if done(&again) {
@@ -1243,6 +2175,19 @@ fn emit_strict(
             }
             if !local_on || exact_only {
                 continue;
+            }
+            // (the port source, `DARNER_PORTED_LOCAL_AS_IS=1`) The program as it is before its other forms:
+            // a host wave on its own may leave at an early-out as the console's wave does, so
+            // nothing is gained by leaving the early-outs out, and without them the lanes and
+            // groups the console drops after a few loads walk every loop on whatever their
+            // records hold (CS_Prop_BatchCull and CS_Tree_BatchCull: counts and offsets read
+            // from the heap, in loops nested three deep).
+            if ported_local_as_is() && idiom(p, st) == exact {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                report(if exact { "local waves (idiom), as it is" } else { "local waves (APPROXIMATE), as it is" }, &local);
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
+                }
             }
             for (name, f) in &forms {
                 if let Some((p, st, io, res)) = f
@@ -1302,7 +2247,7 @@ fn emit_strict(
                 Some(p),
             ];
             if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, WidenMode::All, true);
+                let again = widen(c, native, base, why, WidenMode::All, true, false);
                 report("wave-wide branches, halves meeting on their own", &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
@@ -1312,7 +2257,31 @@ fn emit_strict(
         if crate::fold::enabled() && !skipped && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
             && let Ok(shader) = try_fold()
         {
-            return Ok(shader);
+            return Ok(walks_form(shader));
+        }
+        // (the port source, `DARNER_PORTED_STALL_GUARD=1`) Still at 64 lanes: the host refuses the pipeline
+        // (E_INVALIDARG) and the program never runs. Once more without the cautious half of
+        // the stall guard of `ir::without_skips` (a skip kept in front of any region that reads
+        // lanes and has a loop; one in front of a loop that provably never ends for an empty
+        // wave stays): with it CS_CalcRasterClassificationListCounts (eae3498e6553afa8) and its
+        // two variants (67353810417f6c19, 4e9b58cc637d9272) keep the skip in front of the
+        // thread-0 prefix sum over the group's waves, whose two loops are bounded by scalar
+        // counters and end on any wave, and an RTX 4070 refused all three.
+        if ported_stall_guard() && matches!(&original, Ok((_, Some(64)))) {
+            if ir::stall_guard_off() {
+                ir::note_still_wide();
+            } else {
+                let (again, wide) = ir::without_stall_guard(|| emit_strict(c, native, p, st, io, res));
+                if why {
+                    match &again {
+                        Ok(_) => eprintln!("WAVE64-RETRY without the stall guard: still wide {wide}"),
+                        Err(e) => eprintln!("WAVE64-RETRY without the stall guard: {e}"),
+                    }
+                }
+                if again.is_ok() && !wide {
+                    return again;
+                }
+            }
         }
         // Folding is off by default for what it costs in card time, but a program no
         // other form takes was left untranslated and its dispatches dropped (three
@@ -1328,25 +2297,24 @@ fn emit_strict(
                 }
             }
             if let Ok(shader) = r {
-                return Ok(shader);
+                return Ok(walks_form(shader));
             }
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
+    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
+    // blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
-            if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
-                && std::env::var_os("DARNER_WAVE_WIDE").is_none_or(|v| v != "0")
-                // (not the reflections' and screen probes' programs: see `skipped` above)
-                && (!lower::wide_fallback_skipped() || std::env::var_os("DARNER_WAVE_WIDE").is_some_and(|v| v == "1")) =>
+            if native.stage == HwStage::Cs && what == lower::LANE_MASK && lane_mask_widens() =>
         {
-            let again = widen(c, native, p, std::env::var_os("DARNER_WAVE_WHY").is_some(), WidenMode::All, false);
+            let again = widen(c, native, p, std::env::var_os("DARNER_WAVE_WHY").is_some(), WidenMode::All, false, false);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
+                // rather than no translation) (Ported from larp (larpcity), commit 0d2f75b.)
+                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
             }
         }
         other => other,
@@ -1375,7 +2343,31 @@ fn emit_strict(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    match emit_program(c, native, &p, &st, &io, &res) {
+        // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
+        // no translation)
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
+            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
+        }
+        r => r,
+    }
+    .and_then(supported)
+}
+
+/// Whether a compute program stopped with [`lower::LANE_MASK`] is lowered once more with the
+/// per-lane skips the lowering named taken wave-wide ([`widen`]): not with
+/// `DARNER_WAVE_WIDE=0`, nor for the programs of [`lower::wide_fallback_skipped`] unless
+/// `DARNER_WAVE_WIDE=1`.
+pub(super) fn lane_mask_widens() -> bool {
+    std::env::var_os("DARNER_WAVE_WIDE").is_none_or(|v| v != "0")
+        // (not the reflections' and screen probes' programs: see `skipped` in `emit_strict`)
+        && (!lower::wide_fallback_skipped() || std::env::var_os("DARNER_WAVE_WIDE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1551,10 +2543,10 @@ fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
         [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e],
         [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa],
         [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33],
-        // CS_CollisionRaytraced
+        // The ray-traced collision
         [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9],
-        // The trees' instance culling (`InstanceCulling:CS_Tree_BatchCull`, its
-        // `_ImposterOnly`, `_ValidateInst` and `_ValidateInstInv`; pipeline hashes
+        // The trees' instance culling (the tree culling, its
+        // impostor-only and two validating forms; pipeline hashes
         // 55679a0547649d0b, 89d08e561897d4e5, 7c9a6a83826cdfac, 21f7ad7863620328),
         // of the same shape. Refused, their dispatches were dropped in nearly every
         // ten seconds of world (9, 1, and ~0 a frame; an RTX 5070 Ti, 2026-11-28)
@@ -1565,7 +2557,7 @@ fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
         [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82],
         [0xcc, 0x6a, 0x32, 0x5b, 0xc3, 0x17, 0xec, 0x87, 0x16, 0xde, 0xe7, 0x3f, 0x03, 0xd0, 0x2d, 0xf8],
         [0xa2, 0xa8, 0x3b, 0x0c, 0x51, 0x01, 0xd1, 0xfe, 0x9e, 0xd2, 0x14, 0xd3, 0x3f, 0xb6, 0x76, 0xff],
-        // `CS_IrradianceCache_IntegrateIrradianceSH_cb05754f` (`#0a5d4f9047b3dce4`,
+        // The irradiance cache's SH integration (`#0a5d4f9047b3dce4`,
         // groups of 64) performs a 5-stage LDS tree reduction across all 64 lanes
         // followed by a bounded (<= 6 iterations) SH ringing-suppression loop
         // (`002b68..002c98`) where `exec == -1` and every lane evaluates the exact
@@ -1634,11 +2626,11 @@ fn widens_exec(native: &NativeProgram) -> bool {
 }
 
 /// For finding which folded program does what: `DARNER_WAVE_FOLDED_ONLY=<text>,<text>...`
-/// folds only containers holding one of the texts (a program name, `CS_ShadowRender`...),
+/// folds only containers holding one of the texts (a part of a program name...),
 /// `DARNER_WAVE_FOLDED_SKIP=<text>,...` none that hold one. Unset, the skip list is
 /// [`UNFOLDED_BY_DEFAULT`]; set empty (`DARNER_WAVE_FOLDED_SKIP=`), nothing is skipped.
 ///
-/// The particle light atlas programs (`ptfx_CS_lightAtlas_Sprite` and `_Trail`, game
+/// The particle light atlas programs (sprites and trails, game
 /// build 1.0.2.1) are clustered-lighting loops: the wave takes the min and max of its
 /// lanes' light-grid cells, ORs its lanes' light masks one 32-light word at a time and
 /// walks the set bits (`s_ff1`), each lane taking only the lights of its own mask. Every
@@ -1648,21 +2640,21 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// 64-lane union with both halves' work in every step: 13 to 124 ms a frame of card time
 /// indoors on an RTX 5070, where many lights meet many particles.
 ///
-/// The tiled shadow programs (`CS_ShadowRenderTiled*`) and the hair shadow masks
-/// (`CS_GenerateShadowMasks_HairOnly`) cost less unfolded on a 32-lane host: the
-/// `CS_ShadowRenderTiled` family -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
+/// The tiled shadow programs and the hair shadow masks
+/// cost less unfolded on a 32-lane host: the
+/// tiled shadow programs -1.3 ms of an RTX 2080 Ti's replayed frame, -0.3 ms in the
 /// boat scene, picture unchanged (2026-12-02).
 const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas", "CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"];
 
-/// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
-/// and the submerged ones, the title, 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
+/// The water's tiled light (the tiled pass, its local-light pass
+/// and the submerged ones, the title, 1.0.2.1). The local-light pass holds 156 console VGPRs, past
 /// the cap that folds before the wave-wide branches, and in the wave-wide form it leaves whole
 /// tiles of open water dark (#739). Folded it has no dark tiles: the boat mission played through
 /// that way on an RTX 4080 on 2026-11-29, with its doubles translated (`v_fma_f64` and the rest).
 const FOLDED_FIRST_BY_DEFAULT: &[&str] = &["TransmissionVolumetrics"];
 
-/// The tiled shadow programs (`CS_ShadowRenderTiledCascades`, `...CascadesAlpha` and
-/// `...Misc`, groups of 256): folded by default, at twice the work per host lane.
+/// The tiled shadow programs (the cascades, the cascades with alpha and
+/// the others, groups of 256): folded by default, at twice the work per host lane.
 const PAIR_FIRST_BY_DEFAULT: &[&str] = &["CS_ShadowRenderTiled"];
 
 /// Programs given the pair form (wave-wide branches, each console wave's two host waves
@@ -1701,7 +2693,7 @@ fn env_texts(name: &str) -> Option<Vec<String>> {
         .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect())
 }
 
-/// Whether a part of `c` holds one of `texts` (a program name, `CS_ShadowRender`...).
+/// Whether a part of `c` holds one of `texts` (a part of a program name...).
 fn container_holds(c: &Container, texts: &[String]) -> bool {
     texts.iter().any(|t| {
         let t = t.as_bytes();
@@ -1797,7 +2789,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     };
     // A lane that an EXEC branch takes elsewhere per lane (`v_cmpx`, then `s_cbranch_execz` to
     // the end) is gone for the rest of the host's program; a console wave that sets EXEC to
-    // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, `CS_HairTileClassify`)
+    // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, the hair tile classifier)
     // runs it on and reads it (`v_readlane_b32 s4, v2, 0`): such a program takes its EXEC
     // branches wave-wide. So does one whose lanes would decide them on conditions over both
     // halves' compares too large to follow.
@@ -1841,6 +2833,15 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
 /// waves, those decide differently and a group barrier inside such a branch would wait for
 /// threads that never come: the host waves of each console wave meet on their own there
 /// ([`lower::with_pair_meetings`]; whole console waves only), when `groups` allows it.
+///
+/// `per_lane_resources`: the resources are tracked on the per-lane form of the program
+/// instead of the widened one. A waterfall loop is proven on what a lane knows where it
+/// enters the loop ([`resource::track`]); inside a widened branch a lane knows nothing of
+/// its own EXEC bit, the proof fails, and the loop's first-lane read would be exchanged
+/// between the host waves inside a loop each lane leaves on its own. The loop is the same
+/// console code either way: a lane in EXEC is served on the pass that reads its own value,
+/// and a lane outside EXEC (which the per-lane form does not bring there) has every
+/// instruction of the loop masked off and leaves after one pass.
 fn widen(
     c: &Container,
     native: &NativeProgram,
@@ -1848,6 +2849,7 @@ fn widen(
     why: bool,
     mode: WidenMode,
     groups: bool,
+    per_lane_resources: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -1882,15 +2884,29 @@ fn widen(
         idx
     });
     let mut wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // (ported) `per_lane_resources`: tracked once, on the per-lane form.
+    let per_lane = if per_lane_resources {
+        let st = structure::structure(p)?;
+        Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
+    } else {
+        None
+    };
     loop {
         let st = structure::structure_wide(p, &wide)?;
         let io = io::raise(p, native)?;
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        let tracked;
+        let res = match &per_lane {
+            Some(res) => res,
+            None => {
+                tracked = resource::track(p, &native.layout, native.stage, Some(&st))?;
+                &tracked
+            }
+        };
         lower::take_needs();
         let r = if pairs {
-            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res))
+            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, res))
         } else {
-            emit_program(c, native, p, &st, &io, &res)
+            emit_program(c, native, p, &st, &io, res)
         };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
@@ -1917,9 +2933,24 @@ fn widen(
                     .collect();
                 eprintln!("WAVE64-WIDE {} branches taken wave-wide: [{}]", wide.len(), desc.join(", "));
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
+            // (ported) The console-wave form ([`lower::with_made`]) gives every thread the console
+            // wave's scalars only if none written where some lanes run is read where the
+            // others run too (a thread that skipped the writer would hold another value):
+            // refused otherwise.
+            if lower::made_on() && r.is_ok() {
+                let escapes = lower::scalar_escapes(p, &st);
+                if escapes.is_none_or(|e| !e.is_empty()) {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "a scalar written where some lanes run, read where the others run",
+                    });
+                }
+            }
             return r;
         }
-        let around = || lower::branches_around(&st, &needs);
+        let around = || lower::branches_around_of(p, &st, res, &needs);
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
@@ -1929,6 +2960,8 @@ fn widen(
             if why {
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         if let Some(rpo) = &rpo
@@ -1970,6 +3003,48 @@ fn too_wide(wave: Option<u32>) -> bool {
     wave == Some(64) && lower::host_max_wave() == 32
 }
 
+/// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
+/// gives each corner ten bits: a 9-bit index and above it the corner's edge flag (bits 9,
+/// 19 and 29), which is no part of the index. `DARNER_MESH_EDGE_FLAGS=1` reads it so;
+/// without it all ten bits are taken as the index, and a primitive with an edge flag set
+/// names a vertex past the declared count and is culled.
+fn corner_index_mask() -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("DARNER_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+        0x1FF
+    } else {
+        0x3FF
+    }
+}
+
+/// A console wave64 compute program for a host of 32-lane waves, exact and without a group
+/// barrier in its body: the program as the console runs it, each host thread running two
+/// console lanes.
+///
+/// Every branch on a lane mask is taken by the whole wave ([`structure::structure_wide`]
+/// with all of them), so the lanes of a wave stay together from the first instruction to the
+/// last as on the console, EXEC is a guard on each vector instruction, and a scalar register
+/// holds the wave's one value. Lowered as for a host of 64-lane waves, that is the console's
+/// program lane for lane. [`lower::with_lane_pairs`] then gives each host thread lanes `n` and
+/// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
+/// first-lane read is the console wave's without anything crossing between host waves.
+///
+/// For a thread group of whole console waves that uses no group memory (the console waves of
+/// a group then share nothing; each is a host wave of the group's `threads / 2` host
+/// threads).
+fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let per_lane = structure::structure(p)?;
+    let wide: std::collections::HashSet<usize> =
+        (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
+    let st = structure::structure_wide(p, &wide)?;
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::take_needs();
+    let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
+    lower::take_needs();
+    r
+}
+
 /// The translated program, and the wave size it requires of the host.
 /// Which programs get the branches that close or leave their loops taken by each host wave
 /// together where cross-lane code depends on the wave ([`emit_program`]):
@@ -1997,13 +3072,13 @@ fn loops_wave(native: &NativeProgram) -> bool {
 /// and stopped at waves of 64: [`emit_once`] went on to its approximate forms, and the
 /// program was refused ("no wave32 lowering for this wave64 program") unless it also
 /// translates with no loop branches taken together ([`emit`]'s second try).
-/// `02384a60fda6f2d0` (`CS_DefragHeap_ComputeRelocations`) did not (main at 8fc2254).
+/// `02384a60fda6f2d0` (the heap defragmentation) did not (main at 8fc2254).
 ///
 /// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
 /// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
 /// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
 /// exchange between the halves of a console wave behind the loop saw a part of the wave.
-/// Seen in `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the game, build 1.0.2.1, capture
+/// Seen in the water light's tile split (the game, build 1.0.2.1, capture
 /// water2): the tiles with local lights never counted themselves in (the lanes without one
 /// arrived later and wrote "no lane" over their ballot), their list stayed empty and those
 /// tiles of the water kept no light: dark rectangles beside lit objects.
@@ -2072,10 +3147,24 @@ fn emit_program_plain(
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as DXC declares it by default; pixel inputs that are
-    // read get the mode their barycentrics say.
+    // read get the mode their barycentrics say. (the port source, `DARNER_PORTED_PSV_INTERP=1`:
+    // as the console container's PSV0 declares it first, DXC's defaults only where
+    // it gives none.)
+    let psv_modes = if ported_psv_interp() {
+        c.part(FourCC::PSV0).and_then(|p| psv_interps(p.data, pixel))
+    } else {
+        None
+    };
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
     for e in interpolated {
-        e.interp = match (e.kind, e.comp) {
+        let from_psv = psv_modes.as_ref().and_then(|m| {
+            let key = match e.row {
+                Some(r) => (true, r, e.col, 0),
+                None => (false, 0, 0, e.kind),
+            };
+            m.get(&key).copied().filter(|&mode| mode != 0)
+        });
+        e.interp = from_psv.unwrap_or(match (e.kind, e.comp) {
             (3, _) => 4,
             // Constant, as DXC declares it (the AMD compiler crashed on a
             // front face without a mode).
@@ -2085,11 +3174,13 @@ fn emit_program_plain(
             (0 | 6 | 7, 9) => 2,
             (0, _) => 1,
             _ => 0,
-        };
+        });
     }
-    // (DexNom and contributors 5f4c3df4.) Mesh outputs too: the title's mesh
+    // (a contributor's fork.) Mesh outputs too: the title's mesh
     // programs pack a constant float beside an integer as its vertex ones do.
-    if matches!(native.stage, HwStage::Vs | HwStage::Ms)
+    // (Left out with `DARNER_PORTED_PSV_INTERP=1`, which took PSV0's modes above.)
+    if !ported_psv_interp()
+        && matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
         vertex_output_interpolation(psv.data, &mut outputs)?;
@@ -2098,14 +3189,16 @@ fn emit_program_plain(
     // its barycentrics say (`lower`), so this decides only the inputs the
     // program never reads, which DXC packs beside constant ones (a float
     // beside an integer or the front face).
-    if pixel && let Some(psv) = c.part(FourCC::PSV0) {
+    if !ported_psv_interp() && pixel && let Some(psv) = c.part(FourCC::PSV0) {
         signature_interpolation(psv.data, &mut inputs, true)?;
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
     if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
         for e in inputs.iter_mut().filter(|e| e.kind == 3) {
-            e.interp = 5;
+            if !matches!(e.interp, 5 | 7) {
+                e.interp = 5;
+            }
         }
     }
     // Per-primitive outputs are constant. The console never exports a
@@ -2127,7 +3220,7 @@ fn emit_program_plain(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let l = lower::lower_container(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -2137,7 +3230,10 @@ fn emit_program_plain(
         outputs,
         prims,
         mesh_stride,
-    }, c.digest)?;
+    };
+    // (the port source, with [`ported_by_hash`]) LDS reads left idle in the programs `by_hash` names.
+    let idle = ported_by_hash() && by_hash::idle_lds_reads(c);
+    let l = lower::with_idle_lds_reads(idle, || lower::lower_container(&parts, c.digest))?;
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
@@ -2170,6 +3266,13 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
+        half_views: l.half_views,
+        half_accesses: l.half_accesses,
+        lds_meetings: l.lds_meetings,
+        constant_reads: l.constant_reads,
+        slot_views: l.slot_views,
+        table_cbvs: l.table_cbvs,
+        table_reads: l.table_reads,
     };
     Ok((shader, wave_size))
 }
@@ -2279,6 +3382,57 @@ fn signature_interpolation(
     Ok(())
 }
 
+/// Per-element interpolation modes from a console container's `PSV0` part,
+/// keyed by `(allocated, row, col, unallocated_kind)`.
+fn psv_interps(
+    d: &[u8],
+    inputs: bool,
+) -> Option<std::collections::HashMap<(bool, u32, u8, u8), u8>> {
+    use crate::dxbc::u32_at;
+    let info_sz = u32_at(d, 0).ok()? as usize;
+    if info_sz < 36 || 4 + info_sz > d.len() {
+        return None;
+    }
+    let in_el = usize::from(*d.get(4 + 28)?);
+    let out_el = usize::from(*d.get(4 + 29)?);
+    let mut pos = 4 + info_sz;
+    let res_cnt = u32_at(d, pos).ok()? as usize;
+    pos += 4;
+    if res_cnt > 0 {
+        let res_sz = u32_at(d, pos).ok()? as usize;
+        pos = pos.checked_add(4)?.checked_add(res_cnt.checked_mul(res_sz)?)?;
+    }
+    let str_len = u32_at(d, pos).ok()? as usize;
+    pos = pos.checked_add(4)?.checked_add(str_len)?;
+    let idx_cnt = u32_at(d, pos).ok()? as usize;
+    pos = pos.checked_add(4)?.checked_add(idx_cnt.checked_mul(4)?)?;
+    if pos >= d.len() {
+        return Some(std::collections::HashMap::new());
+    }
+    let el_sz = u32_at(d, pos).ok()? as usize;
+    pos += 4;
+    if el_sz < 14 {
+        return None;
+    }
+    let (start, count) = if inputs { (0, in_el) } else { (in_el, out_el) };
+    let end = start.checked_add(count)?;
+    if pos.checked_add(end.checked_mul(el_sz)?)? > d.len() {
+        return None;
+    }
+    let mut out = std::collections::HashMap::with_capacity(count);
+    for k in start..end {
+        let e = &d[pos + k * el_sz..pos + (k + 1) * el_sz];
+        let alloc = e[10] >> 6 & 1 != 0;
+        let key = if alloc {
+            (true, u32::from(e[9]), (e[10] >> 4) & 3, 0)
+        } else {
+            (false, 0, 0, e[11])
+        };
+        out.insert(key, e[13]);
+    }
+    Some(out)
+}
+
 /// The rows of an `ISG1`/`OSG1` part.
 fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
@@ -2377,6 +3531,21 @@ mod tests {
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
 
+    /// `DARNER_HW_RT_POSITIONS`: on unset with the in-place host side, off
+    /// unset with the legacy one; `1` on and any other value off with either.
+    #[test]
+    fn hit_positions_default_on_with_the_in_place_host_alone() {
+        use super::positions_on;
+        use std::ffi::OsStr;
+        assert!(positions_on(None, true));
+        assert!(!positions_on(None, false));
+        for in_place in [true, false] {
+            assert!(positions_on(Some(OsStr::new("1")), in_place));
+            assert!(!positions_on(Some(OsStr::new("0")), in_place));
+            assert!(!positions_on(Some(OsStr::new("")), in_place));
+        }
+    }
+
     /// `DARNER_EXACT64`'s form of the three programs refused today (`lower::with_exact_lds`):
     /// folded, with barriers around their LDS that the plain fold has not. From
     /// `DARNER_EXACT64_SHADERS` or the bench folder's `<hash>.compute.cdxil`; skipped without.
@@ -2384,7 +3553,7 @@ mod tests {
     fn refused_programs_fold_with_ordered_lds() {
         let dir = std::env::var_os("DARNER_EXACT64_SHADERS")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Darner\target\bench\shaders"));
+            .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/bench/shaders")));
         for hash in ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a789a5"] {
             let Ok(bytes) = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))) else {
                 eprintln!("no {hash}; skipped");
@@ -2412,7 +3581,9 @@ mod tests {
         let holding = |data: &'static [u8]| Container {
             digest: [0; 16],
             version: (0, 0),
+            size: 0,
             parts: vec![Part { fourcc: FourCC(*b"STAT"), offset: 0, data }],
+            raw: &[],
         };
         assert!(super::fold_first_in(&holding(b"water_shading:CS_TransmissionVolumetrics_Tiled_LocalLights"), &first));
         assert!(!super::fold_first_in(&holding(b"ptfx_CS_lightAtlas_Sprite"), &first));
@@ -2544,15 +3715,16 @@ mod tests {
 
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
+        use super::bitcode::opt::{ACROSS, WIDE};
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(all, 511, "every pass including WIDE");
-        assert_eq!(usual, all, "every pass, WIDE too");
+        assert_eq!(all, 511 | ACROSS, "every pass including WIDE and ACROSS");
+        assert_eq!(usual, all & !ACROSS, "every pass, WIDE too, but ACROSS");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("447")), all & !super::bitcode::opt::WIDE);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("447")), usual & !WIDE);
+        assert_eq!(parse_shader_opt(Some("511")), usual);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -2584,8 +3756,8 @@ mod tests {
             assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
         }
         assert_eq!(parse_program_loop_limits(None), []);
-        // The default names CS_ShadowTileBalanceRTCost at 1,024.
-        assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), [("7b2c3c1db2298f44".to_owned(), 1024)]);
+        // The default names no program (the shadow tiles' ray cost balance's cap is off).
+        assert_eq!(parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)), []);
     }
     use super::container::SigElement;
     use super::shader::Shader;
@@ -3262,6 +4434,13 @@ mod tests {
         };
         let ps = super::HostShader {
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -3275,6 +4454,13 @@ mod tests {
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
                 ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -4305,6 +5491,13 @@ mod tests {
         };
         let cs = super::HostShader {
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4447,6 +5640,13 @@ mod tests {
         let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
         let cs = super::HostShader {
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -4596,6 +5796,13 @@ mod tests {
             };
             let cs = super::HostShader {
                 ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4759,6 +5966,13 @@ mod tests {
             };
             let cs = super::HostShader {
                 ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -4790,6 +6004,181 @@ mod tests {
                 .unwrap();
             assert_eq!(out[0][..4], want[..], "switch {raw}: {out:x?}");
         }
+    }
+
+    /// A compute program that reads 16 bytes at 0x10 of a constant buffer in
+    /// the table of root parameter 1 (its dword 8) with `s_buffer_load_dwordx4`,
+    /// through `soffset` s3 when `computed`, and stores them through the UAV at
+    /// the table's dword 0.
+    fn table_cbv_program(computed: bool) -> super::NativeProgram {
+        let mut words: Vec<u32> = vec![
+            0xBE88_0302, // s_mov_b32 s8, s2
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0xF408_0304,
+            0xFA00_0000, // s_load_dwordx4 s[12:15], s[8:9], 0x0 (the UAV)
+            0xF408_0104,
+            0xFA00_0020, // s_load_dwordx4 s[4:7], s[8:9], 0x20 (the constant buffer)
+            0xF428_0402,
+            if computed { 0x0600_0010 } else { 0xFA00_0010 }, // s_buffer_load_dwordx4 s[16:19], s[4:7], 0x10 (+ s3)
+        ];
+        for (out, s) in (16..20u32).enumerate() {
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | s);
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out as u32));
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let used = |kind, table_offset_dwords, stride| crate::UsedResource {
+            kind,
+            root: crate::RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride,
+            dwords: 4,
+            user_data: 2,
+            slot: 1,
+        };
+        super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+                // (s3, the computed offset: a root constant.)
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 3,
+                    slot: 2,
+                },
+            ],
+            used: vec![used(crate::ResourceType::Uav, 0, 4), used(crate::ResourceType::Cbv, 8, 0)],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 4 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// `program` lowered with [`super::shader::table_cbv_root`] as `on` (`None`: as the
+    /// environment says, unset in tests).
+    fn lowered_with_table_cbv_root(native: &super::NativeProgram, on: Option<bool>) -> super::lower::Lowered {
+        super::shader::TABLE_CBV_ROOT_HERE.set(on);
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let l = super::lower::lower(&super::lower::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        super::shader::TABLE_CBV_ROOT_HERE.set(None);
+        l
+    }
+
+    /// `DARNER_TABLE_CBV_ROOT=1`: a table's constant buffer read only by scalar
+    /// loads at offsets the code names is read through a root SRV in the
+    /// reserved range, listed with its table slot, dword and reach; off, the
+    /// output is the same bytes as with the switch unset.
+    #[test]
+    fn a_tables_constant_buffer_becomes_a_root_srv_with_table_cbv_root() {
+        let native = table_cbv_program(false);
+        let unset = lowered_with_table_cbv_root(&native, None);
+        let off = lowered_with_table_cbv_root(&native, Some(false));
+        let on = lowered_with_table_cbv_root(&native, Some(true));
+        assert_eq!(off.dxil, unset.dxil, "off is as before, byte for byte");
+        assert!(off.table_cbvs.is_empty());
+        assert!(!off.root_srvs.contains(&super::SLOT_TABLE_CBV_BASE));
+        let want = super::TableCbv { register: super::SLOT_TABLE_CBV_BASE, slot: 1, dword: 8, reach: 0x20 };
+        assert_eq!(on.table_cbvs, vec![want]);
+        assert!(on.root_srvs.contains(&super::SLOT_TABLE_CBV_BASE));
+        assert_ne!(on.dxil, off.dxil);
+        let mut dxil = on.dxil.clone();
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).unwrap();
+        }
+    }
+
+    /// The same load at an offset the program computes (`soffset`) keeps the
+    /// constant buffer in its table: its reach is not known.
+    #[test]
+    fn a_tables_constant_buffer_read_at_a_computed_offset_stays_in_its_table() {
+        let native = table_cbv_program(true);
+        let on = lowered_with_table_cbv_root(&native, Some(true));
+        let off = lowered_with_table_cbv_root(&native, Some(false));
+        assert!(on.table_cbvs.is_empty());
+        assert!(!on.root_srvs.contains(&super::SLOT_TABLE_CBV_BASE));
+        assert_eq!(on.dxil, off.dxil);
+    }
+
+    /// With the switch, the root SRV gives the constant buffer's dwords when
+    /// dispatched on WARP.
+    #[test]
+    #[cfg(windows)]
+    fn a_tables_constant_buffer_as_a_root_srv_reads_its_bytes_on_warp() {
+        let l = lowered_with_table_cbv_root(&table_cbv_program(false), Some(true));
+        let data: Vec<u32> = (0..16u32).map(|i| 0x0303_0303u32.wrapping_mul(i + 7) ^ 0x5000_0000).collect();
+        let want: Vec<u32> = data[4..8].to_vec();
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dxil = l.dxil;
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).unwrap();
+        }
+        let Ok(host) = super::host::Host::new(true) else {
+            eprintln!("no software adapter; the dispatch is skipped");
+            return;
+        };
+        let cs = super::HostShader {
+            ray_queries: Default::default(),
+            table_cbvs: l.table_cbvs,
+            table_reads: Vec::new(),
+            stage: super::HwStage::Cs,
+            dxil,
+            user_data: l.user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+            half_views: l.half_views,
+            half_accesses: l.half_accesses,
+            lds_meetings: l.lds_meetings,
+            constant_reads: l.constant_reads,
+            slot_views: l.slot_views,
+        };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap();
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    // (Root parameter 1: the first root view, `t192`.)
+                    roots: vec![(1, super::host::Root::View { srv: true, data })],
+                    views: &[super::host::View::RawUav(4)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        assert_eq!(out[0][..4], want[..], "{out:x?}");
     }
 
     #[test]
@@ -4901,6 +6290,13 @@ mod tests {
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
                 ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -5346,6 +6742,13 @@ mod barycentric_tests {
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),

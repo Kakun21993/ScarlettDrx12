@@ -12,6 +12,8 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+toml = "1.2.2"
+serde = { version = "1.0.229", features = ["derive"] }
 # Internal crates
 darner-core = { path = "crates/darner-core" }
 darner-pe = { path = "crates/darner-pe" }
@@ -23,6 +25,8 @@ darner-formats = { path = "crates/darner-formats" }
 darner-pipeline = { path = "crates/darner-pipeline" }
 darner-game = { path = "crates/darner-game" }
 darner-simd = { path = "crates/darner-simd" }
+darner-tracy = { path = "crates/darner-tracy" }
+darner-repack = { path = "crates/darner-repack" }
 
 # External crates
 anyhow = "1.0.104"
@@ -30,20 +34,21 @@ thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-serde = { version = "1.0.229", features = ["derive"] }
-toml = "1.2.2"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
-# x86-64 decoding for moving the title's per-thread tables (`darner-loader` `subthreads`).
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (MIT, built from C with `cc`) through `libdeflater` (Apache-2.0):
+# whole-buffer zlib decoding for `DARNER_INFLATE=libdeflate`.
+libdeflater = "1.26.1"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
+# x86-64 decoder for the loader's code rewrites (MIT).
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 
@@ -101,3 +106,9 @@ inherits = "release"
 lto = false
 codegen-units = 256
 incremental = true
+
+# The profiling build (from the port source): release code generation plus the `tracy`
+# feature (`cargo build --profile tracy -p darner --features tracy`), in its own
+# folder beside release and diag.
+[profile.tracy]
+inherits = "release"

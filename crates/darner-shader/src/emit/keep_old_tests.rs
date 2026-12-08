@@ -60,7 +60,7 @@ fn poison(found: &(Vec<usize>, Vec<(usize, u16, bool)>), all: bool) -> Poison {
 fn program(hash: &str) -> Option<(Vec<u8>, crate::native::NativeProgram)> {
     let dir = std::env::var_os("KEEP_OLD_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Darner\target\bench\shaders"));
+        .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/bench/shaders")));
     let bytes = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))).ok()?;
     let c = crate::dxbc::Container::parse(&bytes).ok()?;
     let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC))?;
@@ -139,7 +139,7 @@ fn one_half_lds_runs_hold() {
 fn free_guards_are_exact() {
     let dir = std::env::var_os("KEEP_OLD_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Darner\target\bench\shaders"));
+        .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/bench/shaders")));
     let hashes = std::env::var("KEEP_OLD_HASHES").unwrap_or_else(|_| HOT.into());
     let seeds: u64 = std::env::var("KEEP_OLD_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
     let was = lower::TEST_HOST_WAVE.replace(Some(32));

@@ -1,6 +1,6 @@
 //! Does the card filter a 33^3 RGBA16F Texture3D (render target and unordered
 //! access, written by a compute pass) through a linear static sampler, as
-//! PS_CompositeNMB reads its colour-grading tables? Prints 64 samples along
+//! the final composite pass reads its colour-grading tables? Prints 64 samples along
 //! the diagonal of three cells, with the linear and the nearest value.
 //!
 //!     cargo run --release -p darner-gpu --example lut3d_probe

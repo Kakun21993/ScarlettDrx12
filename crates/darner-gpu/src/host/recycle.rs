@@ -8,7 +8,7 @@
 //! until the card has it mapped ([`super::resident`], [`super::mapped`]),
 //! and those waits queue in the system while it streams: about 11,000 of
 //! each kind in a minute of the opening cutscene, 7.5 s of waiting on the
-//! threads that record and submit (ScarlettPort run PW0, 2026-11-27).
+//! threads that record and submit (a contributor's tree run PW0, 2026-11-27).
 //!
 //! A buffer made here is kept, a reference of ours beside the list's. Once
 //! ours is the only one left (the list was reset: its work on the card is

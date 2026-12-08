@@ -4,3 +4,8 @@
 *.ps1 text eol=crlf
 *.png binary
 *.ico binary
+
+# The translated shader cache hashes these sources verbatim.
+# Keep cache keys stable across Git checkout settings.
+crates/darner-shader/src/**/*.rs text eol=lf
+crates/darner-gpu/src/shader_cache.rs text eol=lf

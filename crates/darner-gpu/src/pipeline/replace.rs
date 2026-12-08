@@ -1,10 +1,11 @@
 //! Our own compiled shaders in place of the translator's code, chosen by the
-//! title program's hash (after larp's `shader_replace.rs`, v1.1.0).
+//! title program's hash (after the port source's `shader_replace.rs`, v1.1.0).
 //!
 //! `DARNER_SHADER_REPLACE=<folder>` names a folder of `<hash>.<stage>.dxil`
 //! files: the 16 lower-case hex digits the log prints for a program (`hash=`
 //! in "first bind" and "shader translated") and `vertex`, `pixel`, `compute`
-//! or `mesh`. Unset, empty or `0`: off, nothing is read and nothing changes.
+//! or `mesh`. Unset, empty, `0`, `off` or `none` (any case, spaces around
+//! it left out): off, nothing is read and nothing changes.
 //!
 //! The shader cache still holds the translation. A replacement keeps the
 //! translation's bindings and can add acceleration structures named in a
@@ -14,11 +15,13 @@
 //! Darner's existing hardware RT descriptor heap.
 //!
 //! A sibling `<hash>.<stage>.interface` builds the bindings from the console
-//! layout when the program does not translate. Invalid companions are refused
-//! when the folder is read. All five larp `.interface` files declare
-//! `group-base` and need dispatch support before they can be used here.
-//! The fallback uses Darner's descriptor-table layout, so the `PSV0` check
-//! rejects bindings to larp's table-list and shift SRVs.
+//! layout when the program does not translate. The folder is read once, at
+//! the first translation; a file that is not a usable container, or has an
+//! invalid companion, is refused then with one line. All five of the port
+//! source's `.interface` files declare `group-base` and need dispatch
+//! support before they can be used here. The fallback uses Darner's
+//! descriptor-table layout, so the `PSV0` check rejects bindings to the port
+//! source's table-list and shift SRVs.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -114,10 +117,25 @@ type Files = HashMap<(String, &'static str), File>;
 /// folder cannot be read.
 static FILES: OnceLock<Files> = OnceLock::new();
 
-/// The folder `DARNER_SHADER_REPLACE`'s value names; `None` when it is
-/// unset, empty or `0` (off).
+/// The folder `DARNER_SHADER_REPLACE`'s value names, the spaces around it
+/// left out (a cmd line's `set X=<folder> && ...` keeps the one before `&&`,
+/// and no Windows name ends in a space); `None` when it is unset, empty,
+/// spaces alone or an off value ([`off_value`]). Ported from larp
+/// (larpcity), commit 6091bab.
 fn folder(value: Option<&OsStr>) -> Option<PathBuf> {
-    value.filter(|v| !v.is_empty() && v.to_str() != Some("0")).map(PathBuf::from)
+    let value = value?;
+    match value.to_str() {
+        Some(text) => Some(text.trim()).filter(|t| !t.is_empty() && !off_value(t)).map(PathBuf::from),
+        None => Some(PathBuf::from(value)),
+    }
+}
+
+/// Whether a `DARNER_SHADER_REPLACE` value is an off value: `0`, `off` or
+/// `none`, in any case, the spaces around it left out (`OFF` was taken for
+/// a folder of that name).
+fn off_value(value: &str) -> bool {
+    let value = value.trim();
+    ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
 }
 
 /// The usable files, read once.
@@ -125,7 +143,7 @@ fn files() -> &'static Files {
     FILES.get_or_init(|| {
         let value = std::env::var_os("DARNER_SHADER_REPLACE");
         let Some(dir) = folder(value.as_deref()) else {
-            if value.is_some_and(|v| v == "0") {
+            if value.as_deref().and_then(OsStr::to_str).is_some_and(off_value) {
                 tracing::info!(
                     "shader replacements: off (DARNER_SHADER_REPLACE=0), every shader is the translation's"
                 );
@@ -145,6 +163,8 @@ fn read(dir: &Path) -> Result<Files, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("the folder cannot be read: {e}"))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    // The names as this pass saw them, for the warning below (no second listing).
+    let names = file_names(&paths);
     let mut files = Files::new();
     let (mut found, mut refused) = (0u32, 0u32);
     for path in &paths {
@@ -173,7 +193,41 @@ fn read(dir: &Path) -> Result<Files, String> {
         refused,
         "shader replacements: folder read"
     );
+    if let Some(why) = nothing_usable(files.len(), &names) {
+        tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+    }
     Ok(files)
+}
+
+/// The file names of `paths` (those that are not valid Unicode left out).
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
+}
+
+/// Whether `name` is an HLSL source, by its extension in any case.
+fn is_hlsl(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
+}
+
+/// Why a folder that gave no usable replacement deserves a warning (larpcity
+/// 2a2078f): the switch was set for something and every program runs as
+/// translated. The usual cause is a folder of HLSL sources in place of the
+/// compiled `.dxil` files. `None` when something is usable.
+fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
+    if usable > 0 {
+        return None;
+    }
+    let sources = names.iter().filter(|n| is_hlsl(n)).count();
+    Some(if sources > 0 {
+        format!(
+            "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
+             name a folder of compiled <hash>.<stage>.dxil files. Every program runs as translated"
+        )
+    } else {
+        "no usable replacement in the folder: every program runs as translated (DARNER_SHADER_REPLACE=0 is the \
+         way to run without replacements on purpose)"
+            .to_owned()
+    })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -286,7 +340,7 @@ fn check(bytes: &[u8], stage: &str, kind: ShaderKind) -> Result<Vec<Binding>, St
     if size != bytes.len() {
         return Err(format!("{} bytes, its container {size}", bytes.len()));
     }
-    // D3D12 refuses a container without its hash (outside developer mode). larp writes a
+    // D3D12 refuses a container without its hash (outside developer mode). The port source writes a
     // missing one itself; here the function that computes it (`darner_shader`'s
     // `emit::container::hash`) is private to that crate, so such a file is refused instead.
     if c.digest == [0; 16] {
@@ -480,6 +534,15 @@ fn interface_host(program: &NativeProgram, interface: &Interface) -> Result<Host
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         ray_queries: Default::default(),
+        // None of the translator's findings: there is no translation (as
+        // `crate::shader_replace`'s interface does).
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     };
     for param in &program.layout {
         match param.root {
@@ -626,7 +689,7 @@ fn untranslated_host(
     };
     let write_kind = super::shader_writes(&programs);
     let used = programs.pop().expect("checked for one program").used;
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.table_cbvs);
     Ok(Translated {
         // apply_from refuses replacements above the limit for an unlinked mesh shader.
         mesh_requires_link: false,
@@ -638,6 +701,8 @@ fn untranslated_host(
         stores_by_address: write_kind == ShaderWrites::RawAddress,
         writes: write_kind != ShaderWrites::None,
         picks: Default::default(),
+        // No translation to retry conservatively after a refusal.
+        replaced: true,
     })
 }
 
@@ -832,12 +897,19 @@ mod tests {
     fn host() -> HostShader {
         HostShader {
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
             stage: HwStage::Cs,
             dxil: b"translation".to_vec(),
             user_data: vec![UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 }],
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: vec![4],
             root_indexed_views: Vec::new(),
@@ -861,6 +933,29 @@ mod tests {
         assert_eq!(folder(Some(OsStr::new(""))), None);
         assert_eq!(folder(Some(OsStr::new("0"))), None);
         assert_eq!(folder(Some(OsStr::new(r"C:\replace"))), Some(PathBuf::from(r"C:\replace")));
+    }
+
+    /// Ported from larp (larpcity), commit 6091bab.
+    #[test]
+    fn the_off_values_are_read_whatever_their_case_and_spaces() {
+        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+            assert!(off_value(v), "{v:?} turns the replacements off");
+            assert_eq!(folder(Some(OsStr::new(v))), None, "{v:?} names no folder");
+        }
+        for v in ["1", r"D:\shaders", "offline"] {
+            assert!(!off_value(v), "{v:?} is not an off value");
+        }
+    }
+
+    /// Ported from larp (larpcity), commit 6091bab.
+    #[test]
+    fn a_named_folder_is_taken_without_the_spaces_around_it() {
+        // `set DARNER_SHADER_REPLACE=D:\x && darner ...` in cmd keeps the space
+        // before `&&`; Windows names never end in a space.
+        assert_eq!(folder(Some(OsStr::new(r"D:\darner\shader-replace "))), Some(PathBuf::from(r"D:\darner\shader-replace")));
+        assert_eq!(folder(Some(OsStr::new(r"D:\darner\shader-replace"))), Some(PathBuf::from(r"D:\darner\shader-replace")));
+        // Only spaces: as if unset.
+        assert_eq!(folder(Some(OsStr::new("  "))), None);
     }
 
     #[test]
@@ -966,6 +1061,33 @@ mod tests {
         let keys: Vec<_> = files.keys().cloned().collect();
         assert_eq!(keys, [(HASH.to_owned(), "compute")]);
         assert!(read(&dir.path().join("missing")).is_err());
+    }
+
+    /// From larpcity 2a2078f.
+    #[test]
+    fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
+        assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains(".dxil")));
+        assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
+        assert_eq!(nothing_usable(85, &sources), None);
+        // Any case of the extension.
+        assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+    }
+
+    /// From larpcity 2a2078f.
+    #[test]
+    fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
+            std::fs::write(dir.path().join(name), b"// source, not a container").unwrap();
+        }
+        let files = read(dir.path()).expect("a readable folder");
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.path()).collect();
+        paths.sort();
+        let warning = nothing_usable(files.len(), &file_names(&paths));
+        assert!(files.is_empty());
+        assert!(warning.is_some_and(|w| w.contains("2 HLSL sources")));
     }
 
     #[test]

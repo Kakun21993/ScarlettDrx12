@@ -24,6 +24,8 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 #[cfg(windows)]
+mod after;
+#[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
@@ -34,8 +36,12 @@ mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 #[cfg(windows)]
+pub mod detour;
+#[cfg(windows)]
 pub mod heap_sites;
 pub mod frame_rate;
+// Per-build addresses of the title's watchdog (from the port source).
+mod hooks;
 pub mod prepare;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
@@ -48,10 +54,16 @@ mod profile;
 #[cfg(all(windows, any(test, feature = "diagnostics")))]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod sampler;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod stacks;
 #[cfg(windows)]
 pub mod ps5_rumble;
+#[cfg(windows)]
+mod relocate;
+#[cfg(windows)]
+mod replay;
+/// Upstream's port of the same (`DARNER_RECORD_THREADS`); ours is above.
 #[cfg(windows)]
 pub mod subthreads;
 #[cfg(windows)]
@@ -60,12 +72,17 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+// The port source's TLS write watch (diagnostics builds, `DARNER_PORTED_TLS_WATCH=1`).
+#[cfg(all(windows, feature = "diagnostics"))]
+mod tls_watch;
 #[cfg(windows)]
 pub mod vehicle_notch;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod vi_patch;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod weather;
 #[cfg(windows)]
 mod windows;
 
@@ -77,14 +94,33 @@ pub use crash::{
 pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::note_at_crash;
+#[cfg(windows)]
+pub use console_insn::{Replaced, replace_known};
 pub use prepare::{PrepareError, PreparedImage, prepare};
-pub use resolve::{ImportResolver, Provenance, Resolution};
+pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
+pub use resolve::{ImportResolver, Provenance, Resolution};
+#[cfg(windows)]
+pub use stacks::dump_stacks;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use stacks::dump_stacks_on_schedule;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use sampler::sample_on_request;
+#[cfg(windows)]
+pub use after::call_after;
+#[cfg(windows)]
+pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+#[cfg(windows)]
+pub use relocate::{MoveError, Moved, function_ends, move_data};
+#[cfg(windows)]
+pub use replay::{
+    MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed,
+};
+#[cfg(windows)]
+pub use tls::title_tls_index;
 #[cfg(windows)]
 pub use threads::disable_thread_calls;
 #[cfg(windows)]
@@ -96,6 +132,35 @@ pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
     load_title_dlls,
 };
+
+/// A console-only instruction of a known build at a place the hook tables name
+/// (`darner_game::hooks`): replaced before any thread of the title runs
+/// ([`replace_known`]), as its first fault would replace it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleKind {
+    /// SSE4a `insertq xmm, xmm, imm8, imm8`.
+    Insertq,
+    /// SSE4a `extrq xmm, imm8, imm8`.
+    Extrq,
+    Monitorx,
+    Mwaitx,
+    /// `clzero; add rax, 40h; cmp rax, reg; jb` (12 bytes).
+    ClzeroLoop,
+    /// `monitorx; mov rdx, [rdi]` (6 bytes): room for a 5-byte jump to a stub (`umonitor`
+    /// on a CPU with WAITPKG), the `mov` run in the stub.
+    MonitorxMov,
+    /// `mwaitx; mov rdx, [rdi]` (6 bytes), after `mov ecx, 2; xor eax, eax`: a timed
+    /// `umwait` in a stub on a CPU with WAITPKG.
+    MwaitxMov,
+}
+
+/// Where a [`ConsoleKind`] is in a build's image, and its bytes there.
+#[derive(Debug, Clone, Copy)]
+pub struct ConsolePlace {
+    pub rva: usize,
+    pub kind: ConsoleKind,
+    pub bytes: &'static [u8],
+}
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;

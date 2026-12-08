@@ -37,7 +37,8 @@ struct Fence {
     value: AtomicU64,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// With when it was asked for (`crate::host::now_us`), for [`WAITED`].
+    waiters: Mutex<Vec<(u64, usize, u64)>>,
 }
 
 /// Live fences by the address of their value, which titles also write
@@ -64,7 +65,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    tracing::debug!(initial, flags, "fence");
+    tracing::debug!(initial, flags, "fence: made");
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
@@ -140,17 +141,39 @@ impl Drop for FenceRef {
         }
     }
 }
+/// The title's call: the value.
 pub(crate) extern "system" fn completed(this: This) -> u64 {
+    let _zone = darner_tracy::zone_fine!("fence: completed value");
+    fence(this).value.load(Ordering::Acquire)
+}
+/// The value, for the layer's own looks.
+pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 /// The title's `GetCompletedValue`.
+/// The title's waits for fences since the last [`wait_line`]: microseconds and count of
+/// waits blocking in our call ([`block_until`]), of events set when the value came
+/// (from the asking to the setting), and calls of `GetCompletedValue`.
+pub(crate) static WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// For the frame-rate line: [`WAITED`] per frame.
+pub(crate) fn wait_line(frames: f64) {
+    let w: Vec<f64> = WAITED.iter().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    tracing::info!(
+        "the title's fence waits per frame: {:.2} ms in {:.1} waits in the call, {:.2} ms in {:.1} events from asked to set (not overlap-free: summed over waits), {:.0} completed-value reads",
+        w[0] / 1e3, w[1], w[2] / 1e3, w[3], w[4]
+    );
+}
+
 extern "system" fn completed_called(this: This) -> u64 {
+    WAITED[4].fetch_add(1, Ordering::Relaxed);
     let value = completed(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::polled(this as usize, value);
     value
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let _zone = darner_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -165,7 +188,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         drop(waiters);
         return block_until(this, value);
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, event as usize, crate::host::now_us()));
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::fence_asked(event as usize);
     S_OK
 }
 
@@ -200,7 +225,7 @@ fn block_until(this: This, value: u64) -> HRESULT {
     let reached = || fence.value.load(Ordering::Acquire) >= value;
     let settle = || {
         if crate::host::late() {
-            crate::host::settle_for_fence();
+            crate::host::settle_for_fence(crate::host::Settler::TitleWait);
         }
     };
     // What the title gave its queues before goes to the card first.
@@ -213,6 +238,8 @@ fn block_until(this: This, value: u64) -> HRESULT {
     loop {
         let current = fence.value.load(Ordering::Acquire);
         if current >= value {
+            WAITED[0].fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+            WAITED[1].fetch_add(1, Ordering::Relaxed);
             return S_OK;
         }
         let waited = start.elapsed();
@@ -268,10 +295,15 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
+    crate::framewaits::reached(this as usize, value);
+    waiters.retain(|&(wanted, event, asked)| {
         let reached = wanted <= value;
         if reached {
+            WAITED[2].fetch_add(crate::host::now_us().saturating_sub(asked), Ordering::Relaxed);
+            WAITED[3].fetch_add(1, Ordering::Relaxed);
             set_event(event);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::fence_set(event);
         }
         !reached
     });
@@ -299,9 +331,11 @@ pub(crate) fn written(at: usize, bytes: usize) {
     let fence = unsafe { &*(fence as *const Fence) };
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     let value = fence.value.load(Ordering::Acquire);
-    waiters.retain(|&(wanted, event)| {
+    waiters.retain(|&(wanted, event, asked)| {
         let reached = wanted <= value;
         if reached {
+            WAITED[2].fetch_add(crate::host::now_us().saturating_sub(asked), Ordering::Relaxed);
+            WAITED[3].fetch_add(1, Ordering::Relaxed);
             set_event(event);
         }
         !reached

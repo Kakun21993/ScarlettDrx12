@@ -2,7 +2,7 @@
 //! the bytes a BCPack request (with or without zlib before it) from a file
 //! decoded to, kept across runs, so that the same request again is a read
 //! of the store and a copy, with no inflate and no BCPack decode. Ported
-//! from CNF's `dstorage/store.rs`.
+//! from the port source's `dstorage/store.rs`.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -73,6 +73,21 @@ const FREE_RESERVE: u64 = 4 << 30;
 const FREE_CHECK_EVERY: u64 = 256 << 20;
 /// A line of counts at most this often (seconds), when there are any.
 const REPORT_EVERY: u64 = 30;
+/// Largest thread-local read scratch buffer kept between hits (the port source I/O).
+const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+/// Payloads up to this size are written with their record head in one
+/// write (the port source I/O).
+const WRITE_MERGE_MAX: usize = 16 << 10;
+
+/// `DARNER_PORTED_STORE_IO=1`: the port source's store I/O. The writer reuses one buffer
+/// and writes a small payload together with its record head in one write;
+/// a hit reads into a per-thread scratch buffer that is kept between hits
+/// (up to 8 MiB) instead of a new one. The bytes on disk and served are the
+/// same either way.
+fn ported_io() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_PORTED_STORE_IO").is_ok_and(|v| v.trim() == "1"))
+}
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -150,9 +165,12 @@ static STORE: OnceLock<&'static Store> = OnceLock::new();
 
 /// The cap from `DARNER_DSTORAGE_CACHE_GB` (32 GB unless set).
 fn cap_from_env() -> u64 {
-    std::env::var("DARNER_DSTORAGE_CACHE_GB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    parse_cap_bytes(std::env::var("DARNER_DSTORAGE_CACHE_GB").ok().as_deref())
+}
+
+/// The cap in bytes from a `DARNER_DSTORAGE_CACHE_GB` value (from the port source).
+fn parse_cap_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_CAP_GB)
         .saturating_mul(1 << 30)
 }
@@ -170,6 +188,16 @@ pub(crate) fn open(dir: PathBuf) {
 /// The store of this run, if `open` was called.
 pub(crate) fn global() -> Option<&'static Store> {
     STORE.get().copied()
+}
+
+/// The store's line of the diagnostics report (the port source's `stats`, every five
+/// seconds): its counts since the last line, which the writer's own
+/// 30-second line then does not repeat.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report() {
+    if let Some(store) = global() {
+        store.report();
+    }
 }
 
 impl Store {
@@ -224,6 +252,12 @@ fn identity() -> [u8; 32] {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
+    // From the port source: the old-BC7 A/B switch changes what the decoder writes for
+    // BC7, so a store made with it on is another store. Hashed only when on,
+    // so that a store made with it off keeps its identity.
+    if darner_formats::bcpack::old_bc7_reading() {
+        hash.update(b"old bc7 reading");
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -270,6 +304,38 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 
 fn crc32(bytes: &[u8]) -> u32 {
     zlib_rs::crc32::crc32(0, bytes)
+}
+
+/// Writes an entry's data record at `loc.offset` the ported way
+/// (`DARNER_PORTED_STORE_IO=1`): the head built in `write_buf` (reused across
+/// entries), with the payload in the same write when it is at most
+/// [`WRITE_MERGE_MAX`] bytes. A buffer grown past [`SCRATCH_RETAIN_CAP`] is
+/// let go afterwards.
+fn write_record_merged(
+    files: &Files,
+    entry: &Entry,
+    bytes: &[u8],
+    loc: &Loc,
+    write_buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let head_len = RECORD_HEAD + entry.path.len();
+    let merge = bytes.len() <= WRITE_MERGE_MAX;
+    write_buf.clear();
+    write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
+    write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+    write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
+    write_buf.extend_from_slice(&entry.key.0);
+    write_buf.extend_from_slice(entry.path.as_bytes());
+    if merge {
+        write_buf.extend_from_slice(bytes);
+    }
+    let written = write_all_at(&files.data, write_buf, loc.offset).and_then(|()| {
+        if merge { Ok(()) } else { write_all_at(&files.data, bytes, loc.offset + head_len as u64) }
+    });
+    if write_buf.capacity() > SCRATCH_RETAIN_CAP {
+        *write_buf = Vec::new();
+    }
+    written
 }
 
 /// Free bytes on the disk of `dir` for this user (`None`: unknown).
@@ -414,6 +480,8 @@ impl Store {
     fn write(&self, mut files: Files) {
         let mut since_free_check = FREE_CHECK_EVERY;
         let mut reported = std::time::Instant::now();
+        // Reused for every record with `DARNER_PORTED_STORE_IO=1`.
+        let mut write_buf = Vec::new();
         loop {
             let entry = {
                 let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -447,10 +515,16 @@ impl Store {
                 continue;
             }
             let bytes = &entry.bytes.0;
+            // From the port source: a path or result too long for the record's u32
+            // lengths is not stored.
+            let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
+                self.counts.dropped.fetch_add(1, Relaxed);
+                continue;
+            };
             let loc = Loc {
                 offset: files.data_end,
-                path_len: entry.path.len() as u32,
-                len: bytes.len() as u32,
+                path_len,
+                len,
                 crc: crc32(bytes),
             };
             if since_free_check >= FREE_CHECK_EVERY {
@@ -477,15 +551,19 @@ impl Store {
                 self.counts.over_cap.fetch_add(1, Relaxed);
                 continue;
             }
-            let mut head = Vec::with_capacity(RECORD_HEAD + entry.path.len());
-            head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-            head.extend_from_slice(&loc.path_len.to_le_bytes());
-            head.extend_from_slice(&entry.key.0);
-            head.extend_from_slice(entry.path.as_bytes());
             let record = index_record(&entry.key, &loc);
-            let written = write_all_at(&files.data, &head, loc.offset)
-                .and_then(|()| write_all_at(&files.data, bytes, loc.offset + head.len() as u64))
-                .and_then(|()| write_all_at(&files.index, &record, files.index_end));
+            let written = (if ported_io() {
+                write_record_merged(&files, &entry, bytes, &loc, &mut write_buf)
+            } else {
+                let mut head = Vec::with_capacity(RECORD_HEAD + entry.path.len());
+                head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+                head.extend_from_slice(&loc.path_len.to_le_bytes());
+                head.extend_from_slice(&entry.key.0);
+                head.extend_from_slice(entry.path.as_bytes());
+                write_all_at(&files.data, &head, loc.offset)
+                    .and_then(|()| write_all_at(&files.data, bytes, loc.offset + head.len() as u64))
+            })
+            .and_then(|()| write_all_at(&files.index, &record, files.index_end));
             if let Err(error) = written {
                 self.writing.store(false, Relaxed);
                 tracing::warn!(%error, "dstorage cache: a write failed; nothing more is stored in this run");
@@ -660,15 +738,46 @@ impl Store {
     }
 }
 
-/// A stored result read back: the data record, the decoded bytes at its end.
+/// A stored result read back: the data record, the decoded bytes at
+/// `start..end` of it (with `DARNER_PORTED_STORE_IO=1` the record is this
+/// thread's scratch buffer, which may be longer, and goes back on drop).
 pub(crate) struct Stored {
     record: Vec<u8>,
     start: usize,
+    end: usize,
 }
 
 impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.record[self.start..]
+        &self.record[self.start..self.end]
+    }
+}
+
+thread_local! {
+    /// This thread's read buffer kept between hits (the port source I/O).
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Gives a read buffer back to this thread for the next hit, unless it is
+/// past [`SCRATCH_RETAIN_CAP`] or smaller than the one kept.
+fn return_scratch(buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > SCRATCH_RETAIN_CAP {
+        return;
+    }
+    let _ = SCRATCH.try_with(|cell| {
+        if let Ok(mut kept) = cell.try_borrow_mut()
+            && buf.capacity() > kept.capacity()
+        {
+            *kept = buf;
+        }
+    });
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        if ported_io() {
+            return_scratch(std::mem::take(&mut self.record));
+        }
     }
 }
 
@@ -747,7 +856,17 @@ impl Wanted<'_> {
         let Ok(len) = usize::try_from(loc.record_len()) else {
             return Err(Unread::Bad);
         };
-        let mut record = vec![0u8; len];
+        let ported = ported_io();
+        let mut record = if ported {
+            // the ported way: this thread's kept buffer, grown when short.
+            let mut scratch = SCRATCH.with_borrow_mut(std::mem::take);
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            scratch
+        } else {
+            vec![0u8; len]
+        };
         let read = READERS.with_borrow_mut(|readers| {
             let at = store as *const Store as usize;
             let i = match readers.iter().position(|(s, _)| *s == at) {
@@ -762,20 +881,31 @@ impl Wanted<'_> {
                     readers.len() - 1
                 }
             };
-            readers[i].1.as_ref().map(|f| read_all_at(f, &mut record, loc.offset).is_ok())
+            readers[i].1.as_ref().map(|f| read_all_at(f, &mut record[..len], loc.offset).is_ok())
         });
         let Some(read) = read else {
+            if ported {
+                return_scratch(record);
+            }
             return Err(Unread::NoReader);
         };
         let start = RECORD_HEAD + loc.path_len as usize;
+        let slice = &record[..len];
         let ok = read
-            && record[..4] == RECORD_MAGIC.to_le_bytes()
-            && record[4..8] == loc.path_len.to_le_bytes()
-            && record[8..RECORD_HEAD] == self.key.0
-            && record[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && record.len() - start == self.size as usize
-            && crc32(&record[start..]) == loc.crc;
-        if ok { Ok(Stored { record, start }) } else { Err(Unread::Bad) }
+            && slice[..4] == RECORD_MAGIC.to_le_bytes()
+            && slice[4..8] == loc.path_len.to_le_bytes()
+            && slice[8..RECORD_HEAD] == self.key.0
+            && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
+            && len - start == self.size as usize
+            && crc32(&slice[start..]) == loc.crc;
+        if ok {
+            Ok(Stored { record, start, end: len })
+        } else {
+            if ported {
+                return_scratch(record);
+            }
+            Err(Unread::Bad)
+        }
     }
 
     /// A copy of `bytes` for the writer, if its queue has room for them.
@@ -808,7 +938,14 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        self.store.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
+        let mut queue = self.store.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // From the port source: after a failed write nothing is queued (the writer
+        // cleared its queue and would only drop it).
+        if !self.store.writing.load(Relaxed) {
+            return;
+        }
+        queue.push_back(entry);
+        drop(queue);
         self.store.wake.notify_one();
     }
 
@@ -1066,6 +1203,73 @@ mod tests {
         let r = request(2 << 1, 5000, 4096);
         assert!(store.wanted(&r, Some(&id)).unwrap().keep(&[0; 4096]).is_none());
         wait(|| store.pending.load(Relaxed) == 0);
+    }
+
+    #[test]
+    fn cap_parsing_saturates_without_overflow() {
+        // From the port source.
+        assert_eq!(parse_cap_bytes(None), DEFAULT_CAP_GB << 30);
+        assert_eq!(parse_cap_bytes(Some("0")), 0);
+        assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
+        assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
+        assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+    }
+
+    #[test]
+    fn ported_merged_records_are_the_same_bytes_small_and_large() {
+        // `DARNER_PORTED_STORE_IO=1` writes a small payload with its head in
+        // one write and a large one in two: the data file is the same.
+        let dir = tempfile::tempdir().unwrap();
+        let id = file_id(dir.path());
+        let open = |name: &str| {
+            OpenOptions::new().read(true).write(true).create(true).truncate(true).open(dir.path().join(name)).unwrap()
+        };
+        let files = Files {
+            data: open("data.bin"),
+            index: open("index.bin"),
+            data_end: 0,
+            index_end: 0,
+        };
+        let owner = Store::open(dir.path().join("cache"), 1 << 30);
+        let mut write_buf = Vec::new();
+        let mut at = 0u64;
+        let mut expected = Vec::new();
+        for (i, size) in [4096usize, WRITE_MERGE_MAX + 8192].into_iter().enumerate() {
+            let payload: Vec<u8> = (0..size).map(|b| (b * 17 + i) as u8).collect();
+            let key = Key::of(&id, &request(2 << 1, i as u64 * 1000, size as u32));
+            let entry = Entry {
+                key,
+                path: id.path.clone(),
+                // Empty: its room in the queue is not counted.
+                bytes: Kept(Vec::new(), owner),
+            };
+            let loc = Loc {
+                offset: at,
+                path_len: id.path.len() as u32,
+                len: size as u32,
+                crc: crc32(&payload),
+            };
+            write_record_merged(&files, &entry, &payload, &loc, &mut write_buf).unwrap();
+            expected.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+            expected.extend_from_slice(&loc.path_len.to_le_bytes());
+            expected.extend_from_slice(&key.0);
+            expected.extend_from_slice(id.path.as_bytes());
+            expected.extend_from_slice(&payload);
+            at += loc.record_len();
+        }
+        drop(files);
+        assert_eq!(std::fs::read(dir.path().join("data.bin")).unwrap(), expected);
+    }
+
+    #[test]
+    fn an_outsized_scratch_buffer_is_not_kept() {
+        // From the port source: the per-thread read buffer keeps at most 8 MiB.
+        SCRATCH.with_borrow_mut(|s| *s = Vec::new());
+        return_scratch(Vec::with_capacity(SCRATCH_RETAIN_CAP + 4096));
+        assert_eq!(SCRATCH.with_borrow(Vec::capacity), 0);
+        return_scratch(Vec::with_capacity(4096));
+        assert!(SCRATCH.with_borrow(Vec::capacity) >= 4096);
+        SCRATCH.with_borrow_mut(|s| *s = Vec::new());
     }
 
     #[test]

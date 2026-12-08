@@ -2,9 +2,9 @@
 //! the bytes of a streamed texture whose host copy is on the card and has
 //! not changed for a while is given back to Windows, and the texture is
 //! neither read nor uploaded again until something says its memory changed.
-//! Ported from CNF's `streamed.rs` (`give_up`, the loaded textures' pages
+//! Ported from the port source's `streamed.rs` (`give_up`, the loaded textures' pages
 //! handed back with their range left committed), adapted to Darner's
-//! texture path: CNF keeps such textures out of title memory from the start
+//! texture path: the port source keeps such textures out of title memory from the start
 //! (handles, its own pager and texture registry); here they are made from
 //! title memory as always, and only given up once they are final.
 //!
@@ -31,12 +31,24 @@
 //! first has them made again: the runtime runs the requests that wrote them
 //! again, into the pages ([`Runtime::restore`]).
 //!
-//! What is not covered (said in the port's report): pages the title's own
-//! code reads after the texture is placed (CNF found none), a given-up page
-//! the title writes with its CPU while a texture over it is alive (the
-//! restore would put the file's bytes back over it), a given-up page mapped
-//! at a new title address later (the GPU side does not learn of that
-//! address), and Wine, whose shared mappings keep their pages.
+//! **Only what nothing reads.** A texture is given up only while the
+//! guards watch its memory (its range can be tracked) and, for one uploaded
+//! once, while its memory still hashes as at its upload: a title that
+//! reused the memory for its own data (wrote it with its CPU) keeps it. A
+//! write of the title's the guards see while the pages go has them taken
+//! back ([`title_wrote`]).
+//!
+//! **Never over the title's bytes.** Before a read makes given-up pages
+//! again, each 64 KiB block of them is asked of the guards: where the title
+//! wrote since it was given up, the runtime only takes the reset back and
+//! writes nothing (the title owns those bytes now: memory it got back and
+//! reused); elsewhere it makes the pages that went, from their requests,
+//! and leaves any it finds with other bytes.
+//!
+//! What is not covered: pages the title's own code reads while the texture
+//! is placed and unwritten (the port source found none), a given-up page
+//! mapped at a new title address later (the GPU side does not learn of
+//! that address), and Wine, whose shared mappings keep their pages.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -46,7 +58,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 pub fn texture_discard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_TEX_DISCARD").is_some_and(|v| v == "1");
+        let on = std::env::var_os("DARNER_TEX_DISCARD").is_some_and(|v| v == "1") || crate::ported_mips::ported_card_only_mips_on();
         if on {
             tracing::info!(
                 "title memory of final streamed textures is given back to Windows once their host copy holds it (DARNER_TEX_DISCARD=1)"
@@ -60,12 +72,21 @@ pub(crate) fn on() -> bool {
     texture_discard_on() && RUNTIME.get().is_some()
 }
 
-/// Gives up the 4 KiB pages of `[at, at + len)` that can be made again;
-/// pushes the title ranges (in every view) whose content went; returns
-/// the bytes given up now.
-pub type GiveUp = fn(usize, usize, &mut Vec<(usize, usize)>) -> u64;
-/// Makes the given-up pages of `[at, at + len)` again; the bytes made.
-pub type Restore = fn(usize, usize) -> u64;
+/// Gives up the 4 KiB pages of `[at, at + len)` that can be made again,
+/// unless the title writes them meanwhile (seen after the guards' asking
+/// given, [`title_wrote`]); pushes the title ranges (in every view) whose
+/// content went; returns the bytes given up now.
+pub type GiveUp = fn(usize, usize, u64, &mut Vec<(usize, usize)>) -> u64;
+/// Makes the given-up pages of `[at, at + len)` again; the bytes made. The
+/// flag: nothing of the title's wrote there since (else the pages are
+/// only taken back, never written).
+pub type Restore = fn(usize, usize, bool) -> u64;
+
+/// Whether the title wrote `[start, end)` after the guards' asking `asked`,
+/// or whether that cannot be told (the runtime's check after its resets).
+pub fn title_wrote(start: usize, end: usize, asked: u64) -> bool {
+    !matches!(crate::watch::writes_since(start, end, true, asked), Some((_, false)))
+}
 
 struct Runtime {
     give_up: GiveUp,
@@ -115,29 +136,52 @@ impl Keeping {
 static KEEPING: Mutex<Option<Keeping>> = Mutex::new(None);
 static KEPT_N: AtomicUsize = AtomicUsize::new(0);
 
-/// Title ranges whose content may be given up: start -> end (they may
-/// overlap: entries of several textures and views).
+/// Title ranges whose content may be given up: start -> (end, the guards'
+/// asking it was found unwritten at) (they may overlap: entries of several
+/// textures and views).
 #[derive(Default)]
 struct Given {
-    map: BTreeMap<usize, usize>,
+    map: BTreeMap<usize, (usize, u64)>,
     longest: usize,
 }
 
 impl Given {
-    fn insert(&mut self, start: usize, end: usize) {
+    fn insert(&mut self, start: usize, end: usize, asked: u64) {
         if end <= start {
             return;
         }
         self.longest = self.longest.max(end - start);
-        let e = self.map.entry(start).or_insert(end);
-        *e = (*e).max(end);
+        let e = self.map.entry(start).or_insert((end, asked));
+        // The earliest asking: a write after any of them counts.
+        *e = (e.0.max(end), e.1.min(asked));
         GIVEN_N.store(self.map.len(), Relaxed);
     }
 
-    fn overlapping(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+    fn overlapping(&self, start: usize, end: usize) -> Vec<(usize, usize, u64)> {
         let low = start.saturating_sub(self.longest);
-        self.map.range(low..end).filter(|&(_, &e)| e > start).map(|(&s, &e)| (s, e)).collect()
+        self.map.range(low..end).filter(|&(_, &(e, _))| e > start).map(|(&s, &(e, a))| (s, e, a)).collect()
     }
+}
+
+/// The guards' block (`crate::watch::PAGE`): what a title write is told by.
+const BLOCK: usize = crate::watch::PAGE;
+
+/// `[start, end)` cut at the guards' blocks into runs that the title wrote
+/// since `asked` (or that cannot be told) and runs it did not: (start,
+/// end, clean).
+fn by_writes(start: usize, end: usize, wrote: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize, bool)> {
+    let mut out: Vec<(usize, usize, bool)> = Vec::new();
+    let mut at = start;
+    while at < end {
+        let next = ((at / BLOCK + 1) * BLOCK).min(end);
+        let clean = !wrote(at, next);
+        match out.last_mut() {
+            Some(last) if last.2 == clean && last.1 == at => last.1 = next,
+            _ => out.push((at, next, clean)),
+        }
+        at = next;
+    }
+    out
 }
 
 static GIVEN: RwLock<Option<Given>> = RwLock::new(None);
@@ -148,7 +192,9 @@ static GIVEN_N: AtomicUsize = AtomicUsize::new(0);
 /// larger level asked for), let go because DirectStorage wrote them, let
 /// go because the guards saw the title write them, restores, bytes
 /// restored, uploads left out because the texture was kept.
-pub(crate) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Then: blocks made again (no title write since), blocks only taken back
+/// (the title wrote there since, or it cannot be told).
+pub(crate) static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// Whether `resource`'s host copy `serial` from level `first` on holds what
 /// its title memory held when it was kept and nothing says that changed:
@@ -212,6 +258,8 @@ pub(crate) fn keep(resource: usize, serial: u64, first: u32, start: usize, end: 
             restores = STATS[5].load(Relaxed),
             restored_mb = STATS[6].load(Relaxed) >> 20,
             uploads_left_out = STATS[7].load(Relaxed),
+            blocks_made_again = STATS[8].load(Relaxed),
+            blocks_title_wrote = STATS[9].load(Relaxed),
             "textures kept on the card with their title memory given up (DARNER_TEX_DISCARD)"
         );
     }
@@ -244,6 +292,23 @@ pub(crate) fn take_pending(resource: usize, serial: u64) -> bool {
         keeping.remove(resource);
     }
     stands
+}
+
+/// `DARNER_PORTED_CARD_ONLY_MIPS`: whether `resource`'s host copy `serial`
+/// is kept now (its memory given up, nothing since says it changed, the
+/// guards see no write of the title's since the last check); read only.
+pub(crate) fn kept_now(resource: usize, serial: u64) -> bool {
+    if KEPT_N.load(Relaxed) == 0 {
+        return false;
+    }
+    let (start, end, asked) = {
+        let keeping = KEEPING.lock().unwrap_or_else(|e| e.into_inner());
+        match keeping.as_ref().and_then(|k| k.by_resource.get(&resource)) {
+            Some(k) if !k.pending && k.serial == serial => (k.start, k.end, k.asked),
+            _ => return false,
+        }
+    };
+    !matches!(crate::watch::writes_since(start, end, true, asked), Some((_, true)))
 }
 
 /// The title released `resource`.
@@ -281,16 +346,18 @@ pub(crate) fn written(at: usize, len: usize) {
 /// ([`Runtime::give_up`]); the bytes given up now, `None` if none were.
 /// The range is noted as given before the runtime is asked, so a reader
 /// that comes in between makes it again rather than read what went.
-pub(crate) fn give_up(start: usize, len: usize) -> Option<u64> {
+/// `asked`: the guards' asking the texture's memory was found unwritten at
+/// (a write after it, seen while the pages go, has them taken back).
+pub(crate) fn give_up(start: usize, len: usize, asked: u64) -> Option<u64> {
     let runtime = RUNTIME.get()?;
     let end = start.checked_add(len)?;
-    GIVEN.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Given::default).insert(start, end);
+    GIVEN.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Given::default).insert(start, end, asked);
     let mut views = Vec::new();
-    let given = (runtime.give_up)(start, len, &mut views);
+    let given = (runtime.give_up)(start, len, asked, &mut views);
     let mut g = GIVEN.write().unwrap_or_else(|e| e.into_inner());
     let g = g.get_or_insert_with(Given::default);
     for (at, n) in views {
-        g.insert(at, at.saturating_add(n));
+        g.insert(at, at.saturating_add(n), asked);
     }
     STATS[1].fetch_add(given, Relaxed);
     // (Nothing new given: the range stays noted, harmless; its next read
@@ -315,15 +382,22 @@ pub(crate) fn before_read(start: usize, len: usize) {
     if hit.is_empty() {
         return;
     }
-    let made: u64 = hit.iter().map(|&(s, e)| (runtime.restore)(s, e - s)).sum();
+    // Block by block: never the file's bytes over what the title wrote.
+    let mut made = 0u64;
+    for &(s, e, asked) in &hit {
+        for (a, b, clean) in by_writes(s, e, |a, b| title_wrote(a, b, asked)) {
+            made += (runtime.restore)(a, b - a, clean);
+            STATS[if clean { 8 } else { 9 }].fetch_add(b.div_ceil(BLOCK) as u64 - (a / BLOCK) as u64, Relaxed);
+        }
+    }
     if made != 0 {
         STATS[5].fetch_add(1, Relaxed);
         STATS[6].fetch_add(made, Relaxed);
     }
     let mut g = GIVEN.write().unwrap_or_else(|e| e.into_inner());
     if let Some(g) = g.as_mut() {
-        for (s, e) in hit {
-            if g.map.get(&s) == Some(&e) {
+        for (s, e, _) in hit {
+            if g.map.get(&s).is_some_and(|&(end, _)| end == e) {
                 g.map.remove(&s);
             }
         }
@@ -333,18 +407,34 @@ pub(crate) fn before_read(start: usize, len: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::Given;
+    use super::{BLOCK, Given, by_writes};
 
     #[test]
     fn given_ranges_overlap_by_their_longest() {
         let mut g = Given::default();
-        g.insert(0x1000, 0x9000);
-        g.insert(0x20000, 0x21000);
-        assert_eq!(g.overlapping(0x8000, 0x8001), vec![(0x1000, 0x9000)]);
+        g.insert(0x1000, 0x9000, 5);
+        g.insert(0x20000, 0x21000, 5);
+        assert_eq!(g.overlapping(0x8000, 0x8001), vec![(0x1000, 0x9000, 5)]);
         assert!(g.overlapping(0x9000, 0x20000).is_empty());
         assert_eq!(g.overlapping(0x0, 0x30000).len(), 2);
-        g.insert(0x1000, 0x2000);
-        assert_eq!(g.overlapping(0x8000, 0x8001), vec![(0x1000, 0x9000)]);
+        // The same start again: the longer end and the earlier asking stay.
+        g.insert(0x1000, 0x2000, 3);
+        assert_eq!(g.overlapping(0x8000, 0x8001), vec![(0x1000, 0x9000, 3)]);
+    }
+
+    #[test]
+    fn restores_split_where_the_title_wrote() {
+        // Four blocks from half into the first; the title wrote the third.
+        let start = BLOCK / 2;
+        let end = 4 * BLOCK;
+        let wrote = |a: usize, _b: usize| a / BLOCK == 2;
+        assert_eq!(
+            by_writes(start, end, wrote),
+            vec![(start, 2 * BLOCK, true), (2 * BLOCK, 3 * BLOCK, false), (3 * BLOCK, end, true)]
+        );
+        // Nothing written: one run.
+        assert_eq!(by_writes(start, end, |_, _| false), vec![(start, end, true)]);
+        assert!(by_writes(end, end, |_, _| true).is_empty());
     }
 }
 
@@ -354,7 +444,8 @@ pub(crate) static GATES: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 const GATE_NAMES: [&str; 20] = [
     "skip_path", "may:on_demand", "may:once", "may:exact", "may:never_detiled", "may:too_recent",
     "once_path", "entered", "given_or_not_uploaded_or_dirty", "not_mine", "no_hash", "not_asked_or_dirty",
-    "not_committed", "written_since", "runtime_gave_0", "given", "pending_dropped", "may:ok", "", "",
+    "not_committed", "written_since", "runtime_gave_0", "given", "pending_dropped", "may:ok", "unguarded",
+    "content_changed",
 ];
 static GATES_LOGGED: AtomicU64 = AtomicU64::new(0);
 

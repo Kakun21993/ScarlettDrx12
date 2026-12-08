@@ -323,7 +323,7 @@ fn current_program() -> String {
     PROGRAM.with_borrow(String::clone)
 }
 
-/// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):
+/// The reflections' programs (the opaque ray pre-pass and the temporal resolves):
 /// in the wave-wide form they wrote garbage colour into every glossy surface (green floors, glitter in
 /// windows, 2026-11-28); left without it, as before that form, reflections are right.
 const WIDE_SKIP_DEFAULT: [&str; 20] = [
@@ -1036,7 +1036,7 @@ pub(in crate::emit) struct LdsOrder {
     /// (`crate::structure::structure_wide_host`, or lane by lane): one that makes fewer rounds
     /// stands at the barrier behind the loop while the others stand at the one inside it, the
     /// host lets them all go on, and the first reads what the others have not written yet.
-    /// Seen in `CS_SortRayTiles` (the cloud pass, 256 threads, the game, build 1.0.2.1; captures
+    /// Seen in the ray tile sort (the cloud pass, 256 threads, the game, build 1.0.2.1; captures
     /// cloud3 and cloud4, RTX 4070 SUPER): its counting and its scattering loop take 15
     /// entries a thread, the last threads none; the host waves of those read the bins' counts
     /// while the others still counted, the places they worked out overlapped, and of the 1,068
@@ -1243,7 +1243,7 @@ pub(super) fn lane_constant_masks(st: &Structured) -> bool {
         }
         for a in st.bools.support(g) {
             match a {
-                Atom::Opaque(_) | Atom::Constant(_) => return true,
+                Atom::Opaque(..) | Atom::Constant(_) => return true,
                 Atom::Phi(id) if joins.insert(id) => {
                     if let Some(edges) = st.phi_masks.get(&id) {
                         work.extend(edges.iter().copied());
@@ -1280,7 +1280,7 @@ fn accumulator_identity(name: &str) -> Option<u32> {
 /// or `ds_write2_b32` of one constant at a constant address, and every atomic on which
 /// accumulates with that constant as identity (at least one).
 ///
-/// Ported from fxceless and contributors commit `a918163` (GPL-3.0): tile compute programs have
+/// Ported from `a contributor's fork` commit `a918163` (GPL-3.0): tile compute programs have
 /// thread 0 store starting min/max after per-pixel early returns before every thread runs
 /// `ds_min_u32`/`ds_max_u32`. When thread 0 returns early, atomics combine with uninitialised
 /// LDS (causing flickering dark patches in water tiles). Hoisting those constant stores to

@@ -350,7 +350,7 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    // `DARNER_RAM_TRIM` (off unless asked for): handing untouched memory back.
+    // `DARNER_RAM_TRIM` (the driver's cache files unless set): handing untouched memory back.
     crate::ramtrim::second(physical, status.ullTotalPhys);
     let commit_was = COMMIT_PRESSURED.load(Ordering::Relaxed);
     let commit_now = next_commit_pressure(commit_was, commit);

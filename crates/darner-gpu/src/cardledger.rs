@@ -107,6 +107,12 @@ pub(crate) enum Kind {
     PagedTiles,
     /// What no such tile holds of the heaps on the card they come from.
     PagedSpare,
+    /// Card memory streamed buffers' pieces hold (`crate::pieces`): chunks
+    /// of their reserved buffers and buffers of their own.
+    PieceChunks,
+    /// What no chunk holds of the heaps the pieces' chunks come from
+    /// (`crate::sparse`).
+    PieceSpare,
     /// Acceleration structures of hardware ray tracing.
     AccelStructure,
     /// Scratch, instance and sanitised-copy pieces that a list holds.
@@ -129,6 +135,9 @@ pub(crate) enum Kind {
     Streamline,
     /// What another library made on the device, where it says how much.
     External,
+    /// The heaps buffers and reserved buffers' tiles are cut from (`crate::heaps`), counted
+    /// whole: the streamed geometry pieces' memory, with the pieces path on.
+    PieceHeaps,
     /// Card memory the CPU maps that no caller named.
     OtherMapped,
     /// The card's own memory that no caller named.
@@ -137,7 +146,7 @@ pub(crate) enum Kind {
     Shared,
 }
 
-const KINDS: usize = 32;
+const KINDS: usize = 35;
 
 const NAMES: [(Kind, &str); KINDS] = [
     (Kind::BufferCopy, "buffer-copy"),
@@ -159,6 +168,8 @@ const NAMES: [(Kind, &str); KINDS] = [
     (Kind::AliasHeap, "alias-heaps"),
     (Kind::PagedTiles, "paged-tiles"),
     (Kind::PagedSpare, "paged-heap-spare"),
+    (Kind::PieceChunks, "piece-chunks"),
+    (Kind::PieceSpare, "piece-heap-spare"),
     (Kind::AccelStructure, "accel"),
     (Kind::RtScratch, "rt-scratch"),
     (Kind::RtLeaseSpare, "rt-lease-spare"),
@@ -169,6 +180,7 @@ const NAMES: [(Kind, &str); KINDS] = [
     (Kind::DescriptorHeap, "descriptor-heap"),
     (Kind::Streamline, "streamline"),
     (Kind::External, "external"),
+    (Kind::PieceHeaps, "piece-heaps"),
     (Kind::OtherMapped, "other-mapped"),
     (Kind::OtherLocal, "other-local"),
     (Kind::Shared, "shared"),
@@ -1283,7 +1295,7 @@ pub(crate) fn summary_line() {
     if !counting() {
         return;
     }
-    let Some(memory) = crate::host::host().and_then(|h| h.video_memory()) else { return };
+    let Some(memory) = crate::host::host_made().and_then(|h| h.video_memory()) else { return };
     let mut samples = LEDGER.samples();
     let tex = crate::pool::texture_census();
     if let Some(tc) = tex {
@@ -1293,6 +1305,55 @@ pub(crate) fn summary_line() {
         tracing::info!("{line}");
     }
     log_pool_and_window_lines(tex);
+}
+
+/// For the pool census (`crate::poolcensus`): the card's memory by what it
+/// holds, in MB, from the same counts as the summary lines (nothing new is
+/// counted): texture copies, buffer copies, targets, scratch, and the rest,
+/// beside DXGI's figure and the heap twin (which the ledger does not count).
+#[cfg(windows)]
+pub(crate) fn census_lines() -> Vec<String> {
+    if !counting() {
+        return vec!["the card ledger is off (DARNER_CARD_LEDGER=0): no breakdown".to_owned()];
+    }
+    let samples = LEDGER.samples();
+    let sum = |kinds: &[Kind]| mb(kinds.iter().map(|&k| samples[k as usize].live).sum());
+    let dxgi = crate::host::host_made().and_then(|h| h.video_memory());
+    let mut line = format!(
+        "ledger sum {} MB (DXGI local used {}); texture copies {} (committed {}, in blocks {}, tiled heaps {}); buffer copies {} (in the card's memory {}, mapped {}, windows {}, paged tiles {}); \
+         targets {} (render {}, depth {}, shader-written textures {}, depth twins {}, aliased heaps {}); scratch {} (scratch {}, pool {}, indirect {}, ahead {}, ray tracing {}); \
+         hashes kept before shader writes {}; descriptor heaps {}; acceleration structures {}; other {}; heap twin (not in the ledger) {}",
+        mb(local(&samples)),
+        dxgi.map_or_else(|| "none".to_owned(), |m| mb(m[1]).to_string()),
+        sum(&[Kind::TextureCommitted, Kind::TextureBlockUsed, Kind::TextureBlockSpare, Kind::TextureBlockSlack, Kind::TiledTexture]),
+        sum(&[Kind::TextureCommitted]),
+        sum(&[Kind::TextureBlockUsed, Kind::TextureBlockSpare, Kind::TextureBlockSlack]),
+        sum(&[Kind::TiledTexture]),
+        sum(&[Kind::BufferCopy, Kind::BufferCopyMapped, Kind::Window, Kind::WindowMapped, Kind::PagedTiles, Kind::PagedSpare]),
+        sum(&[Kind::BufferCopy, Kind::Window]),
+        sum(&[Kind::BufferCopyMapped, Kind::WindowMapped]),
+        sum(&[Kind::Window, Kind::WindowMapped]),
+        sum(&[Kind::PagedTiles, Kind::PagedSpare]),
+        sum(&[Kind::RenderTarget, Kind::DepthTarget, Kind::UavTexture, Kind::TwinTexture, Kind::AliasHeap, Kind::SwapChain]),
+        sum(&[Kind::RenderTarget]),
+        sum(&[Kind::DepthTarget]),
+        sum(&[Kind::UavTexture]),
+        sum(&[Kind::TwinTexture]),
+        sum(&[Kind::AliasHeap]),
+        sum(&[Kind::Scratch, Kind::UavPool, Kind::RtScratch, Kind::RtLeaseSpare, Kind::Indirect, Kind::AheadStore, Kind::RtArena]),
+        sum(&[Kind::Scratch]),
+        sum(&[Kind::UavPool]),
+        sum(&[Kind::Indirect]),
+        sum(&[Kind::AheadStore]),
+        sum(&[Kind::RtScratch, Kind::RtLeaseSpare, Kind::RtArena]),
+        sum(&[Kind::BeforeTwin]),
+        sum(&[Kind::DescriptorHeap]),
+        sum(&[Kind::AccelStructure]),
+        sum(&[Kind::Streamline, Kind::External, Kind::OtherMapped, Kind::OtherLocal]),
+        crate::heap_twin::allocation_bytes() >> 20,
+    );
+    line.push_str("; versions kept for submissions in flight are not a kind of their own in the ledger");
+    vec![line]
 }
 
 #[cfg(windows)]
@@ -1480,13 +1541,17 @@ const CLASSES: [(Class, &str); 4] = [
 /// (`cardmem.rs:80-88`): larp places the title's streamed textures in its
 /// texheap's pieces, Darner (`DARNER_TEXHEAP` off by default) in texture
 /// blocks or, where a block does not take them, committed, so these are of
-/// the same sort as [`Kind::TextureBlockUsed`]'s.
+/// the same sort as [`Kind::TextureBlockUsed`]'s. The streamed geometry
+/// pieces ([`Kind::PieceChunks`], and [`Kind::PieceHeaps`] counted whole)
+/// are the title's streaming too, and the free space of the pieces' heaps
+/// ([`Kind::PieceSpare`]) is held as the paged heaps' is.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn class(kind: Kind) -> Option<Class> {
     match kind {
         Kind::TextureBlockSpare
         | Kind::TextureBlockSlack
         | Kind::PagedSpare
+        | Kind::PieceSpare
         | Kind::RtLeaseSpare
         | Kind::UavPool
         | Kind::AheadStore => Some(Class::Cache),
@@ -1497,7 +1562,11 @@ fn class(kind: Kind) -> Option<Class> {
         | Kind::WindowMapped
         | Kind::RtArena
         | Kind::PagedTiles => Some(Class::Placeable),
-        Kind::TextureBlockUsed | Kind::TextureCommitted | Kind::TiledTexture => Some(Class::TitleDemand),
+        Kind::TextureBlockUsed
+        | Kind::TextureCommitted
+        | Kind::TiledTexture
+        | Kind::PieceChunks
+        | Kind::PieceHeaps => Some(Class::TitleDemand),
         Kind::RenderTarget
         | Kind::DepthTarget
         | Kind::UavTexture

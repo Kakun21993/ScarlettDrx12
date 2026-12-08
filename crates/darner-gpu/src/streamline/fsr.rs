@@ -945,7 +945,7 @@ pub(crate) fn before_present(
         // The list keeps the snapshot from the moment it records a copy from it (the bar
         // detector's, here), whether or not the prepare then succeeds: kept only on success, a
         // failed prepare let a later upscale take the snapshot's slot before this list ran
-        // (tyr0nsur's check in #139, RTX 4060: the bars read the later frame's motion).
+        // (a contributor's check in #139, RTX 4060: the bars read the later frame's motion).
         if let Some(snapshot) = &inputs.snapshot {
             host_list.keep_fg_snapshot(snapshot.clone());
         }

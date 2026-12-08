@@ -2,7 +2,7 @@
 //! prefix outside the console view and use its logical extent for bounds.
 
 use super::{Attr, Bin, Lower, RootType, Source, Tag, V, pred};
-use crate::emit::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, raw_views, view_heap_limit, view_start_remainder};
+use crate::emit::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_START_FAR, VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, raw_views, view_heap_limit, view_start_fast, view_start_remainder};
 
 pub(super) struct ViewSlot {
     srv: u8,
@@ -96,6 +96,12 @@ impl Lower<'_> {
             return Some(bounds);
         }
         let bias = self.view_bias(h, src)?;
+        if view_start_fast() {
+            // No size query: the host descriptor's own bounds stop accesses
+            // past the logical end ([`Self::view_byte`]). The second value is unused.
+            self.view_bounds.insert(h, (bias, bias));
+            return Some((bias, bias));
+        }
         let &ViewSlot { physical, twin, props, per_lane, .. } = self.view_slots.get(&h)?;
         // AMD drivers can crash when size and accesses share a uniform heap handle.
         let query = if per_lane { h } else { self.size_heap_handle(physical, props, twin) };
@@ -115,6 +121,14 @@ impl Lower<'_> {
     pub(super) fn view_byte(&mut self, bounds: Option<(V, V)>, addr: V, delta: u32, size: u32) -> V {
         let c = self.cur;
         let delta_word = self.s.m.i32(delta);
+        if let Some((bias, _)) = bounds.filter(|_| view_start_fast()) {
+            // (DARNER_VIEW_START_FAST) min(addr, FAR) + bias + delta: no
+            // select, and one base for every dword of the console load.
+            let far = self.s.m.i32(VIEW_START_FAR);
+            let kept = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[addr, far]);
+            let base = self.s.m.bin(c, Bin::Add, kept, bias);
+            return if delta == 0 { base } else { self.s.m.bin(c, Bin::Add, base, delta_word) };
+        }
         let byte = if delta == 0 { addr } else { self.s.m.bin(c, Bin::Add, addr, delta_word) };
         let Some((bias, logical)) = bounds else { return byte };
         let zero = self.s.m.i32(0);

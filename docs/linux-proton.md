@@ -45,6 +45,23 @@ env GAMEID=umu-default \
 Logs are in the prefix, under
 `drive_c/users/steamuser/AppData/Local/darner/logs`.
 
+`scripts/linux/darner.sh` wraps that line. It also sets what this page found
+useful: `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` (see "GPU hangs"
+below) and the two shader caches of "Compiled pipelines between runs", each
+left alone if you set it yourself:
+
+```sh
+scripts/linux/darner.sh --exe /path/to/darner.exe \
+    /path/to/dump/game_scarlett_master.exe DARNER_VRAM_BUDGET_MB=12000 --dlss off
+```
+
+`--prefix` and `--proton` (or `WINEPREFIX` and `PROTONPATH`) give the two
+folders, `--cache` the caches' folder, and `--dry-run` prints the command and
+starts nothing. Darner switches go after the game's exe as `NAME=VALUE`, or
+stay in the environment: the script hands both to `darner play` as `--set`,
+because `darner play` drops `DARNER_*` variables it did not set itself (#298).
+The script was checked with `--dry-run` only, not yet in a run under Proton.
+
 ### Recording memory during a systemd user service
 
 While the service is active, run the sampler from a separate terminal outside
@@ -280,7 +297,7 @@ runs and not in others.
 VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains
 ```
 
-stopped them here. Marvisak/VIctory#542 found that with this extension NVIDIA
+stopped them here. an upstream report found that with this extension NVIDIA
 and vkd3d-proton wrap a 32-bit buffer offset and read 4 GiB past a buffer
 (9 of 9 runs there). Since setting it: two runs of 16 minutes, six of
 9 to 10 minutes and some hours of play, without one Xid 13 or 109. The cost
@@ -338,7 +355,7 @@ The stock Wine server finds a memory view by walking a list of all of the
 process's views, on every map and unmap (Wine bug 60868, fixed upstream in
 `3217449b1f`, not in Proton Experimental 11.0-20261112). The title keeps
 tens of thousands. A server built from Proton's own Wine commit with
-BrayanOfficiel/VIctory-linux's `wineserver-view-tree.patch` (2 runs each, same
+a contributor's fork `wineserver-view-tree.patch` (2 runs each, same
 save, chase cutscene): 19.1 and 19.3 fps against 13.7 and 15.3, preparing
 30 ms a frame against 54 to 88, no frame under 8 fps against 5 and 12 lines.
 
@@ -414,7 +431,7 @@ can leave delete-on-close files behind. Do not delete backing files belonging
 to a live process.
 
 Two compiler corrections avoid increasing worker stacks: iterative ordered
-decision-diagram evaluation from [#1103](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1103),
+decision-diagram evaluation from #1103 (old tracker),
 and single-latch DXIL loop normalization from
 canonical #2309.
 The backing policy follows canonical #2519,
@@ -455,7 +472,7 @@ contained no GPU fault or reset. This does not establish a GPU execution hang,
 nor does it certify gameplay. The external resource guards must remain enabled.
 
 The `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` workaround described in
-[fork #1199](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1199) and
+fork #1199 (old tracker) and
 canonical #542 passed the focused
 stock-vkd3d GPU copy/scatter checks here, but did not prevent the loading-time
 telemetry stop. It is not a demonstrated fix for this laptop's remaining stall.

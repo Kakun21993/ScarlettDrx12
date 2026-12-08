@@ -2,7 +2,7 @@
 //! build has (`DARNER_RECORD_THREADS`, the `subrender` module of the
 //! `darner` app): data tables moved out of the image with room behind them,
 //! functions run again for the added threads' slots, calls followed by our
-//! code, and small code patches. Ported from CNF's larp-loader
+//! code, and small code patches. Ported from the port source's *-loader
 //! (`relocate.rs`, `replay.rs`, `after.rs` and part of `detour.rs`).
 //! Nothing here runs unless the caller asks.
 
@@ -13,7 +13,7 @@ mod replay;
 
 pub use crate::tls::title_tls_index;
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, patch};
+pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{
     MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed,

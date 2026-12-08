@@ -14,7 +14,7 @@
 //! to). A scan thread looks for new pads every [`SCAN`]; each pad has a
 //! reader thread that keeps its latest state until the pad goes away.
 //!
-//! After FrancescoGelosoEterea/VIscosity, commit d8db7a0
+//! After a contributor's fork, commit d8db7a0
 //! (`gameinput/hid.rs`), GPL-3.0 like this crate: the axes' assignment and
 //! the order of `DARNER_PAD_BUTTONS` are its.
 

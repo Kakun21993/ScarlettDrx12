@@ -18,6 +18,43 @@
 //! Ryzen 7 H 260). A line that finds the queue full is dropped and counted,
 //! never waited for. `DARNER_LOG_SYNC=1`: written where they are logged,
 //! as before.
+//!
+//! `DARNER_PORTED_LOG_DEFAULT=1` (the port source's default, off by default): with no
+//! `DARNER_LOG`/`RUST_LOG`, the filter is `info` and, in a diagnostics
+//! build, `info,darner=debug` (the layer's own debug lines), instead of the
+//! level the binary passes to [`init`].
+//!
+//! # Levels
+//!
+//! - `error`: something failed and has consequences the layer cannot
+//!   cover (the device is removed, a call with no fallback fails).
+//! - `warn`: something went wrong or is not supported and the layer fell
+//!   back in a way that may show (a feature refused, a file missing, a view
+//!   left null). Once per kind, with a count if it repeats; never for an
+//!   expected event.
+//! - `info`, what a release build shows: what is running (build, console,
+//!   title, device, the settings and switches in effect, the upscaler),
+//!   milestones (the world is running, the title exited), and the periodic
+//!   frame line with the presents' timing.
+//! - `debug`, what a diagnostics build shows: the periodic reports of
+//!   counters, once-per-kind notes, the debugging switches' states, and
+//!   events that come at most a few hundred times a run.
+//! - `trace`: one line per object, call or frame beyond that; shown only
+//!   when `DARNER_LOG` asks for it.
+//!
+//! # Form
+//!
+//! - A message starts with its subject and a colon (`copy queue: ...`,
+//!   `pipelines: ...`): the thing it is about, in plain words, not the
+//!   module, which the target already names.
+//! - Then what happened, in plain words. A report says what it counts and
+//!   over what (`per frame`, `since the last line`).
+//! - Every number has a label and a unit (`sent 12.3 MB/frame`,
+//!   `waited 0.4 ms`); identifiers are fields (`hash=...`).
+//! - No history and no commentary in log lines: that is for comments.
+//! - A count that shows a wrong premise when it is not 0 says `expected 0`.
+//! - A long report continues on lines indented two spaces; no line much
+//!   past 200 characters.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +73,15 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 
 /// Lines waiting for the writing thread at most.
 const QUEUE: usize = 16_384;
+
+/// The port source's filter without `DARNER_LOG` (`DARNER_PORTED_LOG_DEFAULT=1`): info,
+/// and in a diagnostics build the debug lines of the layer's own crates
+/// (every target starting `darner`).
+const PORTED_DEFAULT: &str = if cfg!(feature = "diagnostics") {
+    "info,darner=debug"
+} else {
+    "info"
+};
 
 /// Lines handed to the writing thread, lines it has written, and lines dropped
 /// because the queue was full since the last time that was said ([`flush`]).
@@ -184,6 +230,11 @@ fn sync_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 pub fn init(default_level: &str) {
     let darner_log = std::env::var("DARNER_LOG").ok();
     let rust_log = darner_log.is_none().then(|| std::env::var("RUST_LOG").ok()).flatten();
+    let default_level = if sync_enabled(std::env::var_os("DARNER_PORTED_LOG_DEFAULT").as_deref()) {
+        PORTED_DEFAULT
+    } else {
+        default_level
+    };
     let filter = resolve_filter(darner_log.as_deref(), rust_log.as_deref(), default_level);
     // (Opened again right after it was made: a virus scanner may hold a new
     // file for a moment, so a refusal is tried again a few times.)

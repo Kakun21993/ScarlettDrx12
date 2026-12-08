@@ -191,12 +191,46 @@ fn write(files: &[(String, PathBuf)], reports: &Path, name: &str, when: (u16, u1
     let written: Vec<String> = entries.iter().map(|(n, _)| n.clone()).filter(|n| n != "README.txt").collect();
     let bytes = zip::write_packed(&entries, when, LEVEL)?;
     std::fs::create_dir_all(reports)?;
-    let to = reports.join(name);
     // Written whole under another name first: a zip is never seen half written.
     let part = reports.join(format!("{name}.part"));
     std::fs::write(&part, bytes)?;
-    std::fs::rename(&part, &to).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
+    let to = settle(&part, reports, name).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
     Ok((to, written))
+}
+
+/// `name` in `dir`, or with `-1`, `-2` ... before its extension: the first
+/// that does not exist (two zips made in one second, larpcity 3d1a55a).
+fn next_zip_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, extension) = name.rsplit_once('.').map_or((name, ""), |(s, e)| (s, e));
+    (1u64..)
+        .map(|n| dir.join(if extension.is_empty() { format!("{stem}-{n}") } else { format!("{stem}-{n}.{extension}") }))
+        .find(|p| !p.exists())
+        .expect("a free name")
+}
+
+/// Gives the finished `part` its name in `reports` ([`next_zip_path`]) without
+/// replacing a zip already there: a hard link fails when the name exists (a zip
+/// made at the same moment), and the next free name is tried. Where the folder
+/// takes no links, the part is renamed to the name found free.
+fn settle(part: &Path, reports: &Path, name: &str) -> io::Result<PathBuf> {
+    loop {
+        let to = next_zip_path(reports, name);
+        match std::fs::hard_link(part, &to) {
+            Ok(()) => {
+                drop(std::fs::remove_file(part));
+                return Ok(to);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                std::fs::rename(part, &to)?;
+                return Ok(to);
+            }
+        }
+    }
 }
 
 /// Zips the logs for a report into `<home>\reports` (see the module's notes). The zip and
@@ -351,6 +385,32 @@ mod tests {
         for log in &logs {
             assert_eq!(std::fs::read_to_string(log).unwrap(), text);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After larpcity 3d1a55a (`zip_path_uses_a_suffix_instead_of_replacing_an_existing_archive`,
+    /// `unique_writer_skips_names_claimed_before_it_starts`).
+    #[test]
+    fn a_zip_of_the_same_second_gets_a_suffix_and_the_earlier_one_stays() {
+        let dir = folder("same-second");
+        let name = "darner-logs-20261207-010203.zip";
+        let first = next_zip_path(&dir, name);
+        assert_eq!(first.file_name().unwrap(), name);
+        std::fs::write(&first, b"keep this archive").unwrap();
+        let second = next_zip_path(&dir, name);
+        assert_eq!(second.file_name().unwrap(), "darner-logs-20261207-010203-1.zip");
+        std::fs::write(&second, b"keep this archive too").unwrap();
+        assert_eq!(next_zip_path(&dir, name).file_name().unwrap(), "darner-logs-20261207-010203-2.zip");
+
+        // Through `write`: the two kept as they were, the new one beside them.
+        let log = dir.join("logs/darner-play-1.log");
+        put(&log, b"a log\n", 0);
+        let files = pick(&dir, &[], None);
+        let (zip, _) = write(&files, &dir, name, (0, 0), None, MOST, TAIL).unwrap();
+        assert_eq!(zip.file_name().unwrap(), "darner-logs-20261207-010203-2.zip");
+        assert_eq!(std::fs::read(&first).unwrap(), b"keep this archive");
+        assert_eq!(std::fs::read(&second).unwrap(), b"keep this archive too");
+        assert!(!dir.join(format!("{name}.part")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -384,6 +384,12 @@ impl Tables {
     /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
     /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, old_bc7_reading())
+    }
+
+    /// (ported) [`Tables::parse`], with the BC7 dictionary's indices read as
+    /// before the fix when `old_bc7` is set (see [`old_bc7_reading`]).
+    pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -531,8 +537,16 @@ impl Tables {
                 // widths again in all entries but the first) as pixel 0's
                 // index, so the stored indices land one pixel late and the
                 // last spills into set 1, which no entry uses (0 bits).
-                for v in ix.ix.as_flattened_mut() {
-                    *v = r.u16() as i16;
+                if old_bc7 {
+                    // (the port source A/B) The reading before the fix: skip the word, 31 indices.
+                    r.u16();
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -554,6 +568,36 @@ impl Tables {
             bc7,
         })
     }
+}
+
+/// `DARNER_BCPACK_OLD_BC7=1` (from the port source): read the BC7 dictionary's indices
+/// as before the fix (skip the word after the widths, 31 indices), for an
+/// A/B. Off by default: that reading differs from the console's decoder.
+pub fn old_bc7_reading() -> bool {
+    std::env::var_os("DARNER_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
+}
+
+/// `DARNER_PORTED_BCPACK_TAIL=1` (the ported way): bytes after the last one the
+/// lanes need are ignored instead of having to be zero. Off by default:
+/// Darner rejects a nonzero tail. Read once.
+pub fn ported_ignore_tail() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_BCPACK_TAIL").is_some_and(|v| v == "1"))
+}
+
+/// Tables read at run time from the file named by `DARNER_BCPACK_TABLES`
+/// (the port source's loader without a built-in copy): `None` when the variable is unset
+/// or the file is missing or invalid, and callers then keep
+/// [`Tables::builtin`]. Read once per process.
+pub fn tables_from_env() -> Option<&'static Tables> {
+    static TABLES: std::sync::OnceLock<Option<Tables>> = std::sync::OnceLock::new();
+    TABLES
+        .get_or_init(|| {
+            let path = std::env::var_os("DARNER_BCPACK_TABLES")?;
+            let bytes = std::fs::read(path).ok()?;
+            Tables::parse(&bytes).ok()
+        })
+        .as_ref()
 }
 
 /// Unpacks `src` (BC number `bc`, 1 through 7) into `dst`, whose length gives
@@ -879,7 +923,7 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             }) {
                 return Err(Error("invalid lane terminal state"));
             }
-            if src[*src_pos..].iter().any(|&b| b != 0) {
+            if !ported_ignore_tail() && src[*src_pos..].iter().any(|&b| b != 0) {
                 return Err(Error("nonzero data after the stream"));
             }
             return Ok(());
@@ -3896,5 +3940,30 @@ mod tests {
             t.bc7[0].1.ix[0],
             [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    /// (ported) The BC7 dictionary as the console's decoder reads it: the word
+    /// after the widths is pixel 0's index (the widths again in all entries
+    /// but the first), so set 1 holds only the spilled 32nd word. The old
+    /// reading (`DARNER_BCPACK_OLD_BC7=1`) is the same words one pixel
+    /// earlier. Needs the table file in `DARNER_BCPACK_TABLES`; skipped without it.
+    #[test]
+    fn ported_bc7_dictionary_indices_line_up() {
+        let Some(path) = std::env::var_os("DARNER_BCPACK_TABLES") else {
+            return;
+        };
+        let bytes = std::fs::read(path).expect("DARNER_BCPACK_TABLES file");
+        let (new, old) = (
+            Tables::parse_with(&bytes, false).unwrap(),
+            Tables::parse_with(&bytes, true).unwrap(),
+        );
+        for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
+            assert!(ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15], "entry {k}: {:?}", ix.ix);
+            if k > 0 {
+                let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+                assert_eq!(ix.ix[0][0], widths, "entry {k}");
+            }
+            assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
+        }
     }
 }

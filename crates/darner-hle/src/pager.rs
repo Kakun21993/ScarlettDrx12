@@ -1,6 +1,6 @@
 //! The title's streaming pager replaced by an arena of ours
-//! (`DARNER_STREAM_ARENA=1`; ported from the CNF layer's `pager.rs`,
-//! GPL-3.0 as ours).
+//! (`DARNER_STREAM_ARENA=1`, with the mip streaming replacements, [`wanted`];
+//! ported from the port source's `pager.rs`, GPL-3.0 as ours).
 //!
 //! **What it replaces.** The title's pager hands streamed resources address
 //! ranges in two windows (A for the CPU, B for the GPU) and maps pages of a
@@ -63,7 +63,13 @@ static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// Whether the pager was replaced ([`install`]).
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// Whether `DARNER_STREAM_ARENA=1` asks for the arena.
+/// Whether `DARNER_STREAM_ARENA=1` asks for the arena. It is placed only together with the mip
+/// streaming replacements (`apps/*/src/mips.rs` `install`, from the port source), as the port
+/// source runs it: with the arena the title's own `xmem_pager_init` never runs, so the pool's
+/// page table it builds (its pointer at title+0x71bfb08) stays null, and the title's mip
+/// streaming reads pool pages through it (title+0x523885b, under the mip functions at
+/// title+0x43c4839). The replacements hold mip levels under handles (`darner_gpu::mips`), so
+/// no title code reads that table.
 pub fn wanted() -> bool {
     std::env::var_os("DARNER_STREAM_ARENA").is_some_and(|v| v == "1")
 }
@@ -93,6 +99,8 @@ pub fn open(base: usize, len: usize) {
         "stream arena: the title's pager is replaced; streamed memory is committed as it is handed out \
          (DARNER_STREAM_ARENA=1)"
     );
+    // The mip handles' loaded textures give their pages in it back (`darner_gpu::mips`).
+    darner_gpu::mips::stream_arena_is(base, pages as usize * PAGE);
 }
 
 fn title() -> &'static Title {
@@ -352,6 +360,8 @@ impl State {
             return false;
         }
         darner_gpu::title_memory_allocated(at, len);
+        // Told as a mapping too with `DARNER_ARENA_FIX=1` (counted either way).
+        darner_gpu::arena_fix::committed(at, len, true);
         let now = COMMITTED.fetch_add(len as u64, Relaxed) + len as u64;
         COMMITTED_MOST.fetch_max(now, Relaxed);
         true
@@ -363,6 +373,8 @@ impl State {
     fn decommit(&self, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        // Told as an unmapping first with `DARNER_ARENA_FIX=1` (counted either way).
+        darner_gpu::arena_fix::decommitting(at, len, true);
         darner_gpu::title_memory_freed(at, len);
         // SAFETY: pages of the arena that nothing is handed out in and no
         // storage read writes (`give`, `settle`).
@@ -682,8 +694,9 @@ fn breach(what: std::fmt::Arguments) {
 pub fn report() -> Option<String> {
     on().then(|| {
         format!(
-            "stream arena: {} MB committed (most {} MB), {} maps refused, {} blocks rested for reads, {} broken invariants",
+            "stream arena: {} MB committed of {} MB reserved (most {} MB), {} maps refused, {} blocks rested for reads, {} broken invariants",
             COMMITTED.load(Relaxed) >> 20,
+            ARENA[1].load(Relaxed) >> 20,
             COMMITTED_MOST.load(Relaxed) >> 20,
             REFUSED.load(Relaxed),
             RESTED.load(Relaxed),
@@ -798,10 +811,13 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     let (pre, pre_size) = (read(h.prereserved), read(h.prereserved_size));
     let size = if pre != 0 && pre_size != 0 { pre_size } else { window_size } as usize;
     const MEM_RESERVE: u32 = 0x2000;
-    // As the title's pool is asked for: graphics memory (flags 0x23), read
-    // and write for both processors (0x2004), so shader writes there are
-    // treated as the pool's were.
-    let arena = crate::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x23, 0x2004);
+    // As the port source reserves its arena: memory both processors reach
+    // (XMem flags 0x21: from 4 GiB to 2^40), read and write
+    // (`PAGE_READWRITE`). (Darner asked as the title's pool is asked for
+    // before, 0x23 and 0x2004; the port source's flags since the mip
+    // streaming port.)
+    const PAGE_READWRITE: u32 = 4;
+    let arena = crate::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
     if arena.is_null() {
         tracing::error!(len = format_args!("{size:#x}"), "stream arena: the arena could not be reserved; the pager's windows stay unset");
         return 0;
@@ -936,7 +952,7 @@ const CATEGORIES: usize = 10;
 /// pool's size; the pool, physical pages committed whole, is that size.
 /// Here the pool's budget and size are lowered to `asked`, and the
 /// categories' budgets in the same ratio, so the title's own fit thins the
-/// lowest-priority owners of a category over its budget (as CNF's
+/// lowest-priority owners of a category over its budget (as the port source's
 /// `--stream-budget`). Only lower: one at or above the title's leaves it.
 ///
 /// # Safety

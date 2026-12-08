@@ -100,6 +100,7 @@ pub(crate) fn read_back(
                 SubresourceIndex: sub,
             },
         };
+        crate::texcopy::region(crate::texcopy::Cause::Tools, &to, &from, None);
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         Some((buffer, footprint))
     }

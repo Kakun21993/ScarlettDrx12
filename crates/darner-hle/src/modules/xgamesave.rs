@@ -242,6 +242,17 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // A version whose manifest names a container that belongs in another
+        // folder (a copied or renamed slot folder) is not this container's
+        // save: skip it, and never delete the real older versions for it.
+        let expected = container_dir(Path::new(""), &name);
+        if !dir
+            .file_name()
+            .zip(expected.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            continue;
+        }
         // Older versions go as far as they can. The newest readable one is
         // the container whatever is left below it, and a file another
         // program holds without letting it be deleted fails the removal:
@@ -534,7 +545,12 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.highest + 1);
+        // A stray folder `v18446744073709551615` must not wrap the number to
+        // `v0`, which is no version and would cost the real save.
+        let number = match current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) {
+            Some(number) => number,
+            None => return NO_ACCESS,
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -1920,6 +1936,42 @@ mod tests {
         }
     }
 
+    /// A version folder whose manifest names another container (a copied or
+    /// renamed slot folder) neither replaces the real save nor removes it.
+    #[test]
+    fn a_version_of_another_container_does_not_displace_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        commit(&slot, 2, "Other", "x", &[("a", Source::Data(b"wrong slot"))]).unwrap();
+
+        assert_eq!(containers(root), [("Slot".into(), slot.clone())]);
+        assert!(slot.join("v1").is_dir(), "the real save was removed");
+        assert_eq!(state(root), old_state());
+
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+        assert!(slot.join("v3").is_dir());
+        let blobs = vec![("a".into(), "new a".into()), ("b".into(), "old b".into())];
+        assert_eq!(state(root), Some(("two".into(), blobs)));
+    }
+
+    /// The next version number never wraps to `v0`: with a stray `v<u64::MAX>`
+    /// the update is refused and the real save stays.
+    #[test]
+    fn the_next_version_number_does_not_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        std::fs::create_dir(slot.join(format!("v{}", u64::MAX))).unwrap();
+
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
+        assert!(slot.join("v1").is_dir(), "the real save was removed");
+        assert!(!slot.join("v0").exists());
+        assert_eq!(state(root), old_state());
+    }
+
     #[test]
     fn a_newer_version_missing_a_blob_keeps_the_last_complete_save() {
         let dir = tempfile::tempdir().unwrap();
@@ -1933,6 +1985,26 @@ mod tests {
         assert_eq!(containers(root), [("Slot".into(), slot.clone())]);
         assert!(slot.join("v1").is_dir(), "listing saves removed the last complete version");
         assert_eq!(state(root), old_state());
+
+        assert_eq!(update(root, "three", &[("a", Some("third a"))]), S_OK);
+        assert!(slot.join("v3").is_dir());
+        let blobs = vec![("a".into(), "third a".into()), ("b".into(), "old b".into())];
+        assert_eq!(state(root), Some(("three".into(), blobs)));
+    }
+
+    /// A newer version of another container's name in a slot's folder is
+    /// not the slot's: it neither hides nor removes the slot's save, and the
+    /// next update goes above it (after the port source).
+    #[test]
+    fn a_newer_version_of_another_name_keeps_the_slots_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let slot = container_dir(root, "Slot");
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        commit(&slot, 2, "another slot", "", &[("a", Source::Data(b"wrong slot"))]).unwrap();
+
+        assert_eq!(state(root), old_state());
+        assert!(slot.join("v1").is_dir(), "a version of another name removed the slot's save");
 
         assert_eq!(update(root, "three", &[("a", Some("third a"))]), S_OK);
         assert!(slot.join("v3").is_dir());
@@ -1954,6 +2026,35 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    /// From the port source: a torn newer manifest, a newer version missing a blob, a
+    /// version of another slot and a non-canonical `v09` together neither
+    /// displace the last complete save nor stop the next update going above
+    /// them all.
+    #[test]
+    fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = container_dir(tmp.path(), "test");
+        commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))]).unwrap();
+        std::fs::create_dir(dir.join("v2")).unwrap();
+        std::fs::write(dir.join("v2").join(MANIFEST), b"torn").unwrap();
+        std::fs::create_dir(dir.join("v3")).unwrap();
+        std::fs::write(dir.join("v3").join(MANIFEST), manifest("test", "", &["missing"])).unwrap();
+        commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).unwrap();
+        std::fs::create_dir(dir.join("v09")).unwrap();
+        let c = Container { dir: dir.clone(), name: "test".into() };
+        assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
+        let update = Update {
+            dir: dir.clone(),
+            name: "test".into(),
+            display: None,
+            changes: vec![("checkpoint".into(), Some(b"next".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert!(dir.join("v5").join(MANIFEST).is_file());
+        assert_eq!(read(&c, None).unwrap()[0].1, b"next");
+        assert!(dir.join("v09").is_dir());
     }
 }
 

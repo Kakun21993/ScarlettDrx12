@@ -122,6 +122,12 @@ impl Default for GraphicsState {
     }
 }
 
+/// Whether a depth-stencil state may write depth or stencil
+/// ([`GraphicsState::may_write_depth`]).
+fn depth_state_writes(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    d.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO || d.StencilEnable.as_bool() && d.StencilWriteMask != 0
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
@@ -193,7 +199,7 @@ impl GraphicsState {
 
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
-    /// are few. (After Belobug and contributors 18e57db8.)
+    /// are few. (After a contributor's fork.)
     pub(crate) fn screen_pass(&self) -> bool {
         self.inputs.is_empty()
             && (self.depth_format == DXGI_FORMAT_UNKNOWN
@@ -202,12 +208,20 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// Whether its draws may write depth or stencil: false only with the
+    /// depth write mask off and the stencil off or its write mask zero
+    /// (`DARNER_TWIN_TEST_ONLY`).
+    pub(crate) fn may_write_depth(&self) -> bool {
+        depth_state_writes(&self.depth)
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
-    /// (+8 for those holding pointers).
+    /// (+8 for those holding pointers). Whether it took anything from it
+    /// (the port source's; its list of creations records only those).
     ///
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
-    pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) {
+    pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -236,7 +250,7 @@ impl GraphicsState {
                 12 => {
                     let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
                     if layout.pInputElementDescs.is_null() {
-                        return;
+                        return false;
                     }
                     let elements = std::slice::from_raw_parts(
                         layout.pInputElementDescs,
@@ -285,9 +299,10 @@ impl GraphicsState {
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
-                _ => {}
+                _ => return false,
             }
         }
+        true
     }
 
     /// A stream with neither a depth-stencil subobject nor a depth format
@@ -416,14 +431,54 @@ pub(crate) struct RootViewBinding {
     pub(crate) param: u32,
     /// The shader adds the byte offset of a raw SRV whose view starts early.
     pub(crate) biased: bool,
+    /// Of a table's constant buffer read as a root SRV (`DARNER_TABLE_CBV_ROOT`,
+    /// [`table_cbv_register`]): a one-view table, not a root descriptor, as the
+    /// root signature had no room left for the descriptor's two dwords.
+    pub(crate) one_view: bool,
 }
 
 impl RootViewBinding {
     fn new(slot: u8, param: u32, kind: D3D12_ROOT_PARAMETER_TYPE, words: &[UserData]) -> Self {
         let biased = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
             && words.iter().any(|word| word.slot == slot && word.root == RootType::Other(USER_VIEW_BIAS));
-        Self { slot, param, biased }
+        Self { slot, param, biased, one_view: false }
     }
+}
+
+/// Whether root SRV `slot` is a table's constant buffer read as a root view
+/// (`DARNER_TABLE_CBV_ROOT`, `darner_shader::emit::SLOT_TABLE_CBV_BASE`).
+pub(crate) fn table_cbv_register(slot: u8) -> bool {
+    (darner_shader::emit::SLOT_TABLE_CBV_BASE..=darner_shader::emit::SLOT_TABLE_CBV_MAX).contains(&slot)
+}
+
+/// The dwords of a root signature: 64 at most.
+const ROOT_DWORDS: u32 = 64;
+
+/// What a root parameter costs of [`ROOT_DWORDS`].
+fn root_cost(p: &D3D12_ROOT_PARAMETER1) -> u32 {
+    match p.ParameterType {
+        // SAFETY: the union's member for that type.
+        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+        _ => 2,
+    }
+}
+
+/// Of the root parameters `params`, the root descriptors at `rooted` (tables'
+/// constant buffers, in the order made) that become one-view tables, last
+/// first, until the signature fits in [`ROOT_DWORDS`] (or none is left):
+/// their positions in `rooted`. Each such saves a dword.
+fn rooted_over_budget(params: &[D3D12_ROOT_PARAMETER1], rooted: &[usize]) -> Vec<usize> {
+    let mut cost: u32 = params.iter().map(root_cost).sum();
+    let mut out = Vec::new();
+    for (k, _) in rooted.iter().enumerate().rev() {
+        if cost <= ROOT_DWORDS {
+            break;
+        }
+        cost -= 1;
+        out.push(k);
+    }
+    out
 }
 
 /// One stage of a host pipeline and where its bindings go.
@@ -468,6 +523,136 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// What the card's time spent in it goes under (`crate::cardzones::pipeline`):
+    /// made at its first mark and kept for the run. From the port source.
+    #[allow(dead_code)]
+    pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Counted alive while it lives (`super::held`).
+    pub(crate) _held: super::held::Held,
+}
+
+// The retry of a compute pipeline the host refused, from the program's conservative
+// translation: from the port source, 2026-12-06e (its `pipeline/host.rs`:
+// `refusal_asked`, `refusals`, `retry_conservative`).
+
+/// `DARNER_PIPELINE_RETRY` (on by default; `=0` turns it off): a compute pipeline the host
+/// refused is made once more from its program's conservative translation
+/// ([`retry_conservative`]).
+fn pipeline_retry_on() -> bool {
+    crate::toggled!("DARNER_PIPELINE_RETRY")
+}
+
+/// `DARNER_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the compute programs whose
+/// pipelines are taken as refused by the host, as a driver that will not take them refuses
+/// them (`E_INVALIDARG`), without asking it: the first creation alone, or (`:all`) the
+/// retry too ([`retry_conservative`]). The hash's `:all`, if the program is listed.
+fn refusal_asked(hash: &str) -> Option<bool> {
+    static LISTED: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+    LISTED
+        .get_or_init(|| refusals(&std::env::var("DARNER_REFUSE_PIPELINES").unwrap_or_default()))
+        .iter()
+        .find(|(h, _)| h == hash)
+        .map(|&(_, all)| all)
+}
+
+/// The entries of `DARNER_REFUSE_PIPELINES`: 16-digit hashes, each with whether `:all` follows.
+fn refusals(value: &str) -> Vec<(String, bool)> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            let (hash, all) = e.strip_suffix(":all").map_or((e, false), |h| (h, true));
+            let ok = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            if !ok {
+                tracing::warn!(entry = e, "DARNER_REFUSE_PIPELINES: expects 16-digit shader hashes, this one is ignored");
+            }
+            ok.then(|| (hash.to_ascii_lowercase(), all))
+        })
+        .collect()
+}
+
+/// After the host refused the pipeline of compute program `cs` (`first`): the pipeline
+/// made once more, under the same root signature, from the program's conservative
+/// translation (`darner_shader::emit::translate_conservative`: no wave-size pin where every
+/// host wave has that size), which binds what the first one does. Said loudly either way,
+/// with the program's name: a program without a host pipeline has its dispatches dropped,
+/// and what it would have written is then guarded against (`crate::indirect::direct::guard`).
+/// Counted on the "pipelines:" line (`super::held::retried`).
+fn retry_conservative(
+    cs: &Shader,
+    root: &ID3D12RootSignature,
+    root_blob: &[u8],
+    first: &windows::core::Error,
+) -> Option<ID3D12PipelineState> {
+    // (A compile the memory guard put off is made again later, not retried here.)
+    if !pipeline_retry_on() || crate::memguard::deferred() {
+        return None;
+    }
+    let host = host()?;
+    let name = crate::cardmeter::program_name(&cs.container).unwrap_or_else(|| "?".to_owned());
+    let give_up = |why: &str| {
+        tracing::error!(
+            hash = %cs.hash,
+            name = %name,
+            first = %first,
+            "host pipeline: REFUSED, compute program left without a host pipeline: {why}; its dispatches are \
+             dropped and indirect executions are clamped from the first one on"
+        );
+        None
+    };
+    let t = cs.translated()?;
+    if t.replaced {
+        return give_up("its code is a replacement's, which has no conservative form");
+    }
+    let again = match crate::shader_cache::host_shader_conservative(&cs.container) {
+        Ok(again) => again,
+        Err(e) => return give_up(&format!("the conservative translation failed ({e})")),
+    };
+    if again.dxil == t.host.dxil {
+        return give_up("the conservative translation is the same (no wave-size pin it may leave out)");
+    }
+    if (darner_shader::emit::HostShader { dxil: t.host.dxil.clone(), ..again.clone() }) != t.host {
+        return give_up("the conservative translation binds otherwise");
+    }
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: again.dxil.as_ptr().cast(), BytecodeLength: again.dxil.len() },
+        ..Default::default()
+    };
+    let library_name = super::library::name("compute", root_blob, &[&again.dxil], "conservative");
+    let made = match refusal_asked(&cs.hash) {
+        Some(true) => Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)),
+        _ => super::library::pipeline(
+            &library_name,
+            // SAFETY: the description points at live data.
+            |library, n| unsafe { library.LoadComputePipeline(n, &desc) },
+            // SAFETY: as above.
+            || unsafe { host.device.CreateComputePipelineState(&desc) },
+        ),
+    };
+    // (The memory guard put the compile off: the maker makes it again later.)
+    if made.is_err() && crate::memguard::deferred() {
+        return None;
+    }
+    super::held::retried(made.is_ok());
+    match made {
+        Ok(pso) => {
+            tracing::warn!(
+                hash = %cs.hash,
+                name = %name,
+                first = %first,
+                "host pipeline: REFUSED by the host, made again from the conservative translation (no wave-size pin); \
+                 the program runs"
+            );
+            Some(pso)
+        }
+        Err(e) => {
+            let messages = host.log_messages();
+            give_up(&format!("the conservative translation was refused too ({e}; {})", messages.as_deref().unwrap_or("no messages")))
+        }
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -543,6 +728,10 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        // Tables' constant buffers as root descriptors (`DARNER_TABLE_CBV_ROOT`):
+        // their parameters, and their stage and place in its root SRVs.
+        let mut rooted: Vec<usize> = Vec::new();
+        let mut rooted_at: Vec<(usize, usize)> = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
@@ -596,6 +785,14 @@ impl HostPipeline {
                         slot == darner_shader::emit::SLOT_FAULTS || slot == darner_shader::emit::SLOT_SAMPLED
                             || slot == darner_shader::emit::SLOT_MEET
                             || slot == darner_shader::emit::SLOT_PAIR_MISSES
+                            // (the port source's ray-query sites: their counters, and a replacement's
+                            // positions; `crate::rt`)
+                            || slot == darner_shader::emit::sites::SLOT_RT_COUNTS
+                            || crate::rt::is_positions_slot(slot)
+                            // (hit-triangle positions, `DARNER_HW_RT_POSITIONS=1`)
+                            || slot == darner_shader::emit::SLOT_HIT_POOL
+                            || (darner_shader::emit::SLOT_HIT_ARRAYS..=darner_shader::emit::SLOT_TLAS_MAX)
+                                .contains(&slot)
                     } else {
                         slot == darner_shader::emit::SLOT_STRIDES
                             || slot == darner_shader::emit::SLOT_TABLE_STRIDES
@@ -604,7 +801,16 @@ impl HostPipeline {
                             // (a hardware ray tracing structure, `DARNER_HW_RT`)
                             || (darner_shader::emit::SLOT_TLAS_BASE..=darner_shader::emit::SLOT_TLAS_MAX)
                                 .contains(&slot)
+                            // (a host structure of the port source's sites form, `t242..`; a structure is
+                            // bound by its address alone)
+                            || darner_shader::emit::sites::is_rtas_slot(slot)
+                            // (a table's constant buffer, `DARNER_TABLE_CBV_ROOT`)
+                            || table_cbv_register(slot)
                     };
+                    if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && table_cbv_register(slot) {
+                        rooted.push(params.len());
+                        rooted_at.push((bound.len(), out.len() - 1));
+                    }
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
@@ -669,6 +875,31 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // Over 64 dwords with tables' constant buffers as root descriptors: the
+        // last of them one-view tables instead (one dword each), bound with a
+        // view of their own at each draw, never a pipeline refused for them.
+        for k in rooted_over_budget(&params, &rooted) {
+            let p = &mut params[rooted[k]];
+            // SAFETY: the union's member of a root descriptor, which it is.
+            let register = unsafe { p.Anonymous.Descriptor.ShaderRegister };
+            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: register,
+                RegisterSpace: ROOT_CBV_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 0,
+            }));
+            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+            p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            p.Anonymous = D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+            };
+            let (stage, at) = rooted_at[k];
+            bound[stage].root_srvs[at].one_view = true;
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("a root signature over 64 dwords: some tables' constant buffers are one-view tables (DARNER_TABLE_CBV_ROOT)"));
+        }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -711,6 +942,13 @@ impl HostPipeline {
                 // SAFETY: as above.
                 || unsafe { host.device.CreateComputePipelineState(&desc) },
             );
+            // `DARNER_REFUSE_PIPELINES`: the refusal of a driver that will not take it, for tests.
+            let made = match made {
+                Ok(_) if refusal_asked(&shaders[0].hash).is_some() => {
+                    Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))
+                }
+                made => made,
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(_) if super::library::naming_only() => return None,
@@ -720,7 +958,11 @@ impl HostPipeline {
                         return None;
                     }
                     // SAFETY: as above.
-                    super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
+                    match super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) }) {
+                        Some(pso) => pso,
+                        // (`DARNER_PIPELINE_RETRY`: from the conservative translation.)
+                        None => retry_conservative(&shaders[0], &root, &root_blob, &e)?,
+                    }
                 }
             };
             tracing::info!(?shaders, "host pipeline");
@@ -736,6 +978,8 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                card_name: std::sync::OnceLock::new(),
+                _held: super::held::Held::new(true, false),
             });
         }
         let Some(g) = g else {
@@ -834,6 +1078,8 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                card_name: std::sync::OnceLock::new(),
+                _held: super::held::Held::new(false, true),
             });
         }
 
@@ -951,6 +1197,7 @@ impl HostPipeline {
             "host graphics state"
         );
         Some(HostPipeline {
+            card_name: std::sync::OnceLock::new(),
             compute: false,
             mesh: false,
             pso,
@@ -988,6 +1235,7 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            _held: super::held::Held::new(false, false),
         })
     }
 }
@@ -1425,6 +1673,24 @@ fn root_signature_in(
 }
 
 #[cfg(test)]
+mod refusal_tests {
+    // (The port source's 2026-12-06e test of `refusals`, ported.)
+    #[test]
+    fn refusals_are_read_by_hash_with_their_retry() {
+        let listed = super::refusals(" eae3498e6553afa8, 67353810417F6C19:all,,bad,4e9b58cc637d9272:all ");
+        assert_eq!(
+            listed,
+            [
+                ("eae3498e6553afa8".to_owned(), false),
+                ("67353810417f6c19".to_owned(), true),
+                ("4e9b58cc637d9272".to_owned(), true),
+            ]
+        );
+        assert!(super::refusals("").is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -1457,6 +1723,35 @@ mod tests {
             }
         }
         assert!(!RootViewBinding::new(2, 17, D3D12_ROOT_PARAMETER_TYPE_SRV, &[]).biased);
+    }
+
+    #[test]
+    fn tables_constant_buffers_over_the_root_budget_become_one_view_tables_last_first() {
+        let constants = |n: u32| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: n },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let srv = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 192, RegisterSpace: 1, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        // 58 + 2 + 3 * 2 = 66 dwords: two of the three rooted ones go.
+        let params = [constants(58), srv, srv, srv, srv];
+        assert_eq!(rooted_over_budget(&params, &[2, 3, 4]), vec![2, 1]);
+        // 56 + 4 * 2 = 64: none.
+        let params = [constants(56), srv, srv, srv, srv];
+        assert!(rooted_over_budget(&params, &[1, 2, 3, 4]).is_empty());
+        // Over budget for other reasons than these: all of them, no more.
+        let params = [constants(70), srv];
+        assert_eq!(rooted_over_budget(&params, &[1]), vec![0]);
+        assert!(table_cbv_register(darner_shader::emit::SLOT_TABLE_CBV_BASE));
+        assert!(!table_cbv_register(darner_shader::emit::SLOT_TLAS_BASE));
     }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
@@ -1960,6 +2255,13 @@ mod tests {
         let _ = translated.set(Some(Translated {
             host: darner_shader::emit::HostShader {
                 ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: hw,
                 dxil,
                 user_data,
@@ -1973,11 +2275,12 @@ mod tests {
             mesh_requires_link: false,
             threads: (hw == darner_shader::HwStage::Cs).then_some([1, 1, 1]),
             used: Vec::new(),
-            tables: crate::draw::TablePlan::new(&[], &[]),
+            tables: crate::draw::TablePlan::new(&[], &[], &[]),
             stores,
             stores_by_address: false,
             writes: stores,
             picks: Default::default(),
+            replaced: false,
         }));
         Arc::new(Shader {
             stage,
@@ -3454,6 +3757,17 @@ mod tests {
                 assert_eq!(state.depth_bounds, bounds);
             }
         }
+    }
+
+    #[test]
+    fn twin_only_a_state_without_depth_or_stencil_writes_cannot_write() {
+        let mut d = GraphicsState::default().depth;
+        assert!(super::depth_state_writes(&d));
+        d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        // Stencil on with a write mask: a write.
+        assert!(super::depth_state_writes(&D3D12_DEPTH_STENCIL_DESC { StencilEnable: true.into(), ..d }));
+        assert!(!super::depth_state_writes(&D3D12_DEPTH_STENCIL_DESC { StencilEnable: true.into(), StencilWriteMask: 0, ..d }));
+        assert!(!super::depth_state_writes(&d));
     }
 
     #[test]

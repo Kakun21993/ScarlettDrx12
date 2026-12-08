@@ -4,6 +4,7 @@
 //! file (`DARNER_CONFIG`, else `./darner.toml`), then the default.
 //! See `darner.example.toml` at the repository root.
 
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -186,6 +187,44 @@ fn checked_dir(dir: PathBuf) -> Result<PathBuf> {
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
+}
+
+/// What asked for a pipelines folder other than `<cache>/pipelines`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelinesFrom {
+    /// `DARNER_PIPELINE_CACHE_DIR`.
+    Env,
+    /// `pipeline_cache_dir` in the title's settings file.
+    Settings,
+}
+
+/// The pipelines folder asked for and what asked: the environment's
+/// (`DARNER_PIPELINE_CACHE_DIR`) before the settings file's
+/// (`pipeline_cache_dir`). An empty value, or `default` in the file, asks
+/// for none: `<cache>/pipelines` is then the folder.
+pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
+    // Surrounding spaces and quotes go, as cmd keeps them (`set X="D:\a b"`);
+    // a value that is no Unicode is taken as it is.
+    let env = env.map(|v| v.to_str().map_or(v, |s| OsStr::new(unquoted(s))));
+    if let Some(dir) = env.filter(|v| !v.is_empty()) {
+        return Some((PathBuf::from(dir), PipelinesFrom::Env));
+    }
+    let dir = setting
+        .map(unquoted)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))?;
+    Some((PathBuf::from(dir), PipelinesFrom::Settings))
+}
+
+fn unquoted(value: &str) -> &str {
+    value.trim().trim_matches('"').trim()
+}
+
+/// Returns `dir` as an absolute path, creating it, after checking that it is
+/// outside the source tree: a cache folder kept elsewhere than under the
+/// cache's root.
+pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
+    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    checked_dir(dir)
 }
 
 /// The folder for everything of ours (settings, logs, caches, saves,
@@ -653,5 +692,116 @@ mod tests {
         assert!(resolve_dirs(&cache, &tmp.path().join("cache-old")).is_ok());
         let data = tmp.path().join("data");
         assert!(resolve_dirs(&data.join("cache"), &data).is_ok());
+    }
+
+    // The port source's pipelines-folder override and `cache_dir_at`.
+
+    fn os(v: &str) -> Option<&OsStr> {
+        Some(OsStr::new(v))
+    }
+
+    #[test]
+    fn neither_asks_for_no_pipelines_folder() {
+        assert_eq!(pipelines_override(None, None), None);
+    }
+
+    #[test]
+    fn the_environment_names_the_pipelines_folder() {
+        assert_eq!(
+            pipelines_override(os(r"D:\pso"), None),
+            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+        );
+    }
+
+    #[test]
+    fn the_settings_file_names_the_pipelines_folder() {
+        assert_eq!(
+            pipelines_override(None, Some(r"E:\darner\pipelines")),
+            Some((PathBuf::from(r"E:\darner\pipelines"), PipelinesFrom::Settings))
+        );
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_settings_file() {
+        assert_eq!(
+            pipelines_override(os(r"D:\pso"), Some(r"E:\darner\pipelines")),
+            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+        );
+    }
+
+    #[test]
+    fn an_empty_environment_value_is_as_unset() {
+        assert_eq!(pipelines_override(os(""), None), None);
+        assert_eq!(
+            pipelines_override(os(""), Some(r"E:\darner\pipelines")),
+            Some((PathBuf::from(r"E:\darner\pipelines"), PipelinesFrom::Settings))
+        );
+    }
+
+    #[test]
+    fn default_or_nothing_in_the_settings_file_is_as_unset() {
+        for nothing in ["", "   ", "default", "Default", " default ", "\"\""] {
+            assert_eq!(pipelines_override(None, Some(nothing)), None, "{nothing:?}");
+        }
+        assert_eq!(
+            pipelines_override(os(r"D:\pso"), Some("default")),
+            Some((PathBuf::from(r"D:\pso"), PipelinesFrom::Env))
+        );
+    }
+
+    #[test]
+    fn the_settings_file_value_is_trimmed_and_unquoted() {
+        assert_eq!(
+            pipelines_override(None, Some("  \"E:\\my cache\\pipelines\" ")),
+            Some((PathBuf::from(r"E:\my cache\pipelines"), PipelinesFrom::Settings))
+        );
+    }
+
+    /// cmd keeps the quotes of `set DARNER_PIPELINE_CACHE_DIR="D:\my pso"` and
+    /// the space before `&&`; the variable is read as the file's value is.
+    #[test]
+    fn the_environment_value_is_trimmed_and_unquoted() {
+        for value in ["\"D:\\my pso\"", "D:\\my pso ", " \"D:\\my pso\" "] {
+            assert_eq!(
+                pipelines_override(os(value), None),
+                Some((PathBuf::from(r"D:\my pso"), PipelinesFrom::Env)),
+                "{value:?}"
+            );
+        }
+        // Quotes alone are as unset.
+        assert_eq!(pipelines_override(os("\"\""), None), None);
+    }
+
+    /// A folder of this test's own under the system's temporary folder.
+    fn ported_scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("darner-core-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_cache_folder_elsewhere_is_created_and_absolute() {
+        let root = ported_scratch("made");
+        let made = cache_dir_at(&root.join("a").join("pipelines")).expect("a folder under the temporary folder");
+        assert!(made.is_absolute());
+        assert!(made.is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cache_folder_that_cannot_be_made_is_refused() {
+        let root = ported_scratch("refused");
+        std::fs::create_dir_all(&root).expect("the scratch folder");
+        let file = root.join("a-file");
+        std::fs::write(&file, b"").expect("the scratch file");
+        assert!(cache_dir_at(&file.join("pipelines")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cache_folder_inside_the_source_tree_is_refused() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
+        assert!(cache_dir_at(&inside).is_err());
+        assert!(!inside.exists());
     }
 }

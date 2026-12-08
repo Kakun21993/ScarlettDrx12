@@ -281,6 +281,76 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// call ([`in_order`]) and the microseconds the title waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// The translating threads' processor cycles in [`Recording::translate_on`] since the
+/// start (never emptied: the benchmark record takes differences), and at the last line
+/// of the log, with the draws and dispatches run then.
+static CYCLES: AtomicU64 = AtomicU64::new(0);
+static CYCLES_LINE: AtomicU64 = AtomicU64::new(0);
+static DRAWS_LINE: AtomicU64 = AtomicU64::new(0);
+/// Streams, and processor cycles in them, by the kind of processor each began on
+/// (`crate::cores::machine::KIND_NAMES`) since the last line of the log.
+static RAN_ON: [AtomicU64; crate::cores::machine::KINDS] = [const { AtomicU64::new(0) }; crate::cores::machine::KINDS];
+static RAN_ON_CYCLES: [AtomicU64; crate::cores::machine::KINDS] = [const { AtomicU64::new(0) }; crate::cores::machine::KINDS];
+/// Streams that began on a logical processor whose core has another one the process's threads
+/// may run on (`DARNER_PROCESS_CORES`), since the last line of the log.
+static RAN_BESIDE: AtomicU64 = AtomicU64::new(0);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut core::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+/// This thread's processor cycles so far: the kernel's sum of the time-stamp counter's
+/// ticks while the thread ran (`QueryThreadCycleTime`; one kernel call).
+fn thread_cycles() -> u64 {
+    tsc_hz_start();
+    let mut c = 0u64;
+    // SAFETY: our own thread's pseudo handle and a valid out pointer.
+    unsafe { QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut c) };
+    c
+}
+
+#[cfg(target_arch = "x86_64")]
+fn tsc() -> u64 {
+    // SAFETY: the time-stamp counter is there on every x86-64 processor.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn tsc() -> u64 {
+    0
+}
+
+fn tsc_hz_start() -> (u64, std::time::Instant) {
+    static START: OnceLock<(u64, std::time::Instant)> = OnceLock::new();
+    *START.get_or_init(|| (tsc(), std::time::Instant::now()))
+}
+
+/// The time-stamp counter's ticks a second, measured against the clock since the first
+/// translation; fixed once two seconds have passed, so that [`cpu_us`] only grows.
+fn tsc_hz() -> f64 {
+    static FIXED: OnceLock<f64> = OnceLock::new();
+    if let Some(&hz) = FIXED.get() {
+        return hz;
+    }
+    let (t0, at) = tsc_hz_start();
+    let secs = at.elapsed().as_secs_f64();
+    let hz = tsc().wrapping_sub(t0) as f64 / secs.max(1e-9);
+    if secs >= 2.0 {
+        let _ = FIXED.set(hz);
+    }
+    hz
+}
+
+/// Microseconds the translating threads ran on a processor in [`Recording::translate_on`]
+/// since the start (the benchmark record's `list_cpu_ms`).
+pub(crate) fn cpu_us() -> u64 {
+    let cycles = CYCLES.load(Relaxed);
+    if cycles == 0 {
+        return 0;
+    }
+    (cycles as f64 / tsc_hz() * 1e6) as u64
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -298,6 +368,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// What it refreshes, once translated (`crate::host::early`).
+    pub(crate) early: Arc<crate::host::early::Cell>,
 }
 
 #[derive(Default)]
@@ -331,6 +403,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            early: Arc::default(),
         }
     }
 
@@ -398,13 +471,26 @@ impl Recording {
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
+        let cycles = thread_cycles();
+        // (The kind of processor the stream begins on: one processor-number read.)
+        let (ran_on, beside) = crate::cores::machine::here();
         let span = crate::timeline::span("translate list chunk");
+        // (The per-draw counts of `crate::draw` and `crate::list` are this thread's own
+        // until the stream is translated: added up once, not per draw.)
+        let tally = crate::tally::gather();
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
+        // (Read before the tally is added up, so the kind's counts are this thread's own too.)
+        let spent = thread_cycles().wrapping_sub(cycles);
+        crate::tally::add(&RAN_ON[ran_on], 1);
+        crate::tally::add(&RAN_ON_CYCLES[ran_on], spent);
+        crate::tally::add(&RAN_BESIDE, u64::from(beside));
+        drop(tally);
         span.end();
         let us = began.elapsed().as_micros() as u64;
+        CYCLES.fetch_add(spent, Relaxed);
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(us, Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -427,6 +513,10 @@ impl Recording {
         if closed {
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
+            #[cfg(not(test))]
+            if crate::host::early::wanted() {
+                self.early.fill(crate::host::early::gather(inner.back as This));
+            }
             crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
             #[cfg(feature = "diagnostics")]
             let us = std::mem::take(&mut inner.us);
@@ -450,6 +540,8 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        // (Not translated to its end: nothing of it, and nobody waits.)
+        self.early.fill(Default::default());
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
@@ -492,20 +584,37 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// The bounds of the default list thread count ([`threads`]).
+pub(crate) const DEFAULT_THREADS: std::ops::RangeInclusive<usize> = 2..=8;
+
+/// The number of list threads and why, read once: for [`start`] and for the process's
+/// placement (`DARNER_PROCESS_CORES=reserve`, before the threads start), so the two agree.
+/// `DARNER_THIN_THREADS=<n>` (1 to 32) in place of the default: the machine's work units
+/// (`crate::cores::machine::Usable::units`), 2 to 8; where the machine is not known, half
+/// the logical processors, 2 to 8.
+pub(crate) fn threads() -> (usize, &'static str) {
+    static THREADS: std::sync::OnceLock<(usize, String)> = std::sync::OnceLock::new();
+    let (threads, why) = THREADS.get_or_init(|| {
+        let asked: Option<usize> = std::env::var("DARNER_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok());
+        if let Some(n) = asked {
+            return (n.clamp(1, 32), format!("DARNER_THIN_THREADS={n}"));
+        }
+        let (n, why) = crate::cores::machine::pool_default(DEFAULT_THREADS, None, || match std::thread::available_parallelism() {
+            Ok(n) => ((n.get() / 2).clamp(2, 8), format!("half of {n} logical processors, 2..=8")),
+            Err(_) => (4, "4, the logical processors not known".to_owned()),
+        });
+        (n, format!("default {why}"))
+    });
+    (*threads, why)
+}
+
 fn start() {
-    // Cap default workers at half the logical processors (2..=8) so 8-vCPU
-    // machines are not oversubscribed while 16+-vCPU rigs keep 8 workers.
-    let default_threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 8))
-        .unwrap_or(4);
-    let threads = std::env::var("DARNER_THIN_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default_threads)
-        .clamp(1, 32);
+    let (threads, why) = threads();
+    crate::cores::machine::list_threads_line(threads, why);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("darner-list");
+            crate::cores::machine::place_list_thread(i);
             crate::queue::no_drain_here();
             loop {
                 let recording = {
@@ -559,8 +668,15 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    // On a processor, against the elapsed time above; per draw or dispatch run.
+    let cycles = CYCLES.load(Relaxed);
+    let cpu_ms = cycles.wrapping_sub(CYCLES_LINE.swap(cycles, Relaxed)) as f64 / tsc_hz() * 1e3 / frames;
+    let draws_now = crate::draw::drawn() + crate::draw::dispatched();
+    let draws = draws_now.wrapping_sub(DRAWS_LINE.swap(draws_now, Relaxed)) as f64 / frames;
+    let per_draw = |ms: f64| if draws > 0.0 { ms * 1e3 / draws } else { 0.0 };
+    let ran_on = ran_on_text();
     tracing::info!(
-        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}",
+        "list calls translated by threads of ours per frame (DARNER_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (DARNER_THIN_BAKE={}); repeated state calls left out {:.0}; on a processor {:.1} ms ({:.0}% of the elapsed); per draw or dispatch ({:.0}) {:.1} us elapsed, {:.1} us on a processor{ran_on}",
         s[0],
         s[1] / 1000.0,
         s[2],
@@ -570,12 +686,37 @@ pub(crate) fn line(frames: f64) {
         s[4] * frames,
         s[5] / 1000.0,
         in_order(),
-        REPEATS.swap(0, Relaxed) as f64 / frames
+        REPEATS.swap(0, Relaxed) as f64 / frames,
+        cpu_ms,
+        if s[1] > 0.0 { cpu_ms * 1e3 / s[1] * 100.0 } else { 0.0 },
+        draws,
+        per_draw(s[1] / 1000.0),
+        per_draw(cpu_ms)
     );
     #[cfg(feature = "diagnostics")]
     if repeat::on() {
         repeat::line(frames);
     }
+}
+
+/// `; ran on: P first 61 % of streams (58 % of processor time), ...` since the last line,
+/// by the kind of processor each stream began on (unknown only where there were any); empty
+/// without streams.
+fn ran_on_text() -> String {
+    use crate::cores::machine::{KIND_NAMES, UNKNOWN};
+    let streams: Vec<u64> = RAN_ON.iter().map(|n| n.swap(0, Relaxed)).collect();
+    let cycles: Vec<u64> = RAN_ON_CYCLES.iter().map(|n| n.swap(0, Relaxed)).collect();
+    let (all, all_cycles) = (streams.iter().sum::<u64>(), cycles.iter().sum::<u64>());
+    if all == 0 {
+        return String::new();
+    }
+    let share = |n: u64, of: u64| if of > 0 { n as f64 * 100.0 / of as f64 } else { 0.0 };
+    let parts: Vec<String> = (0..KIND_NAMES.len())
+        .filter(|&k| k != UNKNOWN || streams[k] > 0)
+        .map(|k| format!("{} {:.0} %{} ({:.0} %{})", KIND_NAMES[k], share(streams[k], all), if k == 0 { " of streams" } else { "" }, share(cycles[k], all_cycles), if k == 0 { " of processor time" } else { "" }))
+        .collect();
+    let beside = RAN_BESIDE.swap(0, Relaxed);
+    format!("; ran on: {}; sibling allowed to the process {:.0} % of streams", parts.join(", "), share(beside, all))
 }
 
 #[inline]
@@ -688,8 +829,8 @@ plain! {
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
-    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
+    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u32, mask: u32, flags: u32);
+    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64, flags: u32);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
     SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
     BEGIN_QUERY record_begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
@@ -893,7 +1034,37 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             super::PackedGroups::Global => {}
         }
     }
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+    // What the groups say of unordered access (`DARNER_GROUP_WAITS`), read
+    // now while they are live: bits 60-61 (0: not read), for the replay,
+    // which has no groups to read.
+    let said = if count > 0 && super::group_writes_read() {
+        // SAFETY: the title's groups, for this call.
+        match unsafe { super::group_writes(groups, count) } {
+            super::GroupWrites::Ended => 1u64,
+            super::GroupWrites::Begun => 2,
+            super::GroupWrites::Other => 3,
+        }
+    } else {
+        0
+    };
+    // `DARNER_GROUP_MOVES`: the whole-texture entries read now too, for
+    // the replay's moves (`super::enhanced::pack_moves`); how many in bits
+    // 32-55.
+    let moves = if count > 0 && !groups.is_null() && super::enhanced::group_moves() {
+        // SAFETY: the title's groups, for this call.
+        unsafe { super::enhanced::pack_moves(count, groups) }
+    } else {
+        Vec::new()
+    };
+    if moves.is_empty() {
+        front(this).put(BARRIER_GROUPS, &[u64::from(count) | said << 60]);
+    } else {
+        front(this).put_with(
+            BARRIER_GROUPS,
+            &[u64::from(count) | (moves.len() as u64 & 0xFF_FFFF) << 32 | said << 60],
+            &[bytes_of(moves.as_ptr(), moves.len())],
+        );
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -1137,7 +1308,17 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 } else if w[0] & (1u64 << 63) != 0 {
                     super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
                 } else {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
+                    let known = match (w[0] >> 60) & 3 {
+                        1 => Some(super::GroupWrites::Ended),
+                        2 => Some(super::GroupWrites::Begun),
+                        3 => Some(super::GroupWrites::Other),
+                        _ => None,
+                    };
+                    let m = ((w[0] >> 32) & 0xFF_FFFF) as usize;
+                    let moves: *const super::enhanced::Entry = at_or(w, 1);
+                    // SAFETY: `m` entries written down by `barrier_groups`.
+                    let moves = if m == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(moves, m) } };
+                    super::barrier_groups_moved(list, n as u32, std::ptr::null(), known, moves);
                 }
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),

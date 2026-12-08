@@ -607,7 +607,7 @@ function Get-RunCrashCount([string]$dir, [long]$observedUntil) {
     $output = Join-Path $dir 'darner.out.txt'
     if (Test-Path -LiteralPath $output -PathType Leaf) {
         foreach ($line in Get-Content -LiteralPath $output) {
-            if ($line -match '^Log: (?:.*[\\/])?(?:darner-play|victory-nvidia-play|play)-(\d{8}-\d{6})-(\d+)\.log\s*$') {
+            if ($line -match '^Log: (?:.*[\\/])?(?:darner-play|play)-(\d{8}-\d{6})-(\d+)\.log\s*$') {
                 $started = [DateTimeOffset]::MinValue
                 if ([DateTimeOffset]::TryParseExact($Matches[1], 'yyyyMMdd-HHmmss', $invariant,
                     [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$started)) {

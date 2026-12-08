@@ -55,26 +55,38 @@
 //! the title's thread). The constants are NIS_Config.h's
 //! `NVSharpenUpdateConfig`, ported in [`config`].
 //!
-//! larp v1.1.0 (`reference/larp/crates/larp-gpu/src/sharpen.rs`, roadmap E5a) has
+//! The port source (`reference/port-source/crates/*-gpu/src/sharpen.rs`, roadmap E5a) has
 //! nothing this file lacks. Its file is the one on Darner's `Merge` branch (commit
-//! 56d937bf5, 2026-12-05): after the larp-to-darner renaming, the two differ only where
-//! larp's status texts go through its translations (seven `status.sharpen_*` keys, four
+//! 56d937bf5, 2026-12-05): after the ported-to-darner renaming, the two differ only where
+//! The port source's status texts go through its translations (seven `status.sharpen_*` keys, four
 //! places), and this file has no status text. That file sharpens DLSS's
 //! output only, with NIS alone, compiles NIS on the thread that records the first pass,
 //! and takes the HDR mode from the title's upscaler context (FFX_HDR); here there is
 //! also CAS, the pass at the present on the tone-mapped scene, the compile on a thread
-//! of its own, and the mode by the texture's format with `DARNER_SHARPEN_HDR`. What larp
+//! of its own, and the mode by the texture's format with `DARNER_SHARPEN_HDR`. What the port source
 //! does that Darner does not is in its `fsr.rs`, not here: the same strength given to
-//! FSR's own sharpening (RCAS) in the host FidelityFX dispatch (larp `fsr.rs:388-390`;
-//! Darner's `darner-hle` `fidelityfx/pc.rs` passes the title's own value, none by larp's
+//! FSR's own sharpening (RCAS) in the host FidelityFX dispatch (the port source `fsr.rs:388-390`;
+//! Darner's `darner-hle` `fidelityfx/pc.rs` passes the title's own value, none by the port source's
 //! reading), which is E5b's file.
+//!
+//! The port source's entry points, ported (the port source-main merge): [`record`] (the port source's own DLSS
+//! dispatch, `crate::dlss`, calls it after an evaluation: the same NIS pass as
+//! [`after_dlss`], then the title's state set again), [`ask`] (the title's
+//! settings menu's strength, 0 to 1), [`status`] (the settings menu's line)
+//! and [`report`] (diagnostics). Darner's strength stays the one
+//! `DARNER_SHARPEN` and the F1 menu give; `DARNER_PORTED_SHARPEN_ASK=1` lets
+//! [`ask`] set it too, as the port source does. The port source took NIS's mode from the context's
+//! FFX_HDR; here it follows the texture's format (or `DARNER_SHARPEN_HDR`),
+//! and `DARNER_PORTED_SHARPEN_FFX_HDR=1` takes the ported way on [`record`].
 
+use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 /// The switch.
 pub(crate) const SWITCH: &str = "DARNER_SHARPEN";
@@ -616,13 +628,24 @@ pub(crate) fn after_dlss(
     state: u32,
     size: [u32; 2],
 ) -> bool {
+    after_dlss_with(list, output, state, size, hdr_switch())
+}
+
+/// [`after_dlss`] with the mode `hdr` forces (`None`: by the format).
+fn after_dlss_with(
+    list: &crate::host::HostList,
+    output: &ID3D12Resource,
+    state: u32,
+    size: [u32; 2],
+    hdr: Option<bool>,
+) -> bool {
     let strength = strength();
     if strength <= 0.0 || AT_PRESENT.load(Relaxed) {
         return false;
     }
     // SAFETY: a live texture.
     let desc = unsafe { output.GetDesc() };
-    let plan = match plan(strength, &desc, state, size, hdr_switch()) {
+    let plan = match plan(strength, &desc, state, size, hdr) {
         Ok(p) => p,
         Err(Skip::Off) => return false,
         Err(Skip::Unsupported(why)) => {
@@ -652,8 +675,9 @@ pub(crate) fn after_dlss(
     let Some(host) = crate::host::host() else {
         return false;
     };
-    let recorded = record(host, list, output, &desc, &plan, &pipe);
+    let recorded = record_pass(host, list, output, &desc, &plan, &pipe);
     if recorded {
+        LAST_HDR.store(plan.hdr, Relaxed);
         let n = SHARPENED.fetch_add(1, Relaxed) + 1;
         if n == 1 {
             tracing::info!(
@@ -668,7 +692,7 @@ pub(crate) fn after_dlss(
 
 /// Records the copy, the dispatch and their barriers. The output ends in the
 /// unordered access state it came in.
-fn record(
+fn record_pass(
     host: &crate::host::Host,
     list: &crate::host::HostList,
     output: &ID3D12Resource,
@@ -744,10 +768,13 @@ fn record(
     );
     // SAFETY: an open list; live textures; a views slot no frame in flight reads.
     unsafe {
-        l.ResourceBarrier(&[
+        crate::barstat::rb(&l,&[
             transition(output, uav, source),
             transition(copy, read, dest),
         ]);
+        // (Subresource 0 of each: counted as the whole texture.)
+        crate::texcopy::resource(crate::texcopy::Cause::Upscaler, copy, output);
+        crate::barstat::work(l, crate::barstat::Work::Other);
         l.CopyTextureRegion(
             &D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(copy),
@@ -768,13 +795,13 @@ fn record(
             },
             None,
         );
-        l.ResourceBarrier(&[
+        crate::barstat::rb(&l,&[
             transition(output, source, uav),
             transition(copy, dest, read),
         ]);
         dispatch(host, l, p, copy, output, plan, pipe);
         // What reads the output next (the title's post-processing) sees all of it.
-        l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+        crate::barstat::rb(&l,&[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -883,6 +910,7 @@ unsafe fn dispatch(
                 ptr: gpu.ptr + u64::from(2 * slot * p.step),
             },
         );
+        crate::barstat::work(l, crate::barstat::Work::Other);
         l.Dispatch(plan.groups[0], plan.groups[1], 1);
     }
 }
@@ -1018,11 +1046,110 @@ fn sharpen_plane(
             before.push(transition(base, state, read));
             after.push(transition(base, read, state));
         }
-        l.ResourceBarrier(&before);
+        crate::barstat::rb(&l,&before);
         dispatch(host, l, p, base, &shown, &plan, &pipe);
-        l.ResourceBarrier(&after);
+        crate::barstat::rb(&l,&after);
     }
     Some((shown, shown_state))
+}
+
+// ---- the port source's entry points (the port source-main merge) ----
+
+/// The strength the title's settings menu asked for ([`ask`]), 0 (off) to
+/// 1, as an `f32`'s bits.
+static ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether [`ask`] sets the strength (`DARNER_PORTED_SHARPEN_ASK=1`, the port source's
+/// way); off, the title's menu value is only kept.
+fn ported_ask() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_PORTED_SHARPEN_ASK"))
+}
+
+/// Whether [`record`] takes NIS's mode from the context's FFX_HDR
+/// (`DARNER_PORTED_SHARPEN_FFX_HDR=1`, the ported way) instead of the format.
+fn ported_ffx_hdr() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_PORTED_SHARPEN_FFX_HDR"))
+}
+
+/// The title's settings menu asks for a strength, 0 (off) to 1 (the port source's
+/// layer settings). Kept; with `DARNER_PORTED_SHARPEN_ASK=1` it is also the
+/// strength from the next upscaling on (1 is each filter's own most, as
+/// with `DARNER_SHARPEN`).
+pub fn ask(strength: f64) {
+    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
+    ASKED.store(s.to_bits(), Relaxed);
+    if ported_ask() {
+        cell().store(s.to_bits(), Relaxed);
+    }
+}
+
+/// The frame of the last DLSS evaluation [`record`] was told of (0: none
+/// yet), and whether the last pass ran in NIS's HDR linear mode.
+static LAST_DLSS: AtomicU64 = AtomicU64::new(0);
+static LAST_HDR: AtomicBool = AtomicBool::new(false);
+/// Passes [`record`] recorded since the last report.
+static PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// A DLSS evaluation was recorded into `list` by the port source's DLSS dispatch
+/// (`crate::dlss` `dispatch`), writing `output` (the host texture of the
+/// title's output, in the unordered access state) in linear HDR (`hdr`, the
+/// context's FFX_HDR) or not: the same pass as [`after_dlss`] where a
+/// strength is set, and the title's state set again by its next draw or
+/// dispatch.
+pub(crate) fn record(list: &crate::host::HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+    if strength() <= 0.0 {
+        return;
+    }
+    // SAFETY: the host texture of the title's output, alive while the
+    // title's resource is, through this call.
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
+    // SAFETY: a live resource.
+    let desc = unsafe { output.GetDesc() };
+    let size = [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height];
+    let mode = if ported_ffx_hdr() { Some(hdr) } else { hdr_switch() };
+    if after_dlss_with(list, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32, size, mode) {
+        crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+        state.after_foreign(list);
+        PASSES.fetch_add(1, Relaxed);
+    }
+}
+
+/// For the title's settings menu: which sharpener runs, or why none.
+pub fn status() -> String {
+    if strength() <= 0.0 {
+        return darner_core::i18n::text("status.sharpen_off").to_owned();
+    }
+    match crate::dlss::upscaler() {
+        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 || SHARPENED.load(Relaxed) != 0 => {
+            let mode = if LAST_HDR.load(Relaxed) {
+                darner_core::i18n::text("status.sharpen_mode_hdr")
+            } else {
+                "SDR"
+            };
+            darner_core::i18n::format("status.sharpen_nis_mode", &[&mode])
+        }
+        crate::dlss::DLSS => darner_core::i18n::text("status.sharpen_nis").to_owned(),
+        crate::dlss::FSR => darner_core::i18n::text("status.sharpen_fsr").to_owned(),
+        _ => darner_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
+    }
+}
+
+/// The report's line (diagnostics builds), once DLSS has evaluated.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frames: f64) {
+    if LAST_DLSS.load(Relaxed) == 0 && SHARPENED.load(Relaxed) == 0 {
+        return;
+    }
+    tracing::debug!(
+        "  sharpening (on DLSS's picture) per frame: {:.2} passes from the port source's DLSS dispatch; strength {:.2}; since the \
+         start {} upscalings sharpened",
+        PASSES.swap(0, Relaxed) as f64 / frames,
+        strength(),
+        SHARPENED.load(Relaxed),
+    );
 }
 
 #[cfg(test)]

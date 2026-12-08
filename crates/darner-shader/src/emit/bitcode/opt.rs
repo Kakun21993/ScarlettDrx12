@@ -39,6 +39,17 @@
 //!   (`space 3`) read phases bounded by a covering group+TGSM barrier before
 //!   and either a covering barrier or shader return after, with no intervening
 //!   stores, atomics, resource/lane calls, or control-flow edges.
+//!   cannot tell which).
+//! - [`FIXED`]: a read of a buffer the program cannot change gives the
+//!   result of the same read in a block above it (one every path to it has
+//!   run), as a value without an effect does: in a program that stores to
+//!   no buffer, every buffer read; in any program, the reads of the host's
+//!   own tables (the lists of view slots, the views' shifts and strides).
+//!   The handles and bounds made from a slot so read are then one value
+//!   for [`REUSE`]. A read whose first place is inside a branch or a loop
+//!   stays there. Not by the view's kind alone: a program can hold a
+//!   writable view of memory its read-only views lie in (one of the whole
+//!   graphics heap, where its constants are).
 //!
 //! Which passes run is `emit::shader_opt()` (`DARNER_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -49,6 +60,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
+use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -61,6 +73,18 @@ pub const FACTS: u32 = 8;
 /// One read for one place within a block, thread-private store-to-load
 /// forwarding, non-aliasing shared read reuse, and overwritten dead store elimination.
 pub const LOADS: u32 = 16;
+/// One read for one place of a buffer the program cannot change, over the
+/// blocks above it. From the port source, where it is bit 64 (Darner's [`WIDE`]); here
+/// 1024, outside [`ALL`] (so `DARNER_SHADER_OPT` keeps its meaning; 512 is [`ACROSS`]):
+/// on with `DARNER_PORTED_FIXED=1` ([`ported_fixed`]).
+pub const FIXED: u32 = 1024;
+
+/// `DARNER_PORTED_FIXED=1`: the port source's [`FIXED`] pass runs with the others (off by
+/// default).
+pub fn ported_fixed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_FIXED").is_some_and(|v| v == "1"))
+}
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
@@ -70,7 +94,7 @@ pub const FIRST: u32 = 32;
 /// console load (`s_buffer_load_dwordx2` to `x16` from an SRV, a
 /// `global_load_dwordx2` to `x4`) by one call for every four of them, not
 /// by a call each (`lower.rs`, `raw_dwords`). The same bytes are read.
-/// From fxceless and contributors c36971b2. On an RX 7900 XTX it is worth nothing:
+/// From a contributor's fork. On an RX 7900 XTX it is worth nothing:
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
@@ -78,13 +102,19 @@ pub const WIDE: u32 = 64;
 pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
+/// [`LOADS`] across blocks: in a program that writes no resource memory, an
+/// explicit read of the same place as one every path here has made gives that
+/// one's result, whichever blocks they are in. Only programs with an output
+/// (pixel, vertex, mesh): a compute program may wait in a loop for a place
+/// another thread writes. Off unless asked: `1023`.
+pub const ACROSS: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | ACROSS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one, [`WIDE`] too
+/// The passes that run when nothing says which: every one but [`ACROSS`], [`WIDE`] too
 /// (2026-12-02: -0.25 ms of an RTX 2080 Ti's replayed frame; `447` leaves it out).
-pub const DEFAULT: u32 = ALL;
+pub const DEFAULT: u32 = ALL & !ACROSS;
 
 /// `DARNER_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
 /// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant
@@ -1667,6 +1697,92 @@ impl Module {
         }
     }
 
+    /// Whether the program holds a store to a buffer or an atomic (texture
+    /// stores change no buffer).
+    fn stores_to_buffers(&self) -> bool {
+        self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+            let Op::Call(f, _) = &self.insts[i as usize].op else {
+                return false;
+            };
+            let name = self.funcs[*f as usize].name.as_str();
+            let name = name.strip_prefix("dx.op.").unwrap_or(name);
+            name.starts_with("bufferStore") || name.starts_with("rawBufferStore") || name.starts_with("atomic")
+        })
+    }
+
+    /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
+    /// any buffer read where the program stores to none (`every`), else a
+    /// read of one of the host's own tables, which no view of the title's
+    /// lies in.
+    fn fixed_read(&self, i: u32, every: bool) -> bool {
+        let call = |v: V, name: &str| -> Option<&[V]> {
+            let V::Inst(a) = v else { return None };
+            let Op::Call(f, args) = &self.insts[a as usize].op else {
+                return None;
+            };
+            (self.funcs[*f as usize].name == name).then_some(&args[..])
+        };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        if !(name.starts_with("rawBufferLoad") || name.starts_with("bufferLoad")) {
+            return false;
+        }
+        if every {
+            return true;
+        }
+        // The handle's binding: (first, last, space, class), class 0 an SRV.
+        let binding = || -> Option<bool> {
+            let annotated = call(*args.get(1)?, "dx.op.annotateHandle")?;
+            let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+            let V::Const(bind) = *made.get(1)? else {
+                return None;
+            };
+            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+                return None;
+            };
+            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+                _ => None,
+            };
+            let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES].map(u64::from);
+            Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
+        };
+        binding().unwrap_or(false)
+    }
+
+    /// For [`ACROSS`]: whether the program has an output, and nothing in it can
+    /// change what a resource read gives (no resource store, atomic or call of
+    /// unknown effect).
+    fn reads_stay(&self, effects: &[Effect], order: &[usize]) -> bool {
+        let mut has_output = false;
+        for &b in order {
+            for &i in &self.blocks[b].body {
+                match &self.insts[i as usize].op {
+                    Op::VolatileLoad(_) => return false,
+                    Op::Call(f, _) if effects[*f as usize] == Effect::Writes => {
+                        match write_kind(&self.funcs[*f as usize]) {
+                            WriteKind::OutputOnly => has_output = true,
+                            WriteKind::All if self.funcs[*f as usize].name == "dx.op.discard" => {}
+                            _ => return false,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        has_output
+    }
+
+    /// For [`ACROSS`]: whether a call of `f` reads memory at a place and level
+    /// its arguments give (no implicit derivatives, no lanes).
+    fn explicit_read(&self, f: u32) -> bool {
+        let name = self.funcs[f as usize].name.strip_prefix("dx.op.").unwrap_or("");
+        ["rawBufferLoad", "bufferLoad", "textureLoad", "sampleLevel", "textureGather"].iter().any(|n| name.starts_with(n))
+    }
+
     fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
@@ -1697,8 +1813,8 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk
-    /// over the dominator tree. Returns whether anything changed.
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`BARRIERS`] and [`FIXED`]:
+    /// one walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -1706,6 +1822,8 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let escaped = self.escaped_globals(&tree.order);
+        let fixed = (passes & FIXED != 0 || ported_fixed()).then(|| !self.stores_to_buffers());
+        let across = passes & ACROSS != 0 && self.reads_stay(&effects, &tree.order);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1923,10 +2041,12 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
-                if passes & REUSE != 0
-                    && class == Effect::Pure
-                    && let Some(key) = self.key(i)
-                {
+                let unchanging = match class {
+                    Effect::Pure => passes & REUSE != 0,
+                    Effect::Reads => fixed.is_some_and(|every| self.fixed_read(i, every)),
+                    _ => false,
+                };
+                if unchanging && let Some(key) = self.key(i) {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -2154,7 +2274,18 @@ impl Module {
                     }
                     Op::Call(f, args) => match class {
                         Effect::Reads => {
-                            if passes & LOADS != 0
+                            if across
+                                && self.explicit_read(f)
+                                && let Some(key) = self.key(i)
+                            {
+                                if let Some(&first) = known.get(&key) {
+                                    repl[i as usize] = Some(first);
+                                    changed = true;
+                                    continue;
+                                }
+                                known.insert(key.clone(), V::Inst(i));
+                                added.push(key);
+                            } else if passes & LOADS != 0
                                 && let Some(key) = self.key(i)
                             {
                                 if let Some(&first) = read_mem.get(&key) {
@@ -6567,6 +6698,13 @@ mod tests {
             let elapsed = t0.elapsed();
             let shader = HostShader {
                 ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: HwStage::Cs,
                 dxil,
                 user_data: (0..4)
@@ -6669,6 +6807,13 @@ mod tests {
             let elapsed = t0.elapsed();
             let shader = HostShader {
                 ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: HwStage::Cs,
                 dxil,
                 user_data: (0..4)
@@ -6797,6 +6942,13 @@ mod tests {
             let elapsed = t0.elapsed();
             let shader = HostShader {
                 ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_reads: Vec::new(),
                 stage: HwStage::Cs,
                 dxil: lowered.dxil,
                 user_data: lowered.user_data,
@@ -7192,6 +7344,13 @@ mod tests {
                 });
                 let shader = HostShader {
                     ray_queries: Default::default(),
+                    half_views: Vec::new(),
+                    half_accesses: 0,
+                    lds_meetings: [0; 2],
+                    constant_reads: Vec::new(),
+                    slot_views: Vec::new(),
+                    table_cbvs: Vec::new(),
+                    table_reads: Vec::new(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
                     user_data: lowered.user_data,
@@ -7374,6 +7533,13 @@ mod tests {
                 assert_eq!(lowered.wave_size, Some(32), "expected Wave32 split_lds lowering");
                 let shader = HostShader {
                     ray_queries: Default::default(),
+                    half_views: Vec::new(),
+                    half_accesses: 0,
+                    lds_meetings: [0; 2],
+                    constant_reads: Vec::new(),
+                    slot_views: Vec::new(),
+                    table_cbvs: Vec::new(),
+                    table_reads: Vec::new(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
                     user_data: lowered.user_data,
@@ -7674,6 +7840,13 @@ mod tests {
                 validate_dxil(&dxil);
                 let shader = HostShader {
                     ray_queries: Default::default(),
+                    half_views: Vec::new(),
+                    half_accesses: 0,
+                    lds_meetings: [0; 2],
+                    constant_reads: Vec::new(),
+                    slot_views: Vec::new(),
+                    table_cbvs: Vec::new(),
+                    table_reads: Vec::new(),
                     stage: HwStage::Cs,
                     dxil,
                     user_data: Vec::new(),
@@ -7879,6 +8052,13 @@ mod tests {
                 validate_dxil(&lowered.dxil);
                 let wf_shader = HostShader {
                     ray_queries: Default::default(),
+                    half_views: Vec::new(),
+                    half_accesses: 0,
+                    lds_meetings: [0; 2],
+                    constant_reads: Vec::new(),
+                    slot_views: Vec::new(),
+                    table_cbvs: Vec::new(),
+                    table_reads: Vec::new(),
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
                     user_data: lowered.user_data,

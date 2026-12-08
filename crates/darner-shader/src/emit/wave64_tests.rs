@@ -134,6 +134,13 @@ fn lowered_counted(
     let lowered = lowered?;
     Ok(HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -405,6 +412,13 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -794,7 +808,7 @@ fn lanes_past_32_take_the_high_dword_of_a_mask_held_as_a_number() {
 /// A 32-lane console wave. A register holds a lane mask on one path (the lanes below s0)
 /// and a number on the other, and is read as a number after the join, as the trace programs
 /// keep their lanes' masks and their node numbers on one stack
-/// (`deferred_tiled:CS_LaserLightShadowRaytracing`, s46 at 0x104, 0x75c and 0x188). The
+/// (the laser lights' shadow rays, s46 at 0x104, 0x75c and 0x188). The
 /// mask arrives as the ballot of its lanes.
 #[test]
 fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
@@ -825,7 +839,7 @@ fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
 
 /// A 32-lane console wave. `if (t < s0) { ... SCC = (s1 == 7) }` and a branch on SCC after
 /// the join: the skip brings the SCC of `s_and_saveexec` ("some lane is left") along
-/// (`rtdirectionalshadows:CS_RTShadowTrace32HQ_TiledFarOnly`, 0x360-0x39c). On the console
+/// (the directional shadow rays, far tiles only, 0x360-0x39c). On the console
 /// the skip is taken by the wave, so with some lane inside every lane sees the inner test.
 /// A lane that skipped on its own would see "some lane is left" instead: refused per lane,
 /// right with the branch taken wave-wide. Lane 31 stores what it saw.
@@ -874,7 +888,7 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
 }
 
 /// A dispatch counted in threads: of the last group only the lanes below the
-/// count store (after DexNom and contributors bc3cd4b0).
+/// count store (after a contributor's fork).
 #[test]
 fn the_lanes_past_a_count_of_threads_do_not_run() {
     // Each lane that runs adds 1 to counter[local x].
@@ -938,6 +952,13 @@ fn lowered_with_wave(
     let lowered = lowered.expect("lower");
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -958,7 +979,7 @@ fn lowered_with_wave(
 /// edge is taken as the console takes it, by each console wave as a whole, and the two console
 /// waves go round 4 and 8 times: their host waves meet per console wave
 /// ([`lower::with_pair_meetings`]). A group barrier in the loop would wait for the threads of
-/// the console wave that left it (`CS_DefragHeap_ComputeRelocations`, groups of 128, whose
+/// the console wave that left it (the heap defragmentation, groups of 128, whose
 /// console waves walk a heap each its own way).
 #[test]
 fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
@@ -1359,7 +1380,7 @@ fn one_console_wave_divergent_loop_wave_ops_widen_for_one_and_two_block_loops() 
     }
 }
 
-/// `CS_SortRayTiles`-style looped LDS atomics (`ds_add_rtn_u32` and `ds_add_u32`) after an
+/// Ray-tile-sort-style looped LDS atomics (`ds_add_rtn_u32` and `ds_add_u32`) after an
 /// `s_barrier` in a 64-thread Wave64 shader with divergent iteration counts across halves and
 /// lanes that skip the loop completely (`t >= s0`), for both 1-block and 2-block loops: lowers
 /// directly to `wave == 32` without widening, emits fence-only `dx.op.barrier` (`mode == 8`)
@@ -1470,7 +1491,7 @@ fn cs_sort_ray_tiles_divergent_loop_atomics_stay_wave32_with_fence_only() {
                 tickets.dedup();
                 assert_eq!(tickets.len(), s0 as usize, "{label}, two_blocks={two_blocks}, s0={s0}: duplicate tickets");
                 if s0 == 64 {
-                    eprintln!("ran CS_SortRayTiles-style atomic loop (two_blocks={two_blocks}) on {label}");
+                    eprintln!("ran ray-tile-sort-style atomic loop (two_blocks={two_blocks}) on {label}");
                 }
             }
         }
@@ -1902,6 +1923,13 @@ fn run_wave32_lds_on_hardware(
     }
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: low.dxil,
         user_data: low.user_data,
@@ -2478,7 +2506,7 @@ fn a_loop_retry_that_still_needs_64_lanes_leaves_the_widening_its_blocks() {
     let c = super::Container::parse(&bytes).expect("an empty container");
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     lower::take_needs();
-    let widened = super::widen(&c, &native, &p, false, super::WidenMode::All, false);
+    let widened = super::widen(&c, &native, &p, false, super::WidenMode::All, false, false);
     lower::take_needs();
     lower::TEST_HOST_WAVE.set(was);
     let (shader, wave) = widened.expect("widened");
@@ -2834,6 +2862,13 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
         );
         let shader = HostShader {
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,
@@ -3023,6 +3058,13 @@ fn cndmask_saved_exec_respects_dispatch_x_partial_active() {
             root_uavs: lowered.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -3986,11 +4028,18 @@ fn lower_uav_order_case(
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     };
     (wave_size, shader)
 }
 
-/// Regression test for Marvisak's project #3766: a wave64 compute shader with no lane reads and no
+/// Regression test for an upstream report: a wave64 compute shader with no lane reads and no
 /// LDS where one half writes a UAV dword and the other half subsequently loads it without an
 /// `s_barrier`.
 /// - On 64-lane hosts (`host_wave = 64`): requests `WaveSize(64)` at zero barrier cost.

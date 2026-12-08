@@ -559,14 +559,14 @@ fn made_for(size: u64) -> u64 {
 ///
 /// At world load one submission's sends took 1.2 to 2.2 GB of upload memory
 /// in one buffer (`made_mib=1231` and `made_mib=2174` in the sweep's line, in
-/// runs of the build by Marvisak and contributors with this same take), made while the PC had about 0.1 GB
+/// earlier runs with this same take), made while the PC had about 0.1 GB
 /// of RAM free. With a most, a submission whose sends plan more is cut
 /// ([`cut`]): every byte of each copy's dirty ranges in one piece, in their
 /// order. The pieces go through one buffer, one after the other
 /// ([`Own::in_pieces`]): each but the last on a list of its own, sent at
 /// once and waited for until the card has copied it out; the last stays in
 /// the buffer for the submission's own list, as the whole did. Peak send
-/// memory: the most, not the submission's bytes (a the build by Marvisak and contributors run with this
+/// memory: the most, not the submission's bytes (an earlier run with this
 /// change at 256: 3.4 GB sent in 14 pieces, 272 ms waited, free RAM never
 /// under 538 MB). What it costs is the card's time to reach each piece: the
 /// thread that takes waits for the queue's work ahead and the copying, once
@@ -1539,7 +1539,7 @@ impl Own {
             let copy_runs: &[(usize, u64, usize)] = if fed { &[] } else { self.plan.copy_runs(copy) };
             for &(a, from, n) in copy_runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                { let _m = crate::marks::copy(list, "ours: send, buffer refresh"); unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) }; }
+                if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(list, "ours: send, buffer refresh"); unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) }; }
             }
             let mut state = (looked(shadow) || !copy_runs.is_empty()).then_some(dest);
             if copy.has_pairs() {
@@ -1580,7 +1580,10 @@ impl Own {
                             let n = (words - done).min(MOST);
                             let constants = [at as u32 + done * 8, n];
                             list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                            list.Dispatch(n.div_ceil(64), 1, 1);
+                            crate::barstat::work(list, crate::barstat::Work::Other);
+                            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                                list.Dispatch(n.div_ceil(64), 1, 1);
+                            }
                             done += n;
                         }
                     }

@@ -136,6 +136,8 @@ static DATA_IDS: [(&str, Iid); 31] = [
 #[cfg(windows)]
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // Pads released first (ported from larp (larpcity), commit bb3ce1d).
+    super::gameinput::shutdown();
     darner_loader::log_crash(&format!("Darner: host GPU failure: {what}"));
     // The log's last lines (this failure, the removal reason, the
     // device-removed data) are still queued for the log's thread, which ends
@@ -244,6 +246,43 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(not(windows))]
     let _ = dir;
 }
+
+/// The port source's form of [`use_shader_cache`]: the compiled pipelines go to
+/// `pipelines` (beside the shaders, `<cache>/pipelines`, unless the user
+/// names another folder: `DARNER_PIPELINE_CACHE_DIR`).
+pub fn use_shader_cache_in(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
+    #[cfg(windows)]
+    {
+        darner_gpu::pipeline::use_pipeline_cache(pipelines);
+        darner_gpu::shader_cache::use_shader_cache(dir);
+    }
+    #[cfg(not(windows))]
+    let _ = (dir, pipelines);
+}
+
+pub use darner_gpu::pipeline::{
+    configure_graphics_pipeline_residency, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
+};
+/// Our own compiled shaders in place of translations, for the run's start and the offline
+/// translator.
+pub use darner_gpu::shader_replace;
+
+/// Caps implicit swapchain sizing (used when no explicit resolution was requested)
+/// so a high-res UI overlay plane does not inflate a default Series S swapchain to 4K.
+pub fn set_default_present_cap(width: u32, height: u32) {
+    darner_gpu::set_default_present_cap(width, height);
+}
+
+/// The title's watchdog heartbeat is at `at`: it is fed while the title's
+/// threads wait for pipelines.
+pub fn feed_watchdog_at(at: usize) {
+    darner_gpu::pipeline::feed_watchdog_at(at);
+}
+
+/// Computes the experimental title-side HUD dimensions selected in settings.
+pub use darner_gpu::hud_layout::{
+    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
+};
 
 pub(crate) fn module() -> HleModule {
     let function = |name, address: *const ()| HleExport {

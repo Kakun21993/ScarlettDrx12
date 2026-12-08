@@ -132,13 +132,12 @@ fn parse_narrow_barriers(raw: Option<&str>) -> u8 {
     mask
 }
 
-/// Active sub-mode bitmask for `DARNER_NARROW_BARRIERS`.
+/// Active sub-mode bitmask for `DARNER_NARROW_BARRIERS`. With `DARNER_AB`
+/// (`DARNER_NARROW_BARRIERS=0|place+groups`; `+` between sub-modes there):
+/// each barrier call decides on its own, and a group written down narrowed
+/// on the title's thread is replayed narrowed whatever the mask is then.
 pub(crate) fn narrow_mask() -> u8 {
-    static MASK: OnceLock<u8> = OnceLock::new();
-    *MASK.get_or_init(|| {
-        let raw = std::env::var("DARNER_NARROW_BARRIERS").ok();
-        parse_narrow_barriers(raw.as_deref())
-    })
+    crate::valued!("DARNER_NARROW_BARRIERS", u8, parse_narrow_barriers)
 }
 
 /// Whether placed-copy barriers in `place.rs` are narrowed (`place` sub-mode).
@@ -221,8 +220,11 @@ unsafe fn buffer_barriers(list: &HostList, barriers: &[D3D12_BUFFER_BARRIER]) ->
             pBufferBarriers: barriers.as_ptr(),
         },
     }];
-    // SAFETY: caller guarantees open list and live buffer resources.
-    unsafe { list7.Barrier(&group) };
+    crate::barstat::work(&list.list, crate::barstat::Work::Other);
+    if !crate::gpuskip::skip(crate::gpuskip::Class::Barriers) {
+        // SAFETY: caller guarantees open list and live buffer resources.
+        unsafe { list7.Barrier(&group) };
+    }
     NARROW_STATS[0].fetch_add(barriers.len() as u64, Ordering::Relaxed);
     true
 }
@@ -417,9 +419,15 @@ pub(super) fn forwarded(forwards: &[Forward], n: usize, i: usize) -> bool {
 /// An open list.
 unsafe fn wait_for_all(host: &Host, list: &HostList) {
     let enhanced = enhanced_barriers(host);
+    let _m = crate::marks::event(&list.list, "placed: wait for all (global)");
+    // An enhanced barrier is work to the batching of barriers: those before it go first.
+    crate::barstat::work(&list.list, crate::barstat::Work::Other);
     // SAFETY: the caller's.
     unsafe {
         if enhanced && let Some(list7) = list.list7() {
+            if crate::gpuskip::skip(crate::gpuskip::Class::Barriers) {
+                return;
+            }
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -460,9 +468,11 @@ unsafe fn wait_for_all(host: &Host, list: &HostList) {
 }
 
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
-/// a place in a list is not what title memory holds at submission.
+/// a place in a list is not what title memory holds at submission. So is one
+/// the card owns (`crate::poolheap`): title memory has none of its bytes.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
+    crate::shadow::peek(src as u64, len as u64)
+        .filter(|s| s.owned() || owned(s.written(), s.in_place(), s.stores_kept(), by_address_sources()))
 }
 
 /// `DARNER_BVH_SIZE_COPY=1` (off unless asked for): a source that shaders
@@ -542,8 +552,11 @@ impl HostList {
             None => return false,
         };
         let at = to.offset(dst as u64);
+        let _m = crate::marks::event_n(&self.list, "placed copy, bytes", len as u64);
         // What the title's CPU wrote around and under it so far goes first.
+        let naming = crate::winused::naming(crate::winused::Namer::Copy);
         to.refresh(self, dst as u64, len as u64);
+        drop(naming);
         let narrow = narrow_place() && enhanced_barriers(host);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
@@ -593,14 +606,16 @@ impl HostList {
         }
         match (&own, &scratch) {
             (Some(from), _) => {
+                let naming = crate::winused::naming(crate::winused::Namer::Copy);
                 from.refresh(self, src as u64, len as u64);
+                drop(naming);
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let Some(between) = self.between(host, len as u64) else {
                         return false;
                     };
                     unsafe {
-                        { let _m = crate::marks::copy(&*self.list, "title: buffer copy, into between"); self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64); }
+                        if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) { let _m = crate::marks::copy(&*self.list, "title: buffer copy, into between"); self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64); }
                         if narrow {
                             let mut mid = [
                                 buf_barrier(
@@ -632,15 +647,15 @@ impl HostList {
                             crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                             wait_for_all(host, self);
                         }
-                        { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from between"); self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64); }
+                        if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from between"); self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64); }
                     }
                 } else {
-                    { let _m = crate::marks::copy(&*self.list, "title: buffer copy"); unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) }; }
+                    if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) { let _m = crate::marks::copy(&*self.list, "title: buffer copy"); unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) }; }
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _))) => unsafe {
-                { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from upload"); self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64); }
+                if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from upload"); self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64); }
             },
             (None, None) => return false,
         }
@@ -679,6 +694,7 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        crate::watch::step_writes(dst, len);
         let mut deferred = self.deferred();
         deferred.placed_written.push((dst, dst + len, to.clone()));
         deferred.copies.push(Step::Placed(Placed {
@@ -764,6 +780,7 @@ impl HostList {
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
+        let _m = crate::marks::event_n(&self.list, "placed constants, bytes", len as u64);
         // SAFETY: `self.list` is open; `cbv_buf` is kept alive in `Deferred`
         // until reset, `from` is a live host copy covering `[src, end)`, and
         // `at..at + len` fits in `cbv_buf`.
@@ -776,7 +793,7 @@ impl HostList {
                 )]);
             }
             wait_for_all(host, self);
-            { let _m = crate::marks::copy(&*self.list, "ours: constants snapshot"); self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64); }
+            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(&*self.list, "ours: constants snapshot"); self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64); }
             crate::barstat::rb(&self.list, &[transition(
                 &cbv_buf,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -798,7 +815,10 @@ impl HostList {
         let host = host()?;
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
+        let _m = crate::marks::event_n(&self.list, "placed source, bytes", len as u64);
+        let naming = crate::winused::naming(crate::winused::Namer::Copy);
         from.refresh(self, src as u64, len as u64);
+        drop(naming);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         let narrow = narrow_place() && enhanced_barriers(host);
         // SAFETY: an open list; live buffers, ranges inside them.
@@ -816,7 +836,7 @@ impl HostList {
                 if !ok {
                     wait_for_all(host, self);
                 }
-                { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
+                if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
                 let mut post = [
                     buf_barrier(
                         &between,
@@ -842,7 +862,7 @@ impl HostList {
                 }
             } else {
                 wait_for_all(host, self);
-                { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
+                if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
                 crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 wait_for_all(host, self);
             }
@@ -878,6 +898,7 @@ impl HostList {
                 .iter()
                 .map(|(b, _)| transition(b, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COMMON))
                 .collect();
+            let _m = crate::marks::event_n(&self.list, "close: placed constants to common", barriers.len() as u64);
             // SAFETY: an open list and live buffers this recording left in
             // `GENERIC_READ` (every placed constant ends with that move).
             unsafe { crate::barstat::rb(&self.list, &barriers) };

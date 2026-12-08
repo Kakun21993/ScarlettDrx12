@@ -8,9 +8,7 @@ for next to nothing (below).
 
 ## On the card's ray-tracing hardware (`DARNER_HW_RT=1`, off)
 
-In place of `DARNER_BVH_BUILDER=1`, on a card with DXR 1.1 (ported from
-Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0 and 5f55bca8; original by dakisback2,
-ecc49d5b and 72f8316a):
+In place of `DARNER_BVH_BUILDER=1`, on a card with DXR 1.1 (ported from a contributor's fork):
 
 - the title's `XboxBvhBuilder.dll` is ours (`darner-hle` `xboxbvh.rs`): its
   calls become host DXR 1.1 bottom and top levels keyed by the console
@@ -128,7 +126,7 @@ after it was given them as an unordered access view.
 |---|---|
 | `DARNER_BVH_BUILDER=1` | the builder's stages run |
 | `DARNER_HW_RT=1` | the card's ray-tracing hardware in its place (above) |
-| `DARNER_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
+| `DARNER_BVH_FENCES=0` | no fences around the builder's buffer atomics (a contributor's change has them too) |
 | `DARNER_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
 | `DARNER_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `DARNER_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics); every 600 frames a line "bvh trace summary" counts, for the whole run, the copies made while the size's place held another value and the copies that land on another |
@@ -204,19 +202,18 @@ dispatches, faults and what came.
 ## Without rays: the stand-in (`crates/darner-gpu/src/ambient.rs`)
 
 Without structures every ray misses. The title's program that resolves the
-diffuse light of its screen probes (`CS_ScreenProbes_TemporalResolve_*`, list
+diffuse light of its screen probes (list
 184 of a frame) then leaves the sky's light outdoors, nothing indoors, and in
 blocks of tiles what the probes' memory held. `DARNER_AMBIENT=<share>` raises
 it to an estimate right after that program: the title keeps, for its own screen
-traces, the light visible surfaces send out (`CS_CacheScreenSpaceRadiance`,
+traces, the light visible surfaces send out (a radiance cache,
 1280x720, the frame before); its mean in 64x36 cells is gathered at 160x90
 points, each cell weighted by the share of the surroundings it covers, as a
 directional value; each pixel takes it between the points by depth, with its
 normal and a shade in creases. So level and tint follow the hour, the room and
 its lamps. What the program left counts up to four times the estimate.
 
-Where it can be put, and the crease shade, are beloooo's (VIctory-Belobug-AMD
-06031237, 4f45ab88, cd9f78ce); `DARNER_AMBIENT=constant:<level>` is that
+Where it can be put, and the crease shade, come from a contributor's fork; `DARNER_AMBIENT=constant:<level>` is that
 fork's constant.
 
 | variable | does |

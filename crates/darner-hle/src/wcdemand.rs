@@ -1,7 +1,7 @@
 //! The title's write-combined heap committed as it is used
-//! (`DARNER_WC_ON_DEMAND=1`, off by default; ported from CNF's
-//! `crates/larp-gpu/src/wcdemand.rs`, GPL-3.0 as ours: the commit on
-//! demand only, not CNF's larger heap or its alias pool).
+//! (`DARNER_WC_ON_DEMAND=1`, off by default; ported from the port source's
+//! `crates/*-gpu/src/wcdemand.rs`, GPL-3.0 as ours: the commit on
+//! demand only, not the port source's larger heap or its alias pool).
 //!
 //! The title commits the whole heap at start (`xmem_init_memtype_heaps`:
 //! `XMemVirtualAlloc` with kind 0x2000_3000, flags 0x283, protection

@@ -98,7 +98,12 @@
 //! - nothing is unmapped while the buffer lives: not when its bytes are
 //!   zeros again, not when the title frees the memory under it (the tile
 //!   keeps its memory, and its bytes as the path of before kept them, for the
-//!   title's next use of the memory);
+//!   title's next use of the memory). With `DARNER_PAGE_BUFFERS_TRIM=1` (off by default), a
+//!   tile whose title memory the title freed wholly (freed, decommitted or other pages mapped
+//!   there; not a `VirtualProtect`) and that no refresh wrote for a whole sweep since
+//!   (`DARNER_PAGE_BUFFERS_TRIM_FRAMES`, 60) gives its memory back ([`Paged::trim`]): it maps
+//!   nothing and reads zeros, as the freed memory does, until a refresh brings bytes that are not
+//!   zeros (the whole tile is written from title memory then, as for any tile without memory);
 //! - a window a shader is declared to write leaves the direct way for good
 //!   ([`Paged::end_direct`]): it gets its CPU mirror (reserved until then,
 //!   `crate::shadow` `CardCpu::Lazy`) from title memory and is sent whole
@@ -236,6 +241,36 @@ pub(crate) fn four() -> bool {
     on() && mode() == 4
 }
 
+/// Mode 3 (not 4) and `DARNER_PAGE_BUFFERS_TRIM=1`: tiles of windows written straight in whose
+/// title memory the title freed, and that no refresh wrote since, give their memory back to the
+/// pool ([`Paged::trim`], from `crate::shadow` `paged_sweep` once in [`trim_frames`] frames).
+/// Off by default.
+pub(crate) fn trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("DARNER_PAGE_BUFFERS_TRIM").ok().is_some_and(|v| v.trim() == "1");
+        let on = asked && three() && !four();
+        if asked {
+            tracing::info!(on, frames = trim_frames(), "page buffers: tiles under title memory the title freed give their memory back (DARNER_PAGE_BUFFERS_TRIM){}", if on { "" } else { ": off, it needs DARNER_PAGE_BUFFERS=3" });
+        }
+        on
+    })
+}
+
+/// [`trim_on`]'s frames between sweeps (`DARNER_PAGE_BUFFERS_TRIM_FRAMES`; 60, at least 1). A
+/// tile is given back at a sweep when it was already freed and unrefreshed at the sweep before:
+/// so it went at least this many frames without a refresh since the title freed its memory.
+pub(crate) fn trim_frames() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DARNER_PAGE_BUFFERS_TRIM_FRAMES").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60).max(1))
+}
+
+/// Mode 3, windows written straight in: 0 tiles with memory whose title memory the title freed
+/// (wholly) and that no refresh wrote since, now ([`Paged::freed_kept`]); 1 of those given back
+/// to the pool in all ([`Paged::trim`]); 2 sweeps that gave any back; 3 tiles given back that a
+/// refresh later gave memory again (the title used the memory again).
+pub(crate) static FREED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// The adapter's tier of tiled resources (0: none, or the query failed).
 pub(crate) fn tier(device: &ID3D12Device) -> i32 {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
@@ -293,11 +328,12 @@ fn pc_tiles() -> bool {
 }
 
 /// Whether copies are measured ([`Seen`], `crate::shadow` `page_report`): with
-/// the switch asked for, with `DARNER_PAGE_MAP=1`, or with
-/// `DARNER_PAGE_BUFFERS_MEASURE=1` alone.
+/// `DARNER_PAGE_BUFFERS_MEASURE=1` or `DARNER_PAGE_MAP=1`. Not with page
+/// buffers alone: a send looks through every tile that was all zeros so far,
+/// on the submitting thread, 0.9 ms a frame for a log line.
 pub(crate) fn measured() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| mode() != 0 || crate::asked_for!("DARNER_PAGE_BUFFERS_MEASURE") || crate::pagemap::on())
+    *ON.get_or_init(|| crate::asked_for!("DARNER_PAGE_BUFFERS_MEASURE") || crate::pagemap::on())
 }
 
 /// Measurement only: of a copy with two sides, which 64 KiB tiles of its
@@ -478,6 +514,8 @@ fn make_heap(device: &ID3D12Device, card: bool) -> Option<ID3D12Heap> {
     }
     let heap = made?;
     crate::cardledger::heap(&heap, crate::cardledger::Kind::PagedSpare);
+    // (`DARNER_RESIDENCY_PRIORITY`: high on the card, low in the PC's memory.)
+    crate::host::prioritise(device, &heap);
     STATS[if card { 4 } else { 5 }].fetch_add(HEAP_BYTES, Ordering::Relaxed);
     Some(heap)
 }
@@ -817,6 +855,17 @@ struct State {
     want_out: Vec<u32>,
     /// Mode 4: offsets the CPU wrote into hot tiles since the last take, to be sent.
     hot_dirty: Vec<(usize, usize)>,
+    /// Mode 3, a buffer written straight into: a bit a tile, set when [`Paged::trim`] saw it in
+    /// `freed` (freed and not refreshed since) and left it; given back at the next trim if still
+    /// so. (`freed` itself, in mode 3: a tile with memory whose title memory the title freed
+    /// wholly, cleared by a refresh of the tile, [`FREED`] 0.)
+    stale: Vec<u64>,
+    /// A bit a tile: given back by [`Paged::trim`] and not given memory since ([`FREED`] 3).
+    trimmed_bits: Vec<u64>,
+    /// Mode 3: pool tiles given back by [`Paged::trim`] (place, tile, on the card), handed to the
+    /// next take with `pending` (which maps those tiles to nothing): retired once that mapping is
+    /// on the queue ([`Plan::trimmed`]).
+    trimmed: Vec<(usize, u32, bool)>,
 }
 
 /// Mode 4 (`crate::hotpages`), since the start: 0 tiles hot now (on the card); 1 tiles moved to the
@@ -871,6 +920,9 @@ pub(crate) struct Plan {
     pub(crate) hot_out: Vec<(u32, u32, u32)>,
     /// Mode 4: the copies the send's list makes for hot tiles (`crate::host` `card_record`).
     pub(crate) hot_copies: Vec<HotCopy>,
+    /// Mode 3 with [`trim_on`]: pool tiles of `direct` tiles given back (place, tile, on the
+    /// card), retired once the mappings of `direct` (to nothing, for them) are on the queue.
+    pub(crate) trimmed: Vec<(usize, u32, bool)>,
 }
 
 impl Plan {
@@ -882,6 +934,7 @@ impl Plan {
             && self.hot_in.is_empty()
             && self.hot_out.is_empty()
             && self.hot_copies.is_empty()
+            && self.trimmed.is_empty()
     }
 }
 
@@ -959,6 +1012,9 @@ impl Paged {
                 want_in: Vec::new(),
                 want_out: Vec::new(),
                 hot_dirty: Vec::new(),
+                stale: bits(),
+                trimmed_bits: bits(),
+                trimmed: Vec::new(),
             }),
             given: AtomicU32::new(0),
             written: std::sync::atomic::AtomicBool::new(false),
@@ -1212,6 +1268,11 @@ impl Paged {
         if !plan.direct.is_empty() {
             self.map_direct(queue, buffer, &plan.direct);
         }
+        // Tiles given back ([`Paged::trim`]): mapped to nothing just above (or to new memory, if
+        // a refresh gave them some since); their old memory once the submissions in the air end.
+        if !plan.trimmed.is_empty() {
+            retire(Leaving { tiles: plan.trimmed.clone(), class: self.class });
+        }
         // Mode 4: after the tiles above (a tile given memory and made hot in one take ends on
         // the card), and ahead of the send's list, which fills the tiles moved to the card.
         if !plan.hot_out.is_empty() {
@@ -1414,7 +1475,12 @@ impl Paged {
         let mut copies: Vec<(usize, usize, usize)> = Vec::new();
         let mut holes: Vec<u32> = Vec::new();
         {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Mode 3: a refresh of a tile marked freed ([`Paged::freed_kept`]) unmarks it: the
+            // title uses the memory again, so it is not given back ([`Paged::trim`]).
+            if self.trims() {
+                Self::refreshed(&mut state, first, last);
+            }
             for tile in first..=last {
                 let (a, b) = self.span(tile);
                 let (pa, pb) = (from.max(a), to.min(b));
@@ -1468,6 +1534,10 @@ impl Paged {
                                     let cpu = run.cpu + (run.first + k) as usize * TILE as usize;
                                     state.at[tile as usize] = pack(run.place, run.first + k);
                                     state.cpu[tile as usize] = cpu;
+                                    if bit(&state.trimmed_bits, tile) {
+                                        clear_bit(&mut state.trimmed_bits, tile);
+                                        FREED[3].fetch_add(1, Ordering::Relaxed);
+                                    }
                                     set_bit(&mut state.mapped, tile);
                                     clear_bit(&mut state.card, tile);
                                     state.pending.push(tile);
@@ -1489,6 +1559,22 @@ impl Paged {
             }
         }
         let mut bytes = 0u64;
+        // Tiles whose title bytes lie in a pool of card memory the CPU maps (`DARNER_REBAR_POOLS`;
+        // a buffer across a pool's edge): read through the card in one go, not by the CPU (a
+        // microsecond a load; run `rebar-5`: 4 MB a frame here).
+        if crate::rebar_pool::any() {
+            let pooled: Vec<(usize, usize, usize)> =
+                copies.extract_if(.., |&mut (_, src, n)| crate::rebar_pool::contains(src as u64, n as u64)).collect();
+            if !pooled.is_empty() {
+                let reads: Vec<(usize, usize, *mut u8)> = pooled.iter().map(|&(dst, src, n)| (src, n, dst as *mut u8)).collect();
+                // SAFETY: each destination is a tile's CPU side of `n` bytes, written only here.
+                if unsafe { crate::rebar_pool::read_via_card(&reads) } {
+                    bytes += pooled.iter().map(|&(_, _, n)| n as u64).sum::<u64>();
+                } else {
+                    copies.extend(pooled);
+                }
+            }
+        }
         for (dst, src, n) in copies {
             crate::host::copy_mapped(dst as *mut u8, src as *const u8, n, false);
             bytes += n as u64;
@@ -1532,12 +1618,20 @@ impl Paged {
     /// Mode 3: the tiles [`Paged::write_direct`] gave memory whose mapping is not on the queue
     /// yet (sorted), for the plan of the next send ([`Plan::direct`]); none are left behind.
     pub(crate) fn take_pending(&self) -> Vec<u32> {
+        self.take_direct().0
+    }
+
+    /// [`Paged::take_pending`], and the pool tiles [`Paged::trim`] took from those tiles
+    /// ([`Plan::trimmed`]), taken together: they are retired only by the take that maps the
+    /// tiles that left them.
+    pub(crate) fn take_direct(&self) -> (Vec<u32>, Vec<(usize, u32, bool)>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut tiles = std::mem::take(&mut state.pending);
+        let trimmed = std::mem::take(&mut state.trimmed);
         drop(state);
         tiles.sort_unstable();
         tiles.dedup();
-        tiles
+        (tiles, trimmed)
     }
 
     /// Mode 3: the buffer is written straight in no more (a shader write was declared for it):
@@ -1548,26 +1642,129 @@ impl Paged {
         let was = self.direct.swap(false, Ordering::AcqRel);
         if was {
             STATS[23].fetch_add(1, Ordering::Relaxed);
+            // Its freed marks go: it is not trimmed any more ([`Paged::trim`]).
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = &mut *state;
+                let marked: u32 = state.freed.iter().map(|w| w.count_ones()).sum();
+                FREED[0].fetch_sub(u64::from(marked), Ordering::Relaxed);
+                state.freed.iter_mut().for_each(|w| *w = 0);
+                state.stale.iter_mut().for_each(|w| *w = 0);
+                state.trimmed_bits.iter_mut().for_each(|w| *w = 0);
+            }
         }
         was
     }
 
     /// Mode 3: of offsets `[from, to)` that the title freed, the bytes of tiles with memory: they
-    /// keep it (nothing is unmapped while the buffer lives).
-    pub(crate) fn freed_kept(&self, from: usize, to: usize) -> u64 {
+    /// keep it (nothing is unmapped while the buffer lives, unless [`trim_on`]). Of a buffer
+    /// written straight in (mode 3, not 4), the tiles with memory wholly inside are marked freed
+    /// until a refresh writes them ([`FREED`] 0; [`Paged::trim`] gives back those still marked).
+    ///
+    /// `mark`: the title's bytes there are gone (freed, decommitted, other pages mapped), not only
+    /// reprotected.
+    pub(crate) fn freed_kept(&self, from: usize, to: usize, mark: bool) -> u64 {
         let to = to.min(self.size as usize);
         if from >= to {
             return 0;
         }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // (Shared with writes straight in; [`Paged::end_direct`] clears the marks alone.)
+        let _gate = self.gate.read().unwrap_or_else(|e| e.into_inner());
+        let first_whole = (from as u64).div_ceil(TILE) as u32;
+        let end_whole = if to == self.size as usize { self.tiles } else { (to as u64 / TILE) as u32 };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mark = mark && self.trims() && !state.cpu.is_empty();
         let mut kept = 0u64;
         for tile in (from as u64 / TILE) as u32..=((to as u64 - 1) / TILE) as u32 {
             if state.at[tile as usize] != NOWHERE {
                 let (a, b) = self.span(tile);
                 kept += (to.min(b) - from.max(a)) as u64;
+                if mark && tile >= first_whole && tile < end_whole && !bit(&state.freed, tile) {
+                    set_bit(&mut state.freed, tile);
+                    FREED[0].fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         kept
+    }
+
+    /// Whether the buffer's tiles are marked freed and may be given back ([`Paged::trim`]): a
+    /// window written straight in, not one of mode 4's (whose hot tiles send from their tiles).
+    fn trims(&self) -> bool {
+        self.wrote.is_empty() && self.direct.load(Ordering::Acquire)
+    }
+
+    /// Tiles `first..=last` were written by a refresh: not marked freed any more.
+    fn refreshed(state: &mut State, first: u32, last: u32) {
+        let mut unmarked = 0u64;
+        for tile in first..=last {
+            if bit(&state.freed, tile) {
+                clear_bit(&mut state.freed, tile);
+                unmarked += 1;
+            }
+            clear_bit(&mut state.stale, tile);
+        }
+        if unmarked != 0 {
+            FREED[0].fetch_sub(unmarked, Ordering::Relaxed);
+        }
+    }
+
+    /// Mode 3 with [`trim_on`], a buffer written straight into: of the tiles marked freed (the
+    /// title freed their memory wholly and no refresh wrote them since), those already so at the
+    /// last call give their memory back: no memory from now on (they read zeros, as the title's
+    /// freed memory does; a refresh that brings bytes that are not zeros gives the tile memory
+    /// again and writes all of it from title memory, as for any tile without). Their mapping to
+    /// nothing goes to the queue at the next take, with the tiles' old memory, retired once that
+    /// mapping is on the queue ([`Paged::take_direct`], [`Plan::trimmed`]). The others marked are
+    /// noted for the next call. Returns the tiles given back.
+    ///
+    /// Holds off writes straight in while it looks (`gate`): no refresh has a tile's CPU address
+    /// in hand when the tile loses it.
+    pub(crate) fn trim(&self) -> u32 {
+        let _gate = self.gate.write().unwrap_or_else(|e| e.into_inner());
+        if !self.direct.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *state;
+        if state.cpu.is_empty() {
+            return 0;
+        }
+        let mut given_back = 0u32;
+        for w in 0..state.freed.len() {
+            let due = state.freed[w] & state.stale[w];
+            let mut left = due;
+            while left != 0 {
+                let tile = (w * 64) as u32 + left.trailing_zeros();
+                left &= left - 1;
+                let t = tile as usize;
+                if state.hot.get(t).is_some_and(|&h| h != NOWHERE) {
+                    continue;
+                }
+                let was = std::mem::replace(&mut state.at[t], NOWHERE);
+                if was == NOWHERE {
+                    continue;
+                }
+                state.cpu[t] = 0;
+                clear_bit(&mut state.mapped, tile);
+                let card = bit(&state.card, tile);
+                clear_bit(&mut state.card, tile);
+                clear_bit(&mut state.freed, tile);
+                set_bit(&mut state.trimmed_bits, tile);
+                state.trimmed.push((unpack(was).0, unpack(was).1, card));
+                state.pending.push(tile);
+                given_back += 1;
+            }
+            // Still marked (not refreshed since the title freed them): due at the next call.
+            state.stale[w] = state.freed[w];
+        }
+        if given_back != 0 {
+            self.given.fetch_sub(given_back, Ordering::Relaxed);
+            FREED[0].fetch_sub(u64::from(given_back), Ordering::Relaxed);
+            FREED[1].fetch_add(u64::from(given_back), Ordering::Relaxed);
+            FREED[2].fetch_add(1, Ordering::Relaxed);
+        }
+        given_back
     }
 
     /// Bytes `ranges` went up by a send: counted for the windows' line.
@@ -1579,11 +1776,18 @@ impl Paged {
 
     /// Mode 3: maps `tiles` (sorted) onto the memory [`Paged::write_direct`] chose for them, on
     /// `queue` ([`Paged::map_pairs`]).
+    ///
+    /// Each tile is mapped as it stands now: a tile given back since ([`Paged::trim`]) and given
+    /// no memory again maps nothing.
     fn map_direct(&self, queue: &ID3D12CommandQueue, buffer: &ID3D12Resource, tiles: &[u32]) {
         let pairs: Vec<(u32, u32)> = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             tiles.iter().map(|&tile| (tile, state.at[tile as usize])).collect()
         };
+        let nothing: Vec<u32> = pairs.iter().filter(|p| p.1 == NOWHERE).map(|p| p.0).collect();
+        if !nothing.is_empty() {
+            Self::null_mappings(queue, buffer, &nothing);
+        }
         let mapped = Self::map_pairs(queue, buffer, &pairs);
         STATS[22].fetch_add(mapped, Ordering::Relaxed);
     }
@@ -1877,6 +2081,17 @@ impl Drop for Paged {
                 HOT[7].fetch_add(1, Ordering::Relaxed);
             }
         }
+        // (Marks are made only while written straight in, and cleared when that ends.)
+        if self.direct.load(Ordering::Acquire) && self.wrote.is_empty() && !state.cpu.is_empty() {
+            let marked: u32 = state.freed.iter().map(|w| w.count_ones()).sum();
+            FREED[0].fetch_sub(u64::from(marked), Ordering::Relaxed);
+        }
+        // Tiles given back ([`Paged::trim`]) whose take never came: the card has let go of the
+        // buffer, so their memory goes back now.
+        for &(place, first, card) in &state.trimmed {
+            count_tile(self.class, card, false);
+            back.push((place, first, 1));
+        }
         for (tile, &at) in state.at.iter().enumerate() {
             if at == NOWHERE {
                 continue;
@@ -2127,6 +2342,25 @@ pub(crate) fn line() -> String {
             s[22],
             s[23],
             s[24] >> 20
+        ));
+    }
+    if mode() == 3 {
+        out.push_str(&freed_line());
+    }
+    out
+}
+
+/// Mode 3: the tiles under title memory freed now, and what [`trim_on`] gave back.
+pub(crate) fn freed_line() -> String {
+    let f: [u64; 4] = std::array::from_fn(|i| FREED[i].load(Ordering::Relaxed));
+    let mut out = format!("; tiles with memory under title memory the title freed now (no refresh since) {} MB", (f[0] * TILE) >> 20);
+    if trim_on() {
+        out.push_str(&format!(
+            "; trim (DARNER_PAGE_BUFFERS_TRIM, every {} frames): {} MB given back in all over {} sweeps, {} MB of those given memory again by a refresh",
+            trim_frames(),
+            (f[1] * TILE) >> 20,
+            f[2],
+            (f[3] * TILE) >> 20
         ));
     }
     out
@@ -2932,6 +3166,69 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
         drop(kept);
         eprintln!("{}", line());
     }
+    /// `DARNER_PAGE_BUFFERS_TRIM`'s bookkeeping, on the CPU: a tile whose title memory was freed
+    /// wholly is marked (a reprotection or a part of a tile marks nothing), a refresh unmarks it,
+    /// and only a tile still marked at a second trim gives its memory back: it maps nothing at the
+    /// next take, which hands out its old memory once, and a window that leaves the direct way
+    /// loses its marks.
+    #[test]
+    fn trim_gives_back_only_tiles_freed_and_unrefreshed_for_a_whole_sweep() {
+        let t = TILE as usize;
+        let paged = Paged::new((4 * t - 100) as u64, Class::Windows);
+        paged.state.lock().unwrap().cpu = vec![0; 4];
+        paged.direct.store(true, Ordering::Release);
+        {
+            let mut state = paged.state.lock().unwrap();
+            for tile in 0..4u32 {
+                state.at[tile as usize] = pack(0, tile);
+                state.cpu[tile as usize] = 0x1000 * (tile as usize + 1);
+                set_bit(&mut state.mapped, tile);
+            }
+        }
+        paged.given.store(4, Ordering::Relaxed);
+        let marked = |p: &Paged| (0..4u32).filter(|&i| bit(&p.state.lock().unwrap().freed, i)).collect::<Vec<u32>>();
+        // A reprotection marks nothing; half of tile 0 marks nothing.
+        paged.freed_kept(0, 4 * t, false);
+        paged.freed_kept(t / 2, t, true);
+        assert_eq!(marked(&paged), Vec::<u32>::new());
+        // Tiles 1..=3 freed (3, the last, is cut short: the end of the buffer counts).
+        paged.freed_kept(t, 4 * t - 100, true);
+        assert_eq!(marked(&paged), vec![1, 2, 3]);
+        // The first trim only notes them.
+        assert_eq!(paged.trim(), 0);
+        // A refresh of tile 2 (the title uses the memory again): not given back.
+        Paged::refreshed(&mut paged.state.lock().unwrap(), 2, 2);
+        assert_eq!(marked(&paged), vec![1, 3]);
+        assert_eq!(paged.trim(), 2);
+        {
+            let state = paged.state.lock().unwrap();
+            for tile in [1u32, 3] {
+                assert_eq!(state.at[tile as usize], NOWHERE);
+                assert_eq!(state.cpu[tile as usize], 0);
+                assert!(!bit(&state.mapped, tile));
+            }
+            assert_eq!(state.at[2], pack(0, 2));
+            assert_eq!(state.at[0], pack(0, 0));
+        }
+        assert_eq!(paged.bytes().0, 2 * TILE);
+        assert_eq!(paged.take_direct(), (vec![1, 3], vec![(0, 1, false), (0, 3, false)]));
+        assert_eq!(paged.take_direct(), (Vec::new(), Vec::new()));
+        // Nothing marked is left; tile 0, freed now, would wait a sweep. Leaving the direct way
+        // drops the mark, and a buffer not written straight in is never trimmed.
+        paged.freed_kept(0, t, true);
+        assert_eq!(marked(&paged), vec![0]);
+        assert!(paged.end_direct());
+        assert_eq!(marked(&paged), Vec::<u32>::new());
+        assert_eq!(paged.trim(), 0);
+        paged.freed_kept(0, t, true);
+        assert_eq!(marked(&paged), Vec::<u32>::new());
+        // (Nothing of the pool's: nothing to give back.)
+        let mut state = paged.state.lock().unwrap();
+        state.at.fill(NOWHERE);
+        state.mapped.fill(0);
+        state.trimmed.clear();
+    }
+
     /// Mode 3's bookkeeping, on the CPU: bytes freed under tiles with memory are counted (they keep
     /// it), the tiles waiting for their mapping come out sorted, once, and a buffer leaves the
     /// direct way once.
@@ -2952,10 +3249,10 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
             state.pending.extend([3, 1, 3]);
         }
         // Tile 0 has no memory; 1 has (from 100 bytes in on); 3, the last, is cut short.
-        assert_eq!(paged.freed_kept(0, 2 * t), t as u64);
-        assert_eq!(paged.freed_kept(t + 100, 2 * t + 5), (t - 100) as u64);
-        assert_eq!(paged.freed_kept(2 * t, 4 * t), (t - 100) as u64);
-        assert_eq!(paged.freed_kept(5, 5), 0);
+        assert_eq!(paged.freed_kept(0, 2 * t, true), t as u64);
+        assert_eq!(paged.freed_kept(t + 100, 2 * t + 5, true), (t - 100) as u64);
+        assert_eq!(paged.freed_kept(2 * t, 4 * t, true), (t - 100) as u64);
+        assert_eq!(paged.freed_kept(5, 5, true), 0);
         assert_eq!(paged.take_pending(), vec![1, 3]);
         assert_eq!(paged.take_pending(), Vec::<u32>::new());
         let left = STATS[23].load(Ordering::Relaxed);

@@ -1,8 +1,8 @@
 //! Lazy GPU-owned memory coherency (PAGE_NOACCESS trap + dedicated COPY-queue
 //! fence-ordered 64 KiB DMA readback, DARNER_GPU_OWNED=1).
 //! Dedicated COPY-queue readback transport architecture adapted from
-//! CHZM-SiliconFuse (Apache-2.0) by shiman1901, contributed under this
-//! repository's license.
+//! third-party work (Apache-2.0; see THIRD-PARTY-NOTICES.md), contributed
+//! under this repository's license.
 //!
 //! The eager path copies a title buffer's bytes back from the card after every
 //! submission that declared shader writes there. Most of those bytes are never

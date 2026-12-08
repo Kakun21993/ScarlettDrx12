@@ -210,6 +210,13 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1381,7 +1388,7 @@ fn v_sin_and_v_cos_f32_reduce_large_turns() {
 
 /// RDNA2 ISA 12.8, opcode 12: nearest integer with ties towards +infinity.
 /// The exact-sum cases were also measured on gfx1036 by Lyrnc:
-/// PR #605, comment 7123302580 in the work maintained by Marvisak.
+/// a contributor's fork
 #[test]
 fn v_cvt_rpi_i32_f32_rounds_without_an_intermediate_f32_sum() {
     let shader = build_valu_cs(&[vop1(0x00C, 0, vgpr(1))]);
@@ -2397,6 +2404,13 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
 
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2610,6 +2624,13 @@ fn build_table_typed_cs(
     })?;
     let shader = HostShader {
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2643,6 +2664,47 @@ fn table_buffer(kind: ResourceType, entry: u32) -> UsedResource {
 #[test]
 fn unaligned_raw_table_views_add_the_remainder_and_obey_logical_bounds() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    super::shader::with_view_start_fast(false, unaligned_raw_table_views);
+}
+
+/// DARNER_VIEW_START_FAST: the same reads and writes, as the card runs them,
+/// for views that start early (bias 4, 8, 12) and an aligned one (16), with
+/// the negative offset that must stay out of the view.
+#[test]
+fn fast_view_starts_add_the_remainder_and_obey_logical_bounds() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    super::shader::with_view_start_fast(true, unaligned_raw_table_views);
+}
+
+/// DARNER_VIEW_START_FAST: no size query and no select on the address of
+/// any access; the remainder (0 for an aligned view) is still added to
+/// every access, after a minimum.
+#[test]
+fn fast_view_starts_skip_the_size_query_and_the_address_selects() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if !super::view_start_remainder() {
+        return;
+    }
+    let (body, used) = unaligned_raw_table_body();
+    let census = |fast: bool| {
+        let shader = super::shader::with_view_start_fast(fast, || {
+            super::bitcode::census::counting(|| build_table_typed_cs(&body, used.clone()))
+        }).expect("lower");
+        let counts = super::bitcode::census::take(&shader.dxil).expect("census of the module").counts;
+        let kind = |name: &str| counts[super::bitcode::census::KINDS.iter().position(|k| *k == name).unwrap()];
+        (kind("dimensions"), kind("select") + kind("guard_select"), kind("buffer_load") + kind("buffer_store"))
+    };
+    let (dims, selects, accesses) = census(false);
+    let (fast_dims, fast_selects, fast_accesses) = census(true);
+    assert!(dims > 0, "the checked path asks each view's size");
+    assert_eq!(fast_dims, 0, "the fast path asks no view's size");
+    assert_eq!(fast_accesses, accesses, "the same accesses");
+    // The checked path picks each address by a select; the fast path adds.
+    assert!(selects > 0, "the checked path selects addresses");
+    assert_eq!(fast_selects, 0, "the fast path selects no address ({accesses} accesses)");
+}
+
+fn unaligned_raw_table_body() -> (Vec<u32>, Vec<UsedResource>) {
     let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
     body.extend(s_load_dwordx4_off(12, 4, 32));
     body.extend(s_load_dwordx4_off(16, 4, 64));
@@ -2663,10 +2725,17 @@ fn unaligned_raw_table_views_add_the_remainder_and_obey_logical_bounds() {
     for entry in &mut used {
         entry.stride = 4;
     }
+    (body, used)
+}
+
+fn unaligned_raw_table_views() {
+    let (body, used) = unaligned_raw_table_body();
     let shader = build_table_typed_cs(&body, used).expect("lower");
     assert!(shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES));
+    let mut ran = 0;
     for (label, warp) in [("hardware", false), ("WARP", true)] {
         let Ok(host) = Host::new(warp) else { continue };
+        ran += 1;
         let (root, pso) = host.compute_pipeline(&shader).expect("pipeline with view metadata");
         for stride in [4u32, 8, 12, 24, 36, 68, 16, 4] {
             let first = (stride & !15) / 4;
@@ -2698,6 +2767,7 @@ fn unaligned_raw_table_views_add_the_remainder_and_obey_logical_bounds() {
             assert_eq!(words[0], expected, "{label} stride {stride} writes and guard bytes");
         }
     }
+    assert!(ran > 0, "no device ran the views");
 }
 
 #[test]
@@ -2886,8 +2956,8 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
 }
 
 /// Non-`d16` typed loads (`buffer_load_format_x`) are used by
-/// `CS_BlendshapeTranslationsHSSGraphOutputExtract` (reading `HSSGraphOut`
-/// `R16_UINT`) and `CS_PedStandardSkinning_*` (reading bone indices). Verify
+/// the blend shapes' graph output extraction (reading its graph output
+/// `R16_UINT`) and the characters' skinning (reading bone indices). Verify
 /// exact integer bits for `R16_UINT`, `R16_SINT`, and `R32_UINT`.
 #[test]
 fn typed_non_d16_table_load_preserves_integer_bits() {
@@ -3580,6 +3650,13 @@ fn add_scc_carry_in_table_and_code_addresses_runs_on_host() {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -3739,6 +3816,13 @@ fn build_cube_cs(body: &[u32], uav_dwords: u8) -> HostShader {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -4091,6 +4175,13 @@ fn three_xor_swap_tracks_table_through_vcc_and_64bit_pair() {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -4207,6 +4298,13 @@ fn global_loads_keep_each_lanes_offset_after_exec_is_restored() {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

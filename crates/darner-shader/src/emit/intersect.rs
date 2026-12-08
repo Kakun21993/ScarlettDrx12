@@ -61,7 +61,7 @@ pub(in crate::emit) fn note_program(container: &[u8]) {
     OCCLUSION.set(occlusion_program(container));
 }
 
-/// Whether a program's rays are shadow rays: `CS_RaytraceShadows_*` (the
+/// Whether a program's rays are shadow rays: the ray-traced shadow programs (the
 /// `_Mixed` variant, `0873f80dd84a3c5c`, among them). Such a program marks a
 /// ray occluded only when its walk ends on a triangle (it writes the ray's
 /// entry, with bit 15 set, on a hit and leaves it as it was otherwise), so
@@ -103,7 +103,7 @@ const OCCLUDER_AT: f32 = 0.996;
 /// With the structure builder off, ray-traced passes still run and walk
 /// unrehydrated packed memory. Answering no hit lets every ray leave on its
 /// first node test without loading `SLOT_MEMORY` or touching `SLOT_FAULTS`.
-/// Ported from `fxceless and contributors`.
+/// Ported from `a contributor's fork`.
 fn no_hit() -> bool {
     // Unit tests opt in via `TEST_NO_HIT` so existing traversal tests keep
     // running the full node test without environment mutation.
@@ -140,7 +140,7 @@ struct Ray {
 /// `DARNER_BVH_MISS=1`: the node test misses every node. While the title's
 /// structure builder is off its structures are never built, and a walk of
 /// what lies in their memory brings back garbage light (purple/magenta on
-/// plants). Ported from rorodev6's changes. Lowered as
+/// plants). Ported from a contributor's fork. Lowered as
 /// [`no_hit`] is: a box returns no child, anything else the triangle miss,
 /// and nothing is read, so a walk ends at its first node.
 /// Part of the translation: the shader cache keys on it
@@ -553,11 +553,14 @@ impl<'a> Lower<'a> {
         self.split64(a)
     }
 
-    /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
-    /// current block and leaves `self.cur` at the block it ends in.
+    /// The box test ([`bvh::boxes`]): four result dwords, the child pointers of the boxes the
+    /// ray enters before its extent ([`bvh::NONE`] for the others), nearest
+    /// entry first when `sort`, in child order otherwise; a box whose
+    /// minimum x is NaN is switched off. Starts in the current block and
+    /// leaves `self.cur` at the block it ends in.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
-        let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
+        let head = self.cur;
         let k5 = self.s.m.i32(5);
         let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
         let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
@@ -579,6 +582,7 @@ impl<'a> Lower<'a> {
         // of a dword first.
         self.cur = half_block;
         let words = self.bvh_node_words(at, None, 16, 12);
+        let half_block = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::with_capacity(24);
         for n in 0..24 {
@@ -621,7 +625,10 @@ impl<'a> Lower<'a> {
                 .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
             coords.push(phi);
         }
-        // The inverse direction held finite ([`bvh::boxes`]).
+        // The inverse direction held finite ([`bvh::boxes`]): an infinite inverse (a
+        // direction component of 0) would turn an origin exactly on a box's
+        // face into a NaN. (Maximum then minimum: a NaN becomes the lower
+        // bound, where a clamp would keep it.)
         let (most, least) = (
             self.s.m.f32(f32::MAX.to_bits()),
             self.s.m.f32((-f32::MAX).to_bits()),
@@ -686,7 +693,13 @@ impl<'a> Lower<'a> {
     }
 
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
-    /// four result dwords, made in the current block.
+    /// four result dwords, made in the current block: the
+    /// hit distance's numerator, the denominator, and the numerators of the
+    /// weights I and J; [`bvh::MISS`] otherwise. Watertight: the vertices
+    /// are sheared so the ray runs along its largest axis, and the signs of
+    /// the three edge functions decide, so a ray between two triangles that
+    /// share an edge cannot miss both. Any NaN misses, and so does a
+    /// triangle seen edge-on.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);

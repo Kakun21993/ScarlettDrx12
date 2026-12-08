@@ -235,15 +235,23 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
 /// once a title is seen to render for the mode it is given.
-fn display_size() -> (u32, u32) {
+/// (`compose::output_mode` sizes the output by it with `DARNER_OUTPUT_MODE=1`.)
+pub(crate) fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
         let asked = std::env::var("DARNER_DISPLAY_MODE").ok().and_then(|v| {
             let (w, h) = v.trim().split_once(['x', 'X'])?;
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
         });
+        // `DARNER_PORTED_NATIVE_MODE=1` (the ported way, off by default): without
+        // `DARNER_DISPLAY_MODE`, report the native output size the launcher
+        // picked at startup (`darner_core::NATIVE_OUTPUT`) instead of 4K.
+        let native = || {
+            std::env::var_os("DARNER_PORTED_NATIVE_MODE").is_some_and(|v| v == "1")
+        };
         let size = match asked {
             Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
+            _ if native() => darner_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160)),
             _ => (3840, 2160),
         };
         tracing::info!(width = size.0, height = size.1, "display mode reported to the title");

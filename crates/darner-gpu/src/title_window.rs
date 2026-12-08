@@ -1,4 +1,4 @@
-//! `DARNER_DLSS_WINDOW_HOLD=1` (on in play mode, CodeFloe #238, #291): the title's address window kept
+//! `DARNER_DLSS_WINDOW_HOLD=1` (on in play mode, old tracker #238, #291): the title's address window kept
 //! whole while NVIDIA's libraries load.
 //!
 //! The title reserves its memory in [4 GiB, 128 GiB) (`darner_hle::modules::xmem`), the window

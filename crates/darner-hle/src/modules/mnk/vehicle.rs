@@ -2,7 +2,7 @@
 //!
 //! Darner already maps forward/back to throttle/brake and sends mouse inputs
 //! through a separate overlay. With the shipped bindings, Space instead sends
-//! X and the lean keys also send their on-foot buttons. Like larp v1.1.0
+//! X and the lean keys also send their on-foot buttons. Like the port source
 //! (`modules/gameinput/mouse.rs`), reserve these keys before building the pad
 //! so a different key bound to the same button can still press it.
 

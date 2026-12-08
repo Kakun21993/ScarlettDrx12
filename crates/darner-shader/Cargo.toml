@@ -11,6 +11,8 @@ publish.workspace = true
 blake3.workspace = true
 thiserror.workspace = true
 zlib-rs.workspace = true
+# Profiling zones (from the port source; `tracy` feature of `darner-tracy`).
+darner-tracy.workspace = true
 
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
@@ -32,6 +34,8 @@ windows = { workspace = true, optional = true, features = [
     "Win32_Graphics_Dxgi_Common",
 ] }
 
+# The tests that run translations on the host GPU (`emit::buffer_tests`),
+# through `emit::host`.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",

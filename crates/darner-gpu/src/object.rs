@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -56,6 +56,11 @@ impl Object {
             bits: 0,
             refs: AtomicU32::new(0),
         }
+    }
+
+    /// The object's function table: which kind of object it is.
+    pub(crate) fn table(&self) -> *const *const () {
+        self.functions
     }
 }
 
@@ -120,8 +125,7 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 }
 
 /// A reference more to `this` only while it still has one: `false` if it is
-/// being released (its count reached 0) or would overflow `u32::MAX`. From
-/// CuteBooty and contributors (after fxceless, darner-fork d4a528ba), for
+/// being released (its count reached 0) or would overflow `u32::MAX`. From a contributor's fork, for
 /// [`crate::resource::alias_of`].
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn add_ref_alive(this: This) -> bool {
@@ -165,7 +169,7 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     };
     // SAFETY: the title passes an interface id (null is tolerated).
     let iid = unsafe { iid.as_ref() }.map(guid_text).unwrap_or_default();
-    tracing::warn!(object = KINDS[kind], %iid, "unknown interface");
+    tracing::warn!(object = KINDS[kind], %iid, "interface: not known, none is given");
     // SAFETY: checked non-null.
     unsafe { out.write(std::ptr::null()) };
     hr
@@ -202,22 +206,30 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_held::<T, ()>(this, || ())
+}
+
+/// [`release_boxed`] for an object that others find by its address in a
+/// list of their own: at the last reference, and only then, `hold` is
+/// called before the object is freed and what it returns is dropped after
+/// (the locks under which those others read the object, the object taken
+/// off their list under them).
+pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
-            let address = this as usize;
-            let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
-            {
+            let held = hold();
+            // No lock while no object holds private data (the port source, 78e65bc).
+            if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
                 let mut data = private_data();
-                // An object's IDs are contiguous in key order. Seek directly to
-                // them so releases don't visit private data held by other objects.
-                while let Some((&key, _)) = data.range(keys.clone()).next() {
-                    data.remove(&key);
+                if remove_private_data_from(&mut data, this as usize) != 0 {
+                    PRIVATE_LEN.store(data.len(), Ordering::Release);
                 }
             }
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+            drop(held);
             0
         }
         Ok(n) => n - 1,
@@ -227,9 +239,25 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
+/// The entries in [`PRIVATE`], stored under its lock: read without it, 0
+/// lets a lookup or a release skip the lock (the port source, 78e65bc).
+static PRIVATE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Removes every entry of the object at `address` and says how many. An
+/// object's ids are contiguous in key order: the walk seeks straight to
+/// them and does not visit other objects' data.
+fn remove_private_data_from(map: &mut BTreeMap<(usize, Iid), Vec<u8>>, address: usize) -> usize {
+    let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
+    let mut removed = 0;
+    while let Some((&key, _)) = map.range(keys.clone()).next() {
+        map.remove(&key);
+        removed += 1;
+    }
+    removed
 }
 
 extern "system" fn get_private_data(
@@ -242,6 +270,10 @@ extern "system" fn get_private_data(
     let (Some(id), Some(size)) = (unsafe { (id.as_ref(), size.as_mut()) }) else {
         return E_INVALIDARG;
     };
+    if PRIVATE_LEN.load(Ordering::Acquire) == 0 {
+        *size = 0;
+        return NOT_FOUND;
+    }
     let map = private_data();
     let Some(value) = map.get(&(this as usize, *id)) else {
         *size = 0;
@@ -279,6 +311,7 @@ extern "system" fn set_private_data(
         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
         map.insert((this as usize, id), value.to_vec());
     }
+    PRIVATE_LEN.store(map.len(), Ordering::Release);
     S_OK
 }
 
@@ -291,8 +324,26 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
     f
 }
 
-/// The object methods' name setter: names only reach our log.
+/// The names the title gave its objects, by object, while host objects are
+/// named (`crate::host::names_on`): each is taken by the naming of the
+/// object's host copy ([`title_name`]).
+static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+
+/// The name the title gave object `this`, once: for the name of its host
+/// copy. (Taken, not read: an object that ends with its name still here
+/// would hand it to the next one made at its address.)
+pub(crate) fn title_name(this: This) -> Option<String> {
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize))
+}
+
+/// The object methods' name setter: names reach our log, and the host copy
+/// made after it where host objects are named.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
+    // Nothing to do when the line is not written and host objects are not
+    // named: no walk of the name, no allocation (the port source, 78e65bc).
+    if !tracing::enabled!(tracing::Level::TRACE) && !crate::host::names_on() {
+        return S_OK;
+    }
     let name = if name.is_null() {
         String::new()
     } else {
@@ -301,7 +352,15 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
         // SAFETY: `len` units were just read.
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
     };
-    tracing::debug!(object = ?this, %name, "named");
+    tracing::trace!(object = ?this, %name, "object: named");
+    if crate::host::names_on() && !name.is_empty() {
+        static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !COUNTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!(%name, "object names: the title names its objects, the first");
+        }
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        named.get_or_insert_default().insert(this as usize, name);
+    }
     S_OK
 }
 
@@ -598,6 +657,28 @@ mod tests {
                 assert_eq!(release(object), 0);
             }
         }
+    }
+
+    #[test]
+    fn remove_private_data_from_removes_only_target_object_entries() {
+        let mut map = BTreeMap::new();
+        let id_a = guid(1, 2, 3, [4; 8]);
+        let id_b = guid(5, 6, 7, [8; 8]);
+        let id_max = [u8::MAX; 16];
+        let id_zero = [0u8; 16];
+
+        map.insert((0x1000, id_a), vec![1]);
+        map.insert((0x2000, id_zero), vec![2]);
+        map.insert((0x2000, id_a), vec![3]);
+        map.insert((0x2000, id_b), vec![4]);
+        map.insert((0x2000, id_max), vec![5]);
+        map.insert((0x3000, id_a), vec![6]);
+
+        assert_eq!(remove_private_data_from(&mut map, 0x2000), 4);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&(0x1000, id_a)).map(Vec::as_slice), Some(&[1][..]));
+        assert_eq!(map.get(&(0x3000, id_a)).map(Vec::as_slice), Some(&[6][..]));
+        assert_eq!(remove_private_data_from(&mut map, 0x2000), 0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Host FidelityFX upscaling, adapted from Marvisak and contributors PR #2751
+//! Host FidelityFX upscaling, adapted from an upstream report
 //! (GPL-3.0-or-later). Enabled explicitly and independent of DLSS.
 
 use super::*;
@@ -263,7 +263,7 @@ pub(super) fn create(
             }),
         );
     // Which upscaler AMD's DLL chose for this card (FSR 4 on RDNA 4, FSR 3.1
-    // elsewhere): logged, and shown in the F3 panel (port of RB-404 and contributors 0061fa29).
+    // elsewhere): logged, and shown in the F3 panel (port of a contributor's fork).
     let provider = provider_version(api, context);
     tracing::info!(
         render = ?asked.max_render,
@@ -400,8 +400,8 @@ pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32>
 
 /// FSR's sharpness (RCAS, 0 to 1) from `DARNER_SHARPEN`'s text: the strength the
 /// layer's sharpening after DLSS takes (`darner_gpu`'s `sharpen`, 0 to 2, set live by
-/// the F1 menu's SHARPEN AMOUNT, which writes the variable), given to FSR as larp
-/// v1.1.0 does (`reference/larp/crates/larp-gpu/src/fsr.rs:388-390`). Above 1, FSR's
+/// the F1 menu's SHARPEN AMOUNT, which writes the variable), given to FSR as the port source
+/// v1.1.0 does (`reference/port-source/crates/*-gpu/src/fsr.rs:388-390`). Above 1, FSR's
 /// own most; anything that is not a number, 0 (off).
 fn sharpness(value: Option<&str>) -> f32 {
     value

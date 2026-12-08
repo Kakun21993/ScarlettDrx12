@@ -5,6 +5,14 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+#[cfg(test)]
+thread_local! {
+    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
+    /// ([`Shader::heap_handle`]), for tests. (Ported from larp (larpcity),
+    /// commit 0d2f75b.)
+    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -29,6 +37,48 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// Table buffers (the host's `DARNER_TABLE_BUFFERS=shader`, off by default; told by
+/// [`set_table_buffers`]): a buffer shader view a program reads through a descriptor table at
+/// an entry it names in its code is resolved from the host's card tables of the title's views
+/// (`darner-gpu`'s `table_buffers::rows`, `docs/table-buffers.md`) and read through the view
+/// of the piece of memory that holds its bytes, when the tables say they can; else through the
+/// host's view at the table's slot, as without the setting. Off, no translation changes.
+static TABLE_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: the null slot [`table_buffers_null`] gives (the setting on).
+    pub(crate) static TABLE_BUFFERS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`TABLE_BUFFERS`]: set by the host before its first translation.
+pub fn set_table_buffers(on: bool) {
+    TABLE_BUFFERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TABLE_BUFFERS`].
+pub fn table_buffers() -> bool {
+    TABLE_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Host view slots the table buffers take just below the null slot: 48 pool views, 64 piece
+/// views, the heap twin, the entry rows, the shape rows (`darner-gpu`'s
+/// `table_buffers::rows::FIXED`, layout `"tbr2"`).
+pub const TABLE_BUFFER_SLOTS: u32 = 115;
+
+/// With [`table_buffers`] and a view heap limit that leaves room for its slots: the null slot
+/// `N` they are counted from (pool view `v` at `N - 115 + v`, piece view `s` at `N - 67 + s`,
+/// the twin at `N - 3`, the entry rows at `N - 2`, the shape rows at `N - 1`). `None`: no
+/// translation reads them.
+pub(crate) fn table_buffers_null() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(null) = TABLE_BUFFERS_HERE.get() {
+        return Some(null);
+    }
+    let null = view_heap_limit();
+    (table_buffers() && null > TABLE_BUFFER_SLOTS).then_some(null)
+}
+
 /// Root SRV of guest buffer addresses by resource-heap slot. The first
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.
@@ -48,14 +98,162 @@ pub fn view_start_remainder() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_REMAINDER").is_none_or(|v| v != "0"))
 }
+
+/// 2026-12-08: with [`view_start_remainder`], an access through a view that
+/// may start early costs two operations, `min(byte, VIEW_START_FAR) + start`,
+/// instead of the size query and the check against the logical size before
+/// every access. A widened view on the host holds exactly the start remainder
+/// and the console view's bytes ([`VIEW_START_SHIFT`]), so the card's own
+/// bounds check of the descriptor stops an access past the console view's
+/// end; the minimum keeps a "negative" offset (`x - 4` at `x = 0`) from
+/// wrapping onto the remainder's bytes. A view that starts aligned adds 0.
+/// The dwords of one console load stay `base + 4k` of one base, which the
+/// driver can join. DARNER_VIEW_START_FAST=1 turns it on (default off).
+pub fn view_start_fast() -> bool {
+    #[cfg(test)]
+    if let Some(on) = VIEW_START_FAST_FOR_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_FAST").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: [`view_start_fast`] for this thread.
+    static VIEW_START_FAST_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: runs `f` with [`view_start_fast`] set to `on` on this thread
+/// (a translation runs on the thread that asks for it).
+#[cfg(test)]
+pub(crate) fn with_view_start_fast<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let old = VIEW_START_FAST_FOR_TEST.replace(Some(on));
+    let r = f();
+    VIEW_START_FAST_FOR_TEST.set(old);
+    r
+}
+
+/// Under [`view_start_fast`], the byte a console offset at or past it reads
+/// from: past every host buffer view (D3D12 lets one hold at most 2^27
+/// dwords), with room for the start remainder and the dwords of the longest
+/// console load after it, so the sum never wraps.
+pub const VIEW_START_FAR: u32 = 1 << 31;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
-/// (After commit 4243a96a from Marvisak and contributors.)
+/// (After upstream.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: [`VIEW_SIGNED`] without [`VIEW_INTEGER`]
+/// (no buffer view has it), the word of a view heap slot that shows a host
+/// ray-tracing structure (`darner_gpu`'s `HostHeap::refresh_tlas`), and of
+/// no other slot: every other making of the slot writes its own word. A
+/// program that picks a structure from the view heap traces only a slot
+/// with it and takes any other as a miss: another descriptor read as a
+/// structure is undefined, and on AMD RDNA 2 the walk took its bytes as a
+/// node address and removed the device at the world's first frames. Only
+/// with [`view_start_remainder`] (where every making writes the word).
+/// (Ported from larp (larpcity), commit d6fd4bf, its `SHIFT_STRUCTURE`.)
+pub const VIEW_STRUCTURE: u32 = VIEW_SIGNED;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+
+/// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
+/// reads a buffer through a descriptor from a table or the view heap: a raw
+/// buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the
+/// bytes (0, 4, 8 or 12) by which the raw view at host view heap slot `i`
+/// begins before the console's view it was made from (0 for any other
+/// kind of view). D3D12 requires a raw view to begin on 16 bytes; the
+/// console's untyped views (structured and raw) begin on any dword (the
+/// instance culling's index lists), so the host makes each from
+/// the 16 bytes at or below its start. The shader adds the dword to every
+/// byte offset through such a view, except where the sum passes 2^32 (an
+/// offset the console finds outside the view stays outside it), and takes
+/// it from the bytes a size query reports. Root views have their own
+/// dword for it ([`USER_VIEW_BIAS`]).
+pub const SLOT_SHIFTS: u8 = 253;
+
+/// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
+/// slots the host binds for the stage: a view table's user-data dword is
+/// the byte offset of the table's list there times 8, and the descriptor at
+/// byte `b` of the table (its address as the console code computes it) is
+/// the view at the heap slot in dword `b / 32` of the list. A stage that
+/// reads a view table's descriptor lists the slot in
+/// [`super::HostShader::root_srvs`]. Sampler tables are not read through
+/// lists.
+///
+/// The dword of a constant view says where its constants lie, and the
+/// shader reads them as raw bytes: with [`CONSTANTS_IN_HEAP`] set, at the
+/// offset in its low 28 bits, in units of 16 bytes, of the raw view at
+/// heap slot [`heap_view_slot`]; otherwise at byte 0 of the raw view at the
+/// heap slot the dword names.
+///
+/// The dword of a buffer view may say the same of the view's bytes
+/// ([`BYTES_IN_HEAP`]), except where the shader takes the dword as a slot
+/// alone ([`super::HostShader::slot_views`]): the host then makes no view
+/// of them.
+/// (the port source used `t252`, which is Darner's [`SLOT_TABLE_STRIDES`].)
+pub const SLOT_TABLES: u8 = 251;
+
+/// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
+/// that says its constants lie in title memory the card reads in place.
+pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
+
+/// The bit of a buffer view's dword in a table's list ([`SLOT_TABLES`])
+/// that says its bytes lie in title memory the card reads in place, in the
+/// form of [`CONSTANTS_IN_HEAP`]: the view's first byte is at the offset in
+/// the dword's low 28 bits, in units of 16 bytes, of the raw view at heap
+/// slot [`heap_view_slot`]. The view has no end there: a read past its
+/// bytes reads what lies after them in the title's memory. At no entry of
+/// [`super::HostShader::slot_views`].
+pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
+
+/// The most bytes the view at [`heap_view_slot`] may show: a list's dword
+/// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
+/// translation keeps the byte offset of every raw load below 2^31 - 64.
+pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
+
+/// The view-heap slot of the raw view of the title memory the card reads
+/// in place (the title's graphics heap), which a table's constants are
+/// read through by offset ([`CONSTANTS_IN_HEAP`]): the first slot past the
+/// null slot that ends the title's slots ([`view_title_limit`]), the same
+/// in every shader translated under one limit. The host makes the view
+/// there once and never again.
+pub fn heap_view_slot() -> u32 {
+    view_title_limit() + 1
+}
+
+/// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
+/// two; an entry is four dwords.
+pub const LOOP_REPORT_ENTRIES: u32 = 1 << 16;
+
+/// The view-heap slot of the loop report's buffer ([`super::loop_report`]):
+/// the slot after [`heap_view_slot`], the same in every shader translated
+/// under one limit. The host shows the buffer there, writable; where it
+/// does not, the slot is null and the stores do nothing.
+pub fn loop_report_slot() -> u32 {
+    heap_view_slot() + 1
+}
+
+/// What the loop at console offset `offset` of program `hash` stores when a
+/// lane of it is stopped by the iteration limit: the entry it stores to,
+/// and the entry's dwords (the hash's halves, the offset, and the three
+/// exclusive-ored with a mark, by which [`loop_report_read`] tells an entry
+/// two programs wrote at once from a whole one).
+pub fn loop_report_entry(hash: u64, offset: u32) -> (u32, [u32; 4]) {
+    let (hi, lo) = ((hash >> 32) as u32, hash as u32);
+    let entry = (lo ^ offset.wrapping_mul(0x9e37_79b1)) & (LOOP_REPORT_ENTRIES - 1);
+    (entry, [hi, lo, offset, hi ^ lo ^ offset ^ LOOP_REPORT_MARK])
+}
+
+const LOOP_REPORT_MARK: u32 = 0x4c4f_4f50;
+
+/// The program and loop offset of a loop report entry, if it is whole
+/// ([`loop_report_entry`]).
+pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
+    (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
+}
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -105,11 +303,24 @@ pub const SLOT_PAIR_MISSES: u8 = 250;
 /// the host binds to the host structure it built for the console one the
 /// title's descriptor names. Twelve slots, `t230..=t241`: below our own root
 /// views (250 and up), above any title root parameter.
-/// (Ported from Leslie-d-a and contributors 570a7f7c; original by
-/// dakisback2 and contributors 85b0b11b, which used `t240..=t251`.)
+/// (Ported from a contributor's fork, which used `t240..=t251`.)
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
+/// With `DARNER_HW_RT_POSITIONS=1` (`rayquery.rs`): the root UAV
+/// `u<SLOT_HIT_POOL>` in [`ROOT_CBV_SPACE`], read only, is the host's pool of
+/// hit-triangle positions (`darner-gpu`'s `hwrt::larp`), and the root UAV
+/// `u<SLOT_HIT_ARRAYS + k>` the instance array of the top level bound at
+/// `t<SLOT_TLAS_BASE + k>`: one dword an instance, the pool offset of the
+/// copy of the bottom level it names (`u32::MAX`: none). At such an offset:
+/// dword 0 the geometry count G, dwords 1..=G each geometry's first triangle,
+/// dword G + 1 the triangles in all; triangle `n` at byte `4 * (G + 2) + 36 *
+/// n`, three float3 positions, the geometry's transform applied. The user-data
+/// dword [`USER_HIT_POSITIONS`] gives the pool's size. (The layout is
+/// CNF-Larp's, `larp-gpu`'s `rt`, GPL-3.0.)
+pub const SLOT_HIT_POOL: u8 = 254;
+/// See [`SLOT_HIT_POOL`]: the first of twelve root UAVs, beside the structures'.
+pub const SLOT_HIT_ARRAYS: u8 = SLOT_TLAS_BASE;
 
 /// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
 pub const PAIR_MISS_ENTRIES: u32 = 256;
@@ -168,6 +379,37 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host computes with [`table_buffers`]: for
+/// the descriptor table of root parameter `slot`, the title address of its first record over
+/// 32 (records are 32 bytes; the title's graphics heap lies below 4 GiB), or `u32::MAX` when
+/// not known. Unknown, the program reads every view of the table through the host's slots,
+/// as without the setting.
+pub const USER_TABLE_INDEX: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host computes: the bytes
+/// of the pool of hit-triangle positions bound at [`SLOT_HIT_POOL`] and the
+/// instance arrays beside it, 0 when they are not bound (no pool): the
+/// program then reads neither and keeps its made-up triangle.
+pub const USER_HIT_POSITIONS: u32 = 0x10A;
+
+// Codes from the port source's port start at 0x110: in the port source they were 0x104 (group
+// base, Darner's USER_ROOT_ADDRESS), 0x105..=0x108 (`sites::USER_RTAS`,
+// over Darner's 0x105, 0x106 and 0x108) and 0x109 (quad mask, moved with
+// the rest). `sites::USER_RTAS` belongs at 0x112.
+/// `RootType::Other` code of a user-data dword the host sets: the number of
+/// the first thread group in x. The console dispatches any number of groups
+/// in one dimension; the host at most 65,535, so a larger dispatch runs in
+/// parts, each with the groups before it here. Asked for by compute programs
+/// that are told the x number alone (the one-dimensional ones).
+pub const USER_GROUP_BASE: u32 = 0x110;
+/// `RootType::Other` code of a user-data dword the host sets: the pixels of
+/// a 2 x 2 quad the draw enables (the title's quad sample mask), bit
+/// `(x & 1) | (y & 1) << 1` for the pixel at window position (x, y). Asked
+/// for by the quad mask variant of a pixel program
+/// (`super::translate_quad_masked`) and by the pixel stage a pipeline
+/// without one gets in its variant (`super::quad_mask_ps`). The same bits as
+/// Darner's [`USER_PIXEL_MASK`]: a host that sets one sets both.
+/// (`sites::USER_RTAS` is to take 0x112 to 0x115.)
+pub const USER_QUAD_MASK: u32 = 0x111;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -187,12 +429,16 @@ pub(crate) mod flags {
     pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
+    /// The port source's name for [`EARLY_DEPTH_STENCIL`]: ForceEarlyDepthStencil (no `SFI0` bit).
+    pub const EARLY_DEPTH: u64 = EARLY_DEPTH_STENCIL;
+    // (the port source's RAYTRACING_TIER_1_1, for `crate::emit::sites`' inline ray queries,
+    // and ROVS, for `Shader::ordered_views`, are the ones above.)
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
 /// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1).
-/// (Ported from Leslie-d-a and contributors 570a7f7c; original by dakisback2 85b0b11b.)
+/// (Ported from a contributor's fork.)
 #[allow(dead_code)]
 pub(crate) mod rq_op {
     pub const ALLOCATE: u32 = 178;
@@ -319,6 +565,38 @@ pub fn constants_raw() -> bool {
     *ON.get_or_init(|| std::env::var("DARNER_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// With [`table_cbv_root`]: the first root SRV `t<n>` in [`ROOT_CBV_SPACE`] of a constant
+/// buffer the shader reads through a descriptor table, read as raw bytes from where the host
+/// binds it as a root view (`t192..=t229`: below the ray-tracing structures' range, above any
+/// title root parameter). The host keeps its own register numbers apart from the title's slots.
+pub const SLOT_TABLE_CBV_BASE: u8 = 192;
+/// Last register of [`SLOT_TABLE_CBV_BASE`]'s range.
+pub const SLOT_TABLE_CBV_MAX: u8 = 229;
+/// Constant buffers of one stage bound as root views at most (two dwords each of the root
+/// signature's 64); the others are read through their tables as before.
+pub const TABLE_CBV_STAGE_MAX: usize = 6;
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`table_cbv_root`].
+    pub(crate) static TABLE_CBV_ROOT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_TABLE_CBV_ROOT=1` (off by default): a constant buffer a shader reads through a
+/// descriptor table, at a dword of the table the code names, only by scalar loads at offsets
+/// the code names, is read from a root SRV ([`SLOT_TABLE_CBV_BASE`]) the host binds at every
+/// draw, instead of through the table: such a table no longer needs slots of its own for its
+/// constant buffers. A root SRV starts on any 4 bytes, so the title's 16-byte constants are
+/// bound where they lie. Part of the translation: the shader cache keys on the switch.
+pub fn table_cbv_root() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_CBV_ROOT_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_TABLE_CBV_ROOT").is_some_and(|v| v == "1"))
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
@@ -326,6 +604,22 @@ pub fn raw_views() -> u32 {
         return first;
     }
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The end of the title's slots in the host's view heap, itself a null
+/// slot (0: none). The host's own regions lie past it,
+/// so an index a program computes into the heap (root type `ResourceHeap`)
+/// is clamped to it; indices read from a table's list are not.
+static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// See [`TITLE_LIMIT`].
+pub fn set_view_title_limit(null_slot: u32) {
+    TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TITLE_LIMIT`].
+pub fn view_title_limit() -> u32 {
+    TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) struct Shader {
@@ -359,6 +653,8 @@ pub(crate) struct Shader {
     pub nonuniform_handles: u32,
     /// Whether any descriptor-heap UAV handle (`props.0 & 0x1000 != 0`) was created.
     pub has_heap_uav: bool,
+    /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
+    pub ordered_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -373,6 +669,45 @@ pub(crate) struct Shader {
 }
 
 impl Shader {
+    /// Whether a compute shader's thread group is declared as one row (see
+    /// [`Shader::host_threads`]).
+    ///
+    /// the ported way, behind `DARNER_PORTED_FLAT_GROUP=1` (off by default): Darner
+    /// declares the console's group as it is (always false here then).
+    pub fn flat_group(&self) -> bool {
+        if !ported_flat_group() {
+            return false;
+        }
+        match (self.threads, self.wave_size, self.mesh) {
+            (Some(t), Some(wave), None) => {
+                wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// The thread group the DXIL declares: the console's, except that a
+    /// compute shader requiring a wave size its group's width is not a
+    /// multiple of (8x4 threads in waves of 32) declares the same threads
+    /// in one row, and takes each thread's place in the console's group
+    /// from its flat index.
+    ///
+    /// Such a shader takes a host wave to hold a wave-aligned run of the
+    /// group's flat thread indices (`Lower::thread_id`). D3D12 drivers form
+    /// waves that way. Vulkan promises full subgroups only to a compute
+    /// shader whose group width is a multiple of the subgroup size, and
+    /// vkd3d-proton asks for them only then (`state.c`: `cs_workgroup_size[0]
+    /// % subgroup_size_alignment`); otherwise the lanes of a wave are the
+    /// driver's choice, two threads can take the same place in the group,
+    /// and the title's ray-tracing programs, which keep a stack per thread
+    /// in shared memory, never finish (seen
+    /// under Proton on an NVIDIA GPU: the submission stood on
+    /// the card until the title's watchdog ended the run).
+    pub fn host_threads(&self) -> Option<[u32; 3]> {
+        let t = self.threads?;
+        Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
+    }
+
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
         let void = m.void();
@@ -423,10 +758,36 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             title_lds_dwords: 0,
+            ordered_views: false,
             lds: None,
             main,
             entry,
         }
+    }
+
+    /// A compute shader written for waves of 64 lanes, rewritten for host waves of 32 whose
+    /// threads each carry console lanes `n` and `n + 32` ([`super::bitcode`]'s lane pairs): it
+    /// then requires waves of 32 and declares half the console's threads, in one row (a
+    /// width that is a multiple of the wave size, so the host fills its waves). A group of
+    /// several console waves gets one dword of group memory, from which its host waves take
+    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
+        let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let group = match (threads, self.wave_size, self.mesh) {
+            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+        };
+        let counter = if group > 64 {
+            self.lds_dwords = 1;
+            Some((self.lds(), 0, mode))
+        } else {
+            None
+        };
+        self.m.pair_lanes(counter)?;
+        self.threads = Some([group / 2, 1, 1]);
+        self.wave_size = Some(32);
+        self.flags |= flags::WAVE_OPS;
+        Ok(())
     }
 
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
@@ -451,6 +812,43 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
+        // A buffer offset or element index stays below 2 GiB of bytes.
+        // Offsets the title computes from data wrap to near 2^32 (a record
+        // before the first, `(x - 1) * stride`); the console reads zeros
+        // there and so does a host that bounds the access, but NVIDIA's
+        // card under vkd3d-proton adds such an offset to the buffer's
+        // address without bounding it: an MMU fault on memory that is no
+        // buffer's, a submission that never ends, and the title's watchdog
+        // (its breadcrumbs named a different program every run; the base
+        // project's pull requests 526 and 542 measured the same on an RTX
+        // 5090). Clamped, the access is still past every host buffer, which
+        // is bounded as before.
+        // the ported way, behind `DARNER_PORTED_BOUND_OFFSETS=1` (off by default).
+        let bounded: Vec<V>;
+        let args = match opcode {
+            _ if !ported_bound_offsets() => args,
+            // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
+            // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
+            // the first coordinate.
+            139 | 140 | 68 | 69 | 79 | 78 => {
+                let at = if opcode == 78 { 2 } else { 1 };
+                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let i32t = self.t.i32;
+                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                    let last = self.m.i32(most);
+                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                    let mut all = args.to_vec();
+                    all[at] = v;
+                    bounded = all;
+                    &bounded[..]
+                } else {
+                    args
+                }
+            }
+            _ => args,
+        };
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -679,6 +1077,32 @@ impl Shader {
         self.op(block, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, opcode, &[rq, r, c])
     }
 
+    /// The handle of the host ray-tracing structure `t<slot>` in [`ROOT_CBV_SPACE`]
+    /// (`crate::emit::sites::SLOT_RTAS`), made in the entry block.
+    pub fn rtas_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        // (shape 16: a ray-tracing structure)
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
+        self.root_srvs.push((slot, h));
+        h
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
@@ -732,7 +1156,9 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
-        let p = [self.m.i32(props0), self.m.i32(props1)];
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
+        let p =[self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
             block,
@@ -801,6 +1227,8 @@ impl Shader {
             self.has_heap_uav = true;
         }
         self.nonuniform_handles += u32::from(nonuniform);
+        #[cfg(test)]
+        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -810,7 +1238,60 @@ impl Shader {
             218,
             &[index, s, n],
         );
-        self.annotate(block, h, props.0, props.1)
+        // a UAV (bit 12) of a program of ordered views: rasterizer ordered (bit 13)
+        let props0 = if self.ordered_views && props.0 & 0x1000 != 0 {
+            self.flags |= flags::ROVS;
+            props.0 | 0x2000
+        } else {
+            props.0
+        };
+        self.annotate(block, h, props0, props.1)
+    }
+
+    /// Stores, in `block`, the loop report's entry of the loop at console
+    /// offset `offset` of program `hash` ([`loop_report_entry`]) through the
+    /// view at [`loop_report_slot`]. Every lane that gets here stores the
+    /// same dwords.
+    pub fn report_loop(&mut self, block: usize, hash: u64, offset: u32) {
+        let (entry, d) = loop_report_entry(hash, offset);
+        let slot = self.m.i32(loop_report_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        // (a raw buffer, writable)
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        let at = self.m.i32(entry * 16);
+        let undef = self.m.undef(self.t.i32);
+        let [d0, d1, d2, d3] = d.map(|x| self.m.i32(x));
+        let (all, align) = (self.m.i8(15), self.m.i32(4));
+        let void = self.t.void;
+        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
+    }
+
+    /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
+    /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
+    /// read from input element `position` (`SV_Position`, the pixel's
+    /// centre). A killed pixel goes on as a helper of its quad: it writes no
+    /// target, no depth or stencil and stores nothing.
+    pub fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
+        use super::bitcode::{Bin, Cast, pred};
+        self.inputs[position].usage |= 0b11;
+        let one = self.m.i32(1);
+        let parity = |s: &mut Self, col: u8| {
+            let args = [s.m.i32(position as u32), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let f = s.op(block, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            let i = s.m.cast(block, Cast::FpToUi, f, s.t.i32);
+            s.m.bin(block, Bin::And, i, one)
+        };
+        let x = parity(self, 0);
+        let y = parity(self, 1);
+        let y = self.m.bin(block, Bin::Shl, y, one);
+        let bit = self.m.bin(block, Bin::Or, x, y);
+        let shifted = self.m.bin(block, Bin::LShr, mask, bit);
+        let keep = self.m.bin(block, Bin::And, shifted, one);
+        let zero = self.m.i32(0);
+        let kill = self.m.cmp(block, pred::EQ, keep, zero);
+        self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
     /// The finished container.
@@ -862,7 +1343,7 @@ impl Shader {
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
-        // picked from the heap (commit a1a2077a from Marvisak and contributors).
+        // picked from the heap (upstream).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
@@ -941,6 +1422,17 @@ impl Shader {
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    // A host ray-tracing structure (`crate::emit::sites`): shape 16, its element
+                    // type (tag 0) i32 (4), as the HLSL compiler declares one.
+                    let rtas = super::sites::is_rtas_slot(slot);
+                    let (u, shape, extra) = if rtas {
+                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                        (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                    } else {
+                        (u, 11, None)
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -948,16 +1440,16 @@ impl Shader {
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: shape,
                     });
                 }
             }
@@ -1152,7 +1644,7 @@ impl Shader {
             let state = [3, g.max_vertices, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
             props.push(self.m.md_node(state.to_vec()));
         }
-        if let Some(threads) = self.threads {
+        if let Some(threads) = self.host_threads() {
             let t = threads.map(|n| Some(i32c(&mut self, n)));
             let t = self.m.md_node(t.to_vec());
             match self.mesh {
@@ -1177,7 +1669,12 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        // (Left out in the retry after a host refusal where the host's waves are all of
+        // that size: `super::translate_conservative`, after CNF-Larp.)
+        let pinned = self
+            .wave_size
+            .filter(|&n| !(super::lower::unpinned_on() && super::lower::pin_droppable(n)));
+        if let Some(n) = pinned {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1211,6 +1708,14 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`DARNER_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // to one join, as DXC writes them; before the latches are made one.
+        // Ported from the port source, 2026-12-06e.)
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
+        // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
+        // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
@@ -1280,8 +1785,8 @@ impl Shader {
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
-            threads: self.threads.unwrap_or_default(),
-            wave_size: self.wave_size,
+            threads: self.host_threads().unwrap_or_default(),
+            wave_size: pinned,
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);
@@ -1342,6 +1847,22 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+/// `DARNER_PORTED_FLAT_GROUP=1` (off by default): the port source's one-row thread group for a
+/// compute program whose wave size does not divide its group's width
+/// ([`Shader::flat_group`]). Part of the translation.
+fn ported_flat_group() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_PORTED_FLAT_GROUP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `DARNER_PORTED_BOUND_OFFSETS=1` (off by default): the port source's bound on buffer byte
+/// offsets and element indices (below 2 GiB of bytes) in every buffer access
+/// ([`Shader::op`]). Part of the translation.
+fn ported_bound_offsets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_PORTED_BOUND_OFFSETS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Ensures elements sharing a signature row declare one DXIL interpolation
@@ -1412,4 +1933,30 @@ mod tests {
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    /// (Ported from larp (larpcity), commit 4e4e005.)
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }

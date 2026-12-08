@@ -4,7 +4,7 @@
 //! states the library is told, prepared as a compute shader's inputs would
 //! be, and what was written.
 //!
-//! Ported from DexNom and contributors (`crates/darner-gpu/src/external.rs`,
+//! Ported from a contributor's fork (`crates/darner-gpu/src/external.rs`,
 //! GPL-3.0-or-later); the work runs where the title's list is translated
 //! (`crate::list::external`, also with `DARNER_THIN=1`).
 
@@ -33,7 +33,7 @@ pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
     if !aliased && crate::texture::title_written(texture) {
         crate::texture::upload_from(list, resource, 0);
     }
-    list.twin_use(resource, false, false);
+    list.twin_use(resource, false, false, crate::twintrace::Trigger::External);
     Some(())
 }
 
@@ -47,5 +47,5 @@ pub(crate) fn output_written(resource: This) {
 /// settles it, before a library lets go of resources the GPU may still use.
 pub(crate) fn finish_submitted() {
     crate::queue::before_sync();
-    crate::host::settle_for_fence();
+    crate::host::settle_for_fence(crate::host::Settler::External);
 }

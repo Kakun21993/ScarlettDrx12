@@ -20,6 +20,8 @@ pub(crate) enum C {
     RunUs,
     Queries,
     QueryUs,
+    /// Microseconds in the copies of `host::copy_mapped` (timed with
+    /// [`call_stats_on`]).
     MoveUs,
     Unmapped,
     /// Write-watch askings and their time.
@@ -42,13 +44,14 @@ pub(crate) enum C {
     /// Frames presented since the last line (what the line divides by).
     Frames,
     /// Calls of list methods that record into a host list, and the
-    /// nanoseconds they took, summed over the title's recording threads.
+    /// nanoseconds they took (timed with [`call_stats_on`]), summed over the
+    /// title's recording threads.
     RecordCalls,
     RecordNs,
     /// Waiting for host pipelines being made (`pipeline::make`).
     PipelineWaitUs,
     /// Dynamic descriptor slots: tables asked for, refused (no free run),
-    /// and the nanoseconds of the searches.
+    /// and the nanoseconds of the searches (timed with [`call_stats_on`]).
     DynamicAsked,
     DynamicRefused,
     DynamicNs,
@@ -189,7 +192,8 @@ pub(crate) enum C {
     /// slots it filled; `fresh_tables` hits and misses; views the fill made
     /// (calls of `make_at` and `constant_at`) against slots `make_listed`
     /// served; root SRV/UAV one-slot tables made. The time inside
-    /// `host.dynamic` is `DynamicNs`.
+    /// `host.dynamic` is `DynamicNs`. The times are taken with
+    /// [`call_stats_on`] only.
     TablesNs,
     TablesCalls,
     HashNs,
@@ -205,7 +209,8 @@ pub(crate) enum C {
     /// inside the `Create*View`/`CreateSampler` calls; inside
     /// `CopyDescriptors`/`CopyDescriptorsSimple`, calls and descriptors
     /// copied; in `make_listed` calls, less the two before (and how many of
-    /// those made a view); the rest of the fill.
+    /// those made a view); the rest of the fill. The times are taken with
+    /// [`call_stats_on`] only.
     FillCreateNs,
     FillCreateCalls,
     FillCopyNs,
@@ -215,10 +220,26 @@ pub(crate) enum C {
     FillListCalls,
     FillListCold,
     FillRestNs,
+    /// (ported) Host lists that ran and were dropped, not kept for another
+    /// recording (`crate::list::recycle`): ones their submission did not run,
+    /// and ones over the pool's count or bytes.
+    HostListsNotRun,
+    HostListsOver,
+    /// (ported) Timing run: lists run and waited for on their own.
+    TimedGroups,
+    /// (ported) Timing run: what the waits for them took past their timestamped
+    /// commands (us): submission and wake-up, the list's start before its
+    /// first command, commands past the timestamps; the first list of a
+    /// submission ([`C::TimedOutsideFirstUs`]) also holds the card copies'
+    /// list sent ahead of it.
+    TimedOutsideUs,
+    TimedOutsideFirstUs,
+    /// (ported) Timing run: commands past a list's timestamps (not timed).
+    UntimedCommands,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
 const COUNTERS: usize = 128;
-const _: () = assert!((C::FillRestNs as usize) < COUNTERS);
+const _: () = assert!((C::UntimedCommands as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -246,7 +267,90 @@ fn bank() -> usize {
 }
 
 pub(crate) fn add(c: C, n: u64) {
-    COUNT[bank()].0[c as usize].fetch_add(n, Relaxed);
+    if n == 0 {
+        return;
+    }
+    let i = c as usize;
+    if HELD.try_with(|held| held.hold(i, n)).unwrap_or(false) {
+        return;
+    }
+    COUNT[bank()].0[i].fetch_add(n, Relaxed);
+}
+
+/// Words of [`Held::moved`].
+const MOVED: usize = COUNTERS.div_ceil(64);
+
+/// What a thread counts while a [`Batch`] of it is open, added to its set
+/// when the batch closes: an atomic addition for each counter that moved,
+/// not for each count (`draw.rs` `State::tables` counted some for every
+/// slot, every table entry).
+struct Held {
+    /// Batches open.
+    open: std::cell::Cell<u32>,
+    counts: [std::cell::Cell<u64>; COUNTERS],
+    /// A bit for each counter held.
+    moved: [std::cell::Cell<u64>; MOVED],
+}
+
+impl Held {
+    const fn new() -> Self {
+        Held {
+            open: std::cell::Cell::new(0),
+            counts: [const { std::cell::Cell::new(0u64) }; COUNTERS],
+            moved: [const { std::cell::Cell::new(0u64) }; MOVED],
+        }
+    }
+
+    /// Holds `n` of counter `i`, if a batch is open.
+    #[inline]
+    fn hold(&self, i: usize, n: u64) -> bool {
+        if self.open.get() == 0 {
+            return false;
+        }
+        self.counts[i].set(self.counts[i].get().wrapping_add(n));
+        let word = &self.moved[i / 64];
+        word.set(word.get() | 1u64 << (i % 64));
+        true
+    }
+
+    /// Adds what is held to `set`, and holds nothing.
+    fn release(&self, set: &[AtomicU64; COUNTERS]) {
+        for (w, word) in self.moved.iter().enumerate() {
+            let mut bits = word.replace(0);
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                set[i].fetch_add(self.counts[i].replace(0), Relaxed);
+            }
+        }
+    }
+}
+
+// (No destructor and a constant start: there for the allocator too.)
+thread_local!(static HELD: Held = const { Held::new() });
+
+/// While one is open, this thread's [`add`]s are held, and added to the
+/// counters when the outermost closes (dropped). A line that sums the
+/// counters while a batch is open counts what it holds in the next line.
+pub(crate) struct Batch(());
+
+impl Batch {
+    pub(crate) fn open() -> Self {
+        let _ = HELD.try_with(|held| held.open.set(held.open.get() + 1));
+        Batch(())
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|held| {
+            let open = held.open.get().saturating_sub(1);
+            held.open.set(open);
+            if open == 0 {
+                held.release(&COUNT[bank()].0);
+            }
+        });
+    }
 }
 
 /// What one thread spent inside the fill loop of `State::tables`
@@ -283,12 +387,14 @@ fn fill_on() -> bool {
 }
 
 /// The fill loop of one table starts: calls of [`create`], [`copied`] and
-/// [`listed`] on this thread count until [`fill_end`].
+/// [`listed`] on this thread count until [`fill_end`] (and are timed with
+/// [`call_stats_on`]).
 pub(crate) fn fill_begin() {
     fill_with(|v| *v = FillSplit { on: true, ..FillSplit::default() });
 }
 
-/// The fill took `fill_ns`: adds its split to the counters.
+/// The fill took `fill_ns` (0 when not timed): adds its split to the
+/// counters.
 pub(crate) fn fill_end(fill_ns: u64) {
     let mut done = FillSplit::default();
     fill_with(|v| {
@@ -310,15 +416,15 @@ pub(crate) fn fill_end(fill_ns: u64) {
 }
 
 /// Runs `f`, a `Create*View`/`CreateSampler` call (or a few), and, inside a
-/// fill, counts its time and call.
+/// fill, counts its call, and its time with [`call_stats_on`].
 #[inline]
 pub(crate) fn create<R>(f: impl FnOnce() -> R) -> R {
     if !fill_on() {
         return f();
     }
-    let started = std::time::Instant::now();
+    let started = timer();
     let r = f();
-    let ns = started.elapsed().as_nanos() as u64;
+    let ns = since(started);
     fill_with(|v| {
         v.create_ns += ns;
         v.create_calls += 1;
@@ -327,16 +433,16 @@ pub(crate) fn create<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Runs `f`, a `CopyDescriptors`/`CopyDescriptorsSimple` call that copies
-/// `descs` descriptors, and, inside a fill, counts its time, call and
-/// descriptors.
+/// `descs` descriptors, and, inside a fill, counts its call and
+/// descriptors, and its time with [`call_stats_on`].
 #[inline]
 pub(crate) fn copied<R>(descs: u64, f: impl FnOnce() -> R) -> R {
     if !fill_on() {
         return f();
     }
-    let started = std::time::Instant::now();
+    let started = timer();
     let r = f();
-    let ns = started.elapsed().as_nanos() as u64;
+    let ns = since(started);
     fill_with(|v| {
         v.copy_ns += ns;
         v.copy_calls += 1;
@@ -345,9 +451,10 @@ pub(crate) fn copied<R>(descs: u64, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Runs `f`, a `make_listed` lookup, and, inside a fill, counts its time
-/// less what [`create`] and [`copied`] took inside it, and whether it made
-/// a view (a miss of the list's own views).
+/// Runs `f`, a `make_listed` lookup, and, inside a fill, counts it and
+/// whether it made a view (a miss of the list's own views), and, with
+/// [`call_stats_on`], its time less what [`create`] and [`copied`] took
+/// inside it.
 #[inline]
 pub(crate) fn listed<R>(f: impl FnOnce() -> R) -> R {
     let mut before = FillSplit::default();
@@ -355,9 +462,9 @@ pub(crate) fn listed<R>(f: impl FnOnce() -> R) -> R {
     if !before.on {
         return f();
     }
-    let started = std::time::Instant::now();
+    let started = timer();
     let r = f();
-    let ns = started.elapsed().as_nanos() as u64;
+    let ns = since(started);
     fill_with(|v| {
         let inner = (v.create_ns - before.create_ns) + (v.copy_ns - before.copy_ns);
         v.list_ns += ns.saturating_sub(inner);
@@ -412,6 +519,13 @@ pub(crate) fn peek(c: C) -> u64 {
     COUNT.iter().map(|b| b.0[i].load(Relaxed)).sum()
 }
 
+/// (ported) Counter `c` since the last [`log`] took it (for the profiler's
+/// plots): [`peek`].
+#[allow(dead_code)]
+pub(crate) fn count(c: C) -> u64 {
+    peek(c)
+}
+
 /// Counter `i`, all sets together, from now on 0.
 fn taken(i: usize) -> u64 {
     COUNT.iter().map(|b| b.0[i].swap(0, Relaxed)).sum()
@@ -458,6 +572,60 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
 
+/// (ported) What the timing run's commands read, as `State::placements` names it
+/// (the note's `{mem ...}`; a note without it is not counted here).
+/// The last four are the host's own buffers of programs that read title
+/// memory by address or pick buffers from the view heap: the directory of
+/// title memory by address in the PC's or the card's memory, the fault
+/// notes (PC memory), the element strides by heap slot in the PC's
+/// memory.
+const MEM_WORDS: [&str; 9] = ["pcw", "pcb", "mapped", "card", "up", "dir-pc", "dir-card", "faults-pc", "strides-pc"];
+
+/// The words of [`MEM_WORDS`] that a program reads in the PC's memory on
+/// its common path (every access, not only a miss): host copies there,
+/// and our directory or stride table there.
+const PC_WORDS: [&str; 4] = ["pcw", "pcb", "dir-pc", "strides-pc"];
+
+/// The timing run's commands by where what they read lives: reading some
+/// host copy in the PC's memory, the others; then by [`PC_WORDS`], binding
+/// anything in the PC's memory read on the common path, and the others;
+/// then those reading each of [`MEM_WORDS`] (a command may count in
+/// several): how many, microseconds.
+static MEM_TIMED: Mutex<[(u64, u64); 4 + MEM_WORDS.len()]> = Mutex::new([(0, 0); 4 + MEM_WORDS.len()]);
+
+/// How many of the timing run's slowest programs (by card time a frame,
+/// as the report ranks them) get their bindings said in the report.
+const WHERE_COUNT: usize = 24;
+
+/// The keys ([`command_key`]) of the slowest programs of the last report,
+/// whose commands note what they bind ([`where_note`]) until the next one.
+static WHERE_WANTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What the commands of [`WHERE_WANTED`] bind, by key: the last command's
+/// text, and how many commands noted one since the last report.
+static WHERE_SEEN: Mutex<Option<HashMap<String, (String, u64)>>> = Mutex::new(None);
+
+/// (ported) Whether the command whose note is `op` is one of the slowest programs
+/// of the last report: then the caller says what it binds ([`where_note`]).
+#[allow(dead_code)]
+pub(crate) fn where_wanted(op: &str) -> Option<String> {
+    let wanted = WHERE_WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    if wanted.is_empty() {
+        return None;
+    }
+    let key = command_key(op);
+    wanted.contains(&key).then_some(key)
+}
+
+/// (ported) What a command of a slowest program binds ([`where_wanted`]).
+#[allow(dead_code)]
+pub(crate) fn where_note(key: String, text: String) {
+    let mut seen = WHERE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let e = seen.get_or_insert_with(HashMap::new).entry(key).or_insert((String::new(), 0));
+    e.0 = text;
+    e.1 += 1;
+}
+
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
@@ -469,6 +637,26 @@ pub(crate) fn command_took(op: &str, ms: f64) {
     e.0 += 1;
     e.1 += us;
     drop(sizes);
+    // (ported) By where what it reads lives (`State::placements`, the note's
+    // `{mem ...}`).
+    if let Some(at) = op.rfind("{mem ") {
+        let list = op[at + 5..].split('}').next().unwrap_or("");
+        let has = |w: &str| list.split(',').any(|p| p == w);
+        let pc = has("pcw") || has("pcb");
+        let any_pc = PC_WORDS.iter().any(|w| has(w));
+        let mut by = MEM_TIMED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut add = |i: usize| {
+            by[i].0 += 1;
+            by[i].1 += us;
+        };
+        add(if pc { 0 } else { 1 });
+        add(if any_pc { 2 } else { 3 });
+        for (i, w) in MEM_WORDS.iter().enumerate() {
+            if has(w) {
+                add(4 + i);
+            }
+        }
+    }
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let e = by.get_or_insert_with(HashMap::new).entry(key).or_insert((0, 0, 0));
     e.0 += 1;
@@ -1285,12 +1473,12 @@ pub(crate) fn log_memory() {
     let taken = census_for_line();
     let census = taken.map_or([0; 10], |c| c.textures);
     let kinds: Vec<u64> = crate::resource::KINDS.iter().map(|k| k.load(Relaxed)).collect();
-    let card = crate::host::host()
+    let card = crate::host::host_made()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
     // Everything the system says of the two memory groups, beside the
     // budget and use the lines below print.
-    if let Some(h) = crate::host::host() {
+    if let Some(h) = crate::host::host_made() {
         h.log_video_memory("with the memory line");
     }
     // What else holds memory: the map, on a thread of its own, with every
@@ -1681,10 +1869,12 @@ struct Submitter {
     between_user: u64,
     between_kernel: u64,
     between_ours: u64,
-    /// Waiting for the submission lock; running inside submissions.
+    /// Waiting for the submission lock; running inside submissions; (ported)
+    /// their wall time in all.
     lock: u64,
     inside_user: u64,
     inside_kernel: u64,
+    inside_wall: u64,
 }
 
 /// By thread: the submitting threads, and list-call time (nanoseconds,
@@ -1696,8 +1886,9 @@ thread_local! {
     /// This thread's last submission: when it returned ([`now_us`]) and the
     /// thread's processor time then (user, kernel).
     static LEFT: std::cell::Cell<Option<(u64, u64, u64)>> = const { std::cell::Cell::new(None) };
-    /// The thread's processor time when its running submission was called.
-    static ENTERED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// The thread's processor time when its running submission was called,
+    /// and the time then ([`now_us`]).
+    static ENTERED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
     /// List-call nanoseconds of this thread since its last submission.
     static OURS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// List-call time not yet added to `RECORDERS` (nanoseconds, calls).
@@ -1746,13 +1937,61 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
-/// Whether list calls are counted by the method that made them
-/// (`DARNER_CALL_STATS=1`; off by default): in the open world the title's
-/// recording threads spend ~100 ms a frame each in some 79,000 list calls
-/// (~10 us each, run f-dl1), and which methods those are was not known.
-fn call_stats_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_CALL_STATS").is_some_and(|v| v == "1"))
+/// Whether the translation path is timed (`DARNER_CALL_STATS=1`, off by
+/// default).
+///
+/// On: list calls, descriptor table fills, dynamic slot searches and title
+/// memory copies are timed, and the stats lines show those times.
+///
+/// Off: they are still counted, but the clock is never read. Reading it on
+/// every call cost about 10% of the list threads' time in diagnostics builds.
+///
+/// The switch is read once and logged; after that it is one atomic load.
+#[inline]
+pub(crate) fn call_stats_on() -> bool {
+    match CALL_STATS.load(Relaxed) {
+        0 => call_stats_read(),
+        state => state == 2,
+    }
+}
+
+/// [`call_stats_on`]: 0 not read yet, 1 off, 2 on.
+static CALL_STATS: AtomicU8 = AtomicU8::new(0);
+
+/// [`call_stats_on`]'s first reading, logged once.
+#[cold]
+#[inline(never)]
+fn call_stats_read() -> bool {
+    let on = std::env::var_os("DARNER_CALL_STATS").is_some_and(|v| v == "1");
+    if CALL_STATS.compare_exchange(0, 1 + u8::from(on), Relaxed, Relaxed).is_ok() {
+        tracing::info!(
+            target: "darner_gpu::copystat",
+            "per-call timing on the translation path: {} (DARNER_CALL_STATS=1: on)",
+            if on { "on" } else { "off" }
+        );
+    }
+    on
+}
+
+/// With [`call_stats_on`]: now, the start of a call on the translation path
+/// to be timed ([`since`]); else `None`, and no clock is read.
+#[inline]
+pub(crate) fn timer() -> Option<std::time::Instant> {
+    call_stats_on().then(std::time::Instant::now)
+}
+
+/// Nanoseconds since `started` ([`timer`]); 0 when not timed.
+#[inline]
+pub(crate) fn since(started: Option<std::time::Instant>) -> u64 {
+    started.map_or(0, |started| started.elapsed().as_nanos() as u64)
+}
+
+/// Adds the nanoseconds since `started` ([`timer`]) to `c`, if timed.
+#[inline]
+pub(crate) fn add_since(c: C, started: Option<std::time::Instant>) {
+    if started.is_some() {
+        add(c, since(started));
+    }
 }
 
 /// [`by_method`]'s counts of all threads: method, calls, nanoseconds.
@@ -1802,7 +2041,7 @@ pub(crate) fn by_method(method: &'static str, started: std::time::Instant) {
 /// With [`call_stats_on`]: now, the start of a call's first stage
 /// ([`stage`]).
 pub(crate) fn stage_mark() -> Option<std::time::Instant> {
-    call_stats_on().then(std::time::Instant::now)
+    timer()
 }
 
 /// With [`call_stats_on`]: the time since `mark` is counted as `stage` (as a
@@ -1831,22 +2070,30 @@ mod method_name_tests {
     }
 }
 
-/// A list call on this thread that began at `started` has returned.
-pub(crate) fn recorded(started: std::time::Instant) {
-    let took = started.elapsed();
-    let ns = took.as_nanos() as u64;
-    crate::timeline::called(took);
+/// A list call on this thread has returned; `started`: when it began, if it
+/// was timed (`list.rs` `with_state_on`: with [`call_stats_on`], or while a
+/// timeline records). Not timed, it is counted and adds no time.
+pub(crate) fn recorded(started: Option<std::time::Instant>) {
+    let took = started.map(|started| started.elapsed());
+    let ns = took.map_or(0, |took| took.as_nanos() as u64);
+    if let Some(took) = took {
+        crate::timeline::called(took);
+    }
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
+    // (Once a frame: the first call after a present reads the clock, timed
+    // or not.)
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
         add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));
+        first_call_after_present(began);
     }
     OURS.with(|o| o.set(o.get() + ns));
     let (unsent, calls) = UNSENT.with(|u| u.get());
     let (unsent, calls) = (unsent + ns, calls + 1);
-    // By thread, a couple of milliseconds at a time.
-    if unsent < 2_000_000 {
+    // By thread, a couple of milliseconds or 1,024 calls at a time (the
+    // calls alone when they are not timed).
+    if unsent < 2_000_000 && calls < 1024 {
         UNSENT.with(|u| u.set((unsent, calls)));
         return;
     }
@@ -1868,7 +2115,7 @@ pub(crate) fn submission_begins() {
         add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
     }
     let (user, kernel) = thread_times();
-    ENTERED.with(|e| e.set((user, kernel)));
+    ENTERED.with(|e| e.set((user, kernel, now)));
     let ours = OURS.with(|o| o.replace(0));
     if let Some((left, u, k)) = LEFT.with(|l| l.get()) {
         let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1887,7 +2134,7 @@ pub(crate) fn submission_ends(lock: u64) {
     INSIDE.fetch_sub(1, Relaxed);
     SUBMITTED_AT.store(now, Relaxed);
     let (user, kernel) = thread_times();
-    let (u, k) = ENTERED.with(|e| e.get());
+    let (u, k, called) = ENTERED.with(|e| e.get());
     LEFT.with(|l| l.set(Some((now, user, kernel))));
     OURS.with(|o| o.set(0));
     let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1896,6 +2143,7 @@ pub(crate) fn submission_ends(lock: u64) {
     s.lock += lock;
     s.inside_user += user.saturating_sub(u);
     s.inside_kernel += kernel.saturating_sub(k);
+    s.inside_wall += now.saturating_sub(called);
 }
 
 /// The submissions being prepared now.
@@ -1946,10 +2194,27 @@ fn percent(part: f64, whole: f64) -> f64 {
     if whole > 0.0 { part / whole * 100.0 } else { 0.0 }
 }
 
-/// The `desc tables:` line from the per-frame counters.
-fn desc_tables_line(c: &[f64]) -> String {
+/// The `desc tables:` line from the per-frame counters; `timed`:
+/// [`call_stats_on`] (else the times were not taken, and only the counts
+/// are given).
+fn desc_tables_line(c: &[f64], timed: bool) -> String {
     let g = |x: C| c[x as usize];
     let ms = |x: C| g(x) / 1e6;
+    if !timed {
+        return format!(
+            "desc tables: per frame {:.0} tables() calls; {:.0} records hashed; {:.0} slots filled; \
+             fresh_tables {:.0} hits {:.0} misses; {:.0} views created, {:.0} slots from make_listed; \
+             {:.0} root tables; not timed (DARNER_CALL_STATS=1 times them)",
+            g(C::TablesCalls),
+            g(C::HashRecords),
+            g(C::FillSlots),
+            g(C::TableHits),
+            g(C::TableMisses),
+            g(C::CreateViews),
+            g(C::ListedHits),
+            g(C::RootTables),
+        );
+    }
     format!(
         "desc tables: per frame {:.0} tables() calls {:.2} ms ({:.1}% of {:.1} ms list calls); \
          hash {:.2} ms for {:.0} records; dynamic() {:.2} ms; fill {:.2} ms for {:.0} slots; \
@@ -1972,10 +2237,22 @@ fn desc_tables_line(c: &[f64]) -> String {
     )
 }
 
-/// The `desc fill split:` line: where the fill's time of `desc tables:` went.
-fn fill_split_line(c: &[f64]) -> String {
+/// The `desc fill split:` line: where the fill's time of `desc tables:` went;
+/// not `timed` ([`call_stats_on`]), the calls alone.
+fn fill_split_line(c: &[f64], timed: bool) -> String {
     let g = |x: C| c[x as usize];
     let ms = |x: C| g(x) / 1e6;
+    if !timed {
+        return format!(
+            "desc fill split: per frame {:.0} create calls, {:.0} copy calls ({:.0} descriptors), \
+             {:.0} make_listed calls ({:.0} made a view); not timed (DARNER_CALL_STATS=1 times them)",
+            g(C::FillCreateCalls),
+            g(C::FillCopyCalls),
+            g(C::FillCopyDescs),
+            g(C::FillListCalls),
+            g(C::FillListCold),
+        );
+    }
     format!(
         "desc fill split: per frame fill {:.2} ms = create {:.2} ms in {:.0} calls + copy {:.2} ms in {:.0} calls \
          ({:.0} descriptors) + make_listed {:.2} ms in {:.0} calls ({:.0} made a view) + rest {:.2} ms",
@@ -2018,12 +2295,55 @@ mod desc_tables_tests {
         assert_eq!(c[C::FillCopyDescs as usize], 3.0);
         assert_eq!(c[C::FillListCalls as usize], 1.0);
         assert_eq!(c[C::FillListCold as usize], 1.0);
-        let line = fill_split_line(&c);
+        let line = fill_split_line(&c, true);
         assert!(line.starts_with("desc fill split: per frame fill 0.00 ms = create "), "{line}");
+        // Not timed: the calls alone.
+        let line = fill_split_line(&c, false);
+        assert_eq!(
+            line,
+            "desc fill split: per frame 2 create calls, 1 copy calls (3 descriptors), 1 make_listed calls \
+             (1 made a view); not timed (DARNER_CALL_STATS=1 times them)"
+        );
         // Outside a fill nothing counts.
         create(|| ());
         fill_end(5);
         assert_eq!(taken(C::FillCreateCalls as usize), 0);
+    }
+
+    /// What a batch held goes to a set in one addition per counter, once.
+    #[test]
+    fn held_counts_go_to_the_set_once() {
+        let held = Held::new();
+        let set = Bank([const { AtomicU64::new(0) }; COUNTERS]);
+        let (a, b) = (C::TableEntries as usize, C::FillRestNs as usize);
+        assert!(!held.hold(a, 1), "nothing held while no batch is open");
+        held.open.set(1);
+        assert!(held.hold(a, 2) && held.hold(a, 3) && held.hold(b, 7));
+        assert_eq!(set.0[a].load(Relaxed), 0);
+        held.release(&set.0);
+        assert_eq!((set.0[a].load(Relaxed), set.0[b].load(Relaxed)), (5, 7));
+        assert!(held.counts.iter().all(|c| c.get() == 0) && held.moved.iter().all(|m| m.get() == 0));
+        held.release(&set.0);
+        assert_eq!(set.0[a].load(Relaxed), 5, "released once");
+    }
+
+    /// A thread's counts are held until its outermost batch closes.
+    #[test]
+    fn a_batch_holds_counts_until_the_outermost_closes() {
+        let open = || HELD.with(|held| held.open.get());
+        let kept = || HELD.with(|held| held.counts[C::UavQuiet as usize].get());
+        {
+            let _outer = Batch::open();
+            add(C::UavQuiet, 2);
+            {
+                let _inner = Batch::open();
+                add(C::UavQuiet, 3);
+                add(C::UavQuiet, 0);
+                assert_eq!(open(), 2);
+            }
+            assert_eq!((open(), kept()), (1, 5), "held while the outer batch is open");
+        }
+        assert_eq!((open(), kept()), (0, 0), "added when it closed");
     }
 
     #[test]
@@ -2032,8 +2352,12 @@ mod desc_tables_tests {
         c[C::TablesNs as usize] = 6e6;
         c[C::RecordNs as usize] = 10e6;
         c[C::TablesCalls as usize] = 100.0;
-        let line = desc_tables_line(&c);
+        let line = desc_tables_line(&c, true);
         assert!(line.starts_with("desc tables: per frame 100 tables() calls 6.00 ms (60.0% of 10.0 ms"), "{line}");
+        // Not timed: the counts, and no times.
+        let line = desc_tables_line(&c, false);
+        assert!(line.starts_with("desc tables: per frame 100 tables() calls; 0 records hashed"), "{line}");
+        assert!(line.ends_with("not timed (DARNER_CALL_STATS=1 times them)") && !line.contains(" ms"), "{line}");
     }
 }
 
@@ -2051,9 +2375,13 @@ pub(crate) fn log(frames: f64) {
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
+    // The copies' moves (`host::copy_mapped`), the list calls and the
+    // dynamic slots' searches are timed with `DARNER_CALL_STATS=1` only: else
+    // their times are left out.
+    let timed = call_stats_on();
     tracing::info!(
         "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
-         {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
+         {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {}, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
          changed, {:.1} MB hashed, {:.1} MB of them changed, {:.1} changes the guard did not see",
@@ -2068,7 +2396,7 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::RunUs as usize]),
         c[C::Queries as usize],
         ms(c[C::QueryUs as usize]),
-        ms(c[C::MoveUs as usize]),
+        if timed { format!("{:.2} ms", ms(c[C::MoveUs as usize])) } else { "not timed (DARNER_CALL_STATS=1 times them)".into() },
         mb(c[C::Unmapped as usize]),
         faults as f64 / frames,
         c[C::Watches as usize],
@@ -2083,19 +2411,20 @@ pub(crate) fn log(frames: f64) {
         c[C::TexHot as usize],
     );
     tracing::info!(
-        "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
-         threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
-         refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
+        "recording per frame ({frames:.0} frames): {:.0} list calls{} (all recording \
+         threads{}); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
+         refused{}; notes {:.1} ms; shader-written ranges: {:.0} steps in \
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
          sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
          {:.0} steps {:.1} MB left out",
         c[C::RecordCalls as usize],
-        c[C::RecordNs as usize] / 1e6,
+        if timed { format!(" {:.1} ms", c[C::RecordNs as usize] / 1e6) } else { String::new() },
+        if timed { "" } else { "; not timed: DARNER_CALL_STATS=1 times them" },
         ms(c[C::PipelineWaitUs as usize]),
         c[C::DynamicAsked as usize],
         c[C::DynamicRefused as usize],
-        c[C::DynamicNs as usize] / 1e6,
+        if timed { format!(", {:.1} ms searching", c[C::DynamicNs as usize] / 1e6) } else { String::new() },
         c[C::NoteNs as usize] / 1e6,
         c[C::GpuWrites as usize],
         c[C::BackSubmissions as usize],
@@ -2109,8 +2438,8 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
-    tracing::info!("{}", desc_tables_line(&c));
-    tracing::info!("{}", fill_split_line(&c));
+    tracing::info!("{}", desc_tables_line(&c, timed));
+    tracing::info!("{}", fill_split_line(&c, timed));
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -2165,6 +2494,27 @@ pub(crate) fn log(frames: f64) {
         c[C::HostListNs as usize] / 1e6,
         c[C::PartsTogether as usize],
     );
+    // (ported) Host lists dropped at their landing.
+    if c[C::HostListsNotRun as usize] + c[C::HostListsOver as usize] > 0.0 {
+        tracing::info!(
+            "  host lists per frame: {:.0} dropped at their landing as not run by their submission, {:.0} as over \
+             the idle pool's bounds",
+            c[C::HostListsNotRun as usize],
+            c[C::HostListsOver as usize],
+        );
+    }
+    // (ported) The timing run's waits past its timestamped commands.
+    if c[C::TimedGroups as usize] > 0.0 {
+        tracing::info!(
+            "  the timing run's waits past the timed commands, per frame: {:.1} lists waited for on their own; {:.1} ms \
+             in the first list of each submission (with the card copies' list sent ahead of it), {:.1} ms in the others \
+             (submission and wake-up, each list's start); {:.0} commands past a list's timestamps, not timed",
+            c[C::TimedGroups as usize],
+            ms(c[C::TimedOutsideFirstUs as usize]),
+            ms(c[C::TimedOutsideUs as usize]),
+            c[C::UntimedCommands as usize],
+        );
+    }
     // What is copied whole, largest first: memory nobody tells us about.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut whole: Vec<_> = whole.into_iter().flatten().collect();
@@ -2241,6 +2591,46 @@ pub(crate) fn log(frames: f64) {
             all as f64 / 1e3 / frames,
             text.join(", ")
         );
+    }
+    // (ported) The card's time by where what the commands read lives.
+    if !by.is_empty() {
+        let mem = std::mem::take(&mut *MEM_TIMED.lock().unwrap_or_else(|e| e.into_inner()));
+        if mem.iter().any(|&(n, _)| n > 0) {
+            let part = |(n, us): (u64, u64)| format!("{:.1} ms in {:.0}", us as f64 / 1e3 / frames, n as f64 / frames);
+            let words: Vec<String> = MEM_WORDS.iter().zip(&mem[4..]).map(|(w, &v)| format!("{w} {}", part(v))).collect();
+            tracing::info!(
+                "  the card's time by where commands' buffers live (timing run): reading host copies in the PC's memory {}, \
+                 the rest {}; binding anything in the PC's memory that they read on every access (a copy, our directory of \
+                 title memory by address or our stride table there) {}, binding none {}; by what \
+                 they read (a command counts under each): {} (pcw: windows in the PC's memory, pcb: title buffers' copies \
+                 there, mapped: windows mapped in the card's memory, card: copies in the card's \
+                 memory, up: constant buffers filled in scratch memory, dir-pc/dir-card: our directory of title memory by \
+                 address, faults-pc: our fault notes, strides-pc: our element strides by heap slot)",
+                part(mem[0]),
+                part(mem[1]),
+                part(mem[2]),
+                part(mem[3]),
+                words.join(", ")
+            );
+        }
+    }
+    // (ported) The slowest programs' bindings, noted by their commands since the
+    // last report; and those whose commands note them until the next.
+    {
+        let wanted: Vec<String> = by.iter().take(WHERE_COUNT).map(|(what, _)| what.clone()).collect();
+        let seen = WHERE_SEEN.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        for (rank, (what, (n, us, _))) in by.iter().take(WHERE_COUNT).enumerate() {
+            if let Some((text, noted)) = seen.get(what) {
+                tracing::info!(
+                    "  where the slowest programs' memory is (timing run) #{}: {what}: {:.2} ms a frame in {:.1} commands \
+                     a frame ({noted} noted since the last report; the last one): {text}",
+                    rank + 1,
+                    *us as f64 / 1e3 / frames,
+                    *n as f64 / frames,
+                );
+            }
+        }
+        *WHERE_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = wanted;
     }
     let mut sizes = COMMAND_SIZES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     for (i, (what, (n, us, longest))) in by.into_iter().take(40).enumerate() {
@@ -2345,29 +2735,44 @@ pub(crate) fn log(frames: f64) {
     submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
     for (id, s) in submitters.into_iter().take(4) {
         let per = |v: u64| v as f64 / 1e3 / frames;
+        // (The list calls' time with `DARNER_CALL_STATS=1` only.)
         tracing::info!(
             "  thread {id} submitted {:.1}x/frame: between its submissions {:.1} ms (running \
-             {:.1} ms user + {:.1} ms kernel; {:.1} ms in list calls), in them running {:.1} ms \
-             user + {:.1} ms kernel, {:.1} ms waiting for the submission lock",
+             {:.1} ms user + {:.1} ms kernel{}), in them {:.1} ms (running {:.1} ms \
+             user + {:.1} ms kernel), {:.1} ms waiting for the submission lock",
             s.submissions as f64 / frames,
             per(s.between),
             per(s.between_user),
             per(s.between_kernel),
-            s.between_ours as f64 / 1e6 / frames,
+            if timed { format!("; {:.1} ms in list calls", s.between_ours as f64 / 1e6 / frames) } else { String::new() },
+            per(s.inside_wall),
             per(s.inside_user),
             per(s.inside_kernel),
             per(s.lock),
         );
     }
+    // Busiest first: by time, or, not timed, by calls.
     let mut recorders = std::mem::take(&mut *RECORDERS.lock().unwrap_or_else(|e| e.into_inner()));
-    recorders.sort_by_key(|r| std::cmp::Reverse(r.1));
+    recorders.sort_by_key(|r| std::cmp::Reverse((r.1, r.2)));
     let busiest: Vec<String> = recorders
         .iter()
         .take(6)
-        .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
+        .map(|r| {
+            if timed {
+                format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames)
+            } else {
+                format!("thread {} {:.0} calls", r.0, r.2 as f64 / frames)
+            }
+        })
         .collect();
-    tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
-    if call_stats_on() {
+    tracing::info!(
+        "  list calls by thread{}: {} threads; {}",
+        if timed { "" } else { " (not timed: DARNER_CALL_STATS=1 times them)" },
+        recorders.len(),
+        busiest.join(", ")
+    );
+    log_threads(frames);
+    if timed {
         let mut all = std::mem::take(&mut *BY_METHOD.lock().unwrap_or_else(|e| e.into_inner()));
         all.sort_by_key(|c| std::cmp::Reverse(c.2));
         let top: Vec<String> = all
@@ -2394,6 +2799,33 @@ pub(crate) fn log(frames: f64) {
     }
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
+    // (ported) The same ranges by their time: what a refresh costs is mostly its
+    // askings of the write watch and the guards, not its bytes.
+    {
+        let (n, us): (u64, u64) = ranges.iter().fold((0, 0), |a, &(_, (n, _, us, _))| (a.0 + n, a.1 + us));
+        let mut by_time = ranges.clone();
+        by_time.sort_by_key(|&(_, (_, _, us, _))| std::cmp::Reverse(us));
+        let top: u64 = by_time.iter().take(10).map(|&(_, (_, _, us, _))| us).sum();
+        let quick = |&&(_, (n, _, us, _)): &&((usize, usize), (u64, u64, u64, u32))| us < 1000 * n.max(1);
+        tracing::info!(
+            "  refreshed ranges: {} distinct, {:.0} refreshes {:.1} ms a frame; the ten slowest {:.1} ms of it; \
+             under 1 ms a refresh: {:.1} ms in {:.0}",
+            by_time.len(),
+            n as f64 / frames,
+            us as f64 / 1e3 / frames,
+            top as f64 / 1e3 / frames,
+            by_time.iter().filter(quick).map(|&(_, (_, _, us, _))| us).sum::<u64>() as f64 / 1e3 / frames,
+            by_time.iter().filter(quick).map(|&(_, (n, _, _, _))| n).sum::<u64>() as f64 / frames,
+        );
+        for ((src, len), (n, bytes, us, _)) in by_time.into_iter().take(10) {
+            tracing::info!(
+                "  slow refresh of {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame asked, {:.2} ms/frame",
+                n as f64 / frames,
+                bytes as f64 / 1e6 / frames,
+                us as f64 / 1e3 / frames
+            );
+        }
+    }
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
         use crate::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualQuery};
@@ -2488,4 +2920,109 @@ mod memory_map_tests {
              1 of 32.00 MB: 20 MB (20 MB in memory)"
         );
     }
+}
+
+thread_local! {
+    /// (ported) The thread is one of ours ([`own_thread`]).
+    static OWN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (ported) The calling thread is one of ours (the relay): fence events it sets
+/// are counted as set by us, behind flights.
+#[allow(dead_code)]
+pub(crate) fn own_thread() {
+    OWN_THREAD.with(|o| o.set(true));
+}
+
+/// (ported) The title's fence events (`crate::fence`): who asked for each that
+/// was not set at once, and when ([`now_us`]).
+static FENCE_ASKS: Mutex<Vec<(usize, u64, u32)>> = Mutex::new(Vec::new());
+/// Since the last report: events set that had waited, their microseconds,
+/// the longest, those set by a thread of ours (behind flights); frames in
+/// which an event was set between the present and the first list call,
+/// the microseconds from that event to the call, those where the call was
+/// on the thread that had asked for the event.
+static FENCE_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// By the thread that asked: events, microseconds until they were set.
+static FENCE_ASKERS: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+/// The last event set that had waited: when, and the thread that asked.
+static FENCE_LAST_SET: Mutex<(u64, u32)> = Mutex::new((0, 0));
+
+/// (ported) The title asked for `event` at a fence value not reached yet.
+#[allow(dead_code)]
+pub(crate) fn fence_asked(event: usize) {
+    let mut asks = FENCE_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    asks.retain(|a| a.0 != event);
+    asks.push((event, now_us(), thread_id()));
+}
+
+/// (ported) The fence reached the value `event` waited for: it is set now.
+#[allow(dead_code)]
+pub(crate) fn fence_set(event: usize) {
+    let now = now_us();
+    let ask = {
+        let mut asks = FENCE_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+        asks.iter().position(|a| a.0 == event).map(|i| asks.swap_remove(i))
+    };
+    let Some((_, asked, asker)) = ask else {
+        return;
+    };
+    let waited = now.saturating_sub(asked);
+    FENCE_STATS[0].fetch_add(1, Relaxed);
+    FENCE_STATS[1].fetch_add(waited, Relaxed);
+    FENCE_STATS[2].fetch_max(waited, Relaxed);
+    if OWN_THREAD.with(|o| o.get()) {
+        FENCE_STATS[3].fetch_add(1, Relaxed);
+    }
+    {
+        let mut askers = FENCE_ASKERS.lock().unwrap_or_else(|e| e.into_inner());
+        match askers.iter_mut().find(|a| a.0 == asker) {
+            Some(a) => (a.1, a.2) = (a.1 + 1, a.2 + waited),
+            None => askers.push((asker, 1, waited)),
+        }
+    }
+    *FENCE_LAST_SET.lock().unwrap_or_else(|e| e.into_inner()) = (now, asker);
+}
+
+/// (ported) The first list call after a present began at `began` ([`now_us`]).
+fn first_call_after_present(began: u64) {
+    let (set, asker) = *FENCE_LAST_SET.lock().unwrap_or_else(|e| e.into_inner());
+    if set > PRESENTED_AT.load(Relaxed) && set <= began {
+        FENCE_STATS[4].fetch_add(1, Relaxed);
+        FENCE_STATS[5].fetch_add(began - set, Relaxed);
+        FENCE_STATS[6].fetch_add(u64::from(asker == thread_id()), Relaxed);
+    }
+}
+
+/// (ported) The title's fence events, and by the thread that asked for them.
+/// Said only once [`fence_asked`] was called.
+fn log_threads(frames: f64) {
+    let per = |us: u64| us as f64 / 1e3 / frames;
+    let fence = FENCE_STATS.each_ref().map(|f| f.swap(0, Relaxed));
+    let mut askers = std::mem::take(&mut *FENCE_ASKERS.lock().unwrap_or_else(|e| e.into_inner()));
+    if fence[0] == 0 && askers.is_empty() {
+        return;
+    }
+    askers.sort_by_key(|a| std::cmp::Reverse(a.2));
+    let asked: Vec<String> = askers
+        .iter()
+        .take(6)
+        .map(|a| format!("thread {} {:.1} events {:.1} ms", a.0, a.1 as f64 / frames, per(a.2)))
+        .collect();
+    tracing::info!(
+        "  the title's fence events per frame: {:.1} asked for a value not reached yet, set {:.1} ms after the \
+         asking on average ({:.1} ms in all, the longest since the last line {:.1} ms), {:.1} of them by a thread \
+         of ours landing flights (fence signals sent ahead wait for the flights before them); by the thread that \
+         asked: {}; an event was set between a present and the first list call after it in {:.0}% of frames, the \
+         call {:.1} ms after it on average, on the thread that had asked for it in {:.0}% of those",
+        fence[0] as f64 / frames,
+        fence[1] as f64 / 1e3 / fence[0].max(1) as f64,
+        per(fence[1]),
+        fence[2] as f64 / 1e3,
+        fence[3] as f64 / frames,
+        if asked.is_empty() { "none".to_owned() } else { asked.join(", ") },
+        100.0 * fence[4] as f64 / frames,
+        fence[5] as f64 / 1e3 / fence[4].max(1) as f64,
+        100.0 * fence[6] as f64 / fence[4].max(1) as f64,
+    );
 }

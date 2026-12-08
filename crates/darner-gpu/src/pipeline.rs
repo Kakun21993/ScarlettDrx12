@@ -111,7 +111,12 @@ pub(crate) fn kept() -> [u64; 7] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shader_hashed(stage, bytes, blake3::hash(bytes))
+}
+
+/// [`shader`] with `full` already computed from these bytes (not from a
+/// pipeline's short recorded name). From the port source.
+fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -161,6 +166,9 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Its code is a replacement's (`DARNER_SHADER_REPLACE`, [`replace`]): it has no
+    /// conservative translation for the retry after a refusal (`host::retry_conservative`).
+    pub(crate) replaced: bool,
 }
 
 #[cfg(windows)]
@@ -168,13 +176,31 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        self.translated
-            .get_or_init(|| {
+        timed(&self.translated, || {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
                 let mut done = translate(&self.container, self.masked);
                 let ms = began.elapsed().as_millis() as u64;
+                // `DARNER_PORTED_SHADER_REPLACE=1` (the port source's replacements, `crate::shader_replace`,
+                // in place of `replace`): a program that does not translate, with a replacement
+                // whose interface is made from the console layout
+                // (`shader_replace::without_translation`), runs that replacement.
+                let mut without = false;
+                if !self.masked
+                    && ported_shader_replace()
+                    && let Err(e) = &done
+                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                {
+                    tracing::debug!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader does not translate; its replacement is used without a translation"
+                    );
+                    done = Ok(t);
+                    without = true;
+                }
                 // `DARNER_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("DARNER_SHADER_SAVE") {
@@ -190,17 +216,49 @@ impl Shader {
                 // translation's, with the translation's bindings (`replace`). After the save, so
                 // the save keeps the translator's output. A masked twin keeps its translation: a
                 // replacement does not read the sample mask the twin is translated for.
-                if !self.masked
+                if !self.masked && ported_shader_replace() {
+                    match &mut done {
+                        Ok(t) => {
+                            let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                            if without && applied.is_none() {
+                                done = Err("it does not translate, and its replacement was refused".to_owned());
+                            }
+                        }
+                        Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
+                    }
+                } else if !self.masked
                     && let Ok(t) = &mut done
                 {
-                    replace::apply(&self.hash, self.stage, &mut t.host);
+                    t.replaced = replace::apply(&self.hash, self.stage, &mut t.host);
                 }
-                if !self.masked && done.is_err()
+                // A program that does not translate, with a `.interface` beside its replacement in
+                // `DARNER_SHADER_REPLACE`'s folder, runs that replacement (not with the ported
+                // replacements on: those take the place of `replace` as a whole, above).
+                if !self.masked
+                    && !ported_shader_replace()
+                    && done.is_err()
                     && let Some(replacement) = replace::without_translation(self)
                 {
                     done = Ok(replacement);
                 }
                 if let Ok(t) = &done {
+                    crate::halves::translated(&self.hash, self.stage, &t.host);
+                    #[cfg(feature = "diagnostics")]
+                    if let [made, left] = t.host.lds_meetings
+                        && made + left > 0
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        LDS_MEETINGS[0].fetch_add(1, Relaxed);
+                        LDS_MEETINGS[1].fetch_add(u64::from(made), Relaxed);
+                        LDS_MEETINGS[2].fetch_add(u64::from(left), Relaxed);
+                        tracing::debug!(
+                            hash = %self.hash,
+                            made,
+                            left,
+                            "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
+                             since they met"
+                        );
+                    }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -229,10 +287,87 @@ impl Shader {
                         )
                     }
                 }
+                if let Some(e) = darner_shader::emit::live_quads_fell_back() {
+                    tracing::debug!(
+                        hash = %self.hash,
+                        error = %e,
+                        "killed lanes: leave at the kill in this program, which does not translate with them going on \
+                         with their quad"
+                    );
+                }
+                #[cfg(feature = "diagnostics")]
+                if done.is_ok() && self.stage == "pixel" {
+                    let kills = darner_shader::emit::live_quad_kills(&self.container);
+                    if kills > 0 {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        LIVE_QUADS[0].fetch_add(1, Relaxed);
+                        LIVE_QUADS[1].fetch_add(kills as u64, Relaxed);
+                        tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if done.is_ok() {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    for (k, n) in darner_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                        if n > 0 {
+                            LANE_READS[2 * k].fetch_add(1, Relaxed);
+                            LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
+                        }
+                    }
+                }
                 done.ok()
             })
-            .as_ref()
     }
+}
+
+/// `DARNER_PORTED_SHADER_REPLACE=1`: replacements come from the port source's
+/// `crate::shader_replace` (with its replacements for programs that do not
+/// translate) instead of Darner's `replace`. Off by default.
+#[cfg(windows)]
+fn ported_shader_replace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SHADER_REPLACE").is_some_and(|v| v == "1"))
+}
+
+/// The time taken to have a shader's translation, in ns since the start: by
+/// the thread that made it (with the cache's read and the console program's
+/// parse), and by threads that waited for another's to be made. Said in the
+/// "host pipelines all made" line (`make::drained`). From the port source.
+#[cfg(windows)]
+pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `cell`'s translation, made by `init` on first use, its time counted in
+/// [`TRANSLATION_NS`] unless it was there already.
+#[cfg(windows)]
+fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+    if let Some(t) = cell.get() {
+        return t.as_ref();
+    }
+    let began = std::time::Instant::now();
+    let mut made_here = false;
+    let t = cell.get_or_init(|| {
+        made_here = true;
+        init()
+    });
+    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    t.as_ref()
+}
+
+/// For a program that does not translate, what its replacement binds when
+/// The port source's replacement folder has one with an interface
+/// (`shader_replace::without_translation`), and the console resources its
+/// code reads, as [`translate`] gives them.
+#[cfg(windows)]
+fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated> {
+    use darner_shader::{Container, FourCC, HwStage};
+    let c = Container::parse(container).ok()?;
+    let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+    let programs = darner_shader::native_programs(part.data).ok()?;
+    let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
+    let host = crate::shader_replace::without_translation(hash, stage, native)?;
+    translated_of(container, host, programs).ok()
 }
 
 #[cfg(windows)]
@@ -268,7 +403,7 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
-    use darner_shader::{Container, FourCC, HwStage};
+    use darner_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -281,6 +416,17 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    translated_of(container, host, programs)
+}
+
+/// [`Translated`] of `host` and the console programs of its `container`.
+#[cfg(windows)]
+fn translated_of(
+    container: &[u8],
+    host: darner_shader::emit::HostShader,
+    programs: Vec<darner_shader::NativeProgram>,
+) -> Result<Translated, String> {
+    use darner_shader::HwStage;
     let write_kind = shader_writes(&programs);
     let threads = programs.iter().find_map(|p| match &p.io {
         darner_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -296,8 +442,8 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
-    crate::hwrt::note_program(container, &host.ray_queries);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.table_cbvs);
+    crate::hwrt::note_program(container, host.stage, &host.ray_queries);
     let mesh_requires_link = host.stage == HwStage::Ms
         && darner_shader::emit::mesh_link_enabled()
         && darner_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
@@ -311,6 +457,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         stores_by_address: write_kind == ShaderWrites::RawAddress,
         writes: write_kind != ShaderWrites::None,
         picks: Default::default(),
+        replaced: false,
     })
 }
 
@@ -534,6 +681,10 @@ struct Pipeline {
     /// Process-local creation ID for correlating a trace across pointer reuse.
     #[cfg(windows)]
     trace_creation: u64,
+    /// Its render stage for `DARNER_GPU_SKIP` (`crate::gpuskip::Class` as a byte), from its
+    /// programs' names when the switch is on.
+    #[cfg(windows)]
+    skip_stage: u8,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -579,11 +730,57 @@ pub(crate) fn is_left_out(this: This) -> bool {
     !this.is_null() && make::is_left_out(&pipeline(this).host)
 }
 
+/// Whether the draws of title pipeline `this` may write depth or stencil
+/// ([`host::GraphicsState::may_write_depth`]); `None` without a pipeline or
+/// its graphics state.
+#[cfg(windows)]
+pub(crate) fn may_write_depth(this: This) -> Option<bool> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).host.graphics.as_deref().map(host::GraphicsState::may_write_depth)
+}
+
+/// The render stage of the title's pipeline `this` for `DARNER_GPU_SKIP` (`crate::gpuskip`); with
+/// none, the other draws or dispatches by `compute`.
+#[cfg(windows)]
+pub(crate) fn skip_stage(this: This, compute: bool) -> crate::gpuskip::Class {
+    use crate::gpuskip::Class;
+    let other = if compute { Class::OtherCompute } else { Class::OtherDraws };
+    if this.is_null() {
+        return other;
+    }
+    match Class::from_u8(pipeline(this).skip_stage) {
+        // A pipeline made while the switch was off, or of the other kind.
+        Class::OtherDraws | Class::OtherCompute => other,
+        stage => stage,
+    }
+}
+
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
+/// its shaders, by stage, hash and the title's name (`crate::indirect::direct::guard`; after
+/// the port source, 2026-12-06e).
+#[cfg(windows)]
+pub(crate) fn refused(this: This) -> Option<String> {
+    if this.is_null() || !make::refused(&pipeline(this).host) {
+        return None;
+    }
+    let named: Vec<String> = pipeline(this)
+        .shaders
+        .iter()
+        .map(|s| {
+            let name = crate::cardmeter::program_name(&s.container).unwrap_or_else(|| "?".to_owned());
+            format!("{} {} {name}", s.stage, s.hash)
+        })
+        .collect();
+    Some(named.join(", "))
 }
 
 /// The host pipeline of a title pipeline for a draw under the console's
@@ -645,7 +842,7 @@ pub(crate) fn making() -> u64 {
 
 /// Host pipelines created or loaded from the library since the start: each
 /// is the display driver at its cache of compiled programs (for
-/// `crate::ramtrim`'s pipeline gate; from KyleS98 and contributors 18231b9).
+/// `crate::ramtrim`'s pipeline gate; from a contributor's fork).
 #[cfg(windows)]
 pub(crate) fn made_so_far() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
@@ -668,6 +865,26 @@ pub(crate) fn library_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [&library::MADE, &library::MAKE_US, &library::LOADED, &library::LOAD_US]
         .map(|c| c.load(Relaxed))
+}
+
+/// Host pipelines, for the performance panel (the port source's): made (compiled by the
+/// driver) and loaded from the library since the start; being made now, and
+/// queued and not made yet.
+#[cfg(windows)]
+pub(crate) fn host_counts() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), make::making_now(), make::waiting()]
+}
+
+/// The port source's name for [`host_pipeline_masked`]: the host pipeline for a draw
+/// under the console's sample mask. The port source makes a quad mask variant
+/// (`translate_quad_masked`, depth-tested after the program, with a pixel
+/// stage of its own where the pipeline has none); Darner's masked twin
+/// (`with_pixel_mask`) does that job here, and a pipeline without a pixel
+/// shader has none (`None`: the draw takes [`host_pipeline`]).
+#[cfg(windows)]
+pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    host_pipeline_masked(this)
 }
 
 /// Draws and dispatches asked of pipelines left out on purpose since the last
@@ -737,14 +954,35 @@ pub(crate) fn note_drop(this: This) {
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
-        note_why(why);
+        note_why_of(this, why);
     }
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {
-    crate::capture::op(0, || format!("DROPPED {why}"));
+    note_why_of(std::ptr::null(), why);
+}
+
+/// [`note_why`] for a draw or dispatch of `this`: its listing line names
+/// the pipeline's programs (and whether they are the structure builder's).
+/// From the port source.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_why_of(this: This, why: String) {
+    crate::capture::op(0, || {
+        let mut line = format!("DROPPED {why}");
+        if !this.is_null() {
+            let p = pipeline(this);
+            for shader in &p.shaders {
+                line.push_str(" | ");
+                line.push_str(&shader.hash);
+                if p.builder {
+                    line.push_str(" (the structure builder's)");
+                }
+            }
+        }
+        line
+    });
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
@@ -794,6 +1032,12 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    #[cfg(windows)]
+    let skip_stage = if crate::gpuskip::on() {
+        crate::gpuskip::stage_class(shaders.iter().map(|s| (s.stage, s.container.as_slice())))
+    } else {
+        crate::gpuskip::Class::OtherDraws as u8
+    };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -809,6 +1053,8 @@ fn hand_out(
         bound: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
         trace_creation: trace.as_ref().map_or(0, loose_trace::Created::seq),
+        #[cfg(windows)]
+        skip_stage,
     });
     // Drawn under a sample mask in an earlier run: its masked variant is started now too.
     #[cfg(windows)]
@@ -1094,7 +1340,7 @@ fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
-/// type then its data, padded to 8 bytes.
+/// type then its data, padded to 8 bytes before the next subobject.
 #[repr(C)]
 pub(crate) struct StreamDesc {
     size: usize,
@@ -1127,6 +1373,42 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
         _ => None,
     }
+}
+
+/// Bytes of a subobject the reader uses, excluding its trailing alignment.
+/// Blend and sample-description subobjects are padded to 8 bytes for the next
+/// subobject, but the final subobject need not include that padding: the
+/// type, then `D3D12_BLEND_DESC` (328 bytes) or `DXGI_SAMPLE_DESC` (8).
+/// From the port source, commit bd86052.
+fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
+    let data_size = match kind {
+        // `D3D12_BLEND_DESC`: two BOOLs and eight 40-byte target blends.
+        8 => 8 + 8 * 40,
+        // `DXGI_SAMPLE_DESC`: count and quality.
+        17 => 8,
+        _ => return padded_size,
+    };
+    4 + data_size
+}
+
+/// The exclusive end of a subobject. A missing alignment tail is allowed
+/// only when the subobject's data ends exactly at the end of the stream.
+/// From the port source.
+fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) -> Option<usize> {
+    let data_end = at.checked_add(data_size)?;
+    let padded_end = at.checked_add(padded_size)?;
+    if padded_end <= total {
+        Some(padded_end)
+    } else {
+        (data_end == total).then_some(data_end)
+    }
+}
+
+/// `DARNER_PORTED_STREAM_REJECT=1`: a stream with a truncated subobject fails
+/// as a bad argument, as the port source does, instead of keeping what came before it.
+fn reject_truncated_streams() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_STREAM_REJECT").is_some_and(|v| v == "1"))
 }
 
 /// Device method: a pipeline from a stream; the shaders are kept, and the
@@ -1165,16 +1447,30 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
-        if at.checked_add(size).is_none_or(|end| end > desc.size) {
+        // The final subobject may leave out its alignment tail (the port source's bounds).
+        let data_size = subobject_data_size(kind, size);
+        let Some(end) = subobject_end(at, size, data_size, desc.size) else {
+            if reject_truncated_streams() {
+                tracing::warn!(
+                    kind,
+                    at,
+                    size,
+                    data_size,
+                    stream = desc.size,
+                    "truncated pipeline subobject; the description is rejected (DARNER_PORTED_STREAM_REJECT=1)"
+                );
+                return E_INVALIDARG;
+            }
             tracing::warn!(
                 kind,
                 at,
                 size,
+                data_size,
                 stream = desc.size,
                 "truncated pipeline subobject; the rest is ignored"
             );
             break;
-        }
+        };
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8 (may be unaligned).
             let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
@@ -1186,13 +1482,12 @@ pub(crate) extern "system" fn create_stream(
         }
         #[cfg(windows)]
         {
-            // SAFETY: a whole subobject of this kind lies at `at`.
-            unsafe {
-                graphics.read(kind, desc.stream.add(at))
-            };
+            // SAFETY: the subobject's data bytes (`data_size`) lie at `at`,
+            // checked above.
+            let _took = unsafe { graphics.read(kind, desc.stream.add(at)) };
             has_depth_stencil |= matches!(kind, 11 | 21);
         }
-        at += size;
+        at = end;
     }
     #[cfg(windows)]
     graphics.apply_stream_defaults(has_depth_stencil);
@@ -1275,6 +1570,8 @@ static FUNCTIONS: Table<24> = {
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
 
 #[cfg(windows)]
+pub(crate) mod held;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
@@ -1341,7 +1638,125 @@ pub(crate) fn cache_root() -> Option<std::path::PathBuf> {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     refused::summary(true);
+    held::at_exit();
     library::finish();
+}
+
+/// `dump` prints every thread's stack (`darner_loader::dump_stacks`); the
+/// stall observer calls it once a run, at its second report of a stall
+/// (`crate::stall`). From the port source.
+#[cfg(windows)]
+pub fn stacks_at_stall(dump: fn()) {
+    crate::stall::stacks_with(dump);
+}
+
+/// Whether graphics pipelines made ahead are kept for the run
+/// (`make::configure_graphics_pipeline_residency`). From the port source.
+#[cfg(windows)]
+pub use make::configure_graphics_pipeline_residency;
+
+/// The title's watchdog heartbeat is at `at` (`darner_loader::watchdog_heartbeat`):
+/// with `DARNER_PORTED_WATCHDOG_FEED=1` it is fed while pipelines are queued
+/// (`make::feed_watchdog_at`). From the port source.
+#[cfg(windows)]
+pub fn feed_watchdog_at(at: usize) {
+    make::feed_watchdog_at(at);
+}
+
+/// Whether the title is kept at its menu while its pipelines are made
+/// (`make::holding_input`; `DARNER_PORTED_HOLD=1`, else never). From the port source.
+#[cfg(windows)]
+pub fn holding_input() -> bool {
+    make::holding_input()
+}
+
+/// Holds the calling title thread until every queued pipeline is made
+/// (`make::wait_until_all_made`; `DARNER_PORTED_WAIT_ALL_MADE=1`, else it
+/// returns at once). From the port source.
+#[cfg(windows)]
+pub fn wait_until_all_made() {
+    make::wait_until_all_made();
+}
+
+/// The diagnostics report's line of the pipeline library (the port source's line of
+/// its pipeline blobs; Darner keeps one library, `library`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn blobs_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::debug!(
+        "host pipelines since the start: {} made by the driver ({} ms), {} loaded from the library ({} ms), \
+         {} started early, {} being made now, {} queued",
+        library::MADE.load(Relaxed),
+        library::MAKE_US.load(Relaxed) / 1000,
+        library::LOADED.load(Relaxed),
+        library::LOAD_US.load(Relaxed) / 1000,
+        library::EARLY.load(Relaxed),
+        make::making_now(),
+        make::waiting()
+    );
+}
+
+/// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
+/// quad, and their kills (`darner_shader::emit::live_quad_kills`). From the port source.
+#[cfg(all(windows, feature = "diagnostics"))]
+static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Compute programs translated (or taken from the cache), not replaced, whose console waves run
+/// as two host waves that meet around their LDS accesses, with their meetings made and left out
+/// (`darner_shader::emit::HostShader::lds_meetings`). From the port source.
+#[cfg(all(windows, feature = "diagnostics"))]
+static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The diagnostics report's line of [`LDS_MEETINGS`].
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn lds_meetings_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::debug!(
+        "compute programs whose console waves are two host waves meeting around their LDS accesses: {} \
+         translated since the start, {} meetings made in them and {} left out where no LDS write lies since \
+         they met (each named in a line \"console waves in two host waves\")",
+        LDS_MEETINGS[0].load(Relaxed),
+        LDS_MEETINGS[1].load(Relaxed),
+        LDS_MEETINGS[2].load(Relaxed)
+    );
+}
+
+/// Programs translated (or taken from the cache) that read other lanes as the console's lanes, and
+/// those instructions, by kind (`darner_shader::emit::lane_reads`): pixel reads within a quad,
+/// compute samples with implicit derivatives, `ds_bpermute_b32` in a compute wave of 64. From the port source.
+#[cfg(all(windows, feature = "diagnostics"))]
+static LANE_READS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The diagnostics report's line of [`LANE_READS`].
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn lane_reads_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = |k: usize| LANE_READS[k].load(Relaxed);
+    tracing::debug!(
+        "cross-lane reads as the console's, translated since the start: pixel programs reading within their \
+         quads through quad operations (helper lanes included) {} ({} reads); compute programs sampling by \
+         gradients from their quads {} ({} samples); compute programs permuting within each half of a wave of \
+         64 {} ({} permutes)",
+        n(0),
+        n(1),
+        n(2),
+        n(3),
+        n(4),
+        n(5)
+    );
+}
+
+/// The diagnostics report's line of [`LIVE_QUADS`].
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn live_quads_report() {
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::debug!(
+        "pixel programs whose killed lanes go on with their quad (structure::live_quad_sources): {} \
+         translated since the start, {} kills in them (each named in a line \"killed lanes go on \
+         with their quad\")",
+        LIVE_QUADS[0].load(Relaxed),
+        LIVE_QUADS[1].load(Relaxed)
+    );
 }
 
 #[cfg(test)]
@@ -1752,6 +2167,51 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+}
+
+/// From the port source, commit bd86052.
+#[cfg(test)]
+mod stream_tests {
+    use super::{subobject_data_size, subobject_end};
+
+    #[test]
+    fn stream_subobject_bounds_allow_only_missing_final_padding() {
+        // Blend (336 padded, 332 read) and sample description (16 padded,
+        // 12 read) may omit their final 4-byte alignment tail.
+        assert_eq!(subobject_data_size(8, 336), 332);
+        assert_eq!(subobject_data_size(17, 16), 12);
+        assert_eq!(subobject_end(0, 336, 332, 336), Some(336));
+        assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
+        assert_eq!(subobject_end(0, 16, 12, 12), Some(12));
+
+        // Rasterizer's 48 bytes are its 4-byte type plus 44-byte data, not
+        // trailing padding; other subobjects have no optional tail either.
+        assert_eq!(subobject_data_size(10, 48), 48);
+        assert_eq!(subobject_data_size(9, 8), 8);
+        assert_eq!(subobject_end(0, 48, 48, 48), Some(48));
+        assert_eq!(subobject_end(0, 8, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 8, 16), Some(16));
+
+        // Partial padding is not enough to start another subobject.
+        assert_eq!(subobject_end(0, 336, 332, 333), None);
+        assert_eq!(subobject_end(0, 336, 332, 335), None);
+        assert_eq!(subobject_end(0, 336, 332, 331), None);
+        assert_eq!(subobject_end(0, 16, 12, 13), None);
+        assert_eq!(subobject_end(0, 16, 12, 15), None);
+
+        // Checked arithmetic still rejects wrapped offsets and ends.
+        assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    /// The sizes read above are those of the D3D12 types.
+    #[cfg(windows)]
+    #[test]
+    fn stream_subobject_data_sizes_match_the_types() {
+        use windows::Win32::Graphics::{Direct3D12::D3D12_BLEND_DESC, Dxgi::Common::DXGI_SAMPLE_DESC};
+        assert_eq!(subobject_data_size(8, 336), 4 + std::mem::size_of::<D3D12_BLEND_DESC>());
+        assert_eq!(subobject_data_size(17, 16), 4 + std::mem::size_of::<DXGI_SAMPLE_DESC>());
     }
 }
 

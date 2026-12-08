@@ -344,7 +344,7 @@ pub extern "system" fn XApuEnqueueCommand(
     S_OK
 }
 
-/// The first commands of each outcome are logged (CodeFloe #243: music silent while voices and
+/// The first commands of each outcome are logged (old tracker #243: music silent while voices and
 /// effects play, with nothing in the log): the first packet decoded, and the first 16 refused
 /// with what they were.
 fn report(id: &CommandId, process: u32, result: &ApuResult) {

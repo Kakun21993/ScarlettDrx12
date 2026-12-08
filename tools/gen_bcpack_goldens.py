@@ -1,6 +1,6 @@
 """Import synthetic BCPack inputs and independent output (length, FNV-1a) pairs.
 
-Input: tests/fixtures/bcpack-standalone.txt from ProjectLeonida/mandy at
+Input: tests/fixtures/bcpack-standalone.txt from an upstream fork at
 cb947eac0d1b46ac8a5938d06a17fe7bd95cfe12. No decoder or SDK is invoked.
 The source contains synthetic data only. Expected bytes are hashed here,
 never reconstructed with the implementation under test.

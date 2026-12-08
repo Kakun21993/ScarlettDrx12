@@ -1,6 +1,6 @@
 // Darner's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
 // released; LICENSE.txt, NOTICES.txt), as C functions for `darner_gpu::texheap`
-// (`DARNER_TEXHEAP=1`). Ported from CNF's d3d12ma/shim.cpp.
+// (`DARNER_TEXHEAP=1`). Ported from the port source's d3d12ma/shim.cpp.
 //
 // A texture is placed in a piece of a heap of one of three pools: textures that are no targets,
 // targets (render targets and depth: the lowest heap tier keeps them apart), and textures placed on

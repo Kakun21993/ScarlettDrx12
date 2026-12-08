@@ -1,6 +1,6 @@
 //! `DARNER_TEX_DISCARD=1`: the runtime's half of giving up title textures'
-//! memory (`darner_gpu` `texdiscard`). Ported from CNF's `streamed.rs`
-//! (`give_up`); CNF knows a page holds only loaded textures' bytes from its
+//! memory (`darner_gpu` `texdiscard`). Ported from the port source's `streamed.rs`
+//! (`give_up`); the port source knows a page holds only loaded textures' bytes from its
 //! own texture registry, here it is known from what wrote it.
 //!
 //! **The book.** For every physical page (a section's 64 KiB slice), which
@@ -15,10 +15,22 @@
 //! the commit stay, so every address reads as before (old bytes or zeros).
 //! Done with the views held still ([`super::PHYSICAL`]).
 //!
-//! **Made again** ([`restore`]): the requests that made a given-up page are
-//! run again into buffers of ours and their bytes copied into the page
-//! through the section's window, then it is no longer given up. A page a
-//! request no longer owns all of keeps what it holds there.
+//! A page is reset in all its views or in none (a view refusing after
+//! others took it had the page go with no one knowing: its reset is taken
+//! back, `MEM_RESET_UNDO`), and a write of the title's that raced the
+//! resets has them all taken back.
+//!
+//! **Made again** ([`restore`]): a reset is taken back first where it still
+//! can be (the page never went). Where the guards saw the title write there
+//! since, nothing is written over its bytes. Otherwise the requests that
+//! made a given-up page are run again into buffers of ours and the page is
+//! compared with their bytes: zeros (it went) are made again through the
+//! section's window, other bytes (a writer the guards did not see) are
+//! left. Then it is no longer given up. A page a request no longer owns all
+//! of keeps what it holds there.
+//!
+//! Counted in 4 KiB pages, given, refused by reason, made again by what was
+//! found ([`why`]'s second line).
 //!
 //! The book of a slice goes when the title frees it ([`freed`]).
 
@@ -221,27 +233,66 @@ fn runs(bits: u16) -> impl Iterator<Item = (usize, usize)> {
     })
 }
 
-/// Gives the content of `[at, at + n)` (a view's pages) back to the host.
-fn reset(at: usize, n: usize) -> bool {
-    use darner_gpu::memcalls::sys::{MEM_RESET, PAGE_NOACCESS, VirtualAlloc, VirtualUnlock};
+/// Gives the content of `[at, at + n)` (a view's pages) back to the host;
+/// the host's error if it refused.
+fn reset(at: usize, n: usize) -> Result<(), u32> {
+    use darner_gpu::memcalls::sys::{MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
     // SAFETY: committed pages of a view of a section of ours, which stay
     // mapped (the views are held still); their bytes become undefined, the
     // protection is ignored for a reset.
-    let done = !unsafe { VirtualAlloc(at as *const _, n, MEM_RESET, PAGE_NOACCESS) }.is_null();
-    if done {
-        // SAFETY: as above. On pages that are not locked this takes them out
-        // of the working set (and says ERROR_NOT_LOCKED): clean now, they
-        // are free memory at once.
-        unsafe { VirtualUnlock(at as *const _, n) };
+    if unsafe { VirtualAlloc(at as *const _, n, MEM_RESET, PAGE_NOACCESS) }.is_null() {
+        // SAFETY: reads the calling thread's last error.
+        return Err(unsafe { windows_sys::Win32::Foundation::GetLastError() });
     }
-    done
+    Ok(())
+}
+
+/// Takes back a reset of the 4 KiB page at `at` (any view of it: the reset
+/// is the physical page's). `true`: its bytes are as they were. `false`:
+/// the host has no reset of it to take back, because it was written since
+/// (its bytes are the writer's) or because it went (zeros): which of the
+/// two is told by its bytes ([`restore`]).
+fn undo(at: usize) -> bool {
+    use darner_gpu::memcalls::sys::{MEM_RESET_UNDO, PAGE_NOACCESS, VirtualAlloc};
+    // SAFETY: a committed page of a held view of a section of ours.
+    !unsafe { VirtualAlloc(at as *const _, SUB, MEM_RESET_UNDO, PAGE_NOACCESS) }.is_null()
+}
+
+/// Takes `[at, at + n)` out of the working set (a clean page is free memory
+/// at once, a dirty one goes to the page file).
+fn trim_out(at: usize, n: usize) {
+    // SAFETY: committed pages of a view of ours; unlocking pages that are
+    // not locked only takes them out of the working set.
+    unsafe { darner_gpu::memcalls::sys::VirtualUnlock(at as *const _, n) };
+}
+
+/// Whether `[at, at + n)` is committed memory of one mapped view: what a
+/// reset of every view of a page needs, asked before any of them is reset,
+/// so that a page is never reset in some views and refused in others.
+fn mapped_committed(at: usize, n: usize) -> bool {
+    use darner_gpu::memcalls::sys::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: queries our own address space into `info`.
+    if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return false;
+    }
+    info.State == MEM_COMMIT && info.Type == MEM_MAPPED && info.BaseAddress as usize + info.RegionSize >= at + n
 }
 
 /// Gives up the 4 KiB pages of title memory `[at, at + len)` that requests
 /// in the book can make again; pushes onto `views` every title range whose
 /// content went (in each view of those slices); returns the bytes newly
-/// given up.
-pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) -> u64 {
+/// given up (and those only trimmed, which the GPU side counts alike).
+///
+/// A page is reset in every view of it or in none: the views are asked
+/// first ([`mapped_committed`]), and a reset one view refuses after others
+/// took it is taken back ([`undo`]); a page whose reset cannot be taken
+/// back is given up as the others are (its bytes are made again when read).
+/// `asked`: the guards' asking the GPU side found the texture unwritten at;
+/// a write of the title's seen after the resets (it raced them) has every
+/// page of this call taken back, nothing given up.
+pub(crate) fn give_up(at: usize, len: usize, asked: u64, views: &mut Vec<(usize, usize)>) -> u64 {
     if !on() {
         return 0;
     }
@@ -259,6 +310,11 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
     let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
     let mut book = book();
     let (mut given, mut refused, mut trimmed) = (0u64, 0u64, 0u64);
+    // Pages reset now: their slice, bits, and an address of each run (the
+    // first view that took it), to take back if the title raced the resets.
+    let mut fresh_runs: Vec<(Key, u16, usize)> = Vec::new();
+    // Every view's pages, taken out of the working set once all is done.
+    let mut to_trim: Vec<(usize, usize)> = Vec::new();
     for (_, slice, lo, hi) in &pieces {
         let k = key(slice);
         let Some(spans) = book.spans.get(&k) else {
@@ -278,24 +334,57 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
         let mut done = 0u16;
         for (first, n) in runs(bits) {
             let (off, bytes) = (first * SUB, n * SUB);
+            let mask = (((1u32 << n) - 1) << first) as u16;
+            let all: Vec<(usize, bool)> =
+                title.iter().map(|&v| (v + off, true)).chain(window.map(|w| (w + off, false))).collect();
+            to_trim.extend(all.iter().map(|&(v, _)| (v, bytes)));
             // Every view, or the page stays in memory through the others.
-            let all = title.iter().copied().chain(window).fold(true, |all, v| reset(v + off, bytes) && all);
-            if all {
-                done |= (((1u32 << n) - 1) << first) as u16;
-                views.extend(title.iter().map(|&v| (v + off, bytes)));
-            } else {
-                // A view of a shared section refuses MEM_RESET: its bytes
-                // stay (nothing to make again), the pages are only taken out
-                // of the working set; the texture is still kept on the card
-                // and our staging copy of it let go.
-                for v in title.iter().copied().chain(window) {
-                    // SAFETY: committed pages of a held view; unlocking
-                    // only trims them from the working set.
-                    unsafe { darner_gpu::memcalls::sys::VirtualUnlock((v + off) as *const _, bytes) };
-                }
+            if !all.iter().all(|&(v, _)| mapped_committed(v, bytes)) {
+                reason(R_NOT_MAPPED, bytes as u64);
                 refused += bytes as u64;
                 trimmed += bytes as u64;
+                continue;
             }
+            let mut took: Option<usize> = None;
+            let mut failed = false;
+            for &(v, is_title) in &all {
+                match reset(v, bytes) {
+                    Ok(()) => {
+                        took.get_or_insert(v);
+                    }
+                    Err(code) => {
+                        failed = true;
+                        refusal(is_title, code, bytes as u64);
+                    }
+                }
+            }
+            if !failed {
+                done |= mask;
+                fresh_runs.push((k, mask & !book.given.get(&k).copied().unwrap_or(0), title.first().copied().or(window).unwrap_or(0)));
+                views.extend(title.iter().map(|&v| (v + off, bytes)));
+                continue;
+            }
+            // Refused in some view after others took it: the page is one
+            // page in all of them, and would go with no one knowing.
+            // Taken back page by page; a page whose reset cannot be taken
+            // back is given up with the others (made again when read).
+            let mut lost = 0u16;
+            if let Some(v) = took {
+                for i in 0..n {
+                    if !undo(v + i * SUB) {
+                        lost |= 1 << (first + i);
+                    }
+                }
+            }
+            let kept = n as u64 - u64::from(lost.count_ones());
+            reason(R_PARTIAL_UNDONE, kept * SUB as u64);
+            reason(R_PARTIAL_GIVEN, u64::from(lost.count_ones()) * SUB as u64);
+            if lost != 0 {
+                done |= lost;
+                views.extend(title.iter().map(|&v| (v + off, bytes)));
+            }
+            refused += kept * SUB as u64;
+            trimmed += kept * SUB as u64;
         }
         let had = book.given.entry(k).or_default();
         let fresh = done & !*had;
@@ -305,6 +394,34 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
     drop(book);
     drop(shown);
     drop(held);
+    // A write of the title's that came while the pages were reset: the
+    // resets are taken back (its bytes stay), nothing is given up.
+    if given != 0 && darner_gpu::texture_discard_title_wrote(at, end, asked) {
+        let mut book = self::book();
+        for (k, fresh, base) in fresh_runs {
+            if let Some(had) = book.given.get_mut(&k) {
+                if base != 0 {
+                    for (first, n) in runs(fresh) {
+                        for i in first..first + n {
+                            undo(base + i * SUB);
+                        }
+                    }
+                }
+                *had &= !fresh;
+                if *had == 0 {
+                    book.given.remove(&k);
+                }
+            }
+        }
+        drop(book);
+        reason(R_RACED, given);
+        views.clear();
+        return 0;
+    }
+    for (v, n) in to_trim {
+        trim_out(v, n);
+    }
+    reason(R_GIVEN, given);
     COUNTS[6].fetch_add(trimmed, Relaxed);
     let now = COUNTS[0].fetch_add(given, Relaxed) + given;
     let total = COUNTS[1].fetch_add(given, Relaxed) + given;
@@ -326,32 +443,99 @@ pub(crate) fn give_up(at: usize, len: usize, views: &mut Vec<(usize, usize)>) ->
     given + trimmed
 }
 
+/// What a given-up page holds now, against what its requests make.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    /// Its bytes: nothing to make.
+    Same,
+    /// Zeros where the file has bytes: it went, made again.
+    Gone,
+    /// Other bytes: someone wrote it since (the title, through a view the
+    /// guards did not see), left as it is.
+    Written,
+}
+
+fn found(now: &[u8], made: &[u8]) -> Found {
+    if now == made {
+        Found::Same
+    } else if now.iter().all(|&b| b == 0) {
+        Found::Gone
+    } else {
+        Found::Written
+    }
+}
+
 /// Makes the given-up 4 KiB pages that meet title memory `[at, at + len)`
-/// again; returns the bytes made.
-pub(crate) fn restore(at: usize, len: usize) -> u64 {
+/// again; returns the bytes made (or found as they were).
+///
+/// `copy`: the guards saw no write of the title's there since the pages
+/// were given up. Then a page whose reset is taken back ([`undo`]) holds its
+/// bytes; one that is not is compared with its requests' bytes: zeros are
+/// made again, other bytes (a writer the guards did not see) are left. Not
+/// `copy`: the title wrote there (or that is not known): the resets are
+/// taken back where they can be and nothing is written over the title's
+/// bytes; the pages are given up no longer either way.
+pub(crate) fn restore(at: usize, len: usize, copy: bool) -> u64 {
     if !on() || len == 0 {
         return 0;
     }
     let Some(end) = at.checked_add(len) else { return 0 };
-    // The slices and pages, with the views held still while they are found.
+    // The slices and pages, with the views held still while they are
+    // found; the resets taken back where they still can be.
+    let mut intact = 0u64;
     let wanted: Vec<(Slice, u16)> = {
         let held = physical();
         let pieces = pieces(&held, at / SUB * SUB, end.next_multiple_of(SUB));
-        drop(held);
-        let book = book();
-        pieces
-            .into_iter()
-            .filter_map(|(_, slice, lo, hi)| {
-                let bits = book.given.get(&key(&slice)).copied().unwrap_or(0) & meeting(lo, hi);
-                (bits != 0).then_some((slice, bits))
-            })
-            .collect()
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        let mut book = book();
+        let mut wanted = Vec::new();
+        for (_, slice, lo, hi) in pieces {
+            let k = key(&slice);
+            let bits = book.given.get(&k).copied().unwrap_or(0) & meeting(lo, hi);
+            if bits == 0 {
+                continue;
+            }
+            let addresses: Vec<usize> = shown
+                .at(&slice)
+                .into_iter()
+                .map(|(v, _)| v)
+                .chain(slice.section.window.get().copied().filter(|&w| w != 0).map(|w| w + slice.index * PAGE))
+                .collect();
+            let mut back = 0u16;
+            for (first, n) in runs(bits) {
+                for i in first..first + n {
+                    if addresses.iter().any(|&v| undo(v + i * SUB)) {
+                        back |= 1 << i;
+                    }
+                }
+            }
+            let rest = bits & !back;
+            let gone = if copy { back } else { bits };
+            if let Some(had) = book.given.get_mut(&k) {
+                *had &= !gone;
+                if *had == 0 {
+                    book.given.remove(&k);
+                }
+            }
+            let back_bytes = u64::from(back.count_ones()) * SUB as u64;
+            intact += back_bytes;
+            reason(R_INTACT, back_bytes);
+            COUNTS[0].fetch_sub(u64::from(gone.count_ones()) * SUB as u64, Relaxed);
+            if !copy {
+                reason(R_TITLE_WROTE, u64::from(rest.count_ones()) * SUB as u64);
+                continue;
+            }
+            if rest != 0 {
+                wanted.push((slice, rest));
+            }
+        }
+        wanted
     };
     if wanted.is_empty() {
-        return 0;
+        return intact;
     }
     let mut made: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
-    let mut restored = 0u64;
+    let mut restored = intact;
     // Twice at most: a request that wrote the pages while the first round
     // ran is run in the second.
     for _ in 0..2 {
@@ -405,25 +589,40 @@ pub(crate) fn restore(at: usize, len: usize) -> u64 {
                 },
             };
             let mut without = 0u64;
+            let mut page = [0u8; SUB];
             for (first, n) in runs(bits) {
-                let (lo, hi) = (first * SUB, (first + n) * SUB);
-                if !covered(&spans, lo, hi) {
-                    without += (hi - lo) as u64;
-                }
-                for s in &spans {
-                    let (from, to) = (s.lo.max(lo), s.hi.min(hi));
-                    if from >= to {
+                for i in first..first + n {
+                    let (lo, hi) = (i * SUB, (i + 1) * SUB);
+                    // The page as its requests make it, whole or not at all.
+                    let mut whole = covered(&spans, lo, hi);
+                    for s in &spans {
+                        let (from, to) = (s.lo.max(lo), s.hi.min(hi));
+                        if from >= to || !whole {
+                            continue;
+                        }
+                        let src = s.from + (from - s.lo);
+                        match made.get(&(Arc::as_ptr(&s.replay) as usize)) {
+                            Some(Some(bytes)) if src + (to - from) <= bytes.len() => {
+                                page[from - lo..to - lo].copy_from_slice(&bytes[src..src + (to - from)]);
+                            }
+                            _ => whole = false,
+                        }
+                    }
+                    if !whole {
+                        without += SUB as u64;
                         continue;
                     }
-                    let Some(Some(bytes)) = made.get(&(Arc::as_ptr(&s.replay) as usize)) else {
-                        without += (to - from) as u64;
-                        continue;
-                    };
-                    let src = s.from + (from - s.lo);
-                    let Some(src) = bytes.get(src..src + (to - from)) else { continue };
                     // SAFETY: committed bytes of the slice in a view of ours
                     // (the section's window or `own`), inside its page.
-                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), (base + from) as *mut u8, to - from) };
+                    let now = unsafe { std::slice::from_raw_parts_mut((base + lo) as *mut u8, SUB) };
+                    match found(now, &page) {
+                        Found::Same => reason(R_INTACT, SUB as u64),
+                        Found::Gone => {
+                            now.copy_from_slice(&page);
+                            reason(R_MADE, SUB as u64);
+                        }
+                        Found::Written => reason(R_FOREIGN, SUB as u64),
+                    }
                 }
             }
             drop(own);
@@ -437,6 +636,7 @@ pub(crate) fn restore(at: usize, len: usize) -> u64 {
             COUNTS[0].fetch_sub(bytes, Relaxed);
             COUNTS[2].fetch_add(bytes, Relaxed);
             COUNTS[3].fetch_add(without, Relaxed);
+            reason(R_WITHOUT, without);
             restored += bytes;
         }
         if !again {
@@ -444,6 +644,92 @@ pub(crate) fn restore(at: usize, len: usize) -> u64 {
         }
     }
     restored
+}
+
+/// Bytes by what was done with them, since the start (logged with the
+/// title side's line, [`why`]).
+const R_GIVEN: usize = 0;
+/// Refused before any reset: a view of the page is not committed memory of
+/// a mapped view.
+const R_NOT_MAPPED: usize = 1;
+/// Refused by the host in a view of the title's, in the section's window.
+const R_REFUSED_TITLE: usize = 2;
+const R_REFUSED_WINDOW: usize = 3;
+/// Reset in some views, refused in another: taken back, or (not taken
+/// back) given up with the others.
+const R_PARTIAL_UNDONE: usize = 4;
+const R_PARTIAL_GIVEN: usize = 5;
+/// Given up while the title wrote the texture: all taken back.
+const R_RACED: usize = 6;
+/// Made again: found as they were, made from their requests, left because
+/// someone wrote them, left because the title wrote there (the guards), left
+/// with no request for all of the page.
+const R_INTACT: usize = 7;
+const R_MADE: usize = 8;
+const R_FOREIGN: usize = 9;
+const R_TITLE_WROTE: usize = 10;
+const R_WITHOUT: usize = 11;
+static REASONS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// The last error the host gave for a refused reset, in a title view and in
+/// the window.
+static LAST_ERROR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn reason(i: usize, bytes: u64) {
+    if bytes != 0 {
+        REASONS[i].fetch_add(bytes, Relaxed);
+    }
+}
+
+fn refusal(title: bool, code: u32, bytes: u64) {
+    reason(if title { R_REFUSED_TITLE } else { R_REFUSED_WINDOW }, bytes);
+    LAST_ERROR[usize::from(!title)].store(u64::from(code), Relaxed);
+}
+
+/// `DARNER_PORTED_CARD_ONLY_MIPS`: tells the GPU side of [`content_name`],
+/// once, if on.
+pub(crate) fn register_ported() {
+    static ONCE: Once = Once::new();
+    if on() && darner_gpu::ported_card_only_mips_on() {
+        ONCE.call_once(|| darner_gpu::use_content_name(content_name));
+    }
+}
+
+/// `DARNER_PORTED_CARD_ONLY_MIPS`: a name of what title memory
+/// `[at, at + len)` holds, if every byte of it is in the book: the
+/// requests that wrote it ([`Replay::identity`]), which of their bytes and
+/// where in the range each lies. The same name is the same bytes for the
+/// whole run (the title's packages do not change). Read only.
+pub(crate) fn content_name(at: usize, len: usize) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    if !on() || len == 0 {
+        return None;
+    }
+    let end = at.checked_add(len)?;
+    let held = physical();
+    let pieces = pieces(&held, at, end);
+    drop(held);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut h);
+    let book = book();
+    let mut next = at;
+    for (p, slice, lo, hi) in &pieces {
+        // A gap: bytes no view shows.
+        if *p != next {
+            return None;
+        }
+        next = p + (hi - lo);
+        let spans = book.spans.get(&key(slice))?;
+        if !covered(spans, *lo, *hi) {
+            return None;
+        }
+        let mut parts: Vec<&Span> = spans.iter().filter(|s| s.lo < *hi && *lo < s.hi).collect();
+        parts.sort_by_key(|s| s.lo);
+        for s in parts {
+            let (from, to) = (s.lo.max(*lo), s.hi.min(*hi));
+            (p - at + (from - lo), to - from, s.replay.identity(), s.from + (from - s.lo)).hash(&mut h);
+        }
+    }
+    (next == end).then(|| h.finish())
 }
 
 #[cfg(test)]
@@ -457,6 +743,19 @@ mod tests {
         assert_eq!(meeting(1, 2 * SUB + 5), 0b111);
         assert_eq!(runs(0b1110_0110).collect::<Vec<_>>(), vec![(1, 2), (5, 3)]);
         assert_eq!(runs(u16::MAX).collect::<Vec<_>>(), vec![(0, 16)]);
+    }
+
+    #[test]
+    fn found_tells_gone_from_written() {
+        use super::{Found, found};
+        let made = [7u8; SUB];
+        assert_eq!(found(&made, &made), Found::Same);
+        assert_eq!(found(&[0u8; SUB], &made), Found::Gone);
+        let mut title = [0u8; SUB];
+        title[8] = 0x41;
+        assert_eq!(found(&title, &made), Found::Written);
+        // A file page of zeros found as zeros is as it was.
+        assert_eq!(found(&[0u8; SUB], &[0u8; SUB]), Found::Same);
     }
 
     #[test]
@@ -502,6 +801,24 @@ fn why(i: usize) {
             refused_kb = COUNTS[4].load(Relaxed) >> 10,
             trimmed_kb = COUNTS[6].load(Relaxed) >> 10,
             "texture discard, title side (DARNER_TEX_DISCARD)"
+        );
+        let r: Vec<u64> = REASONS.iter().map(|r| r.load(Relaxed) >> 12).collect();
+        tracing::info!(
+            pages_given = r[R_GIVEN],
+            refused_not_mapped = r[R_NOT_MAPPED],
+            refused_title_view = r[R_REFUSED_TITLE],
+            refused_title_view_error = LAST_ERROR[0].load(Relaxed),
+            refused_window = r[R_REFUSED_WINDOW],
+            refused_window_error = LAST_ERROR[1].load(Relaxed),
+            partial_taken_back = r[R_PARTIAL_UNDONE],
+            partial_given = r[R_PARTIAL_GIVEN],
+            raced_title_write = r[R_RACED],
+            restored_intact = r[R_INTACT],
+            restored_made = r[R_MADE],
+            restored_left_written = r[R_FOREIGN],
+            restored_left_title_wrote = r[R_TITLE_WROTE],
+            restored_without_source = r[R_WITHOUT],
+            "texture discard pages, 4 KiB each (DARNER_TEX_DISCARD)"
         );
     }
 }

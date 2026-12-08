@@ -1,7 +1,7 @@
 //! Submissions prepared and sent by a thread of ours, in order, instead of by
 //! the thread of the title that submits them (`DARNER_ASYNC_SUBMIT=1`).
 //!
-//! The idea and the argument are fxceless's, commit f85101b6
+//! The idea and the argument come from a contributor's fork
 //! (GPL-3.0-or-later, as this): a profile had the title's render thread inside
 //! `queue::execute` for 202 of 292 ms of a frame while its recording threads
 //! and the card stood idle, and the title does nothing with the result of that
@@ -74,6 +74,9 @@ pub(super) trait Work: Send {
     fn ask_ranges(&self, _out: &mut Vec<(usize, usize)>) -> Option<bool> {
         Some(false)
     }
+    /// For the askings made ahead: it is being done now, and no longer in the
+    /// line for a look at it ([`Lane::waiting`]).
+    fn begins(&self) {}
     fn unfold(self) -> Vec<Self>
     where
         Self: Sized,
@@ -542,8 +545,10 @@ impl<W: Work> Lane<W> {
         }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
-        // Whether anything was taken along with it.
+        // Whether anything was taken along with it, and the numbers of the
+        // submissions among it.
         let mut joined = false;
+        let mut numbers = vec![entry.number];
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
@@ -569,6 +574,11 @@ impl<W: Work> Lane<W> {
             match entry.what.take_along(what) {
                 Ok(run) => {
                     joined = true;
+                    // (A signal or a wait that is met refreshes nothing, and
+                    // has no answer.)
+                    if run {
+                        numbers.push(number);
+                    }
                     runs += usize::from(run);
                     mark = mark.max(theirs);
                     if waits {
@@ -590,12 +600,21 @@ impl<W: Work> Lane<W> {
         // with others taken along (their numbers differ, some may have come
         // behind a wait) uses none.
         if crate::askline::on() {
-            crate::askline::serving((!joined && !forced && runs > 0).then_some(entry.number));
+            if joined {
+                crate::askline::detail(crate::askline::Detail::JoinedJobs);
+            } else if forced {
+                crate::askline::detail(crate::askline::Detail::ForcedJobs);
+            }
+            let served = runs > 0 && !forced && (!joined || crate::askline::wide());
+            crate::askline::serving(if served { &numbers } else { &[] });
+            if runs > 0 {
+                entry.what.begins();
+            }
             crate::askline::line_moved();
         }
         entry.what.go(forced);
         if crate::askline::on() {
-            crate::askline::serving(None);
+            crate::askline::serving(&[]);
         }
         {
             let mut state = self.lock();
@@ -609,6 +628,146 @@ impl<W: Work> Lane<W> {
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
+
+/// What is known to be written by work ahead, on the card, when it is done:
+/// values in memory, in order, and fences (address, value).
+#[derive(Clone, Default)]
+struct Known {
+    writes: Vec<crate::host::early::EndWrite>,
+    signals: Vec<(usize, u64)>,
+}
+
+impl Known {
+    /// Whether `wait` is met now, or is by what is known (the last write
+    /// there says, [`crate::host::will_meet`]).
+    fn value(&self, wait: &crate::list::ValueWait) -> bool {
+        let (address, bytes) = wait.place();
+        let last = self.writes.iter().rev().find(|(at, _, n)| *at < address + bytes && address < *at + *n);
+        match last {
+            Some(&(at, value, n)) => at == address && n >= bytes && value.is_some_and(|v| wait.holds_for(v)),
+            None => wait.met() || crate::host::late_met_known(wait) == Some(true),
+        }
+    }
+
+    fn fence(&self, fence: This, value: u64) -> bool {
+        self.signals.iter().any(|&(f, v)| f == fence as usize && v >= value)
+            || crate::fence::completed(fence) >= value
+            || crate::host::late_fence_known(fence, value)
+    }
+}
+
+/// [`Known`] of the submission being prepared, which is in the line no more
+/// and not among the flights yet.
+static RUNNING: Mutex<Known> = Mutex::new(Known { writes: Vec::new(), signals: Vec::new() });
+
+/// An entry of the line as [`waiting_wide`] looks at it, the line's lock let
+/// go: what it asks or tells takes other locks.
+enum Look {
+    Wait(crate::fence::FenceRef, u64),
+    Value(crate::list::ValueWait),
+    Signal(usize, u64),
+    /// Its lists' ranges and the values they write when done; not known
+    /// (`None`).
+    Run(Option<(Vec<(usize, usize)>, Vec<crate::host::early::EndWrite>)>),
+    Lists(Recordings),
+    Nothing,
+}
+
+/// With `DARNER_ASK_LINE=2` ([`crate::askline`], rule 3): the submissions of
+/// the line not in `asked`, at most `most`, that may be asked for now, with
+/// the ranges their lists refresh.
+pub(super) fn waiting_wide(asked: &std::collections::BTreeSet<u64>, most: usize) -> Vec<(u64, Vec<(usize, usize)>)> {
+    let mut looks: Vec<(u64, usize, Look)> = Vec::new();
+    {
+        let state = LANE.lock();
+        for e in &state.items {
+            let look = match &e.what {
+                Job::Wait(fence, value) => Look::Wait(fence.clone(), *value),
+                Job::Value(_, wait) => Look::Value(*wait),
+                Job::Signal(fence, value) => Look::Signal(fence.as_this() as usize, *value),
+                Job::Lists(_, recordings, _) => Look::Lists(recordings.clone()),
+                Job::Run(_, lists, order, _) | Job::Joined(_, lists, order, ..) => {
+                    let (mut ranges, mut writes) = (Vec::new(), Vec::new());
+                    let known = order.iter().all(|&i| {
+                        lists.get(i).is_some_and(|l| {
+                            crate::host::refresh_spans(l.host(), &mut ranges)
+                                && crate::host::early::writes_at_end(l.host(), &mut writes)
+                        })
+                    });
+                    Look::Run(known.then_some((ranges, writes)))
+                }
+                Job::Present(..) => Look::Nothing,
+            };
+            looks.push((e.number, e.queue, look));
+        }
+    }
+    let mut known = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out: Vec<(u64, Vec<(usize, usize)>)> = Vec::new();
+    let mut blocked: Vec<usize> = Vec::new();
+    let mut refused: Vec<u64> = Vec::new();
+    for (number, queue, look) in looks {
+        if blocked.contains(&queue) {
+            refused.push(number);
+            continue;
+        }
+        // (`Some`: it runs, and these are its ranges.)
+        let free = match look {
+            Look::Nothing => Some(None),
+            Look::Signal(fence, value) => {
+                known.signals.push((fence, value));
+                Some(None)
+            }
+            Look::Wait(fence, value) => known.fence(fence.as_this(), value).then_some(None),
+            Look::Value(wait) => known.value(&wait).then_some(None),
+            Look::Run(None) => None,
+            Look::Run(Some((ranges, writes))) => {
+                known.writes.extend(writes);
+                Some(Some(ranges))
+            }
+            Look::Lists(recordings) => {
+                let mut ranges = Vec::new();
+                let free = recordings.iter().all(|r| {
+                    r.done()
+                        && r.early
+                            .look(|gathered| {
+                                ranges.extend_from_slice(&gathered.ranges);
+                                gathered.known
+                                    && gathered.parts.iter().all(|(waits, writes)| {
+                                        let met = waits.iter().all(|wait| known.value(wait));
+                                        // (What stands behind a wait not met tells nothing.)
+                                        if met {
+                                            known.writes.extend_from_slice(writes);
+                                        }
+                                        met
+                                    })
+                            })
+                            .unwrap_or(false)
+                });
+                free.then_some(Some(ranges))
+            }
+        };
+        match free {
+            None => {
+                blocked.push(queue);
+                refused.push(number);
+            }
+            Some(None) => {}
+            Some(Some(ranges)) => {
+                if asked.contains(&number) {
+                    continue;
+                }
+                let room = out.len() < most;
+                match out.iter_mut().find(|o| o.0 == number) {
+                    Some(o) => o.1.extend(ranges),
+                    None if room => out.push((number, ranges)),
+                    None => {}
+                }
+            }
+        }
+    }
+    out.retain(|o| !refused.contains(&o.0));
+    out
+}
 
 /// What the title's queues put in the line.
 enum Job {
@@ -678,6 +837,22 @@ impl Work for Job {
             }
         }
         Some(true)
+    }
+
+    fn begins(&self) {
+        if !crate::askline::wide() {
+            return;
+        }
+        let mut known = Known::default();
+        if let Job::Run(_, lists, order, _) | Job::Joined(_, lists, order, ..) = self {
+            for list in order.iter().filter_map(|&i| lists.get(i)) {
+                let _ = crate::host::early::writes_at_end(list.host(), &mut known.writes);
+            }
+        }
+        if let Job::Joined(.., signals, _) = self {
+            known.signals.extend(signals.iter().map(|(f, v)| (f.as_this() as usize, *v)));
+        }
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = known;
     }
 
     fn unfold(self) -> Vec<Self> {
@@ -752,7 +927,9 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
+            Ask::Wait(fence, value) => {
+                crate::fence::completed(fence.as_this()) >= *value || crate::host::late_fence_met(fence.as_this(), *value)
+            }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -794,6 +971,7 @@ impl Work for Job {
             Job::Wait(fence, value) => {
                 let value = *value;
                 if crate::fence::completed(fence.as_this()) < value
+                    && !crate::host::late_fence_met(fence.as_this(), value)
                     && !signals.iter().any(|(f, v)| f.as_this() == fence.as_this() && *v >= value)
                 {
                     return Err(next);
@@ -1094,10 +1272,14 @@ pub(super) fn submit(this: This, lists: &[This]) {
         if recordings.is_empty() {
             return;
         }
+        crate::host::early::submitted(recordings.iter().map(|r| r.early.clone()).collect());
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
         LANE.push(queue, [Job::Lists(queue, recordings, frame)]);
+        if crate::askline::wide() {
+            crate::askline::line_moved();
+        }
         room(before + 1);
         return;
     }
@@ -1373,7 +1555,7 @@ mod tests {
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// (Ported from Belobug and contributors 673be0e.) A submission is
+    /// (Ported from a contributor's fork.) A submission is
     /// done with the mark taken when it was put in the line, or, behind a
     /// wait of its queue, at least the one taken when that wait went (what
     /// is behind a wait may be written only before it is met); one taken

@@ -1,5 +1,5 @@
 //! Handing memory the process does not touch back to Windows
-//! (`DARNER_RAM_TRIM`; off unless asked for).
+//! (`DARNER_RAM_TRIM`; unset, only the display driver's shader cache files).
 //!
 //! The process commits about 32 GB and holds 20 to 38 GB in its working set
 //! downtown; most of it is not touched again for minutes: the display
@@ -27,7 +27,7 @@
 //!
 //! Modes:
 //!
-//! - `whole`: the behaviour of KyleS98's `mod trim` in
+//! - `whole`: the behaviour of a contributor's fork `mod trim` in
 //!   `crates/darner-gpu/src/residency.rs` (GPL-3.0-or-later; commits
 //!   `87f89c5`, `18231b9`, `bbb0995`, `d9d2c3d`; reasoning in its
 //!   `docs/memory.md`), as reported in issue 4687: `K32EmptyWorkingSet` of
@@ -75,6 +75,16 @@
 //!      What is "cold" is checked afterwards: when a range comes round again,
 //!      what of it is in memory again was touched since. A range of which more
 //!      than a quarter came back is left alone for 1, 2, 4 ... 16 rounds.
+//! - `driver-cache` (the default, `DARNER_RAM_TRIM` unset): `soft` with its
+//!   first class alone, at the same lines, pace and gates (above all: never
+//!   while pipelines are made, and only after a minute with none). The
+//!   NVIDIA driver maps its `DXCache\*.nvph` files whole: a moving run's
+//!   memory census (2026-12-06) showed a 4,096 MB mapping with about
+//!   2,000 MB of it resident for the whole run. Clean pages of a file: no
+//!   page file is written, the driver reads back what it needs. (Gimzzy-Larp
+//!   2.0.0's `larp-gpu/src/drivercache.rs`, GPL-3.0-or-later, does the same
+//!   with five looks a minute apart and no pipeline gate.) `0`, `off` or any
+//!   other value that is not a mode turns every class off.
 //!
 //! In every mode, a page is taken out only when `QueryWorkingSetEx` says it
 //! is resident, not locked (`VirtualLock`: `VirtualUnlock` would unlock it)
@@ -88,7 +98,9 @@
 //! at that size; the launcher leaves it off when this is on.
 //!
 //! Every 600 frames a line: the working set at the last line and now, the MB
-//! taken out by class, what came back, and the milliseconds spent.
+//! taken out by class, what came back, and the milliseconds spent; and the
+//! MB taken out by class since the start. In `driver-cache` the line is left
+//! out when nothing was taken and nothing came back since the last.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -107,14 +119,37 @@ pub(crate) enum Mode {
     Off,
     Whole,
     Soft,
+    /// `soft` with only [`Class::DriverCache`].
+    DriverCache,
 }
 
-/// `DARNER_RAM_TRIM`: `whole` or `soft`; anything else (unset, `0`) off.
+/// `DARNER_RAM_TRIM`: unset, `driver-cache`; `whole` or `soft`; any other
+/// value (`0`, `off`, empty, ...) off.
 pub(crate) fn mode_of(spec: Option<&str>) -> Mode {
     match spec.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("driver-cache") => Mode::DriverCache,
         Some("whole") => Mode::Whole,
         Some("soft") => Mode::Soft,
         _ => Mode::Off,
+    }
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Off => "off",
+        Mode::Whole => "whole",
+        Mode::Soft => "soft",
+        Mode::DriverCache => "driver-cache",
+    }
+}
+
+/// Whether `mode` takes ranges of `class` (the classes of `soft`; `whole`
+/// takes none of them, it empties the whole working set).
+pub(crate) fn class_runs(mode: Mode, class: Class) -> bool {
+    match mode {
+        Mode::Soft => true,
+        Mode::DriverCache => class == Class::DriverCache,
+        Mode::Whole | Mode::Off => false,
     }
 }
 
@@ -232,6 +267,7 @@ pub(crate) enum Class {
 }
 const CLASSES: usize = 4;
 const CLASS_NAMES: [&str; CLASSES] = ["driver-cache", "mapped-file", "own", "title"];
+const CLASS_ORDER: [Class; CLASSES] = [Class::DriverCache, Class::MappedFile, Class::Own, Class::Title];
 
 /// Whether a class may be taken now: the driver's cache files only after a
 /// minute with no pipeline whatever the reason, the rest by [`gate_open`].
@@ -293,6 +329,8 @@ pub(crate) fn runs(flags: &[usize]) -> Vec<(usize, usize)> {
 /// Bytes taken out by class since the last line, what came back, µs spent,
 /// whole-process hand-backs and their bytes, frames the pipeline gate held.
 static TAKEN: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Bytes taken out by class since the start.
+static TAKEN_ALL: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static BACK: AtomicU64 = AtomicU64::new(0);
 static SPENT_US: AtomicU64 = AtomicU64::new(0);
 static WHOLE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -369,15 +407,21 @@ pub(crate) fn second(free: u64, total: u64) {
         let floor = hard_minimum();
         tracing::info!(
             target: "darner_gpu::memory",
-            "RAM trim (DARNER_RAM_TRIM={}): the process's untouched memory is handed back below {} MB free or above {} MB held, \
-             never while pipelines are made; it frees RAM, not commit{}",
-            if mode == Mode::Whole { "whole" } else { "soft" },
+            "RAM trim (DARNER_RAM_TRIM={}): {} handed back below {} MB free or above {} MB held, \
+             never while pipelines are made; it frees RAM, not commit{}{}",
+            mode_name(mode),
+            if mode == Mode::DriverCache {
+                "only the display driver's shader cache files (the default) are"
+            } else {
+                "the process's untouched memory is"
+            },
             lines.short / MIB,
             lines.large / MIB,
             floor.map_or(String::new(), |b| format!(
                 "; a hard minimum working set of {} MB is set (DARNER_KEEP_RAM_GB) and stops it there",
                 b / MIB
-            ))
+            )),
+            if mode == Mode::DriverCache { "; DARNER_RAM_TRIM=0 turns it off" } else { "" }
         );
     }
     let busy = crate::pipeline::driver_busy();
@@ -386,7 +430,7 @@ pub(crate) fn second(free: u64, total: u64) {
     QUIET_MS.store(quiet_ms, Relaxed);
     match mode {
         Mode::Whole => whole::look(lines, free, quiet_ms, busy, now),
-        Mode::Soft => {
+        Mode::Soft | Mode::DriverCache => {
             let armed = WANT.load(Relaxed) != 0;
             // (The working set is asked only when the PC is not short.)
             let want = if free < lines.short + if armed { GIB } else { 0 } {
@@ -417,7 +461,7 @@ pub(crate) fn frame(frame: u64) {
     if mode == Mode::Off {
         return;
     }
-    if mode == Mode::Soft && WANT.load(Relaxed) != 0 {
+    if matches!(mode, Mode::Soft | Mode::DriverCache) && WANT.load(Relaxed) != 0 {
         soft::wake();
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -434,20 +478,40 @@ pub(crate) fn frame(frame: u64) {
     let set = working_set();
     let before = SET_AT_LINE.swap(set, Relaxed);
     let taken: [u64; CLASSES] = std::array::from_fn(|k| TAKEN[k].swap(0, Relaxed));
-    let classes = CLASS_NAMES.iter().zip(taken).map(|(n, b)| format!("{n} {}", b / MIB)).collect::<Vec<_>>().join(", ");
+    let back = BACK.swap(0, Relaxed);
+    let (spent_us, gated) = (SPENT_US.swap(0, Relaxed), GATED.swap(0, Relaxed));
+    let whole_bytes = WHOLE[1].swap(0, Relaxed);
+    let whole_count = WHOLE[0].swap(0, Relaxed);
+    if mode == Mode::DriverCache && taken.iter().all(|b| *b == 0) && back == 0 {
+        // The default mode says something only when it moved.
+        return;
+    }
+    let all: [u64; CLASSES] = std::array::from_fn(|k| TAKEN_ALL[k].fetch_add(taken[k], Relaxed) + taken[k]);
+    let in_mb = |bytes: [u64; CLASSES]| {
+        CLASS_NAMES
+            .iter()
+            .zip(bytes)
+            .enumerate()
+            .filter(|(k, _)| mode == Mode::Whole || class_runs(mode, CLASS_ORDER[*k]))
+            .map(|(_, (n, b))| format!("{n} {}", b / MIB))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     tracing::info!(
         target: "darner_gpu::memory",
-        "RAM trim (DARNER_RAM_TRIM={}), frame {frame}: working set {} -> {} MB over 600 frames, {} MB free; taken out MB: {classes}, \
-         whole-process {} ({} hand-backs); came back {} MB; {} ms spent; held for pipelines {} times",
-        if mode == Mode::Whole { "whole" } else { "soft" },
+        "RAM trim (DARNER_RAM_TRIM={}), frame {frame}: working set {} -> {} MB over 600 frames, {} MB free; taken out MB: {}, \
+         whole-process {} ({} hand-backs); came back {} MB; {} ms spent; held for pipelines {} times; taken out since the start MB: {}",
+        mode_name(mode),
         before / MIB,
         set / MIB,
         crate::residency::physical_free() / MIB,
-        WHOLE[1].swap(0, Relaxed) / MIB,
-        WHOLE[0].swap(0, Relaxed),
-        BACK.swap(0, Relaxed) / MIB,
-        SPENT_US.swap(0, Relaxed) / 1000,
-        GATED.swap(0, Relaxed),
+        in_mb(taken),
+        whole_bytes / MIB,
+        whole_count,
+        back / MIB,
+        spent_us / 1000,
+        gated,
+        in_mb(all),
     );
 }
 
@@ -690,7 +754,7 @@ mod soft {
             }
             let range = &mut state.list[state.at];
             let key = (range.at, range.class as u8);
-            if !class_open(range.class, why, quiet_ms, busy) || state.past.get(&key).is_some_and(|p| p.skip > 0) {
+            if !class_runs(mode(), range.class) || !class_open(range.class, why, quiet_ms, busy) || state.past.get(&key).is_some_and(|p| p.skip > 0) {
                 state.at += 1;
                 continue;
             }
@@ -766,8 +830,10 @@ mod soft {
     }
 
     /// A new list: the walk of host addresses for mapped files, our idle
-    /// mirrors, and idle title pages from the page map.
+    /// mirrors, and idle title pages from the page map; of these only the
+    /// classes the mode runs ([`class_runs`]).
     fn make_list(state: &mut State) {
+        let mode = mode();
         use crate::memcalls::sys::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
         use crate::memcalls::ps::K32GetMappedFileNameW;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -804,14 +870,17 @@ mod soft {
                 std::thread::yield_now();
             }
         }
-        let mut mirrors = Vec::new();
-        crate::shadow::idle_cpu_mirrors(30_000, 600, &mut mirrors);
-        list.extend(mirrors.into_iter().map(|(at, len)| range(at, len, Class::Own)));
-        if crate::pagemap::on() {
+        if class_runs(mode, Class::Own) {
+            let mut mirrors = Vec::new();
+            crate::shadow::idle_cpu_mirrors(30_000, 600, &mut mirrors);
+            list.extend(mirrors.into_iter().map(|(at, len)| range(at, len, Class::Own)));
+        }
+        if class_runs(mode, Class::Title) && crate::pagemap::on() {
             let (runs, next) = crate::pagemap::idle_runs(state.title_from, crate::frame::current(), TITLE_IDLE, TITLE_MOST);
             state.title_from = next;
             list.extend(runs.into_iter().map(|(at, len)| range(at as usize, len as usize, Class::Title)));
         }
+        list.retain(|r| class_runs(mode, r.class));
         list.sort_by_key(|r| (r.class as u8, r.at));
         state.list = list;
         state.at = 0;
@@ -825,12 +894,27 @@ mod tests {
 
     #[test]
     fn the_mode_is_named() {
-        assert_eq!(mode_of(None), Mode::Off);
+        // Unset: the driver's cache files alone.
+        assert_eq!(mode_of(None), Mode::DriverCache);
+        assert_eq!(mode_of(Some(" Driver-Cache ")), Mode::DriverCache);
+        // Any value set that is not a mode: off.
         assert_eq!(mode_of(Some("")), Mode::Off);
         assert_eq!(mode_of(Some("0")), Mode::Off);
+        assert_eq!(mode_of(Some("off")), Mode::Off);
+        assert_eq!(mode_of(Some("OFF")), Mode::Off);
         assert_eq!(mode_of(Some("1")), Mode::Off);
         assert_eq!(mode_of(Some(" Whole ")), Mode::Whole);
         assert_eq!(mode_of(Some("soft")), Mode::Soft);
+    }
+
+    #[test]
+    fn the_default_takes_only_the_drivers_cache_files() {
+        for class in CLASS_ORDER {
+            assert_eq!(class_runs(Mode::DriverCache, class), class == Class::DriverCache, "{class:?}");
+            assert!(class_runs(Mode::Soft, class), "{class:?}");
+            assert!(!class_runs(Mode::Whole, class) && !class_runs(Mode::Off, class), "{class:?}");
+        }
+        assert!(CLASS_ORDER.iter().enumerate().all(|(k, c)| *c as usize == k));
     }
 
     #[test]

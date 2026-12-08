@@ -256,6 +256,15 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        // (ported) A buffer view the program only counts (`by_hash::COUNTED_VIEWS`): a raw view
+        // of it, as a used one is read, whose size in bytes over the entry's stride is the
+        // record count below. A null view has none, as the console's has none.
+        let unused = match unused {
+            None if use_at.is_none() && sized.is_none() => {
+                self.counted_view(site, count).map(|used| (0, (11, 0), None, false, Some(used)))
+            }
+            kind => kind,
+        };
         let (first, props, image, uav, used) = if let Some(kind) = unused {
             kind
         } else {
@@ -390,7 +399,28 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.size_view_handle(site, first, &src, props, image.is_none())?; // amd.rs (DexNom PR 62)
+        // (the port source, `DARNER_PORTED_UNREAD_DESCRIPTORS=1`) Every descriptor load comes through here,
+        // and most only hand the descriptor to the instructions that read through it. Nothing
+        // is asked of the view then: no handle of it, no measure, and its entry stays what
+        // those instructions make of it. (the port source asks this of its own reader index; here
+        // `read_as_number` of each dword written.)
+        if super::ported_unread_descriptors() && !inst.writes.iter().any(|w| self.read_as_number(w.1)) {
+            for w in &inst.writes {
+                self.vals.insert(w.1, Val::Missing(OTHER));
+                self.stale.insert(w.1);
+            }
+            return Ok(());
+        }
+        // (ported) the table entry measured, for `HostShader::slot_views`
+        self.note_slot(&src);
+        // (Table buffers: the host view is read only if the code reads a size; else the
+        // query is cleaned up, `note_table_host_read`.)
+        let counted = (0..count).any(|k| inst.write(Reg::S(code + k as u8)).is_some_and(|v| self.read_as_number(v)));
+        let quiet = self.table_fallback;
+        self.table_fallback = quiet || !counted;
+        let h = self.size_view_handle(site, first, &src, props, image.is_none()); // amd.rs (an upstream report)
+        self.table_fallback = quiet;
+        let h = h?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -443,7 +473,16 @@ impl<'a> Lower<'a> {
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let n = field(self, 0);
-                let n = self.view_size_without_prefix(h, &src, n);
+                let mut n = self.view_size_without_prefix(h, &src, n);
+                // (the port source, `DARNER_PORTED_VIEW_SHIFTS`) not the bytes the host's raw view begins
+                // early by (a null view counts none)
+                if props.0 & 0xFF == 11
+                    && let Some(shift) = self.view_shift(&src)?
+                {
+                    let i32t = self.s.t.i32;
+                    let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
+                    n = self.s.m.bin(c, Bin::Sub, most, shift);
+                }
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
