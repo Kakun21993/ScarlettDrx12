@@ -44,6 +44,8 @@
 //! With the switch off nothing here keeps anything: [`Told`] has no slots,
 //! the calls return at once, and the logs stay empty.
 
+pub(crate) mod lists;
+
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
