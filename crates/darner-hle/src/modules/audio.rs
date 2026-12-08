@@ -985,7 +985,7 @@ impl Drop for MmcssProAudio {
         // which stays loaded until after `AvRevertMmThreadCharacteristics` finishes.
         unsafe {
             (self.revert)(self.handle);
-            windows_sys::Win32::System::LibraryLoader::FreeLibrary(self.module);
+            windows_sys::Win32::Foundation::FreeLibrary(self.module);
         }
     }
 }
