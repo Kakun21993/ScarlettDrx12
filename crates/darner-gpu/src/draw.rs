@@ -5806,6 +5806,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::indirect::ported_core::writer_dropped(|| format!("a dispatch of {} that could not be bound", p.name));
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -8200,7 +8201,9 @@ impl State {
         }
         // `DARNER_INDIRECT_DIRECT` (`crate::indirect::direct`): the record
         // is executed where it is, in its host copy, with no clamp pass.
-        let direct_mode = crate::indirect::direct::mode();
+        // (`DARNER_PORTED_CORE_INDIRECT`: on with it too, but not in a frame
+        // a pass was dropped in, `crate::indirect::ported_core`.)
+        let direct_mode = crate::indirect::ported_core::mode();
         let direct = crate::indirect::direct::runs_direct(
             direct_mode,
             kind,
@@ -8392,6 +8395,7 @@ impl State {
             };
             if !ran {
                 why("prepare failed");
+                crate::indirect::ported_core::writer_dropped(|| format!("an indirect execution of {} that could not be bound", p.name));
                 return false;
             }
             #[cfg(feature = "diagnostics")]

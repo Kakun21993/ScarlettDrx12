@@ -951,6 +951,7 @@ pub(crate) fn wait_until_all_made() {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        crate::indirect::ported_core::writer_dropped(|| format!("{} (left out)", hashes(p)));
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -967,6 +968,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.retry_waits() {
             if big_aside(p) {
                 dropped(p, frame);
+            } else if crate::indirect::ported_core::on() {
+                // (ported, `DARNER_PORTED_CORE_INDIRECT`) Nothing is dropped
+                // for a pipeline that is being made: the draw or dispatch
+                // waits for it, however long.
+                wait_until_made(p);
+                if p.made.get().is_none() {
+                    dropped(p, frame);
+                }
             } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it: that
                 // worker runs at the title's priority meanwhile ([`boost`]).
@@ -1001,7 +1010,47 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.screen && p.screen_dropped.load(Ordering::Relaxed) != u64::MAX {
         screen_drawn(p);
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get().and_then(Option::as_ref);
+    if made.is_none() {
+        // (`DARNER_PORTED_CORE_INDIRECT`: what it writes stays unwritten.)
+        crate::indirect::ported_core::writer_dropped(|| hashes(p));
+    }
+    made
+}
+
+/// (ported, `DARNER_PORTED_CORE_INDIRECT`) Makes `p` on this thread, or waits
+/// while a worker makes it, with no budget: the port source's wait for every
+/// pipeline being made (its `ready`, `waits_for_all`), under which no draw or
+/// dispatch is dropped for one, so that no pass that writes an indirect
+/// record is missing when the record is executed
+/// (`crate::indirect::ported_core`). The worker making it runs at the
+/// title's priority meanwhile ([`boost`]), and the title's watchdog is fed
+/// where its heartbeat is known ([`feeder`]). Returns without the pipeline
+/// only when the memory guard put its compile off, or it cannot be made.
+fn wait_until_made(p: &Pending) {
+    if HEARTBEAT.load(Ordering::Relaxed) != 0 {
+        feeder();
+    }
+    let began = Instant::now();
+    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        boost(p, true);
+    }
+    p.make();
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+        boost(p, false);
+    }
+    let waited = began.elapsed();
+    if crate::bench::on() {
+        crate::bench::PIPELINE_WAITS.record(waited, p.made.get().is_some_and(Option::is_some));
+    }
+    if waited >= Duration::from_secs(1) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            made = p.made.get().is_some_and(Option::is_some),
+            shaders = %hashes(p),
+            "a draw or dispatch waited for its pipeline until it was made (DARNER_PORTED_CORE_INDIRECT)"
+        );
+    }
 }
 
 /// A draw or dispatch asked for `p` for the first time: noted for the next
