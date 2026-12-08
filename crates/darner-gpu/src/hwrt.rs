@@ -45,6 +45,9 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 // (the port source's top levels: built in place, copies cloned; `DARNER_PORTED_CORE_RT=1`)
 #[path = "ported_core_rt.rs"]
 mod ported_core_rt;
+// (the port source's structure memory: in place, compacted; `DARNER_PORTED_CORE_RTMEM=1`)
+#[path = "ported_core_rtmem.rs"]
+mod ported_core_rtmem;
 
 /// `DARNER_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The title's `XboxBvhBuilder` calls (`darner-hle`'s `xboxbvh` module, in
@@ -1137,7 +1140,7 @@ impl<T> LeasePool<T> {
     /// `piece` (of size `bucket`) given back; returned when the spare
     /// pieces are at their most, to be let go.
     fn give(&mut self, bucket: u64, piece: T) -> Option<T> {
-        if self.free_bytes + bucket > LEASE_SPARE {
+        if self.free_bytes + bucket > ported_core_rtmem::lease_spare(LEASE_SPARE) {
             return Some(piece);
         }
         self.free_bytes += bucket;
@@ -2086,6 +2089,9 @@ struct HostAs {
     /// instead of allocating an unbuilt TLAS and calling `refresh_tlas_views`
     /// while earlier frames are tracing it (MMU fault).
     copied: std::sync::atomic::AtomicBool,
+    /// (`DARNER_PORTED_CORE_RTMEM=1`) Where the card writes the compacted size of the build last
+    /// recorded into it, when that build may be compacted ([`ported_core_rtmem`]); `None` else.
+    compact: Mutex<Option<ported_core_rtmem::SizeSlot>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2542,6 +2548,7 @@ pub(crate) fn report_line(frames: f64) {
         l(5),
         l(6),
     );
+    ported_core_rtmem::report();
 }
 
 fn create_default_buffer(
@@ -3525,6 +3532,7 @@ impl HwRtManager {
             // Built above, and waited for.
             built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             copied: std::sync::atomic::AtomicBool::new(false),
+            compact: Mutex::new(None),
         }))
     }
 
@@ -3796,7 +3804,7 @@ impl HwRtManager {
         let alloc_size = if kind == AsKind::Tlas {
             // (4 MB, some 20,000 instances: one that grows takes a new buffer, and lists in flight
             // may read the slot that names it by then, before it is built.)
-            need.next_power_of_two().max(4 << 20)
+            ported_core_rtmem::top_level_bytes(need, tlas_fresh(), need.next_power_of_two().max(4 << 20))
         } else {
             need
         };
@@ -3830,6 +3838,7 @@ impl HwRtManager {
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
             built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             copied: std::sync::atomic::AtomicBool::new(false),
+            compact: Mutex::new(None),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -4129,6 +4138,9 @@ impl HwRtManager {
         // SAFETY: open list.
         unsafe { list4.ResourceBarrier(&[uav_barrier]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
+        if ported_core_rtmem::on() {
+            self.compacted_sizes(list, list4, wave);
+        }
 
         self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
         let built: Vec<Arc<std::sync::atomic::AtomicBool>> =
@@ -5507,6 +5519,9 @@ impl HwRtManager {
         if ported_core_rt::on() && self.clone_top_level(list, dest, src) {
             return;
         }
+        if ported_core_rtmem::on() && self.compact_copy(list, dest, src, _mode) {
+            return;
+        }
         let mut is_blas = false;
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -5576,7 +5591,7 @@ pub fn prebuild_info(
     let Some(mgr) = manager() else { return };
     // SAFETY: checked non-null inputs.
     let inp = unsafe { inputs.read_unaligned() };
-    let mut host_geoms = Vec::new();
+    let host_geoms;
     let host_inputs = if inp.kind == 0 {
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
@@ -5589,8 +5604,41 @@ pub fn prebuild_info(
         }
     } else {
         // SAFETY: title passed valid geometry descriptors for `num_descs`.
-        let geoms = unsafe { read_geometries(&inp) };
-        host_geoms.reserve(geoms.len());
+        host_geoms = prebuild_geoms(unsafe { read_geometries(&inp) });
+        if host_geoms.is_empty() {
+            return;
+        }
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: pc_build_flags(inp.flags, false),
+            NumDescs: host_geoms.len() as u32,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                pGeometryDescs: host_geoms.as_ptr(),
+            },
+        }
+    };
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: valid inputs and out pointer.
+    unsafe { mgr.device5.GetRaytracingAccelerationStructurePrebuildInfo(&host_inputs, &mut info) };
+    // Return aligned sizes; keep title scratch tiny since host manages its own VRAM scratch.
+    out.result_data_max_size = told_size(info.ResultDataMaxSizeInBytes);
+    out.scratch_data_size = 256;
+    out.update_scratch_data_size = 256;
+    #[cfg(feature = "diagnostics")]
+    crate::dxr::note_answer(
+        "hardware",
+        "prebuild",
+        crate::dxr::shape_key(inputs as u64),
+        [out.result_data_max_size, out.scratch_data_size, out.update_scratch_data_size],
+    );
+}
+
+/// The geometry descriptions a bottom level's prebuild is asked with ([`prebuild_info`]): those
+/// of `geoms` the host can size, with no buffer named (D3D12's prebuild reads none).
+fn prebuild_geoms(geoms: Vec<OwnedGeometry>) -> Vec<D3D12_RAYTRACING_GEOMETRY_DESC> {
+    let mut host_geoms = Vec::with_capacity(geoms.len());
+    {
         for g in geoms {
             match g {
                 OwnedGeometry::Triangles {
@@ -5665,33 +5713,8 @@ pub fn prebuild_info(
                 }
             }
         }
-        if host_geoms.is_empty() {
-            return;
-        }
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: pc_build_flags(inp.flags, false),
-            NumDescs: host_geoms.len() as u32,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                pGeometryDescs: host_geoms.as_ptr(),
-            },
-        }
-    };
-    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: valid inputs and out pointer.
-    unsafe { mgr.device5.GetRaytracingAccelerationStructurePrebuildInfo(&host_inputs, &mut info) };
-    // Return aligned sizes; keep title scratch tiny since host manages its own VRAM scratch.
-    out.result_data_max_size = told_size(info.ResultDataMaxSizeInBytes);
-    out.scratch_data_size = 256;
-    out.update_scratch_data_size = 256;
-    #[cfg(feature = "diagnostics")]
-    crate::dxr::note_answer(
-        "hardware",
-        "prebuild",
-        crate::dxr::shape_key(inputs as u64),
-        [out.result_data_max_size, out.scratch_data_size, out.update_scratch_data_size],
-    );
+    }
+    host_geoms
 }
 
 /// The size the title is told a structure takes: the host's, at least
@@ -5886,6 +5909,9 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
             // the structure builds names them (#3706: none of the title's
             // commands was among those a removal stopped). BLAS work goes
             // in chunks with markers of their own (`blas_work`).
+            if ported_core_rtmem::on() {
+                mgr.builds_placed(&builds);
+            }
             let mut run: Vec<OwnedBuild> = Vec::new();
             for b in builds {
                 if !b.is_tlas {
@@ -5907,6 +5933,9 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
             }
         }
         HwRtOp::Copy { dest, src, mode } => {
+            if ported_core_rtmem::on() {
+                mgr.copy_placed(dest, src);
+            }
             mgr.copy_waiting(list, &mut bound, dest, src);
             mgr.execute_copy(list, dest, src, mode);
         }
