@@ -6957,6 +6957,20 @@ impl HostHeap {
         stamp != 0 && now.wrapping_sub(stamp) & !TABLED_READ <= COPIED_FRAMES
     }
 
+    /// If [`HostHeap::copied_tabled`] holds for title slot `index` at
+    /// `frame`: the last frame it holds at unless a draw reads the slot
+    /// again (`DARNER_PORTED_CORE_DESC=1`: the buffer pass asks such a slot
+    /// again then, `crate::ported_core_desc`).
+    pub(crate) fn copied_tabled_until(&self, index: u32, frame: u64) -> Option<u64> {
+        if !self.copied_waits() {
+            return None;
+        }
+        let stamp = self.tabled_stamp(index) & !TABLED_READ;
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        let age = now.wrapping_sub(stamp) & !TABLED_READ;
+        (stamp != 0 && age <= COPIED_FRAMES).then(|| frame + u64::from(COPIED_FRAMES - age))
+    }
+
     /// New records the title copied into slots `slots` in `frame` wait for
     /// the draw that may read them through a table.
     pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
