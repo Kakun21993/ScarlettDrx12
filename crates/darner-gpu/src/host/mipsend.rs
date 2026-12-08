@@ -130,8 +130,14 @@ impl Host {
         own.ran = p.signaled;
         // SAFETY: our queue and fence.
         let _ = unsafe { self.queue.Signal(&p.fence, p.signaled) };
-        if p.idle.len() < KEPT {
-            p.idle.push_back(own);
+        // Always kept until the card has run it: letting go of a list and its allocator the
+        // card is still running frees memory under it (the device is lost). Only lists the card
+        // has finished are let go once more than `KEPT` wait here.
+        p.idle.push_back(own);
+        // SAFETY: our fence.
+        let done = unsafe { p.fence.GetCompletedValue() };
+        while p.idle.len() > KEPT && p.idle.front().is_some_and(|o| o.ran <= done) {
+            p.idle.pop_front();
         }
     }
 
