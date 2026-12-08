@@ -7580,8 +7580,10 @@ impl State {
             for u in &t.used {
                 let what = match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {
                     (RootType::Table, Some(Root::Table(table))) => {
+                        // The handle only: a table the list has moved past can name memory given
+                        // back (the streaming arena), and reading it there faults.
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        describe(crate::descriptor::view(handle).as_ref())
+                        format!("table slot {handle:#x}")
                     }
                     (root, _) => format!("{root:?}"),
                 };
