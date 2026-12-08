@@ -13071,6 +13071,11 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if ported_owned() && crate::pieces::holds(address, len) {
         return crate::pieces::answer(address);
     }
+    // The streaming allocator's arena with no piece behind the address: served
+    // as any title memory (counted for the hang watch; two loads with no arena).
+    if crate::pager::in_arena(address as usize, 1) {
+        crate::host::hang_watch::arena_asked(len);
+    }
     lookup(address, len, false)
 }
 

@@ -243,6 +243,7 @@ fn make_relay(device: &ID3D12Device) -> Option<Relay> {
     match made {
         Ok(relay) => {
             name(&relay.queue, || "ours: the copy-queue relay".into());
+            hang_watch::start();
             Some(relay)
         }
         Err(e) => {
@@ -399,6 +400,7 @@ pub(crate) fn behind_copies(queue: &ID3D12CommandQueue) {
         }
         relay.sent = value;
         count(SIGNALS, 1);
+        hang_watch::sent(hang_watch::COPY, &relay.fence, value);
     }
     let value = relay.sent;
     let key = queue.as_raw() as usize;
@@ -424,6 +426,7 @@ pub(crate) fn behind_copies(queue: &ID3D12CommandQueue) {
         fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
     }
     count(WAITS, 1);
+    hang_watch::waited(0, value);
 }
 
 /// The copy queue runs nothing sent to it from here on before `fence` (one
@@ -440,6 +443,7 @@ pub(super) fn copy_queue_wait(host: &Host, fence: &ID3D12Fence, value: u64) {
     if let Err(e) = unsafe { relay.queue.Wait(fence, value) } {
         fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
     }
+    hang_watch::waited(1, value);
 }
 
 /// The buffer objects lists used while a write lock on them was open, by
