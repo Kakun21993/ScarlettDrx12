@@ -274,7 +274,8 @@ fn grid_start(offset: u64, element: u64, lead: u64) -> Option<u64> {
 /// buffer is registered and copied as Darner does).
 pub(crate) fn ported_owned() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_OWNED").is_some_and(|v| v == "1"))
+    // (Or with the copy-queue relay, `DARNER_PORTED_CORE_UPLOAD=1`, which sends their bytes.)
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_OWNED").is_some_and(|v| v == "1") || crate::host::ported_core_upload::on())
 }
 
 /// `DARNER_PORTED_NULL_PAGE=1`: the port source's refusal of copies in the first 64 KiB
@@ -16431,8 +16432,8 @@ fn hold_copy(list: &HostList, copy: &Arc<Shadow>) -> bool {
 /// Darner's list has no such step, so nothing is noted (`false`): with
 /// `DARNER_PORTED_OWNED=1` such a list reads the copy as last uploaded.
 fn note_open_use(list: &HostList, object: &Arc<crate::bufobj::Object>) -> bool {
-    let _ = (list, object);
-    false
+    // (With the copy-queue relay, `DARNER_PORTED_CORE_UPLOAD=1`, it is noted beside the list.)
+    crate::host::ported_core_upload::note_open_use(list, object)
 }
 
 /// Merge adapter for the port source's `Host::uav_buffer_in_heap`: a host heap of
