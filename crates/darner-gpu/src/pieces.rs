@@ -359,6 +359,19 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
+    /// Slots a buffer ever took (a buffer made over one of them again may be
+    /// named by views made for the buffer before: [`State::moved`]).
+    used: Vec<bool>,
+    /// What the views and caches hear once the table's lock is let go
+    /// ([`after_lock`]): the piece addresses `[start, end)` whose host copy
+    /// is another from now on (an own buffer let go, a buffer made over
+    /// slots, with whether a buffer had one of them before) ...
+    moved: Vec<(u64, u64, bool)>,
+    /// ... and the piece addresses (address, bytes) whose space is free for
+    /// other pieces from now on: what was kept of the bytes there (the
+    /// hardware ray tracing's decoded and checked index buffers) is not
+    /// theirs any more.
+    freed: Vec<(u64, u64)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<CopyUp>,
     bytes: u64,
@@ -416,7 +429,11 @@ impl State {
     /// What waited for submissions that have now finished is free again.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
-        let finished = crate::host::submissions().1;
+        self.settle_at(crate::host::submissions().1)
+    }
+
+    /// [`State::settle`] with the submissions up to `finished` finished.
+    fn settle_at(&mut self, finished: u64) -> Vec<SettledDrop> {
         let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
@@ -427,6 +444,7 @@ impl State {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
                     }
+                    self.freed.push((slot_address(slot) + u64::from(first) * UNIT, u64::from(n) * UNIT));
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
                     }
@@ -443,8 +461,12 @@ impl State {
                                 *e = None;
                             }
                         }
-                        // (the port source tells its staged views here,
-                        // `descriptor::stage::changed`: cut in the merge.)
+                        // Views made there answer no more (the port source's
+                        // `descriptor::stage::changed`, here: [`after_lock`]).
+                        let start = slot_address(slot);
+                        let end = start + u64::from(b.slots) * LARGE;
+                        self.moved.push((start, end, true));
+                        self.freed.push((start, end - start));
                         // Lists not yet run that still hold the host copy
                         // keep the buffer; drop outside `STATE`.
                         dropped.push(SettledDrop::Buffer(b));
@@ -515,14 +537,22 @@ impl State {
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
             let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+            if self.used.len() < self.taken.len() {
+                self.used.resize(self.taken.len(), false);
+            }
+            let mut again = false;
             for s in slot..slot + slots {
                 self.taken[s as usize] = true;
+                again |= std::mem::replace(&mut self.used[s as usize], true);
                 if let Some(e) = shadows.get_mut(s as usize) {
                     *e = Some(shadow.clone());
                 }
             }
-            // (the port source tells its staged views here, `descriptor::stage::changed`:
-            // cut in the merge.)
+            // Views made there answer no more (the port source's
+            // `descriptor::stage::changed`, here: [`after_lock`]). Over slots
+            // no buffer had before no view was made that answered: told, not
+            // looked for.
+            self.moved.push((start, start + u64::from(slots) * LARGE, again));
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, size, free, sparse });
@@ -584,11 +614,16 @@ impl State {
     }
 
     /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished. (the port source also ends the staged
-    /// views' entries of it here, `descriptor::stage::left`: cut in the
-    /// merge.)
+    /// submissions the title made up to now have finished ([`rest_number`]),
+    /// and the views' entries of it end (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
+        self.release_at(address, rest_number());
+    }
+
+    /// [`State::release`], its space resting until submission `started`.
+    fn release_at(&mut self, address: u64, started: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
                 there.retain(|&a| a != address);
@@ -600,7 +635,6 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
         memory_sub(0, 1);
         memory_sub(1, p.len);
         memory_add(2, p.len);
@@ -638,6 +672,56 @@ impl State {
         a.used += len16;
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+    }
+}
+
+impl State {
+    /// What waits to be told once the table's lock is let go ([`after_lock`]).
+    fn told(&mut self) -> Told {
+        Told { moved: std::mem::take(&mut self.moved), freed: std::mem::take(&mut self.freed) }
+    }
+}
+
+/// The submission a released piece's space waits for: the newest the title
+/// made. The host numbers them as it begins them, and with submissions sent
+/// by a thread of ours (`crate::queue::queued`) those the title made that
+/// the host has not begun get the next numbers: a list of one of them may
+/// name the piece, and its space is not another piece's, nor its bytes
+/// written over by that piece's copy (sent ahead of the next submission,
+/// which may be that one), until it has run. (`crate::host::retire` counts
+/// them so; the port source begins a submission at the title's call.)
+fn rest_number() -> u64 {
+    crate::host::submissions().0 + crate::queue::queued()
+}
+
+/// What the views and caches hear of the table's changes ([`State::told`]).
+#[derive(Default)]
+struct Told {
+    moved: Vec<(u64, u64, bool)>,
+    freed: Vec<(u64, u64)>,
+}
+
+/// Tells the views and caches what changed ([`State::moved`],
+/// [`State::freed`]), with the table's lock let go: their own locks are
+/// taken while a making of theirs finds a host copy here. Called by
+/// [`make`], before the piece it made is the title's: a piece's space is
+/// given out again only there.
+fn after_lock(told: Told) {
+    for (start, end, look) in told.moved {
+        // The recordings of input buffers rest on what `crate::shadow::find`
+        // answers (`crate::ported_core_record`); the pass over the buffer
+        // views shaders pick by index hears the range (`crate::ported_core_desc`).
+        crate::ported_core_record::told();
+        crate::descriptor::stage::changed(start, end);
+        // A host slot made from the same record words would go on showing
+        // the old buffer (or nothing): made again at its next use.
+        if look {
+            let n = crate::descriptor::make_again_in(start, end);
+            add(VIEWS_AGAIN, n as u64);
+        }
+    }
+    if !told.freed.is_empty() {
+        crate::hwrt::title_memory_freed_many(&told.freed);
     }
 }
 
@@ -761,6 +845,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
+    let told;
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
@@ -820,11 +905,15 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
+        told = s.told();
         (address, id)
     };
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
+    // Before the piece is the title's: no view of it, nor what is kept of
+    // its space's bytes, is the space's last piece's.
+    after_lock(told);
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -1276,7 +1365,8 @@ mod at {
     pub(super) const ENDED_NO_PIECE: usize = 53;
     pub(super) const COPY_WAITS: usize = 54;
     pub(super) const RECTS_GONE: usize = 55;
-    pub(super) const COUNTS: usize = 56;
+    pub(super) const VIEWS_AGAIN: usize = 56;
+    pub(super) const COUNTS: usize = 57;
 }
 use at::*;
 
@@ -1576,7 +1666,7 @@ pub(crate) fn report(frames: f64) {
          declared to write (the card's bytes differ): {}; at an address of the range with no piece {:.2}; rectangles \
          whose system copy was gone at submission (not drawn) {:.2}; writes of ours refused (expected 0): {}; \
          writes of ours into a live piece's system copy (expected 0): bottom-of-pipe \
-         {:.2}, title copies {:.2}",
+         {:.2}, title copies {:.2}; host slots made again as a buffer of pieces changed under them {:.2}",
         READERS.iter().enumerate().map(|(i, r)| format!("{r} {:.2}", per(READS + i))).collect::<Vec<_>>().join(", "),
         READERS
             .iter()
@@ -1589,6 +1679,7 @@ pub(crate) fn report(frames: f64) {
         REFUSALS.iter().enumerate().map(|(i, r)| format!("{r} {:.2}", per(REFUSED_WRITES + i))).collect::<Vec<_>>().join(", "),
         per(OURS),
         per(OURS + 1),
+        per(VIEWS_AGAIN),
     );
     let bits: Vec<String> = BIND_BITS
         .iter()
@@ -1624,5 +1715,75 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn piece(slot: u32, offset: u64, len: u64, system: usize) -> Piece {
+        Piece {
+            id: 1,
+            slot,
+            offset,
+            len,
+            system,
+            used: len as usize,
+            object: system,
+            bind: 0,
+            kind: Kind::Other,
+            written: false,
+            span: None,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        }
+    }
+
+    fn with_piece(address: u64, p: Piece) -> State {
+        let mut s = State::default();
+        for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+        s.by_object.insert(p.object, address);
+        s.pieces.insert(address, p);
+        s
+    }
+
+    #[test]
+    fn a_released_space_rests_until_the_submission_it_waits_for_has_finished() {
+        let address = slot_address(0) + 2 * UNIT;
+        let mut s = with_piece(address, piece(0, 2 * UNIT, 4 * UNIT, 0x10_0000));
+        // Submission 7 is the newest the title made (begun by the host, or
+        // still in our thread's line).
+        s.release_at(address, 7);
+        assert!(s.pieces.is_empty() && s.by_object.is_empty() && s.by_system.is_empty());
+        assert!(s.settle_at(6).is_empty());
+        assert_eq!(s.resting.len(), 1, "a list of submission 7 may still read it");
+        assert!(s.told().freed.is_empty());
+        s.settle_at(7);
+        assert!(s.resting.is_empty());
+        let told = s.told();
+        assert_eq!(told.freed, vec![(address, 4 * UNIT)]);
+        assert!(told.moved.is_empty());
+        assert!(s.told().freed.is_empty(), "told once");
+    }
+
+    #[test]
+    fn spaces_rest_in_the_order_they_were_released() {
+        let (a, b) = (slot_address(0), slot_address(0) + 8 * UNIT);
+        let mut s = with_piece(a, piece(0, 0, UNIT, 0x20_0000));
+        s.pieces.insert(b, piece(0, 8 * UNIT, 2 * UNIT, 0x30_0000));
+        s.release_at(a, 3);
+        s.release_at(b, 5);
+        s.settle_at(4);
+        assert_eq!(s.told().freed, vec![(a, UNIT)]);
+        s.settle_at(9);
+        assert_eq!(s.told().freed, vec![(b, 2 * UNIT)]);
+    }
+
+    #[test]
+    fn the_rest_number_counts_what_the_host_has_not_begun() {
+        assert!(rest_number() >= crate::host::submissions().0);
     }
 }
