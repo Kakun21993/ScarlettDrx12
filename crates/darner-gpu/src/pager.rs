@@ -750,8 +750,9 @@ impl State {
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
-        // The title's pager unmaps it for both processors. (the port source told
-        // `crate::texevents` of the unmapped page here; cut by the merge.)
+        // The title's pager unmaps it for both processors: the registry is told
+        // (`DARNER_PORTED_CORE_TEX=1`; nothing otherwise).
+        crate::ported_core_tex::unmapped(self.address(page), PAGE);
     }
 }
 
@@ -906,8 +907,11 @@ pub unsafe fn free_map(map: *mut u8) {
         }
         t.set_used(t.used().wrapping_sub(bytes));
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
-        // (the port source told `crate::texevents` of a GPU chunk unmapped here; cut by
-        // the merge.)
+        // A GPU chunk unmapped: the registry is told (`DARNER_PORTED_CORE_TEX=1`;
+        // nothing otherwise).
+        if gpu {
+            crate::ported_core_tex::unmapped(at, bytes as usize);
+        }
     }
 }
 

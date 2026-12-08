@@ -14,6 +14,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod host;
 #[cfg(windows)]
 pub(crate) mod noneutral;
+#[cfg(windows)]
+mod ported_core_tex;
 #[cfg(any(windows, test))]
 mod slots;
 #[cfg(test)]
@@ -3480,7 +3482,13 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         let (resource, desc) = normal_placed(false, resource, desc);
-        record(handle, View::Placed(false, resource, desc));
+        let view = View::Placed(false, resource, desc);
+        // A texture view the registry takes (`DARNER_PORTED_CORE_TEX=1`).
+        #[cfg(windows)]
+        if ported_core_tex::placed_srv(handle, &view) {
+            return;
+        }
+        record(handle, view);
     }
 }
 

@@ -420,6 +420,9 @@ mod texdiscard;
 /// `DARNER_PORTED_CARD_ONLY_MIPS`: streamed textures on the card only, and their kept side.
 #[cfg(windows)]
 mod ported_mips;
+/// `DARNER_PORTED_CORE_TEX`: placed texture views driven by the title's events (the registry).
+#[cfg(windows)]
+pub mod ported_core_tex;
 #[cfg(windows)]
 pub use ported_mips::{ContentName as TextureContentName, ported_card_only_mips_on, use_content_name};
 mod memhook;

@@ -7079,7 +7079,7 @@ impl HostHeap {
                 return None;
             }
             if let Some((view, _)) = &record
-                && is_mip_view(view)
+                && (is_mip_view(view) || crate::ported_core_tex::takes(view))
             {
                 self.write_view_address(index, 0);
                 let view = view.clone();
@@ -9069,7 +9069,7 @@ fn make_twinned(
             // A mip handle's view made outside a title slot's making (a
             // list's own descriptors, a pass): the registry's texture as it
             // stands, never title memory at the handle.
-            if is_mip_view(view) {
+            if is_mip_view(view) || crate::ported_core_tex::takes(view) {
                 return make_mip(at, crate::texevents::lookup(view)).map(Some);
             }
             if let Some(view) = placed_texture(view) {
