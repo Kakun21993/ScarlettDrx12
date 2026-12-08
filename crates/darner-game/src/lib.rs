@@ -45,6 +45,26 @@ pub struct KnownBuild {
     /// The title's write-combined heap's allocator, whose hand-outs
     /// `DARNER_WC_ON_DEMAND=1` commits as they are made (`darner_hle::wcdemand`).
     pub wc_heap: Option<WcHeap>,
+    /// The title's first-person view, which `DARNER_FIRST_PERSON=1` holds from
+    /// the camera selector (`darner_hle::firstperson`; `None`: not known for
+    /// this build, the switch does nothing).
+    pub first_person: Option<FirstPerson>,
+}
+
+/// The title's first-person view, which no control of its reaches
+/// (`DARNER_FIRST_PERSON=1`, `darner_hle::firstperson`). Taken from larp
+/// v1.1.0's table for this build (`reference/larp/crates/larp-game/src/hooks.rs`,
+/// `FirstPerson`; GPL-3.0, as ours).
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    /// The camera selector, on the title's camera thread: it picks the
+    /// first-person camera when the title's own test finds the view mode 2.
+    /// Its arguments are not known: the hook keeps every register.
+    pub select: TitleFn,
+    /// Offset of the accessor (no arguments) of the object holding the view
+    /// mode, a u32 at `view_mode_at` in it.
+    pub view_state: u32,
+    pub view_mode_at: u32,
 }
 
 /// The allocator of the title's write-combined heap (memtype 2, the heap
@@ -355,6 +375,14 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         // Three pushes (rsi, rdi, rbx) and the frame's allocation.
         free: TitleFn { rva: 0x53e_a000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20] },
     }),
+    // From larp v1.1.0's table for this build (larp-game `hooks.rs`
+    // `FirstPerson`); seen working on foot and in a car there.
+    first_person: Some(FirstPerson {
+        // Five pushes (r15, r14, rsi, rdi, rbx).
+        select: TitleFn { rva: 0x83_17a0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53] },
+        view_state: 0x507_3c20,
+        view_mode_at: 0x98,
+    }),
 }];
 
 /// What is wrong with a package's required files: those not there, and
@@ -420,6 +448,12 @@ mod tests {
                 // Whole 64 KiB pages below 4 GiB, the twin's part not empty.
                 assert!(heap.prefix < heap.total && heap.total <= u32::MAX as usize, "{heap:?}");
                 assert!(heap.total.is_multiple_of(64 << 10) && heap.prefix.is_multiple_of(64 << 10), "{heap:?}");
+            }
+            if let Some(fp) = build.first_person {
+                // Room for the entry hook's 5-byte jump; the mode is a u32.
+                assert!(fp.select.entry.len() >= 5, "{fp:?}");
+                assert!(fp.view_mode_at.is_multiple_of(4), "{fp:?}");
+                assert_ne!(fp.view_state, fp.select.rva, "{fp:?}");
             }
         }
         assert!(identify("00").is_none());

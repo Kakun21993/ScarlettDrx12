@@ -195,6 +195,11 @@ impl Shader {
                 {
                     replace::apply(&self.hash, self.stage, &mut t.host);
                 }
+                if !self.masked && done.is_err()
+                    && let Some(replacement) = replace::without_translation(self)
+                {
+                    done = Ok(replacement);
+                }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);

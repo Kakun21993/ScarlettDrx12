@@ -54,6 +54,20 @@
 //! is needed: until it is made, upscalings are not sharpened (no hitch on
 //! the title's thread). The constants are NIS_Config.h's
 //! `NVSharpenUpdateConfig`, ported in [`config`].
+//!
+//! larp v1.1.0 (`reference/larp/crates/larp-gpu/src/sharpen.rs`, roadmap E5a) has
+//! nothing this file lacks. Its file is the one on Darner's `Merge` branch (commit
+//! 56d937bf5, 2026-12-05): after the larp-to-darner renaming, the two differ only where
+//! larp's status texts go through its translations (seven `status.sharpen_*` keys, four
+//! places), and this file has no status text. That file sharpens DLSS's
+//! output only, with NIS alone, compiles NIS on the thread that records the first pass,
+//! and takes the HDR mode from the title's upscaler context (FFX_HDR); here there is
+//! also CAS, the pass at the present on the tone-mapped scene, the compile on a thread
+//! of its own, and the mode by the texture's format with `DARNER_SHARPEN_HDR`. What larp
+//! does that Darner does not is in its `fsr.rs`, not here: the same strength given to
+//! FSR's own sharpening (RCAS) in the host FidelityFX dispatch (larp `fsr.rs:388-390`;
+//! Darner's `darner-hle` `fidelityfx/pc.rs` passes the title's own value, none by larp's
+//! reading), which is E5b's file.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;

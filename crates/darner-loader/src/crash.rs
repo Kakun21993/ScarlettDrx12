@@ -674,6 +674,39 @@ fn read_memory(at: u64, buf: &mut [u8]) -> bool {
     ok && read == buf.len()
 }
 
+/// The calling thread's TLS array (`gs:[0x58]`, the TEB's pointer to it).
+fn tls_array() -> usize {
+    let array: usize;
+    // SAFETY: reads one pointer from the calling thread's TEB.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    array
+}
+
+/// Ported from larp v1.1.0 (`reference/larp/crates/larp-loader/src/crash.rs`,
+/// GPL-3.0-or-later): at a breakpoint (usually a title assertion), the ten words at +0x180 to
+/// +0x1c8 of the thread's title TLS block (slot `index` of the TLS array at `array`). larp saw
+/// one assertion fire on a pointer read from the texture-request job's lists there; the words
+/// show how wide the write that spoiled it was. larp loads them directly; here every read goes
+/// through [`read_memory`], so a bad array or block pointer gives `None` instead of a second
+/// fault inside the reporter. `None` also when the array or the slot is 0 (no block).
+fn title_tls_words(array: usize, index: u32) -> Option<String> {
+    let mut slot = [0u8; 8];
+    let slot_at = array.checked_add(index as usize * 8)?;
+    if array == 0 || !read_memory(slot_at as u64, &mut slot) {
+        return None;
+    }
+    let block = usize::from_ne_bytes(slot);
+    let mut words = [0u8; 0x50];
+    if block == 0 || !read_memory(block.checked_add(0x180)? as u64, &mut words) {
+        return None;
+    }
+    let words: Vec<_> = words
+        .chunks_exact(8)
+        .map(|w| format!("{:#x}", u64::from_ne_bytes(w.try_into().unwrap_or_default())))
+        .collect();
+    Some(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")))
+}
+
 /// Label any instruction bytes available for this exception.
 fn faulting_instruction_label(code: NTSTATUS) -> Option<&'static str> {
     match code {
@@ -790,6 +823,14 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // offset: a code byte that differs (a bad cached image, RAM or disk) shows here alone.
     if let Some(code) = code_around(at) {
         line(format!("  code in memory around the fault: {code}"));
+    }
+    // At a breakpoint (usually a title assertion), the words of the faulting thread's title TLS
+    // block (from larp's crash.rs, see `title_tls_words`). This runs on the faulting thread.
+    if code == EXCEPTION_BREAKPOINT
+        && let Some(index) = crate::tls::title_tls_index()
+        && let Some(words) = title_tls_words(tls_array(), index)
+    {
+        line(words);
     }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
@@ -1854,6 +1895,50 @@ mod tests {
             assert!(!page.is_null());
             page.write_bytes(0xcc, 1);
             assert!(instruction_bytes(page as usize).is_some_and(|bytes| bytes.starts_with("cc")));
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// The ten words at +0x180 of the block in slot `index`, in order; `None` where the array,
+    /// the slot or the block is 0 or cannot be read, and no fault where the words run into an
+    /// unreadable page.
+    #[test]
+    fn title_tls_words_read_the_block_and_never_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        let mut block = [0u64; 0x200 / 8];
+        for (i, word) in block[0x180 / 8..0x1d0 / 8].iter_mut().enumerate() {
+            *word = i as u64 + 1;
+        }
+        let at = block.as_ptr() as usize;
+        let array = [0, at];
+        let array_at = array.as_ptr() as usize;
+        assert_eq!(
+            title_tls_words(array_at, 1),
+            Some(format!(
+                "  the title's thread-local block at {at:#x}, +0x180 to +0x1c8: 0x1 0x2 0x3 0x4 0x5 0x6 0x7 0x8 0x9 0xa"
+            ))
+        );
+        assert_eq!(title_tls_words(0, 1), None);
+        assert_eq!(title_tls_words(array_at, 0), None);
+        assert_ne!(tls_array(), 0, "this test thread has a TLS array");
+        // SAFETY: two fresh pages of ours, the second made unreadable.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .cast::<u8>();
+            assert!(!page.is_null());
+            let mut old = 0;
+            let guard = page.add(0x1000);
+            assert_ne!(VirtualProtect(guard.cast(), 0x1000, PAGE_NOACCESS, &mut old), 0);
+            // An array that cannot be read, and a slot naming a block that cannot.
+            assert_eq!(title_tls_words(guard as usize, 0), None);
+            let bad = [guard as usize];
+            assert_eq!(title_tls_words(bad.as_ptr() as usize, 0), None);
+            // A block whose first words are readable and whose last are past the page.
+            let crossing = [page as usize + 0x1000 - 0x1a0];
+            assert_eq!(title_tls_words(crossing.as_ptr() as usize, 0), None);
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }

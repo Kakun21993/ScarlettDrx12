@@ -1120,6 +1120,18 @@ const ULTRA_OFF: &[&str] = &[
 ];
 /// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
 /// memory arenas, which go to the PC's memory past that) ...
+/// Under Wine, the default `DARNER_VRAM_BUDGET_MB`: the card's memory less 3 GB, never under 2048
+/// (what the host accepts). `None`: not on Wine, card unknown, a card of 2048 MB or less (no room
+/// to leave), or a value already set (settings file, `--set`, F1, a preset: those win); an
+/// empty value is AUTO and gets the default. NVIDIA's Linux driver does not move memory to system RAM.
+fn wine_vram_default(on_wine: bool, card_mb: Option<u64>, set: Option<&str>) -> Option<u64> {
+    let card = card_mb.filter(|&c| on_wine && c > 2048)?;
+    if set.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    Some(card.saturating_sub(3072).max(2048))
+}
+
 const ULTRA_MEMORY: &[(&str, &str)] = &[("DARNER_VRAM_BUDGET_MB", "6144"), ("DARNER_MEMORY_CARD_MB", "1536")];
 /// ... and the passes it leaves out: face relocation and heat haze (as the default does).
 const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
@@ -2727,6 +2739,23 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("DARNER_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }
     }
+    // Under Wine a default video memory budget (L8), unless the settings hold one (a preset, the
+    // settings file or `--set`). The environment is not asked: `prepare` clears every DARNER_* that
+    // is not in the settings, so a value there never reaches the title, and after a restart from
+    // F1 it is the last start's own default.
+    // The card is `hardware_adapter()`'s: it honours DARNER_ADAPTER from the environment only, not
+    // one set in the settings file or `--set` (then the largest card with a monitor may be read).
+    if crate::on_wine() {
+        let card_mb = darner_shader::emit::host::hardware_adapter().map(|(_, _, bytes)| bytes >> 20);
+        let set = s.get("DARNER_VRAM_BUDGET_MB").map(String::as_str);
+        if let Some(budget) = wine_vram_default(true, card_mb, set) {
+            println!(
+                "Wine: video memory budget {budget} MB on a card of {} MB (set it with --set DARNER_VRAM_BUDGET_MB=<MB>, or that line in darner-settings.txt): NVIDIA's Linux driver does not move memory out to system RAM, and Darner has used up to 3 GB past its budget under Proton.",
+                card_mb.unwrap_or(0)
+            );
+            s.insert("DARNER_VRAM_BUDGET_MB".to_owned(), budget.to_string());
+        }
+    }
     // FSR 3 / PC FSR 4: AMD's files, asked for only where they would be used.
     if s.contains_key("DARNER_FSR_FRAMEGEN") || uses_pc_fsr {
         if fidelityfx_dir(&here, uses_pc_fsr).is_none() {
@@ -2853,16 +2882,33 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside darner.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
+    // `DARNER_...` variables set before this start are cleared below, so a launcher that passes
+    // switches that way would be ignored without a word (#298): one line names them. Not on a
+    // restart, whose variables are the start before it's.
+    let (leftover, lost) = leftovers(
+        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned()))),
+        &s,
+    );
+    let lost_line = if lost.is_empty() || relaunched() {
+        String::new()
+    } else {
+        let line = format!(
+            "Not passed to the game, set in the environment before this start: {}. Give switches with --set NAME=VALUE or in {}.",
+            lost.join(", "),
+            menu_file.display()
+        );
+        println!("{line}");
+        format!("# {line}\n")
+    };
     let note_lines: String = no_dlss_note.lines().map(|l| format!("# {l}\n")).collect();
     for l in no_dlss_note.lines() {
         println!("{l}");
     }
-    std::fs::write(&log, format!("# console={console} build=release version={} switches: {}\n{mods_line}{note_lines}", darner_hle::start_notice::BUILD, line.join(" ")))
+    std::fs::write(&log, format!("# console={console} build=release version={} switches: {}\n{mods_line}{lost_line}{note_lines}", darner_hle::start_notice::BUILD, line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("DARNER_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
-    let leftover = leftovers(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
     // SAFETY: the first thing this process does: no other thread of ours runs yet.
     unsafe {
         for k in leftover {
@@ -2980,9 +3026,21 @@ fn restart_args(o: &Play) -> String {
 /// The `DARNER_...` variables to clear: every one but the kept paths.
 /// Names compare without case, as Windows reads them: a differently cased
 /// leftover would survive the clearing and still answer the settings'
-/// lookups.
-fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
-    names.filter(|k| stale_switch(k)).collect()
+/// lookups. With them, the ones the game will not see as they were given
+/// (#298): not among `settings` (this start's switches, `--set` and
+/// darner-settings.txt included), or set there to another value, which is
+/// named.
+fn leftovers(vars: impl Iterator<Item = (String, String)>, settings: &BTreeMap<String, String>) -> (Vec<String>, Vec<String>) {
+    let (mut clear, mut lost) = (Vec::new(), Vec::new());
+    for (name, value) in vars.filter(|(k, _)| stale_switch(k)) {
+        match settings.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+            None => lost.push(name.clone()),
+            Some((_, v)) if *v != value => lost.push(format!("{name} (this start sets {v})")),
+            Some(_) => {}
+        }
+        clear.push(name);
+    }
+    (clear, lost)
 }
 
 /// Whether the console window is this start's own: no other process is in it (a double
@@ -3560,11 +3618,31 @@ mod tests {
             "OTHER_DARNER",
             "darner_lowercase",
         ];
-        let gone = leftovers(names.into_iter().map(String::from));
+        let (gone, _) = leftovers(names.into_iter().map(|n| (n.to_owned(), "1".to_owned())), &BTreeMap::new());
         assert_eq!(
             gone,
             ["darner_framegen", "Darner_Fps", "darner_lowercase"]
         );
+    }
+
+    /// #298: a switch set in the environment that this start does not set, or sets to
+    /// another value, is named; one it sets alike, a kept path and other names are not.
+    #[test]
+    fn switches_from_the_environment_the_game_will_not_see_are_named() {
+        let vars = [
+            ("DARNER_HW_RT", "1"),
+            ("darner_fps", "60"),
+            ("DARNER_DLSS", "quality"),
+            ("DARNER_GAME_DIR", r"D:\game"),
+            ("PATH", "x"),
+        ];
+        let settings = BTreeMap::from([
+            ("DARNER_FPS".to_owned(), "0".to_owned()),
+            ("DARNER_DLSS".to_owned(), "quality".to_owned()),
+        ]);
+        let (clear, lost) = leftovers(vars.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())), &settings);
+        assert_eq!(clear, ["DARNER_HW_RT", "darner_fps", "DARNER_DLSS"]);
+        assert_eq!(lost, ["DARNER_HW_RT", "darner_fps (this start sets 0)"]);
     }
 
     #[test]
@@ -3774,6 +3852,21 @@ DARNER_MENU_ULTRA=1
         assert_eq!(saved.get(limit).map(String::as_str), Some("8192"));
         let cli = run("DARNER_VRAM_BUDGET_MB=\n", Some("10240"));
         assert_eq!(cli.get(limit).map(String::as_str), Some("10240"));
+    }
+
+    #[test]
+    fn wine_vram_budget_default() {
+        assert_eq!(wine_vram_default(false, Some(16384), None), None);
+        assert_eq!(wine_vram_default(true, None, None), None);
+        assert_eq!(wine_vram_default(true, Some(16384), None), Some(13312));
+        assert_eq!(wine_vram_default(true, Some(16384), Some("12000")), None);
+        assert_eq!(wine_vram_default(true, Some(16384), Some("")), Some(13312));
+        assert_eq!(wine_vram_default(true, Some(4096), None), Some(2048));
+        assert_eq!(wine_vram_default(true, Some(2048), None), None);
+        // A preset's value stays in the map: it is "set", so the default is not taken.
+        let menu = parse_menu("DARNER_MENU_PRESET=ultra\n");
+        let s = settings(&options(), &menu, Some(Path::new("sdk"))).0;
+        assert_eq!(wine_vram_default(true, Some(16384), s.get("DARNER_VRAM_BUDGET_MB").map(String::as_str)), None);
     }
 
     #[test]
