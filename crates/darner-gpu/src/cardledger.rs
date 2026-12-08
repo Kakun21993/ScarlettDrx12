@@ -109,6 +109,9 @@ pub(crate) enum Kind {
     Streamline,
     /// What another library made on the device, where it says how much.
     External,
+    /// The heaps buffers and reserved buffers' tiles are cut from (`crate::heaps`), counted
+    /// whole: the streamed geometry pieces' memory, with the pieces path on.
+    PieceHeaps,
     /// Card memory the CPU maps that no caller named.
     OtherMapped,
     /// The card's own memory that no caller named.
@@ -117,7 +120,7 @@ pub(crate) enum Kind {
     Shared,
 }
 
-const KINDS: usize = 32;
+const KINDS: usize = 33;
 
 const NAMES: [(Kind, &str); KINDS] = [
     (Kind::BufferCopy, "buffer-copy"),
@@ -149,6 +152,7 @@ const NAMES: [(Kind, &str); KINDS] = [
     (Kind::DescriptorHeap, "descriptor-heap"),
     (Kind::Streamline, "streamline"),
     (Kind::External, "external"),
+    (Kind::PieceHeaps, "piece-heaps"),
     (Kind::OtherMapped, "other-mapped"),
     (Kind::OtherLocal, "other-local"),
     (Kind::Shared, "shared"),

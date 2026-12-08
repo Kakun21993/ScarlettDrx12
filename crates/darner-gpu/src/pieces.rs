@@ -278,6 +278,8 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
+    /// Its bytes (for the memory line, [`memory`]).
+    size: u64,
     /// A large buffer's free units: first unit → units, apart.
     free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
@@ -290,8 +292,41 @@ enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
     Units(u32, u32, u32, Option<crate::sparse::Span>),
-    /// An own buffer's slots.
-    Own(u32),
+    /// An own buffer's slots, and the piece's bytes.
+    Own(u32, u64),
+}
+
+/// The pieces' memory as the once-a-second line tells it ([`memory`]):
+/// counts kept beside the state, in every build, so the line takes no lock.
+/// 0 pieces alive, 1 their bytes (on 256), 2 bytes of released pieces
+/// waiting for the submissions started at their release, 3 large buffers,
+/// 4 own buffers, 5 their bytes.
+static MEMORY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn memory_add(i: usize, n: u64) {
+    MEMORY[i].fetch_add(n, Relaxed);
+}
+
+fn memory_sub(i: usize, n: u64) {
+    let _ = MEMORY[i].fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+}
+
+/// The pieces' memory now: what the frame line of
+/// `crate::host::ported_core_pieces` tells beside the reserved buffers' and
+/// the heaps' figures.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Memory {
+    pub(crate) live: u64,
+    pub(crate) live_bytes: u64,
+    pub(crate) resting_bytes: u64,
+    pub(crate) large: u64,
+    pub(crate) own: u64,
+    pub(crate) own_bytes: u64,
+}
+
+pub(crate) fn memory() -> Memory {
+    let m: [u64; 6] = std::array::from_fn(|i| MEMORY[i].load(Relaxed));
+    Memory { live: m[0], live_bytes: m[1], resting_bytes: m[2], large: m[3], own: m[4], own_bytes: m[5] }
 }
 
 struct Upload {
@@ -388,6 +423,7 @@ impl State {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
+                    memory_sub(2, u64::from(n) * UNIT);
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
                     }
@@ -395,8 +431,11 @@ impl State {
                         dropped.push(SettledDrop::Span(span));
                     }
                 }
-                Rest::Own(slot) => {
+                Rest::Own(slot, len) => {
+                    memory_sub(2, len);
                     if let Some(b) = self.buffers.remove(&slot) {
+                        memory_sub(4, 1);
+                        memory_sub(5, b.size);
                         let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
                         for s in slot..slot + b.slots {
                             self.taken[s as usize] = false;
@@ -486,13 +525,16 @@ impl State {
             // cut in the merge.)
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        self.buffers.insert(slot, Buffer { resource, slots, size, free, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
+            memory_add(3, 1);
         } else {
             self.own_made += 1;
             add(OWN_MADE, 1);
+            memory_add(4, 1);
+            memory_add(5, size);
         }
         Some(slot)
     }
@@ -559,8 +601,12 @@ impl State {
             self.by_object.remove(&p.object);
         }
         let started = crate::host::submissions().0;
+        memory_sub(0, 1);
+        memory_sub(1, p.len);
+        memory_add(2, p.len);
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
-        let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
+        let rest =
+            if own { Rest::Own(p.slot, p.len) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
@@ -768,6 +814,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bound: false,
             },
         );
+        memory_add(0, 1);
+        memory_add(1, plen);
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }

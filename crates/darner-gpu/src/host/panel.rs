@@ -81,7 +81,9 @@ fn look(kind: CardKind) -> (&'static str, &'static str, Rgb) {
         K::Indirect => ("IND", "panel.vram.indirect", (255, 200, 165)),
         K::DescriptorHeap => ("DSC", "panel.vram.descriptor_heap", (200, 190, 160)),
         K::External => ("EXT", "panel.vram.external", theme::LABEL),
-        K::OtherMapped | K::OtherLocal | K::Shared => (OTHER, OTHER_NAME, theme::MUTED),
+        // (The pieces' heaps, `crate::heaps`, with the pieces path on: their own figures are
+        // in the pieces' frame line.)
+        K::OtherMapped | K::OtherLocal | K::PieceHeaps | K::Shared => (OTHER, OTHER_NAME, theme::MUTED),
     }
 }
 

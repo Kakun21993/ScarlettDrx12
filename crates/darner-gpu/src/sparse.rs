@@ -203,6 +203,37 @@ static WHOLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Per [`Class`]: bytes of chunks mapped with no user, waiting out [`IDLE_US`] (or their
+/// buffer's end) before they are unmapped. Under [`SPARSE`]'s lock, read without it.
+static IDLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+
+fn idle_sub(class: Class, bytes: u64) {
+    let _ = IDLE[class as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
+}
+
+/// A class's memory now, in every build, for the frame line of
+/// `crate::host::ported_core_pieces`: reserved buffers alive and their bytes, bytes of chunks
+/// with memory (taken or mapped), of them mapped with no user (idle), chunks mapped.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) buffers: u64,
+    pub(crate) reserved: u64,
+    pub(crate) held: u64,
+    pub(crate) idle: u64,
+    pub(crate) mapped: u64,
+}
+
+pub(crate) fn held(class: Class) -> Held {
+    let i = class as usize;
+    let get = |a: &[AtomicU64; CLASSES]| a[i].load(Ordering::Relaxed);
+    Held { buffers: get(&BUFFERS), reserved: get(&RESERVED), held: get(&HELD), idle: get(&IDLE), mapped: get(&MAPPED) }
+}
+
+/// Bytes of chunks with memory of every class (what of `crate::heaps`' tiles the reserved
+/// buffers hold; the rest of the tiles taken waits for the submissions that may use them).
+pub(crate) fn held_all() -> u64 {
+    HELD.iter().map(|h| h.load(Ordering::Relaxed)).sum()
+}
 
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
@@ -358,6 +389,9 @@ impl Sparse {
         let entry = buffers.get_mut(&self.id)?;
         for c in first..=last {
             if let Some(k) = entry.chunks.get_mut(&c) {
+                if k.users == 0 && k.mapped {
+                    idle_sub(self.class, self.chunk);
+                }
                 k.users += 1;
                 k.idle_at = None;
                 continue;
@@ -451,6 +485,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
+            IDLE[entry.class as usize].fetch_add(entry.chunk, Ordering::Relaxed);
             PENDING.store(true, Ordering::Release);
         } else {
             entry.chunks.remove(&c);
@@ -517,6 +552,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
+            idle_sub(e.class, e.chunk);
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -526,6 +562,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
+                if k.users == 0 {
+                    idle_sub(e.class, e.chunk);
+                }
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);

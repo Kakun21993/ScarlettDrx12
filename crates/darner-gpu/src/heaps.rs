@@ -196,6 +196,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    // The card ledger counts the heap whole while it lives (with the pieces path on:
+    // `crate::host::ported_core_pieces::ledger_heaps`); what of it pieces take is in the
+    // pieces' frame line.
+    if crate::host::ported_core_pieces::ledger_heaps() {
+        crate::cardledger::heap(&heap, crate::cardledger::Kind::PieceHeaps);
+    }
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
     if HEAP > len {
@@ -430,6 +436,7 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
+        TILES_TAKEN.fetch_sub(self.len, Ordering::Relaxed);
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
         put_back(self.kind as usize, self.number, self.at, self.len);
     }
@@ -444,7 +451,71 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
+    TILES_TAKEN.fetch_add(len, Ordering::Relaxed);
     Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+/// Bytes of [`Tiles`] alive, of any kind: held by a reserved buffer's chunk, or let go by one
+/// and waiting for the submissions that may still use it (`crate::host::retire`).
+static TILES_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// The heaps of one kind as the pieces' frame line tells them: how many, their bytes, the bytes
+/// no piece takes (free), of it in heaps with nothing taken (kept as the spare, "Heaps go
+/// back"), and the heaps by how much of them is taken: a quarter or less, half or less, three
+/// quarters or less, more.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Figures {
+    pub(crate) heaps: u64,
+    pub(crate) bytes: u64,
+    pub(crate) free: u64,
+    pub(crate) empty: u64,
+    pub(crate) by_fill: [u64; 4],
+}
+
+/// [`Figures`] of heaps whose free bytes are `free`, each of [`HEAP`] bytes.
+fn figures_of(free: impl Iterator<Item = u64>) -> Figures {
+    let mut f = Figures::default();
+    for free in free {
+        let taken = HEAP.saturating_sub(free);
+        f.heaps += 1;
+        f.bytes += HEAP;
+        f.free += free;
+        if taken == 0 {
+            f.empty += HEAP;
+        }
+        let quarter = (taken * 4).div_ceil(HEAP).clamp(1, 4) as usize - 1;
+        f.by_fill[quarter] += 1;
+    }
+    f
+}
+
+/// The card's heaps now (under the table's lock, a few dozen at most), and the bytes of tiles
+/// alive ([`TILES_TAKEN`]).
+pub(crate) fn card_figures() -> (Figures, u64) {
+    let f = figures_of(pools()[Kind::Card as usize].heaps.iter().flatten().map(|h| h.free_bytes));
+    (f, TILES_TAKEN.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn figures_count_heaps_by_their_fill() {
+        let f = figures_of([HEAP, HEAP - (4 << 20), HEAP / 2, 0, HEAP / 4 - STEP].into_iter());
+        assert_eq!(f.heaps, 5);
+        assert_eq!(f.bytes, 5 * HEAP);
+        assert_eq!(f.free, HEAP + HEAP - (4 << 20) + HEAP / 2 + HEAP / 4 - STEP);
+        assert_eq!(f.empty, HEAP);
+        // empty and 4 MiB taken: a quarter or less; half taken: half or less; full: more;
+        // three quarters and a tile taken: more than three quarters.
+        assert_eq!(f.by_fill, [2, 1, 0, 2]);
+    }
+
+    #[test]
+    fn no_heaps_no_figures() {
+        assert_eq!(figures_of(std::iter::empty()), Figures::default());
+    }
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
