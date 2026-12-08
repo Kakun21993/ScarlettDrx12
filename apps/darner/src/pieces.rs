@@ -99,6 +99,17 @@ impl At {
         let (a, size, b) = self.windows();
         if x >= b && x < b.wrapping_add(size) { x - b + a } else { x }
     }
+    /// `x` moved from window A to window B where it lies in A: the GPU
+    /// address the title gives memory of its pager's CPU window. The same
+    /// address where the two windows are one (the layer's allocator in the
+    /// pager's place publishes its arena as both) or are not set yet; with
+    /// the title's own pager (the replacements placed without the
+    /// allocator, `DARNER_PORTED_CORE_HOOKS` part `bufobj`) it is the
+    /// address the title's own code gave the buffer.
+    fn a_to_b(&self, x: u64) -> u64 {
+        let (a, size, b) = self.windows();
+        if x >= a && x < a.wrapping_add(size) { x - a + b } else { x }
+    }
     /// `rdev_check_hresult_fatal_q(hr)`.
     fn check(&self, hr: i32) {
         // SAFETY: the title's function of one argument.
@@ -190,7 +201,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
             (memory, darner_hle::pieces::system(memory).unwrap_or(memory))
         } else {
             piece = darner_hle::pieces::make(buf, get::<usize>(buf), memory as usize, size as usize, bind);
-            (piece.unwrap_or(memory), memory)
+            (piece.unwrap_or_else(|| a.a_to_b(memory)), memory)
         };
         // SAFETY: the title's test, one argument.
         let wants: extern "system" fn(usize) -> u64 = std::mem::transmute(a.f(c.wants_d3d_resource));
