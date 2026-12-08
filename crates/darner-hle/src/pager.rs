@@ -360,6 +360,8 @@ impl State {
             return false;
         }
         darner_gpu::title_memory_allocated(at, len);
+        // Told as a mapping too with `DARNER_ARENA_FIX=1` (counted either way).
+        darner_gpu::arena_fix::committed(at, len, true);
         let now = COMMITTED.fetch_add(len as u64, Relaxed) + len as u64;
         COMMITTED_MOST.fetch_max(now, Relaxed);
         true
@@ -371,6 +373,8 @@ impl State {
     fn decommit(&self, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        // Told as an unmapping first with `DARNER_ARENA_FIX=1` (counted either way).
+        darner_gpu::arena_fix::decommitting(at, len, true);
         darner_gpu::title_memory_freed(at, len);
         // SAFETY: pages of the arena that nothing is handed out in and no
         // storage read writes (`give`, `settle`).

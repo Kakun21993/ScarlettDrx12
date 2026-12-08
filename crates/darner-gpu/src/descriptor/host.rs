@@ -1201,6 +1201,14 @@ pub(crate) static PAGE_WRITES: [std::sync::atomic::AtomicU64; 4] =
 /// two frames on takes those of the next frame with it.
 const PAGE_WRITE_AFTER: u64 = 2;
 
+/// Whether `[at, at + len)` meets the span of title memory some slot's placed texture view was
+/// made over ([`SPANNED`]; coarse: its lowest start to its highest end), for `crate::arena_fix`.
+pub(crate) fn meets_placed_span(at: usize, len: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    end > SPANNED[0].load(Relaxed) && start < SPANNED[1].load(Relaxed)
+}
+
 /// The bytes of a write the guards do not see are in title memory `[at,
 /// at + len)`: the placed textures there changed with no descriptor
 /// written and nothing mapped. Kept for the next texture pass
