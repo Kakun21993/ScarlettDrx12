@@ -14770,6 +14770,29 @@ fn ported_make(state: &mut Buffers, key: (u64, usize)) -> Option<Ported> {
         }
         _ => return None,
     };
+    // Where a ReBAR pool holds the buffer's bytes on the card already
+    // (`DARNER_PORTED_USE_POOL`, on where a pool exists): a buffer object
+    // is placed in the pool, as the rebar side places any title buffer
+    // there, instead of a card buffer of its own filled from title memory.
+    // Memory the GPU owns, and what runs across a pool's edge, keep their
+    // copy (`crate::ported_pool`).
+    let gpu_written = match &plan {
+        Plan::Uploaded(_) => Some(false),
+        Plan::Owned => Some(true),
+        Plan::Fed(..) => None,
+    };
+    if let Some(gpu_written) = gpu_written
+        && let Some(placed) = crate::ported_pool::place(key.0, bytes, gpu_written)
+    {
+        let shadow = Arc::new(Shadow::placed(placed, key.0, bytes, false));
+        remember_placed(&shadow);
+        if let Plan::Uploaded(object) = &plan {
+            object.first_use();
+        }
+        entry.shadow = Some(shadow.clone());
+        stage_changed(key.0, entry.end);
+        return Some(Ported::Hit(BufferHit::Found(Some(shadow))));
+    }
     let copy = match plan {
         Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
         Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),

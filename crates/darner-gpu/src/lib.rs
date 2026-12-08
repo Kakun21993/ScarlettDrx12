@@ -335,6 +335,9 @@ mod port_cbv;
 pub mod ported_core_const;
 #[cfg(windows)]
 mod ported_core_owned_reads;
+/// `DARNER_PORTED_USE_POOL`: the port's copies of title buffers read where a ReBAR pool holds them.
+#[cfg(windows)]
+mod ported_pool;
 #[cfg(windows)]
 mod heap_twin;
 /// For testing: no card memory the CPU maps (`DARNER_GPU_UPLOAD=0`), or a budget for it
