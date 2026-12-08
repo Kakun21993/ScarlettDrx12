@@ -13156,7 +13156,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     }
     // (`DARNER_PORTED_CORE_FINDCACHE=1`) A kept answer: the copy as the
     // thread has it, with what [`find`] does ahead of the table.
-    if quick_find() && crate::ported_core_findcache::on() && !(ported_owned() && crate::pieces::holds(address, len)) {
+    if quick_find() && crate::ported_core_findcache::kept_on() && !(ported_owned() && crate::pieces::holds(address, len)) {
         if let Some(copy) = kept_answer(address, len) {
             if crate::pager::in_arena(address as usize, 1) {
                 crate::host::hang_watch::arena_asked(len);
@@ -13174,7 +13174,7 @@ pub(crate) fn found_any(address: u64, len: u64) -> Option<Found> {
         return found(address, len);
     }
     if quick_find()
-        && crate::ported_core_findcache::on()
+        && crate::ported_core_findcache::kept_on()
         && let Some(copy) = kept_answer(address, len)
     {
         return Some(Found::Kept(copy));
@@ -13503,7 +13503,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let quick = quick_find();
     // (`DARNER_PORTED_CORE_FINDCACHE=1`) The thread's kept answers in place
     // of [`FOUND`] (`crate::ported_core_findcache`).
-    let kept = quick && crate::ported_core_findcache::on();
+    let kept = quick && crate::ported_core_findcache::kept_on();
     if kept && let Some(copy) = kept_answer(address, len) {
         return BufferHit::Found(Some(Arc::clone(&copy)));
     }
