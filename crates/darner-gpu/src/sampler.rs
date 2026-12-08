@@ -160,6 +160,94 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Parses `DARNER_ANISO`: unset/empty -> 16, `"0"`/`"off"` -> 0 (disabled), else `1..=16`.
+fn parse_aniso(value: Option<&str>) -> u32 {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return 16;
+    };
+    if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
+        return 0;
+    }
+    match v.parse::<u32>() {
+        Ok(0) => 0,
+        Ok(n) => n.clamp(1, 16),
+        Err(_) => 16,
+    }
+}
+
+fn aniso_floor() -> u32 {
+    static FLOOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| parse_aniso(std::env::var("DARNER_ANISO").ok().as_deref()))
+}
+
+/// Upgrades eligible plain trilinear and lower-anisotropy samplers to at least `floor`
+/// (`DARNER_ANISO`, default 16; `0`/`off` keeps original), skipping comparison, reduction,
+/// point, and flat/single-mip samplers.
+pub(crate) fn enhance_anisotropy(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    enhance_anisotropy_with(desc, aniso_floor())
+}
+
+fn enhance_anisotropy_with(mut desc: D3D12_SAMPLER_DESC, floor: u32) -> D3D12_SAMPLER_DESC {
+    if floor <= 1 {
+        return desc;
+    }
+    let reduction = (desc.Filter.0 >> 7) & 3;
+    if reduction != 0
+        || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER
+        || desc.MinLOD >= desc.MaxLOD
+    {
+        return desc;
+    }
+    let floor = floor.clamp(1, 16);
+    if desc.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR {
+        desc.Filter = D3D12_FILTER_ANISOTROPIC;
+        desc.MaxAnisotropy = floor;
+    } else if matches!(desc.Filter.0, 0x54 | 0x55) {
+        desc.MaxAnisotropy = desc.MaxAnisotropy.max(floor).clamp(1, 16);
+    }
+    desc
+}
+
+/// Applies the same anisotropy upgrade rule used for descriptor-heap samplers
+/// to static samplers built from translated shader metadata.
+pub(crate) fn enhance_static_sampler(
+    filter: u32,
+    max_anisotropy: u32,
+    comparison: u32,
+    min_lod: f32,
+    max_lod: f32,
+) -> (u32, u32) {
+    let floor = aniso_floor();
+    if floor <= 1 {
+        return (filter, max_anisotropy);
+    }
+    let reduction = (filter >> 7) & 3;
+    if reduction != 0 || comparison > 1 || min_lod >= max_lod {
+        return (filter, max_anisotropy);
+    }
+    let floor = floor.clamp(1, 16);
+    if filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32 {
+        (D3D12_FILTER_ANISOTROPIC.0 as u32, floor)
+    } else if matches!(filter, 0x54 | 0x55) {
+        (filter, max_anisotropy.max(floor).clamp(1, 16))
+    } else {
+        (filter, max_anisotropy)
+    }
+}
+
+/// Sanitizes float LOD/bias fields of a host `D3D12_SAMPLER_DESC`.
+pub(crate) fn sanitize_host_desc(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    desc.MipLODBias = if desc.MipLODBias.is_nan() {
+        0.0
+    } else {
+        desc.MipLODBias
+            .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+    };
+    desc.MinLOD = finite_lod(desc.MinLOD, 0.0);
+    desc.MaxLOD = finite_lod(desc.MaxLOD, desc.MinLOD).max(desc.MinLOD);
+    desc
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -362,5 +450,51 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn anisotropy_enhancement_upgrades_trilinear_and_low_aniso_without_touching_specials() {
+        let base = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MinLOD: 0.0,
+            MaxLOD: 12.0,
+            ..Default::default()
+        };
+
+        // Trilinear -> 16x anisotropic.
+        let upgraded = enhance_anisotropy_with(base, 16);
+        assert_eq!(upgraded.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(upgraded.MaxAnisotropy, 16);
+
+        // Existing 4x anisotropic -> raised to floor; 0x54 preserves point-mip filter.
+        let aniso_pt = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0x54), MaxAnisotropy: 4, ..base };
+        let aniso_pt_up = enhance_anisotropy_with(aniso_pt, 16);
+        assert_eq!(aniso_pt_up.Filter.0, 0x54);
+        assert_eq!(aniso_pt_up.MaxAnisotropy, 16);
+
+        // Disabled floor preserves original trilinear filter.
+        assert_eq!(enhance_anisotropy_with(base, 0), base);
+
+        // Comparison, reduction, point, and flat-LOD samplers stay untouched.
+        let cmp = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            ..base
+        };
+        assert_eq!(enhance_anisotropy_with(cmp, 16), cmp);
+
+        let min_red = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MINIMUM_MIN_MAG_MIP_LINEAR, ..base };
+        assert_eq!(enhance_anisotropy_with(min_red, 16), min_red);
+
+        let point = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_POINT, ..base };
+        assert_eq!(enhance_anisotropy_with(point, 16), point);
+
+        let flat = D3D12_SAMPLER_DESC { MinLOD: 0.0, MaxLOD: 0.0, ..base };
+        assert_eq!(enhance_anisotropy_with(flat, 16), flat);
     }
 }

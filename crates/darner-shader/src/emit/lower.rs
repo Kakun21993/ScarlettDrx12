@@ -7,7 +7,8 @@
 //! program when something with an effect (an export, a branch) needs it.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use darner_core::FastHashMap as HashMap;
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
@@ -220,7 +221,7 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Resu
 }
 
 fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
-    let mut bad = HashMap::new();
+    let mut bad = HashMap::default();
     let lift = plan.is_active();
     let mut plan = Some(plan);
     loop {
@@ -838,7 +839,7 @@ use analysis::{
     lds_analyze, lds_bounds, lds_init_hoist_on, log_wave64_why, meeting_mode, need, uav_order,
 };
 
-/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
+/// The widest wave the host GPU runs (0: not known â€“ no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -880,7 +881,7 @@ pub(super) fn half_meets() -> bool {
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
 const HOST_LDS_DWORDS: u32 = 8192;
 
-/// 人脸重定位计算产生的会合点数量，整个进程共用一个计数器。
+/// äººè„¸é‡å®šä½è®¡ç®—äº§ç”Ÿçš„ä¼šåˆç‚¹æ•°é‡ï¼Œæ•´ä¸ªè¿›ç¨‹å…±ç”¨ä¸€ä¸ªè®¡æ•°å™¨ã€‚
 static MEET_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Of those sites, the ones that order a shader LDS read, and a shader LDS write.
 static MEET_LDS_READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1346,7 +1347,7 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
-        _ => return HashMap::new(),
+        _ => return HashMap::default(),
     };
     let per_vertex = || entries.iter().filter(|o| o.param & 0x80 == 0);
     let mut free: Vec<u8> = outputs
@@ -1381,7 +1382,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
         inputs: entries, ..
     } = io
     else {
-        return HashMap::new();
+        return HashMap::default();
     };
     let packed = || entries.iter().filter(|i| i.fp16 && i.pack2);
     let mut free: Vec<u8> = inputs
@@ -1395,7 +1396,7 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     free.dedup();
     let mut missing: Vec<_> = packed().filter(|i| i.row2 == i.row).collect();
     missing.sort_by_key(|i| i.row);
-    let mut partners = HashMap::new();
+    let mut partners = HashMap::default();
     for i in missing {
         if let Some(k) = free.iter().position(|&r| r > i.row) {
             partners.insert(i.row, free.remove(k));
@@ -1503,7 +1504,9 @@ impl<'a> Lower<'a> {
     /// stack, their lane reads), which the program no longer runs.
     fn new_with(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: rayquery::Plan) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
+        let phi_count: usize = p.blocks.iter().map(|b| b.phis.len()).sum();
+        let value_count: usize = phi_count + p.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+        let mut phi_at = HashMap::with_capacity_and_hasher(phi_count, Default::default());
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
                 phi_at.insert(phi.value, (b, i));
@@ -1627,7 +1630,7 @@ impl<'a> Lower<'a> {
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into
                     // two waves of 32, a group barrier before every LDS access keeps their order
-                    // – where every thread of the group gets there (no lane branch around it,
+                    // â€“ where every thread of the group gets there (no lane branch around it,
                     // no guard), else a barrier would hang the group
                     // (with console waves meeting on their own, only the accesses whose order
                     // counts: [`LdsOrder`])
@@ -1918,17 +1921,17 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
-            lane_fail: HashMap::new(),
-            vals: HashMap::new(),
-            floats: HashMap::new(),
+            lane_fail: HashMap::default(),
+            vals: HashMap::with_capacity_and_hasher(value_count, Default::default()),
+            floats: HashMap::with_capacity_and_hasher(value_count / 4, Default::default()),
             block: vec![None; p.blocks.len()],
             cur: 0,
-            bools: HashMap::new(),
-            lane_bits: HashMap::new(),
+            bools: HashMap::default(),
+            lane_bits: HashMap::default(),
             phi_at,
-            mask_phis: HashMap::new(),
+            mask_phis: HashMap::default(),
             pending_masks: Vec::new(),
-            data_phis: Vec::new(),
+            data_phis: Vec::with_capacity(phi_count),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
             coherent: HashSet::new(),
@@ -1975,16 +1978,16 @@ impl<'a> Lower<'a> {
                 m
             },
             centroid_inputs: HashSet::new(),
-            handles: HashMap::new(),
-            heap_indices: HashMap::new(),
-            marked_slots: HashMap::new(),
+            handles: HashMap::default(),
+            heap_indices: HashMap::default(),
+            marked_slots: HashMap::default(),
             pending_marks: Vec::new(),
             block_marks: Vec::new(),
             emitted_real_discard: false,
-            strides: HashMap::new(),
-            view_slots: HashMap::new(),
-            view_bounds: HashMap::new(),
-            edges: HashMap::new(),
+            strides: HashMap::default(),
+            view_slots: HashMap::default(),
+            view_bounds: HashMap::default(),
+            edges: HashMap::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -2040,7 +2043,7 @@ impl<'a> Lower<'a> {
                 _ => MaskData::None,
             },
             mask_ok: false,
-            ballots: HashMap::new(),
+            ballots: HashMap::default(),
             balloting: HashSet::new(),
             def_block: p
                 .blocks
@@ -2055,19 +2058,19 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
-            sections: HashMap::new(),
+            sections: HashMap::default(),
             section_out: HashSet::new(),
             mode16: round16::Mode::Default,
             code_table: None,
             particle_knee: None,
             small_particle_weight: None,
             particle_source_scale: None,
-            counters: HashMap::new(),
-            trips: HashMap::new(),
+            counters: HashMap::default(),
+            trips: HashMap::default(),
             #[cfg(test)]
             loop_caps: Vec::new(),
             abort: None,
-            exit_caps: HashMap::new(),
+            exit_caps: HashMap::default(),
             half_meet,
             meet_base,
             meet_cap,
@@ -2088,15 +2091,15 @@ impl<'a> Lower<'a> {
             half_meet_count: 0,
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
-            rq_handles: HashMap::new(),
-            rq_merge_phis: HashMap::new(),
+            rq_handles: HashMap::default(),
+            rq_merge_phis: HashMap::default(),
             #[cfg(test)]
             group_sync_blocks: Vec::new(),
             partial_active: None,
             keep_free: keep_old::free_writes(p, x.st),
             one_half: match x.native.io {
                 StageIo::Cs(cs) => lds_batch::one_half(p, x.st, cs.threads),
-                _ => HashMap::new(),
+                _ => HashMap::default(),
             },
             lds_batch: None,
             cube_arrays: cube_arrays(p, x.res),
@@ -2272,7 +2275,7 @@ impl<'a> Lower<'a> {
     /// Finds the whole-wave sections and the values they leave.
     fn find_sections(&mut self) {
         let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::default();
         for b in 0..p.blocks.len() {
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
@@ -3520,7 +3523,7 @@ impl<'a> Lower<'a> {
         // Indexed: a scan of the whole program per call, again for each move it follows,
         // took 39f0e9aeb156a61c (13890 blocks, 2453 descriptor loads) 25-45 s.
         let readers = self.readers.get_or_init(|| {
-            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::new();
+            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::default();
             for i in self.x.p.blocks.iter().flat_map(|b| &b.insts) {
                 for r in &i.reads {
                     let at = readers.entry(r.1).or_default();
@@ -4749,7 +4752,7 @@ impl<'a> Lower<'a> {
     /// +0 on the hardware, where the host's function of the rounded angle
     /// gives about 1e-7. Infinities and NaN give NaN.
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2π (a last-place difference).
+    /// different constant than 2Ï€ (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -4767,7 +4770,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 × 32-bit product.
+    /// The high dword of a 32 Ã— 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -4781,7 +4784,7 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0 Ã— anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
@@ -5257,7 +5260,7 @@ impl<'a> Lower<'a> {
         done
     }
 
-    /// 人脸重定位的 128 线程组按每个 32-lane Wave 独立会合；这里生成该 Wave 的等待块。
+    /// äººè„¸é‡å®šä½çš„ 128 çº¿ç¨‹ç»„æŒ‰æ¯ä¸ª 32-lane Wave ç‹¬ç«‹ä¼šåˆï¼›è¿™é‡Œç”Ÿæˆè¯¥ Wave çš„ç­‰å¾…å—ã€‚
     /// One visit of this console wave, in its own pair of LDS dwords, with its own wait block.
     /// The first lane of each half publishes the next count; the other half reads that dword
     /// until the count has reached this visit. A later visit of a loop does not reuse the count.
@@ -6792,7 +6795,7 @@ impl<'a> Lower<'a> {
             _ => 1,
         };
         // (byte offset, dwords) per element; read2/write2 scale their two
-        // offsets by the element size (×64 for st64).
+        // offsets by the element size (Ã—64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
             let w = width(n);
             let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
@@ -7022,7 +7025,7 @@ impl<'a> Lower<'a> {
     /// otherwise a NaN loses to a number (two quiet NaNs give the data);
     /// numbers compare as floats with -0 below +0.
     // shortcut: f32 denormals compare as kept; with the console's MODE
-    // flushing them they would order as ±0 first (MODE is not modelled).
+    // flushing them they would order as Â±0 first (MODE is not modelled).
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
@@ -8370,7 +8373,7 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: HashMap<u32, V> = HashMap::default();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {

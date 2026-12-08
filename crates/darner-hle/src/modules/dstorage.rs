@@ -21,7 +21,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use darner_core::FastHashMap as HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
@@ -1066,7 +1067,7 @@ fn scheduler() -> Option<&'static Scheduler> {
     static STARTED: OnceLock<bool> = OnceLock::new();
     let scheduler = SCHEDULER.get_or_init(|| Scheduler {
         lanes: Mutex::new(Lanes {
-            lanes: HashMap::new(),
+            lanes: HashMap::default(),
             next_id: 0,
             next_seq: 0,
             staged: 0,
@@ -1080,7 +1081,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             refused: 0,
             bcpack: Default::default(),
             since: None,
-            running_since: HashMap::new(),
+            running_since: HashMap::default(),
         }),
         work: Condvar::new(),
         finished: Condvar::new(),
@@ -1268,7 +1269,7 @@ mod stuck {
         let _ = std::thread::Builder::new().name("dstorage stuck".into()).spawn(move || {
             // Queue, sequence number (0 for the unsubmitted list), stage:
             // when it got there.
-            let mut named: HashMap<(u64, u64, Stage), std::time::Instant> = HashMap::new();
+            let mut named: HashMap<(u64, u64, Stage), std::time::Instant> = HashMap::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 let mut seen = HashSet::new();
@@ -2114,7 +2115,7 @@ impl Traced {
         let (offset, len) = Traced::bytes(&job.request);
         {
             let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-            let writers = writers.get_or_insert_with(Writers::new);
+            let writers = writers.get_or_insert_with(Writers::default);
             for (i, &page) in pages.iter().enumerate().filter(|(_, p)| **p != 0) {
                 let from = offset.max(i * PAGE) - i * PAGE;
                 let to = (offset + len).min((i + 1) * PAGE) - i * PAGE;
@@ -2149,7 +2150,7 @@ impl Traced {
         let moved = super::xmem::pages_shown(&self.pages, offset, len) != self.shown;
         {
             let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-            let writers = writers.get_or_insert_with(Writers::new);
+            let writers = writers.get_or_insert_with(Writers::default);
             for page in &self.pages {
                 if let Some(others) = writers.get_mut(page) {
                     others.retain(|w| w.0 != job.seq);
@@ -4254,7 +4255,7 @@ mod tests {
     /// Lanes without workers: what `start` picks, and when statuses land.
     fn lanes(staging: u64) -> Lanes {
         Lanes {
-            lanes: HashMap::new(),
+            lanes: HashMap::default(),
             next_id: 0,
             next_seq: 0,
             staged: 0,
@@ -4268,7 +4269,7 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
-            running_since: HashMap::new(),
+            running_since: HashMap::default(),
         }
     }
 

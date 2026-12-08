@@ -158,7 +158,7 @@ pub struct RootIndexedView {
 pub struct Resources {
     /// Scalar values saved to a constant VGPR lane and restored within one
     /// block, even if that VGPR is also used in ordinary vector operations.
-    pub(crate) restored_lanes: std::collections::HashMap<Site, Moved>,
+    pub(crate) restored_lanes: darner_core::FastHashMap<Site, Moved>,
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and
     /// every global memory access (`global_*`, with per-lane offsets).
     pub scalar: Vec<(Site, Address)>,

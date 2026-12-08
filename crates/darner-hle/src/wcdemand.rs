@@ -267,7 +267,7 @@ pub fn freeing(allocator: usize, at: usize) {
     // the neighbours that share it: the figure is pages, a page two
     // allocations share counted by each.
     let counted = ((at + len).next_multiple_of(PAGE).min(RANGE[1].load(Relaxed)) - (at & !(PAGE - 1))) as u64;
-    let _ = COUNTS[NOW].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(counted)));
+    let _ = COUNTS[NOW].try_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(counted)));
     if from >= to {
         return;
     }

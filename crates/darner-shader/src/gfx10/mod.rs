@@ -84,7 +84,8 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let mut found = BTreeMap::new();
-    let mut pending = vec![0usize];
+    let mut pending = Vec::with_capacity((code.len() / 32).clamp(4, 256));
+    pending.push(0usize);
     while let Some(mut offset) = pending.pop() {
         while !found.contains_key(&offset) {
             let inst = instruction(code, offset)?;

@@ -2235,7 +2235,7 @@ pub(crate) struct EvictionSlot {
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
-    raws: &std::collections::HashMap<usize, usize>,
+    raws: &darner_core::FastHashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
 ) -> (std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64, Vec<usize>) {
@@ -2697,7 +2697,7 @@ pub(crate) fn with_texture_eviction_heap<T>(test: impl FnOnce(usize, &host::Host
 /// active) no shader sampled since `cutoff`.
 #[cfg(windows)]
 pub(crate) fn evictable_dead_rt_slots(
-    raws: &std::collections::HashMap<usize, usize>,
+    raws: &darner_core::FastHashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
 ) -> std::collections::HashMap<usize, Vec<(usize, u32)>> {

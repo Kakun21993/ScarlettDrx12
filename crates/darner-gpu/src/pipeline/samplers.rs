@@ -55,13 +55,16 @@ const FILE: &str = "static-samplers.txt";
 /// and the greatest LOD (bits).
 type Words = [u32; 10];
 
+type FastWordsSet =
+    HashSet<Words, std::hash::BuildHasherDefault<darner_core::FastHasher>>;
+
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Those made so far in this process, for [`know`]'s quick answer.
-static SEEN: RwLock<Option<HashSet<Words>>> = RwLock::new(None);
+static SEEN: RwLock<Option<FastWordsSet>> = RwLock::new(None);
 
 struct Made {
-    known: HashSet<Words>,
+    known: FastWordsSet,
     /// The root signatures that hold them: kept, so that the driver keeps
     /// their places.
     kept: Vec<ID3D12RootSignature>,
@@ -74,7 +77,7 @@ static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
 /// The samplers [`prime`] made and their places in the driver's table (the
 /// order they were made in), set once.
-static PRIMED: OnceLock<std::collections::HashMap<Words, u32>> = OnceLock::new();
+static PRIMED: OnceLock<darner_core::FastHashMap<Words, u32>> = OnceLock::new();
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -133,13 +136,16 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
     // Not `host()`: a translation must not open the device.
     let Some(host) = crate::host::host_made() else { return };
     let supported = crate::sampler::aniso_point_mip(&host.device);
-    let words: Vec<Words> = samplers.iter().map(|s| words(s, supported)).collect();
     {
         let seen = SEEN.read().unwrap_or_else(|e| e.into_inner());
-        if seen.as_ref().is_some_and(|seen| words.iter().all(|w| seen.contains(w))) {
+        if seen
+            .as_ref()
+            .is_some_and(|seen| samplers.iter().all(|s| seen.contains(&words(s, supported))))
+        {
             return;
         }
     }
+    let words: Vec<Words> = samplers.iter().map(|s| words(s, supported)).collect();
     sync(&host.device, &words);
 }
 
@@ -195,13 +201,20 @@ pub(crate) fn know_own(device: &ID3D12Device, blob: &[u8]) {
 
 fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
     let [u, v, w] = s.address;
-    [
+    let (filter, max_anisotropy) = crate::sampler::enhance_static_sampler(
         s.filter_for_host(aniso_point_mip_supported),
+        s.max_anisotropy,
+        s.comparison,
+        s.min_lod,
+        s.max_lod,
+    );
+    [
+        filter,
         u,
         v,
         w,
-        s.mip_lod_bias.to_bits(),
-        s.max_anisotropy,
+        s.mip_lod_bias_for_host().to_bits(),
+        max_anisotropy,
         s.comparison,
         s.border,
         s.min_lod.to_bits(),
@@ -250,7 +263,7 @@ fn open_alone() -> Option<std::fs::File> {
 /// process has made in all, and those of this call the driver took, in order.
 fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
+    let made = made.get_or_insert_with(|| Made { known: FastWordsSet::default(), kept: Vec::new() });
     let mut file = open_alone();
     let mut listed = String::new();
     if let Some(file) = &mut file {

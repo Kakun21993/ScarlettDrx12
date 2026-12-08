@@ -957,7 +957,7 @@ fn prefetch_on() -> bool {
 /// The early list's pipelines by key, made ready from the book of known
 /// pipelines (`known::recipes`) before the title creates them, or as the
 /// title created them first: one for each key, kept for the run.
-static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static PREFETCHED: Mutex<Option<darner_core::FastHashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
 /// The pending pipeline for a title pipeline just described: the one made
 /// ready for its key if there is one (it may be made already), else `p`.
@@ -992,7 +992,7 @@ fn family_of(shaders: &blake3::Hasher) -> u64 {
 
 /// The title's graphics pipelines by family ([`Pending::family`]): the same
 /// shaders with other state (blend, depth, targets, topology).
-static FAMILIES: Mutex<Option<std::collections::HashMap<u64, Vec<std::sync::Weak<Pending>>>>> = Mutex::new(None);
+static FAMILIES: Mutex<Option<darner_core::FastHashMap<u64, Vec<std::sync::Weak<Pending>>>>> = Mutex::new(None);
 
 /// Pipelines queued ahead as siblings ([`warm_siblings`]), those of them a
 /// draw asked for later, and those it found made.
@@ -1482,7 +1482,7 @@ fn keep_up_with(p: &Pending, fallback: bool, kept: &AtomicUsize, most: usize) ->
     if p.kept_up.load(Ordering::SeqCst) {
         return true;
     }
-    if kept.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < most).then_some(n + 1)).is_err() {
+    if kept.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < most).then_some(n + 1)).is_err() {
         return false;
     }
     if p.kept_up.swap(true, Ordering::SeqCst) {

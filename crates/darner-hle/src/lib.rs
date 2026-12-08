@@ -120,7 +120,28 @@ impl HleResolver {
 impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         // Ordinal imports look up `#n`.
-        if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
+        let found = match symbol {
+            ImportSymbol::Name { name, .. } => registry::lookup(dll, name),
+            ImportSymbol::Ordinal(o) => {
+                let mut buf = [b'#'; 7];
+                let mut n = *o;
+                let mut i = buf.len();
+                loop {
+                    i -= 1;
+                    buf[i] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                i -= 1;
+                buf[i] = b'#';
+                std::str::from_utf8(&buf[i..])
+                    .ok()
+                    .and_then(|key| registry::lookup(dll, key))
+            }
+        };
+        if let Some(address) = found {
             return Resolution::Found {
                 address,
                 provenance: Provenance::Hle,

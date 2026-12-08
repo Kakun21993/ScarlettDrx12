@@ -1,7 +1,7 @@
 //! Process-wide state the implementations need.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
@@ -55,11 +55,11 @@ impl ImagePath {
 }
 
 /// Original file of each title image we mapped, by base address.
-static IMAGE_PATHS: Mutex<Vec<ImagePath>> = Mutex::new(Vec::new());
+static IMAGE_PATHS: RwLock<Vec<ImagePath>> = RwLock::new(Vec::new());
 
 fn insert_image_path(base: usize, path: &Path, pending_on: Option<ThreadId>) {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths = IMAGE_PATHS.write().unwrap_or_else(|e| e.into_inner());
     paths.retain(|e| e.base != base);
     paths.push(ImagePath {
         base,
@@ -88,7 +88,7 @@ pub fn publish_images(bases: &[usize]) {
     if bases.is_empty() {
         return;
     }
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths = IMAGE_PATHS.write().unwrap_or_else(|e| e.into_inner());
     for entry in paths.iter_mut() {
         if bases.contains(&entry.base) {
             entry.pending_on = None;
@@ -98,13 +98,13 @@ pub fn publish_images(bases: &[usize]) {
 
 /// Forgets a title image that was unmapped again.
 pub fn forget_image(base: usize) {
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths = IMAGE_PATHS.write().unwrap_or_else(|e| e.into_inner());
     paths.retain(|e| e.base != base);
 }
 
 pub fn image_path(base: usize) -> Option<PathBuf> {
     let me = std::thread::current().id();
-    let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = IMAGE_PATHS.read().unwrap_or_else(|e| e.into_inner());
     paths
         .iter()
         .find(|e| e.base == base && e.visible_to(me))
@@ -117,17 +117,33 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
 pub fn image_containing(address: usize) -> Option<usize> {
     let me = std::thread::current().id();
     let size = image_size;
-    let bases: Vec<usize> = {
-        let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-        paths
+    let mut stack = [0usize; 16];
+    let mut count = 0usize;
+    let mut overflow = Vec::new();
+    {
+        let paths = IMAGE_PATHS.read().unwrap_or_else(|e| e.into_inner());
+        let iter = paths
             .iter()
             .filter(|e| e.visible_to(me))
             .map(|e| e.base)
-            .chain(main_image())
-            .collect()
-    };
-    bases
-        .into_iter()
+            .chain(main_image());
+        for base in iter {
+            if count < stack.len() && overflow.is_empty() {
+                stack[count] = base;
+                count += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.reserve(stack.len() * 2);
+                    overflow.extend_from_slice(&stack[..count]);
+                }
+                overflow.push(base);
+            }
+        }
+    }
+    let candidates = if overflow.is_empty() { &stack[..count] } else { &overflow };
+    candidates
+        .iter()
+        .copied()
         .find(|&base| address >= base && address - base < size(base))
 }
 
@@ -140,7 +156,7 @@ pub fn title_dir() -> Option<PathBuf> {
 /// The title image whose original file is called `file` (any case).
 pub fn image_named(file: &str) -> Option<usize> {
     let me = std::thread::current().id();
-    let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = IMAGE_PATHS.read().unwrap_or_else(|e| e.into_inner());
     paths
         .iter()
         .find(|e| {

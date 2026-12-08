@@ -8,7 +8,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use darner_core::FastHashMap as HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
@@ -834,7 +835,7 @@ fn noncoherent_no_back(protect: u64, flags: u64, at: usize, size: usize) {
 /// each, with how much so far. (For placing it: memory the CPU reaches
 /// uncached or write-combined is memory it does not read.)
 fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
-    type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
+    type Seen = HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     let (n, bytes) = {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1907,7 +1908,7 @@ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
         // Page numbers are opaque to titles.
         next_page: FIRST_PAGE,
-        pages: HashMap::new(),
+        pages: HashMap::default(),
     })
 });
 
@@ -2873,10 +2874,7 @@ fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_
             let len = run * PAGE;
             let one = run > 1
                 && if one_placeholder(physical, base, len) {
-                    if !map(physical, base, len, slices[k].clone()) {
-                        return false;
-                    }
-                    true
+                    map(physical, base, len, slices[k].clone())
                 } else {
                     // Memory no view of ours left holes in: mostly part of
                     // one placeholder the title reserved, which is cut there
@@ -3252,7 +3250,7 @@ fn groups_of(pages: &[(usize, Option<usize>)]) -> Vec<(usize, usize)> {
 /// address shows a page now; one an earlier entry changes shows what that
 /// entry left.
 fn missing_source(pages: &[(usize, Option<usize>)], mapped: impl Fn(usize) -> bool) -> Option<usize> {
-    let mut will: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    let mut will: HashMap<usize, bool> = HashMap::default();
     for &(to, from) in pages {
         if let Some(from) = from
             && !will.get(&from).copied().unwrap_or_else(|| mapped(from))
@@ -4813,7 +4811,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     let standard = darner_gpu::console::current().title_memory().1;
     let moved = kind == TITLE_TO_SYSTEM
         && TRANSFERRED
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
                 t.checked_add(size).filter(|&t| t <= standard)
             })
             .is_ok();
@@ -5569,7 +5567,7 @@ mod tests {
     fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
         let mut table = Pages {
             next_page: PAGE_LIMIT - 2 * FRAMES,
-            pages: HashMap::new(),
+            pages: HashMap::default(),
         };
         // The last numbers that fit, as before.
         assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));
@@ -5581,7 +5579,7 @@ mod tests {
         // those numbers: they are never given in order after it.
         let mut table = Pages {
             next_page: PAGE_LIMIT - 2 * FRAMES,
-            pages: HashMap::new(),
+            pages: HashMap::default(),
         };
         assert_eq!(table.take(3), Some(FIRST_PAGE));
         assert_eq!(table.next_page, PAGE_LIMIT);

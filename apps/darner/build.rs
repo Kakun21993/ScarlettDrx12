@@ -26,13 +26,20 @@ fn main() {
             icon();
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+            // The hybrid-laptop hints (main.rs): NVIDIA's and AMD's drivers look them up in the
+            // executable's export directory to give the process the discrete card.
+            println!("cargo:rustc-link-arg-bins=/EXPORT:NvOptimusEnablement,DATA");
+            println!("cargo:rustc-link-arg-bins=/EXPORT:AmdPowerXpressRequestHighPerformance,DATA");
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
             println!("cargo:rustc-link-arg-bins=delayimp.lib");
         }
         _ => {
             let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
             let def = std::path::Path::new(&out).join("darner-exports.def");
-            std::fs::write(&def, "EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\n")
+            std::fs::write(
+                &def,
+                "EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\nNvOptimusEnablement DATA\nAmdPowerXpressRequestHighPerformance DATA\n",
+            )
                 .expect("the .def is written into OUT_DIR");
             println!("cargo:rustc-link-arg-bins={}", def.display());
         }

@@ -1,14 +1,17 @@
-use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use darner_core::FastHashMap;
 
 use crate::Converter;
+
+/// Buffered disk I/O chunk size (128 KiB) for uncompressed cache reads and writes.
+const IO_BUFFER_BYTES: usize = 128 << 10;
 
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,7 +41,7 @@ impl CacheKey {
 
 // Only in-flight keys occupy the registry. A hit never takes this lock.
 type Gate = Mutex<()>;
-type Gates = HashMap<PathBuf, Weak<Gate>>;
+type Gates = FastHashMap<PathBuf, Weak<Gate>>;
 
 fn gates() -> &'static Mutex<Gates> {
     static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
@@ -85,6 +88,10 @@ impl Drop for Flight {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    /// Canonical root resolved once on open so miss gates avoid repeated syscalls.
+    canonical_root: Arc<PathBuf>,
+    /// Known on-disk entries: `(exact_byte_len, marked_used_this_run)`.
+    known: Arc<RwLock<FastHashMap<CacheKey, (u64, bool)>>>,
 }
 
 impl Cache {
@@ -94,7 +101,78 @@ impl Cache {
         darner_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         let _ = File::create_new(root.join(TOUCHED_SINCE));
-        Ok(Cache { root })
+        let canonical_root = Arc::new(std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone()));
+        Ok(Cache {
+            root,
+            canonical_root,
+            known: Arc::new(RwLock::new(FastHashMap::default())),
+        })
+    }
+
+    /// Reads an uncompressed cache entry with a single exact pre-allocated buffer
+    /// and a 128 KiB `BufReader`, maintaining the in-memory known-key index so
+    /// repeated hits skip redundant `metadata` and `touch` syscalls.
+    pub fn read_cached(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        let indexed = self
+            .known
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied();
+        let path = self.path_for(key);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(_) => {
+                if indexed.is_some() {
+                    self.forget(key);
+                }
+                return None;
+            }
+        };
+        let (cap, already_marked) = match indexed {
+            Some((len, marked)) => (usize::try_from(len).ok()?, marked),
+            None => {
+                let meta = file.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                touch(&path, &meta);
+                (usize::try_from(meta.len()).ok()?, true)
+            }
+        };
+        let mut out = Vec::with_capacity(cap);
+        let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES.min(cap.max(4096)), file);
+        if reader.read_to_end(&mut out).is_err() {
+            self.forget(key);
+            return None;
+        }
+        if !already_marked {
+            Self::mark_used(&path);
+        }
+        let len = out.len() as u64;
+        if indexed != Some((len, true)) {
+            self.known
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(*key, (len, true));
+        }
+        Some(out)
+    }
+
+    /// Evicts `key` from the in-memory known-key index when an entry is removed or invalid.
+    pub fn forget(&self, key: &CacheKey) {
+        self.known
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    /// Reclaims excess capacity in the in-memory known-key index after batch passes.
+    pub fn trim_index(&self) {
+        self.known
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .shrink_to_fit();
     }
 
     /// Marks an entry read without [`Cache::get_or_convert`] used, for
@@ -119,38 +197,70 @@ impl Cache {
         {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             touch(&path, &meta);
+            let len = meta.len();
+            let existing = self
+                .known
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .copied();
+            if existing != Some((len, true)) {
+                self.known
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, (len, true));
+            }
             return Ok(path);
         }
-        // Hash-identical misses in the same cache share one conversion.
-        // Canonicalize the existing root so independent Cache instances and
-        // root aliases converge, without changing the returned path.
-        let gate_path = std::fs::canonicalize(&self.root)?
+        // Hash-identical misses in the same cache share one conversion using
+        // the canonical root resolved once on open.
+        let gate_path = self
+            .canonical_root
             .join(path.strip_prefix(&self.root).expect("cache key is under root"));
         let flight = Flight::acquire(&gate_path);
         let _guard = flight.lock();
         // A preceding converter may have published while we were waiting.
-        if path.is_file() {
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+        {
+            self.known
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, (meta.len(), true));
             return Ok(path);
         }
-        Self::publish(&path, converter, input)?;
+        let len = Self::publish(&path, converter, input)?;
+        self.known
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (len, true));
         Ok(path)
     }
 
     /// Convert and atomically publish without looking for an existing entry.
     pub fn convert_and_store(&self, key: &CacheKey, converter: &dyn Converter, input: &[u8]) -> Result<()> {
-        Self::publish(&self.path_for(key), converter, input)
+        let len = Self::publish(&self.path_for(key), converter, input)?;
+        self.known
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*key, (len, true));
+        Ok(())
     }
 
-    fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<()> {
-        let output = converter
+    fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<u64> {
+        let mut output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        output.shrink_to_fit();
+        let len = output.len() as u64;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
-        let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
-        drop(file);
+        let (tmp, file) = tempfile_in(dir)?;
+        let written = {
+            let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES.min(output.len().max(4096)), file);
+            writer.write_all(&output).and_then(|()| writer.flush())
+        };
         if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);
             return Err(error.into());
@@ -158,7 +268,7 @@ impl Cache {
         publish_staging(&tmp, path, |staging, destination| {
             std::fs::rename(staging, destination)
         })?;
-        Ok(())
+        Ok(len)
     }
 
     /// Removes the entries not used for `max_age`, and returns how many
@@ -204,6 +314,10 @@ impl Cache {
         }
         tracing::info!(cache = "<path>", kept, pruned, "cache pruned");
         if pruned > 0 {
+            let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
+            known.clear();
+            known.shrink_to_fit();
+            drop(known);
             self.mark_pruned();
         }
         (kept, pruned)

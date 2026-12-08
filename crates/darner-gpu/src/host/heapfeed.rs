@@ -48,6 +48,7 @@ struct Kept {
     list: ID3D12GraphicsCommandList,
     /// The copy fence's value behind its last run.
     after: u64,
+    held: Vec<ID3D12Resource>,
 }
 
 struct Feed {
@@ -129,22 +130,25 @@ pub(super) unsafe fn prepare<'a>(
     // one is closed until reset here. The caller's buffers are live.
     let made = unsafe {
         (|| -> windows::core::Result<Run> {
-            let kept = match kept {
+            let mut kept = match kept {
                 Some(kept) => kept,
                 None => {
                     let allocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
                     let list: ID3D12GraphicsCommandList =
                         host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
                     list.Close()?;
-                    Kept { allocator, list, after: 0 }
+                    Kept { allocator, list, after: 0, held: Vec::new() }
                 }
             };
+            kept.held.clear();
             kept.allocator.Reset()?;
             kept.list.Reset(&kept.allocator, None)?;
             let (mut n, mut bytes) = (0, 0);
             {
                 let _m = crate::marks::copy(&*kept.list, "ours: heap feed, buffer refresh");
                 for (to, at, from, offset, len) in copies {
+                    kept.held.push(to.clone());
+                    kept.held.push(from.clone());
                     kept.list.CopyBufferRegion(to, at, from, offset, len);
                     n += 1;
                     bytes += len;

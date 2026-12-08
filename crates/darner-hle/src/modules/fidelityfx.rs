@@ -21,7 +21,7 @@
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use darner_core::FastHashMap as HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -201,7 +201,7 @@ fn original(i: usize) -> Option<*const ()> {
 
 fn contexts<T>(f: impl FnOnce(&mut HashMap<usize, Created>) -> T) -> T {
     let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
-    f(contexts.get_or_insert_with(HashMap::new))
+    f(contexts.get_or_insert_with(HashMap::default))
 }
 
 /// The largest output the title's shipping FSR4 accepts: it carries only the

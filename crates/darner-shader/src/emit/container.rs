@@ -66,16 +66,17 @@ impl SigElement {
 
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
 pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
-    let mut out = Vec::new();
+    let max_name_bytes: usize = elements.iter().map(|e| e.name.len() + 1).sum();
+    let mut out = Vec::with_capacity(8 + 32 * elements.len() + max_name_bytes);
     out.extend((elements.len() as u32).to_le_bytes());
     out.extend(8u32.to_le_bytes());
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
     // the rows sorted by register (unallocated last), then name offset.
-    let mut offsets: Vec<u32> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::with_capacity(elements.len());
     let mut next = 8 + 32 * elements.len() as u32;
-    let mut names = Vec::new();
+    let mut names = Vec::with_capacity(elements.len());
     for (i, e) in elements.iter().enumerate() {
         let shared = (e.kind != 0)
             .then(|| (0..i).find(|&j| elements[j].kind == e.kind))

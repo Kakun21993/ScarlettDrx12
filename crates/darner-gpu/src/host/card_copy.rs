@@ -263,20 +263,23 @@ pub(super) fn wrote(deferred: &mut Deferred, address: u64, len: u64) {
 /// Records the copies into `ring`; with `wait` after every shader write ahead
 /// of them. The ring is as common between submissions (a buffer).
 pub(super) fn record(list: &ID3D12GraphicsCommandList, ring: &ID3D12Resource, copies: &[CardCopy], wait: bool) {
-    let mut first = vec![transition(ring, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)];
-    if wait {
-        first.push(D3D12_RESOURCE_BARRIER {
+    let first = [
+        transition(ring, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+        D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
             },
-        });
-    }
+        },
+    ];
+    let first_len = if wait { 2 } else { 1 };
     // SAFETY: an open list; the ring and the host buffers are live (held by
     // the plan), and each copy fits in both.
     unsafe {
-        list.ResourceBarrier(&first);
+        list.ResourceBarrier(&first[..first_len]);
         for (from, offset, at, len) in copies {
             list.CopyBufferRegion(ring, *at, from, *offset, *len);
         }

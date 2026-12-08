@@ -16,7 +16,8 @@
 //!   shortcut stays behind the opt-in 32-lane `DARNER_LDS_WRITE_ONLY_OK=1` switch.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
+use darner_core::FastHashMap as HashMap;
 
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::io::{Input, Io};
@@ -687,7 +688,7 @@ fn classify_ds(inst: &Inst) -> DsClass {
 /// first, and however often a loop writes, the bytes end the same, and nothing in the
 /// region reads them.
 fn region_same_constants(accesses: &[Access]) -> bool {
-    let mut at: HashMap<u64, u32> = HashMap::new();
+    let mut at: HashMap<u64, u32> = HashMap::default();
     for a in accesses {
         if a.kind != Kind::Write || a.width != 4 {
             return false;
@@ -1106,8 +1107,8 @@ impl<'a> AddrCtx<'a> {
         }
         let idom = idoms(&p.blocks, &order, &rpo_index);
 
-        let mut def_inst = HashMap::new();
-        let mut def_phi = HashMap::new();
+        let mut def_inst = HashMap::default();
+        let mut def_phi = HashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (pi, phi) in block.phis.iter().enumerate() {
                 def_phi.insert(phi.value, (b, pi));
@@ -1133,7 +1134,7 @@ impl<'a> AddrCtx<'a> {
 
         let io_map: HashMap<Value, Input> = io.inputs.iter().copied().collect();
         let user_sgprs = cs.user_sgprs();
-        let mut reg_inputs = HashMap::new();
+        let mut reg_inputs = HashMap::default();
         for &(reg, val) in &p.inputs {
             let kind = match io_map.get(&val).copied() {
                 Some(Input::ThreadIdInGroup(c)) if c < 3 => InputKind::Tid(usize::from(c)),
@@ -1173,7 +1174,7 @@ impl<'a> AddrCtx<'a> {
             scalar,
             writes_memory,
             reg_inputs,
-            eval_memo: RefCell::new(HashMap::new()),
+            eval_memo: RefCell::new(HashMap::default()),
             use_lanes: std::cell::Cell::new(None),
         }
     }
@@ -2194,7 +2195,7 @@ fn is_uniform_branch(
         return false;
     };
     let all_true = vec![true; p.blocks.len()];
-    let def_phi = HashMap::new();
+    let def_phi = HashMap::default();
     let mut seen = HashSet::new();
     is_group_uniform_val(
         p,

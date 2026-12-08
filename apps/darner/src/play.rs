@@ -175,7 +175,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_HEAP_SYNC_AT_SUBMIT", "1"),
     // Light without the title's ray tracing
     ("DARNER_AMBIENT", "0.8"),
+    ("DARNER_AMBIENT_ONCE", "1"),
+    ("DARNER_AMBIENT_CHROMA_SCRUB", "1"),
     ("DARNER_AMBIENT_AIR", "1"),
+    ("DARNER_AMBIENT_AIR_ROOM", "1"),
     // (DARNER_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
     // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
     // Rays miss every node while the structure builder is off (no garbage
@@ -184,6 +187,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("DARNER_NAN_SCRUB", "1"),
+    // Explicit 16x anisotropic floor for sharper oblique surface textures
+    ("DARNER_ANISO", "16"),
     // Pixel programs keep the console's early depth test
     ("DARNER_EARLY_DEPTH", "1"),
     // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
@@ -2897,16 +2902,14 @@ fn keep_ram() {
         println!("Memory: DARNER_KEEP_RAM_GB={gb} left off, DARNER_RAM_TRIM hands memory back instead.");
         return;
     }
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn SetProcessWorkingSetSizeEx(process: isize, min: usize, max: usize, flags: u32) -> i32;
-        fn GetLastError() -> u32;
-    }
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // QUOTA_LIMITS_HARDWS_MIN_ENABLE: the minimum is kept even under
     // pressure; QUOTA_LIMITS_HARDWS_MAX_DISABLE: the maximum is only a hint.
     const FLAGS: u32 = 0x1 | 0x8;
     let min = gb << 30;
-    // SAFETY: our own process's pseudo handle and plain sizes.
+    // SAFETY: GetCurrentProcess() returns our process pseudo-handle and min/max/FLAGS are plain values.
     let (ok, error) = unsafe {
         let ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, min.saturating_mul(2), FLAGS) != 0;
         (ok, if ok { 0 } else { GetLastError() })
@@ -3010,6 +3013,21 @@ fn console_window() -> Option<windows_sys::Win32::Foundation::HWND> {
         }
         let top = GetAncestor(console, GA_ROOTOWNER);
         Some(if top.is_null() { console } else { top })
+    }
+}
+
+/// Gives the playback thread above-normal scheduling priority (`THREAD_PRIORITY_ABOVE_NORMAL`)
+/// before entering the D3D12 startup and frame presentation path so background workers do not
+/// preempt frame pacing.
+#[cfg(windows)]
+pub(crate) fn elevate_render_thread() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: GetCurrentThread() returns a valid pseudo-handle for the current thread, and
+    // THREAD_PRIORITY_ABOVE_NORMAL (1) is a valid Win32 thread priority level.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
 

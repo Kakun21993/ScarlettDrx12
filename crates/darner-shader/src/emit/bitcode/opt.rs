@@ -43,7 +43,7 @@
 //! Which passes run is `emit::shader_opt()` (`DARNER_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
+use darner_core::FastHashMap as HashMap;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -1746,19 +1746,19 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: HashMap<Key, V> = HashMap::default();
         // Per-block resource memory reads (`dx.op.*` with `Effect::Reads`).
-        let mut read_mem: HashMap<Key, V> = HashMap::new();
+        let mut read_mem: HashMap<Key, V> = HashMap::default();
         // Per-block wave/quad lane ops (`Effect::Lanes`).
-        let mut read_lanes: HashMap<Key, V> = HashMap::new();
+        let mut read_lanes: HashMap<Key, V> = HashMap::default();
         // Per-block shared memory (LDS, space 3) tracked values.
-        let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::new();
-        let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::new();
+        let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::default();
+        let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::default();
         // Per-block escaped/unknown pointer loads.
-        let mut unknown_loads: HashMap<V, V> = HashMap::new();
+        let mut unknown_loads: HashMap<V, V> = HashMap::default();
         // Per-block un-observed local/shared stores eligible for overwritten DSE.
-        let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::new();
-        let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::new();
+        let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::default();
+        let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::default();
         // Exit state of non-escaping thread-private globals for single-pred children.
         let mut exit_private: Vec<Option<PrivateVals>> = vec![None; self.blocks.len()];
         let mut facts = Facts::default();
@@ -1819,7 +1819,7 @@ impl Module {
             let mut dropped_kept = false;
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -2563,7 +2563,7 @@ impl Module {
         let effects = self.effects();
         let mut tree = self.dominator_tree();
         // Group all backedges `(latch -> header)` by header.
-        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::default();
         for &b in &tree.order {
             for &s in successors(self.blocks[b].term).iter() {
                 if dominates(&tree.idom, s, b) {

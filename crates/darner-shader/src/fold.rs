@@ -35,7 +35,8 @@
 //! rewrite does not cover (an operation listed in [`fold`]'s errors) is left to
 //! the other forms.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use darner_core::FastHashMap as HashMap;
 
 use crate::gfx10::{self, Encoding, Fields, Instruction, NULL, Operand};
 use crate::ir::Reg;
@@ -1573,7 +1574,7 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
         }
     }
 
-    let mut at: HashMap<usize, usize> = HashMap::new();
+    let mut at: HashMap<usize, usize> = HashMap::default();
     for (i, inst) in list.iter().enumerate() {
         if leaders.contains(&inst.offset) {
             f.flush();

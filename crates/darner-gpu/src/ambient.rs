@@ -532,8 +532,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
 #endif
     float3 c = scattered[at];
+    c = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap) scattered[at] = (cap <= 0.0) ? 0.0 : c * (cap / has);
 }
 #endif
 
@@ -700,9 +701,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
-    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+    found = (any(isnan(found)) || any(isinf(found))) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
-    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+    was = (any(isnan(was)) || any(isinf(was))) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit

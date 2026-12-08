@@ -1214,6 +1214,7 @@ impl Shader {
         self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
+        drop(std::mem::take(&mut self.m));
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -1221,7 +1222,8 @@ impl Shader {
         dxil.extend(0x106u32.to_le_bytes());
         dxil.extend(16u32.to_le_bytes());
         dxil.extend((bitcode.len() as u32).to_le_bytes());
-        dxil.extend(&bitcode);
+        dxil.extend_from_slice(&bitcode);
+        drop(bitcode);
 
         let mut features = 0u64;
         if self.flags & flags::DOUBLES != 0 {
@@ -1348,8 +1350,8 @@ impl Shader {
 /// mode. Any integer or `SV_IsFrontFace` element forces the row to `constant`
 /// (`1`); otherwise, a used element's mode overrides unread siblings.
 fn reconcile_row_interp(elems: &mut [SigElement]) {
-    let mut row_mode: std::collections::HashMap<u32, (bool, Option<u8>)> =
-        std::collections::HashMap::new();
+    let mut row_mode: darner_core::FastHashMap<u32, (bool, Option<u8>)> =
+        darner_core::FastHashMap::default();
     for e in elems.iter() {
         let Some(row) = e.row else { continue };
         if e.interp == 0 {

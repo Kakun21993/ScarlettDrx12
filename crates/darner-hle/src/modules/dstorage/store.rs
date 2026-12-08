@@ -31,7 +31,8 @@
 //! store stops taking entries at `DARNER_DSTORAGE_CACHE_GB` of data (32 by
 //! default) or when the disk has less than 4 GiB free.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use darner_core::FastHashMap as HashMap;
 use std::fs::OpenOptions;
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -187,7 +188,7 @@ impl Store {
             entries: AtomicU64::new(0),
             data_end: AtomicU64::new(0),
             counts: Counts::default(),
-            index: RwLock::new(HashMap::new()),
+            index: RwLock::new(HashMap::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }));
@@ -358,7 +359,7 @@ impl Store {
         let whole = (index_len.saturating_sub(HEADER)) as usize / INDEX_RECORD;
         let mut records = vec![0u8; whole * INDEX_RECORD];
         read_all_at(&index, &mut records, HEADER)?;
-        let mut map = HashMap::with_capacity(whole);
+        let mut map = HashMap::with_capacity_and_hasher(whole, Default::default());
         let mut good = Vec::with_capacity(records.len());
         let (mut data_end, mut bad) = (HEADER, 0u64);
         for record in records.chunks_exact(INDEX_RECORD) {

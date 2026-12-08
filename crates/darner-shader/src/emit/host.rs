@@ -96,22 +96,145 @@ pub(crate) fn on_wine() -> bool {
     }
 }
 
+/// The graphics card runs use, by the rules in the comment above `on_wine`
+/// (written for this function).
+///
+/// The candidates come in Windows' high-performance order
+/// (`IDXGIFactory6::EnumAdapterByGpuPreference`), without a hybrid PC's
+/// power-saving GPU: an integrated GPU whose firmware reports its memory
+/// carve-out as its own (2 GB or more) and that drives the laptop's panel
+/// would otherwise win over the discrete card. Where Windows gives no such
+/// order (no `IDXGIFactory6`, an error, no hardware adapter in it), every
+/// hardware adapter `EnumAdapters1` gives, the most memory of its own first
+/// (then dedicated system memory, then shared). On a PC without a hybrid GPU,
+/// Windows' high-performance order is its plain one, so the rules above pick
+/// as they did. Adapters with no memory of their own reported (unknown) are
+/// left out, and the pick must make a feature level 12_0 device (asked
+/// without making one), else the next pick; with none left, None: the device
+/// is then made on the adapter Windows or the driver decides.
 pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
+    let named = std::env::var("DARNER_ADAPTER").ok();
+    let has_named = named.as_deref().is_some_and(|n| !n.trim().is_empty());
+    let mut all = by_gpu_preference(has_named).or_else(by_own_memory)?;
+    // An explicit adapter index in `DARNER_ADAPTER` (e.g. `0`, `1`) is honoured
+    // against DXGI's enumeration order before ranking or hybrid filtering.
+    if let Some(index) = named
+        .as_deref()
+        .and_then(|n| n.trim().parse::<u32>().ok())
+        .filter(|&idx| (idx as usize) < all.len())
+        && let Some(picked) = by_index(index)
+    {
+        return Some(picked);
+    }
+    loop {
+        let picked = pick_adapter(
+            all.iter().map(|c| (c.luid, c.name.clone(), c.own, c.monitor)).collect(),
+            named.as_deref(),
+        )?;
+        let at = all.iter().position(|c| c.luid == picked.0)?;
+        let candidate = all.remove(at);
+        // SAFETY: a support check on a live adapter: a null device pointer makes nothing.
+        let fits = unsafe {
+            D3D12CreateDevice(&candidate.adapter, D3D_FEATURE_LEVEL_12_0, std::ptr::null_mut::<Option<ID3D12Device>>())
+        }
+        .is_ok();
+        if fits {
+            return Some((candidate.adapter, candidate.name, candidate.own));
+        }
+    }
+}
+
+/// An explicit adapter index (`DARNER_ADAPTER_INDEX=<n>`), probed at feature
+/// level 12_0 without crashing on invalid indices or unsupported adapters.
+fn by_index(index: u32) -> Option<(IDXGIAdapter1, String, u64)> {
+    // SAFETY: plain DXGI and D3D12 support queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(index).ok()?;
+        let c = candidate(adapter)?;
+        D3D12CreateDevice(&c.adapter, D3D_FEATURE_LEVEL_12_0, std::ptr::null_mut::<Option<ID3D12Device>>()).ok()?;
+        Some((c.adapter, c.name, c.own))
+    }
+}
+
+/// A hardware adapter `hardware_adapter` may take, with what it is chosen by.
+struct Candidate {
+    adapter: IDXGIAdapter1,
+    name: String,
+    own: u64,
+    system: u64,
+    shared: u64,
+    monitor: bool,
+    luid: (u32, i32),
+}
+
+/// `adapter` as a [`Candidate`]; None for a software adapter, one whose
+/// description cannot be read, or one that reports no memory of its own.
+fn candidate(adapter: IDXGIAdapter1) -> Option<Candidate> {
+    // SAFETY: plain queries on a live adapter.
+    unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.DedicatedVideoMemory == 0 {
+            return None;
+        }
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let monitor = adapter.EnumOutputs(0).is_ok();
+        Some(Candidate {
+            name: String::from_utf16_lossy(&desc.Description[..len]),
+            own: desc.DedicatedVideoMemory as u64,
+            system: desc.DedicatedSystemMemory as u64,
+            shared: desc.SharedSystemMemory as u64,
+            monitor,
+            luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+            adapter,
+        })
+    }
+}
+
+/// The hardware adapters in Windows' high-performance order, without a
+/// hybrid PC's power-saving GPU (unless `keep_all` is set for `DARNER_ADAPTER`);
+/// None where Windows gives no such order.
+fn by_gpu_preference(keep_all: bool) -> Option<Vec<Candidate>> {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
+        let mut all = Vec::new();
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            else {
+                break;
+            };
+            all.extend(candidate(adapter));
+        }
+        // Windows' first by minimum power, when it is not also its first by
+        // performance, is a hybrid PC's power-saving GPU.
+        if !keep_all
+            && all.len() > 1
+            && let Ok(low) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+            && let Ok(desc) = low.GetDesc1()
+        {
+            let saving = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
+            if saving != all[0].luid {
+                all.retain(|c| c.luid != saving);
+            }
+        }
+        (!all.is_empty()).then_some(all)
+    }
+}
+
+/// Every hardware adapter, the most memory of its own first (then dedicated
+/// system memory, then shared; Windows' order between equals).
+fn by_own_memory() -> Option<Vec<Candidate>> {
     // SAFETY: plain DXGI queries.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let mut all = Vec::new();
         for i in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(i) else { break };
-            let Ok(desc) = adapter.GetDesc1() else { continue };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            let monitor = adapter.EnumOutputs(0).is_ok();
-            all.push((adapter, String::from_utf16_lossy(&desc.Description[..len]), desc.DedicatedVideoMemory as u64, monitor));
+            all.extend(candidate(adapter));
         }
-        pick_adapter(all, std::env::var("DARNER_ADAPTER").ok().as_deref())
+        all.sort_by_key(|c| std::cmp::Reverse((c.own, c.system, c.shared)));
+        (!all.is_empty()).then_some(all)
     }
 }
 

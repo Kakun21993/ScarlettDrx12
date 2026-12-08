@@ -2295,8 +2295,29 @@ fn create() -> anyhow::Result<Host> {
                 tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (DARNER_ADAPTER names another)");
             }
             if device.is_none() {
+                // No card picked (none reported, none fit, or its device failed): the adapter
+                // Windows or the driver decides (no adapter named).
+                tracing::warn!("no picked card made the host device: the default adapter (Windows' or the driver's choice) is used");
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
+                    .or_else(|first| {
+                        CreateDXGIFactory1::<IDXGIFactory1>()
+                            .and_then(|f| f.EnumAdapters1(0))
+                            .and_then(|a| D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut device))
+                            .map_err(|_| first)
+                    })
                     .context("D3D12CreateDevice(default adapter, FL 12_0, ID3D12Device)")?;
+                if let Some(made) = &device
+                    && let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                    && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                    && let Ok(desc) = adapter.GetDesc1()
+                {
+                    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                    tracing::info!(
+                        adapter = %String::from_utf16_lossy(&desc.Description[..len]),
+                        own_memory_mb = desc.DedicatedVideoMemory >> 20,
+                        "host device on the default adapter"
+                    );
+                }
             }
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
@@ -2953,7 +2974,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<darner_core::FastHashMap<usize, TwinUse>>,
     /// Physical-page ownership tracker for aliased transient RTs (`crate::alias_rt`),
     /// so aliasing barriers are emitted only on cross-resource write handoffs.
     alias_tracker: Mutex<crate::alias_rt::ListAliasTracker>,
@@ -3238,7 +3259,7 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States = std::collections::HashMap<
+type States = darner_core::FastHashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
 >;
@@ -5813,7 +5834,7 @@ struct Deferred {
     /// The copies into it the prelude makes.
     card_copies: Vec<card_copy::CardCopy>,
     /// Where each range copied lies in it.
-    card_seen: std::collections::HashMap<(u64, u64), u64>,
+    card_seen: darner_core::FastHashMap<(u64, u64), u64>,
     /// What shaders of this recording write of title memory in place, and
     /// whether they write any.
     card_written: crate::indirect::batch::WriteLog,
@@ -5865,8 +5886,8 @@ impl Deferred {
         // recording's tables, an estimated 300-500 MB of heap on 16 GB.
         self.copies.trim();
         self.uploads.trim();
-        self.prelude_uploads.clear();
-        self.hoisted_uploads.clear();
+        self.prelude_uploads.trim();
+        self.hoisted_uploads.trim();
         self.upload_bytes = 0;
         self.kept.trim();
         self.bound.trim();
@@ -5879,8 +5900,8 @@ impl Deferred {
         self.textures.trim();
         self.writes.trim();
         self.backs.trim();
-        self.back_wanted.clear();
-        self.texture_backs.clear();
+        self.back_wanted.trim();
+        self.texture_backs.trim();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.skipped_heap_pass = false;
@@ -5894,21 +5915,21 @@ impl Deferred {
         // depth or motion vectors (`DARNER_ALIAS_TARGETS=2`, the play
         // default since v2026.12.01.01) no upscaling was noted, and DLSS
         // Frame Generation never came on.
-        self.fg_snapshots.clear();
-        self.detiles.clear();
+        self.fg_snapshots.trim();
+        self.detiles.trim();
         self.placed_written.trim();
         self.placed_cbv = None;
         self.card_used = 0;
-        self.card_copies.clear();
-        self.card_seen.clear();
+        self.card_copies.trim();
+        self.card_seen.trim();
         self.card_written = Default::default();
         self.card_written_any = false;
-        self.card_copied.clear();
-        self.held.clear();
+        self.card_copied.trim();
+        self.held.trim();
         // Its placed constants' buffers: back to the card's scratch pool
         // unless a slot still shows them; any the close did not move back to
         // common go as before.
-        self.placed_uavs.clear();
+        self.placed_uavs.trim();
         place::placed_back(std::mem::take(&mut self.placed_done));
     }
 }
@@ -7443,7 +7464,7 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
 type Blamed = (&'static str, &'static str, usize, usize, usize);
 /// How often and how long, and the address the last one read.
 #[cfg(feature = "diagnostics")]
-static BLAME: Mutex<Option<std::collections::HashMap<Blamed, (u64, u64, usize)>>> = Mutex::new(None);
+static BLAME: Mutex<Option<darner_core::FastHashMap<Blamed, (u64, u64, usize)>>> = Mutex::new(None);
 /// What the wait that comes next is for, and why not on the card.
 #[cfg(feature = "diagnostics")]
 static BLAMED: Mutex<(Option<(Blamed, usize)>, &'static str)> = Mutex::new((None, ""));
@@ -7452,7 +7473,7 @@ static BLAMED: Mutex<(Option<(Blamed, usize)>, &'static str)> = Mutex::new((None
 /// (from, to) and what declares it ([`wide_write`]): how often, and its
 /// shaders.
 #[cfg(feature = "diagnostics")]
-static WIDE_WRITES: Mutex<Option<std::collections::HashMap<(usize, usize, usize), (u64, String)>>> = Mutex::new(None);
+static WIDE_WRITES: Mutex<Option<darner_core::FastHashMap<(usize, usize, usize), (u64, String)>>> = Mutex::new(None);
 
 /// Diagnostics: a draw or dispatch declares that it writes `len` bytes at
 /// `address`, through a root view of `pipeline`, a view in a table (0) or a
@@ -10766,14 +10787,14 @@ impl Host {
         // For each piece (copy, number) a plan of these found differing: where
         // the newest of them captured it, or `None` where it did not, and the
         // piece is fetched.
-        let mut captured: std::collections::HashMap<(usize, u32), Option<(usize, u64)>> = std::collections::HashMap::new();
+        let mut captured: darner_core::FastHashMap<(usize, u32), Option<(usize, u64)>> = darner_core::FastHashMap::default();
         if let (Some(differs), Some(slots), Some((data, bytes))) = (differs, slots, capture) {
             let at = |slot: u32| {
                 let at = u64::from(slot.checked_sub(1)?) * CAPTURE_SLOT;
                 (at + CAPTURE_SLOT <= bytes).then(|| data + at as usize)
             };
             for &(plan, _) in plans {
-                let mut this: std::collections::HashMap<(usize, u32), Option<(usize, u64)>> = std::collections::HashMap::new();
+                let mut this: darner_core::FastHashMap<(usize, u32), Option<(usize, u64)>> = darner_core::FastHashMap::default();
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     for p in 0..r.span.pieces {
                         let i = (r.at + p) as usize;
@@ -10976,7 +10997,7 @@ impl Host {
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
                     before_send(queue);
-                    let _cq = crate::host::compute_queue::to_queue(&queue);
+                    let _cq = crate::host::compute_queue::to_queue(queue);
                     queue.ExecuteCommandLists(&lists);
                     drop(_cq);
                     queue.Signal(&fence, sent)?;
@@ -11793,8 +11814,10 @@ impl Host {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([h.lists.len()]) {
                     // Every send through this queue runs the pre-send work first, the split ones too (#190).
-                    before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                    if from < to {
+                        before_send(&self.queue);
+                        self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                    }
                     from = to;
                 }
                 self.queue.Signal(&self.fence, h.fence)
@@ -12376,7 +12399,7 @@ impl Host {
         }
         next("submit: the lists' steps");
         batch.forwards = place::forwards(&air, runs);
-        let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::new();
+        let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::with_capacity(runs.len());
         // Whether a list ahead in the submission writes title memory in
         // place from shaders ([`card_copy`]).
         let mut card_wait = false;
@@ -12769,8 +12792,10 @@ impl Host {
                 } else {
                     let mut from = 0;
                     for to in cuts.into_iter().chain([lists.len()]) {
-                        before_send(&self.queue);
-                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        if from < to {
+                            before_send(&self.queue);
+                            self.queue.ExecuteCommandLists(&lists[from..to]);
+                        }
                         from = to;
                     }
                     self.queue.Signal(&self.fence, *submitted)
@@ -12831,10 +12856,12 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                before_send(&self.queue);
-                let _cq = crate::host::compute_queue::to_queue(&self.queue);
-                self.queue.ExecuteCommandLists(group);
-                drop(_cq);
+                if !group.is_empty() {
+                    before_send(&self.queue);
+                    let _cq = crate::host::compute_queue::to_queue(&self.queue);
+                    self.queue.ExecuteCommandLists(group);
+                    drop(_cq);
+                }
                 self.card_sent();
                 if let Err(e) = self.queue.Signal(&self.fence, *submitted) {
                     fail(format_args!("host submission could not be followed by a fence signal ({e})"));
@@ -14861,7 +14888,35 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        let out = list.cast().ok();
+        drop(held);
+        for (depth, twin, _) in &plan.syncs {
+            self.keep(&depth.texture);
+            self.keep(&twin.colour.texture);
+        }
+        for (upload, _) in &plan.uploads {
+            self.keep(&upload.copy.texture);
+            self.hold(Box::new(upload.staging()));
+        }
+        for staging in &plan.detiles {
+            self.hold(Box::new(staging.clone()));
+        }
+        for depth in &plan.ahead_activations {
+            self.keep(&depth.texture);
+        }
+        for (copy, _, _) in &plan.activations {
+            self.keep(&copy.texture);
+        }
+        for (copy, _) in &plan._aliased {
+            self.keep(&copy.texture);
+        }
+        if let Some((ring, copies)) = &plan.card {
+            self.keep(ring);
+            for (from, _, _, _) in copies {
+                self.keep(from);
+            }
+        }
+        out
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -18969,6 +19024,13 @@ mod present_aside {
     }
 
     fn run() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        // SAFETY: GetCurrentThread() returns a valid pseudo-handle for the calling thread, and
+        // SetThreadPriority elevates this dedicated swapchain presentation thread above normal
+        // worker threads without affecting handle lifetime.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
         crate::cores::keep_on_fast_cores("darner-present");
         let mut pace = Pace::default();
         loop {
@@ -20408,6 +20470,26 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        thread_local! {
+            static ELEVATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !ELEVATED.with(std::cell::Cell::get) {
+            ELEVATED.with(|c| c.set(true));
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, SetThreadPriority,
+                THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+            // SAFETY: GetCurrentThread() returns a valid pseudo-handle for this presenting thread;
+            // elevate to THREAD_PRIORITY_ABOVE_NORMAL without demoting a higher-priority thread.
+            unsafe {
+                let current = GetCurrentThread();
+                let prio = GetThreadPriority(current);
+                if prio != THREAD_PRIORITY_ERROR_RETURN && prio < THREAD_PRIORITY_ABOVE_NORMAL {
+                    SetThreadPriority(current, THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+            }
+        }
         let PresentComposition { placement, output_format } = composition;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -22393,9 +22475,11 @@ pub(crate) fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 pub(crate) fn scoped_uav_barriers<'a>(
     resources: impl IntoIterator<Item = &'a ID3D12Resource>,
 ) -> Vec<D3D12_RESOURCE_BARRIER> {
-    let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
-    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
-    for res in resources {
+    let iter = resources.into_iter();
+    let cap = iter.size_hint().0;
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(cap);
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(cap);
+    for res in iter {
         let raw = res.as_raw();
         if !seen.contains(&raw) {
             seen.push(raw);
@@ -23352,7 +23436,7 @@ mod refresh_tests {
             (Shadow::unbacked(start as u64, data, len as u64, false), start, len, data as usize)
         };
         // What was last written so, by offset.
-        let mut undeclared = std::collections::HashMap::new();
+        let mut undeclared = darner_core::FastHashMap::default();
         let exact = std::env::var_os("DARNER_SEND_CHANGED").is_some_and(|v| v != "0");
         let stop = AtomicBool::new(false);
         // Also when an assertion fails on one of the threads.

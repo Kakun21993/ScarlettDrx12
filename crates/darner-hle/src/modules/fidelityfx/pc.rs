@@ -250,7 +250,7 @@ pub(super) fn create(
     CONTEXTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(HashMap::default)
         .insert(
             handle,
             Arc::new(Context {

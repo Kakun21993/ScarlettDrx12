@@ -200,7 +200,7 @@ impl Table {
                 field.fetch_add(share, Relaxed);
             } else {
                 // Not below zero, should something be taken that was never added.
-                let _ = field.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(share)));
+                let _ = field.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(share)));
             }
         });
     }

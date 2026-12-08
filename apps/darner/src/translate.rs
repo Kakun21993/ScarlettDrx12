@@ -3,7 +3,8 @@
 
 use std::any::Any;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use darner_core::FastHashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -192,7 +193,9 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let cfg = darner_core::Config::load()?;
     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
-    let threads = jobs.unwrap_or(4).max(1);
+    let threads = jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .max(1);
     let began = std::time::Instant::now();
     // Resolve and validate the optional dump directory once. Doing this inside
     // every worker iteration performs an environment lookup and repository
@@ -220,37 +223,39 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else {
-                                continue;
-                            };
-                            let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-                            if limit.is_some_and(|n| began.elapsed().as_secs() >= n) {
-                                counts[3].fetch_add(1, Ordering::Relaxed);
-                                break;
+                for worker_idx in 0..threads.min(jobs.len()) {
+                    let _ = std::thread::Builder::new()
+                        .name(format!("darner-pipelines-{worker_idx}"))
+                        .spawn_scoped(s, || {
+                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                let Some(bytes) = job.bytes() else {
+                                    continue;
+                                };
+                                let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                                if limit.is_some_and(|n| began.elapsed().as_secs() >= n) {
+                                    counts[3].fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                                if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
+                                    continue;
+                                }
+                                // `DARNER_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
+                                // as `<hash>.cdxil`, for `shader-info --disasm` and `translate --list`.
+                                if let Some(dir) = shader_save.as_deref() {
+                                    let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
+                                }
+                                let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
+                                if n.is_multiple_of(1000) {
+                                    println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
+                                }
+                                let which = match darner_hle::modules::d3d12x::warm_shader(&bytes) {
+                                    Ok(true) => 0,
+                                    Ok(false) => 1,
+                                    Err(_) => 2,
+                                };
+                                counts[which].fetch_add(1, Ordering::Relaxed);
                             }
-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
-                                continue;
-                            }
-                            // `DARNER_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
-                            // as `<hash>.cdxil`, for `shader-info --disasm` and `translate --list`.
-                            if let Some(dir) = shader_save.as_deref() {
-                                let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
-                            }
-                            let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
-                            if n.is_multiple_of(1000) {
-                                println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
-                            }
-                            let which = match darner_hle::modules::d3d12x::warm_shader(&bytes) {
-                                Ok(true) => 0,
-                                Ok(false) => 1,
-                                Err(_) => 2,
-                            };
-                            counts[which].fetch_add(1, Ordering::Relaxed);
-                        }
-                    });
+                        });
                 }
             });
         }
@@ -328,27 +333,29 @@ pub fn run(
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            pairs: &pairs,
-                            keep: (!pairs.is_empty()).then(|| kept.clone()),
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
+                for worker_idx in 0..threads.min(jobs.len()) {
+                    let _ = std::thread::Builder::new()
+                        .name(format!("darner-pipelines-{worker_idx}"))
+                        .spawn_scoped(s, || {
+                            let mut t = Tally {
+                                list,
+                                ..Tally::default()
+                            };
+                            let mut checks = Checks {
+                                pairs: &pairs,
+                                keep: (!pairs.is_empty()).then(|| kept.clone()),
+                                validator: validate
+                                    .then(|| Validator::load(dll.as_deref()).ok())
+                                    .flatten(),
+                                host: pipelines
+                                    .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
+                                    .flatten(),
+                            };
+                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            }
+                            lock(&total).merge(t);
+                        });
                 }
             });
         }
@@ -533,18 +540,20 @@ fn for_sources<T: Sync>(jobs: &[T], threads: usize, work: impl Fn(&T) + Sync) {
         n => {
             let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
             std::thread::scope(|s| {
-                for _ in 0..n {
-                    s.spawn(|| {
-                        let slot = slots.fetch_add(1, Ordering::Relaxed);
-                        // Parked here while paused or over the preload's limit (off unless
-                        // DARNER_PRELOAD_CONTROLS=1), before a shader is taken.
-                        while let Some(job) = {
-                            crate::preload_gate::wait_turn(slot, n);
-                            jobs.get(next.fetch_add(1, Ordering::Relaxed))
-                        } {
-                            work(job);
-                        }
-                    });
+                for worker_idx in 0..n {
+                    let _ = std::thread::Builder::new()
+                        .name(format!("darner-pipelines-{worker_idx}"))
+                        .spawn_scoped(s, || {
+                            let slot = slots.fetch_add(1, Ordering::Relaxed);
+                            // Parked here while paused or over the preload's limit (off unless
+                            // DARNER_PRELOAD_CONTROLS=1), before a shader is taken.
+                            while let Some(job) = {
+                                crate::preload_gate::wait_turn(slot, n);
+                                jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                            } {
+                                work(job);
+                            }
+                        });
                 }
             });
         }
@@ -580,7 +589,7 @@ struct Run {
     threads: usize,
     /// Every shader seen so far, and whether it came out clean (translated and stored). A
     /// shader a file saw before is not translated again, so a failure must follow it.
-    seen: Mutex<HashMap<blake3::Hash, bool>>,
+    seen: Mutex<FastHashMap<blake3::Hash, bool>>,
     failed: Mutex<BTreeMap<String, (usize, String)>>,
     /// Shaders in the cache, of them those translated now.
     done: AtomicUsize,
@@ -675,7 +684,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let started = std::time::Instant::now();
     let run = Run {
         threads,
-        seen: Mutex::new(HashMap::new()),
+        seen: Mutex::new(FastHashMap::default()),
         failed: Mutex::new(BTreeMap::new()),
         done: AtomicUsize::new(0),
         new: AtomicUsize::new(0),
@@ -725,6 +734,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                 }
             },
         );
+        drop(data);
         if let (Some(stamps), Some((size, nanos))) = (&mut stamps, stamp) {
             if clean {
                 stamps.record(path, *size, *nanos);

@@ -2,6 +2,8 @@
 
 use std::sync::LazyLock;
 
+use darner_core::FastHashMap;
+
 use crate::modules;
 
 /// One function we implement, under the name the title imports (`#n` for an
@@ -28,12 +30,13 @@ impl HleModule {
         if !crate::host::is_bare_dll_name(dll) {
             return false;
         }
-        let dll = dll.to_ascii_lowercase();
         self.dlls
             .iter()
             .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
+                Some(prefix) => dll
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix)),
+                None => dll.eq_ignore_ascii_case(pattern),
             })
     }
 }
@@ -56,13 +59,29 @@ pub fn registry() -> &'static [HleModule] {
     &REGISTRY
 }
 
+static BY_EXPORT: LazyLock<FastHashMap<&'static str, Vec<(usize, usize)>>> = LazyLock::new(|| {
+    let modules = registry();
+    let total: usize = modules.iter().map(|m| m.exports.len()).sum();
+    let mut map: FastHashMap<&'static str, Vec<(usize, usize)>> =
+        FastHashMap::with_capacity_and_hasher(total, Default::default());
+    for (idx, module) in modules.iter().enumerate() {
+        for export in &module.exports {
+            map.entry(export.name).or_default().push((idx, export.address));
+        }
+    }
+    map
+});
+
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
-    registry()
+    if !crate::host::is_bare_dll_name(dll) {
+        return None;
+    }
+    let modules = registry();
+    BY_EXPORT
+        .get(name)?
         .iter()
-        .filter(|m| m.serves(dll))
-        .flat_map(|m| m.exports.iter())
-        .find(|e| e.name == name)
-        .map(|e| e.address)
+        .find(|&&(idx, _)| modules[idx].serves(dll))
+        .map(|&(_, address)| address)
 }
 
 #[cfg(test)]

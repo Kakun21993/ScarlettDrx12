@@ -1,6 +1,6 @@
 //! Opt-in local correlation of loose pipeline requests and native programs.
 
-use std::collections::HashMap;
+use darner_core::FastHashMap;
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering::Relaxed},
@@ -226,8 +226,8 @@ pub(crate) fn rejected(slot: usize, desc: *const u8) -> bool {
 /// The shader table keeps its entries alive for the process, so a shader
 /// address can key the trace's cache.
 fn shader_dxbc_hash(shader: &Shader) -> Option<MetadataId> {
-    static IDS: OnceLock<Mutex<HashMap<usize, Option<MetadataId>>>> = OnceLock::new();
-    let cache = IDS.get_or_init(|| Mutex::new(HashMap::new()));
+    static IDS: OnceLock<Mutex<FastHashMap<usize, Option<MetadataId>>>> = OnceLock::new();
+    let cache = IDS.get_or_init(|| Mutex::new(FastHashMap::default()));
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     *cache
         .entry(std::ptr::from_ref(shader) as usize)

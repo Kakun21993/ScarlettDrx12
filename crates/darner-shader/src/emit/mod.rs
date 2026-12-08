@@ -780,7 +780,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    let bytes = emit(&c, &native, &p, &st, &io, &res);
+    drop((res, io, st, p, native));
+    bytes
 }
 
 /// Meet sites the face-relocation compute emitted, or 0 before it is translated.

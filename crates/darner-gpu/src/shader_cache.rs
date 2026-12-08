@@ -547,6 +547,27 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+fn in_flight_gate(key: &CacheKey) -> std::sync::Arc<Mutex<()>> {
+    use std::sync::{Arc, Weak};
+    type InFlight = darner_core::FastHashMap<CacheKey, Weak<Mutex<()>>>;
+    static GATES: OnceLock<Mutex<InFlight>> = OnceLock::new();
+    let mut entries = GATES
+        .get_or_init(|| Mutex::new(InFlight::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if entries.len() >= 64 {
+        entries.retain(|_, w| w.strong_count() > 0);
+    }
+    entries
+        .get(key)
+        .and_then(Weak::upgrade)
+        .unwrap_or_else(|| {
+            let gate = Arc::new(Mutex::new(()));
+            entries.insert(*key, Arc::downgrade(&gate));
+            gate
+        })
+}
+
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
@@ -559,19 +580,42 @@ fn cached(
     };
     let key = CacheKey::from_parts(&converter, &[build, container]);
     let path = cache.path_for(&key);
-    if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
-        if !darner_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&darner_shader::emit::SLOT_SAMPLED) {
-            tracing::debug!(
-                entry = %entry_name(&path),
-                "shader cache entry carries SLOT_SAMPLED while DARNER_SAMPLED_MARKS=0; translating again"
-            );
-            let _ = std::fs::remove_file(&path);
-        } else {
-            HITS.fetch_add(1, Ordering::Relaxed);
-            Cache::mark_used(&path);
-            tracing::debug!(entry = %entry_name(&path), "shader from the cache");
-            return Ok(shader);
+    let try_hit = || -> Option<HostShader> {
+        let bytes = cache.read_cached(&key)?;
+        match decode(&bytes) {
+            Some(shader) => {
+                if !darner_shader::emit::sampled_marks_on()
+                    && shader.root_uavs.contains(&darner_shader::emit::SLOT_SAMPLED)
+                {
+                    tracing::debug!(
+                        entry = %entry_name(&path),
+                        "shader cache entry carries SLOT_SAMPLED while DARNER_SAMPLED_MARKS=0; translating again"
+                    );
+                    cache.forget(&key);
+                    let _ = std::fs::remove_file(&path);
+                    None
+                } else {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(entry = %entry_name(&path), "shader from the cache");
+                    Some(shader)
+                }
+            }
+            None => {
+                cache.forget(&key);
+                None
+            }
         }
+    };
+    if let Some(shader) = try_hit() {
+        return Ok(shader);
+    }
+
+    // Deduplicate concurrent misses for identical shader bytecode hashes so two
+    // workers never run DXIL emission twice for the same key.
+    let gate = in_flight_gate(&key);
+    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shader) = try_hit() {
+        return Ok(shader);
     }
 
     let published = cache.convert_and_store(&key, &converter, container);
@@ -812,9 +856,10 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         let (found, lifted) = (r.word()?, r.word()?);
         ray_queries.found = [found as u16, (found >> 16) as u16];
         ray_queries.lifted = [lifted as u16, (lifted >> 16) as u16];
-        let why = r.list()?;
+        let why_len = r.word()? as usize;
+        let why = r.take(why_len)?;
         if !why.is_empty() {
-            ray_queries.why = Some(String::from_utf8(why).ok()?);
+            ray_queries.why = Some(std::str::from_utf8(why).ok()?.to_owned());
         }
     }
     r.0.is_empty().then_some(HostShader {

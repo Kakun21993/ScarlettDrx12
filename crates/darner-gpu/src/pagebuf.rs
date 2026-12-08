@@ -1241,7 +1241,7 @@ impl Paged {
         // SAFETY: a live reserved buffer; every range is NULL (no heap), one a
         // region, as many tiles as the region.
         unsafe {
-            let _cq = crate::host::compute_queue::to_queue(&queue);
+            let _cq = crate::host::compute_queue::to_queue(queue);
             queue.UpdateTileMappings(
                 buffer,
                 coordinates.len() as u32,
@@ -1294,7 +1294,7 @@ impl Paged {
             // regions' tiles and the ranges' tiles both add up to `total`,
             // and the arrays live through the call.
             unsafe {
-                let _cq = crate::host::compute_queue::to_queue(&queue);
+                let _cq = crate::host::compute_queue::to_queue(queue);
                 queue.UpdateTileMappings(
                     buffer,
                     coordinates.len() as u32,
@@ -1500,7 +1500,7 @@ impl Paged {
             for tile in first..=last {
                 let (a, b) = self.span(tile);
                 let n = (to.min(b) - from.max(a)) as u32;
-                let _ = self.wrote[tile as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| Some(w.saturating_add(n)));
+                let _ = self.wrote[tile as usize].try_update(Ordering::Relaxed, Ordering::Relaxed, |w| Some(w.saturating_add(n)));
             }
             if self.hot_count.load(Ordering::Acquire) > 0 {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1629,7 +1629,7 @@ impl Paged {
             // tiles, so the heap stays); regions and ranges are the same runs, so their tiles add
             // up alike, and the arrays live through the call.
             unsafe {
-                let _cq = crate::host::compute_queue::to_queue(&queue);
+                let _cq = crate::host::compute_queue::to_queue(queue);
                 queue.UpdateTileMappings(
                     buffer,
                     coordinates.len() as u32,
@@ -2544,7 +2544,7 @@ uint4 main(float4 position : SV_Position, nointerpolation uint4 word : WORD) : S
                 let region = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
                 // SAFETY: as in `Paged::map`.
                 unsafe {
-                    let _cq = crate::host::compute_queue::to_queue(&host.queue());
+                    let _cq = crate::host::compute_queue::to_queue(host.queue());
                     host.queue().UpdateTileMappings(
                         &buffer,
                         1,
@@ -3187,7 +3187,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             let region = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
             // SAFETY: a live reserved buffer and heap; one tile each side.
             unsafe {
-                let _cq = crate::host::compute_queue::to_queue(&host.queue());
+                let _cq = crate::host::compute_queue::to_queue(host.queue());
                 host.queue().UpdateTileMappings(buffer, 1, Some(&raw const at), Some(&raw const region), heap, 1, Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&raw const in_heap), Some(&1), D3D12_TILE_MAPPING_FLAG_NONE);
                 drop(_cq);
             }

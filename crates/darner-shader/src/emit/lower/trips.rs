@@ -3,7 +3,7 @@
 //! whose count comes from data. Moved out of `lower.rs`, which is near the
 //! policy's size cap.
 
-use std::collections::HashMap;
+use darner_core::FastHashMap as HashMap;
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, VCC, Value};
@@ -17,7 +17,8 @@ pub(super) const TRIP_CEILING: u32 = 1 << 16;
 pub(super) type Defs = HashMap<Value, (usize, Option<usize>)>;
 
 pub(super) fn defs(p: &Program) -> Defs {
-    let mut d = Defs::new();
+    let cap: usize = p.blocks.iter().map(|b| b.phis.len() + b.insts.len()).sum();
+    let mut d = Defs::with_capacity_and_hasher(cap, Default::default());
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             d.insert(phi.value, (b, None));

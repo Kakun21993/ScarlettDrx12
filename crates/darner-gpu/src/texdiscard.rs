@@ -331,23 +331,6 @@ pub(crate) fn before_read(start: usize, len: usize) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Given;
-
-    #[test]
-    fn given_ranges_overlap_by_their_longest() {
-        let mut g = Given::default();
-        g.insert(0x1000, 0x9000);
-        g.insert(0x20000, 0x21000);
-        assert_eq!(g.overlapping(0x8000, 0x8001), vec![(0x1000, 0x9000)]);
-        assert!(g.overlapping(0x9000, 0x20000).is_empty());
-        assert_eq!(g.overlapping(0x0, 0x30000).len(), 2);
-        g.insert(0x1000, 0x2000);
-        assert_eq!(g.overlapping(0x8000, 0x8001), vec![(0x1000, 0x9000)]);
-    }
-}
-
 /// Why textures were or were not given up (`DARNER_TEX_DISCARD`), counted
 /// per check and logged every 5 s while counting: which check stops them.
 pub(crate) static GATES: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
@@ -371,5 +354,22 @@ pub(crate) fn gate(i: usize) {
             .map(|(g, n)| format!("{n}={}", g.load(Relaxed)))
             .collect();
         tracing::info!(gates = %s.join(" "), given_kb = STATS[1].load(Relaxed) >> 10, "texture discard checks (DARNER_TEX_DISCARD)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Given;
+
+    #[test]
+    fn given_ranges_overlap_by_their_longest() {
+        let mut g = Given::default();
+        g.insert(0x1000, 0x9000);
+        g.insert(0x20000, 0x21000);
+        assert_eq!(g.overlapping(0x8000, 0x8001), vec![(0x1000, 0x9000)]);
+        assert!(g.overlapping(0x9000, 0x20000).is_empty());
+        assert_eq!(g.overlapping(0x0, 0x30000).len(), 2);
+        g.insert(0x1000, 0x2000);
+        assert_eq!(g.overlapping(0x8000, 0x8001), vec![(0x1000, 0x9000)]);
     }
 }

@@ -1162,7 +1162,7 @@ pub(crate) fn page_written(at: usize, len: usize) {
 
 /// Recent title memory mappings, unmaps and writes, shared by all view heaps.
 static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
-const REMAP_LIMIT: usize = 1 << 15;
+const REMAP_LIMIT: usize = 1 << 18;
 
 struct RemapQueue {
     ranges: VecDeque<(u64, (u64, u64))>,
@@ -8568,12 +8568,15 @@ fn make_twinned(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            let desc = crate::sampler::enhance_anisotropy(crate::sampler::sanitize_host_desc(desc));
             // SAFETY: a slot of our sampler heap.
             crate::copystat::create(|| unsafe { device.CreateSampler(&desc, at) });
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::mip_bias::adjust(crate::sampler::console(words, crate::sampler::aniso_point_mip(device)));
+            let desc = crate::sampler::enhance_anisotropy(crate::mip_bias::adjust(
+                crate::sampler::console(words, crate::sampler::aniso_point_mip(device)),
+            ));
             // SAFETY: a slot of our sampler heap.
             crate::copystat::create(|| unsafe { device.CreateSampler(&desc, at) });
             Some(None)
@@ -8856,12 +8859,16 @@ fn same_ends(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) -> bool) 
     if a == 0 || b == 0 || bytes == 0 {
         return false;
     }
-    let ends = if bytes <= 2 * END { vec![(0, bytes)] } else { vec![(0, END), (bytes - END, END)] };
-    let (mut x, mut y) = (vec![0u8; END as usize * 2], vec![0u8; END as usize * 2]);
-    ends.into_iter().all(|(offset, len)| {
-        let len = len as usize;
+    let mut x = [0u8; END as usize * 2];
+    let mut y = [0u8; END as usize * 2];
+    let check = |offset: u64, len: usize, x: &mut [u8], y: &mut [u8]| -> bool {
         read(a + offset, &mut x[..len]) && read(b + offset, &mut y[..len]) && x[..len] == y[..len]
-    })
+    };
+    if bytes <= 2 * END {
+        check(0, bytes as usize, &mut x, &mut y)
+    } else {
+        check(0, END as usize, &mut x, &mut y) && check(bytes - END, END as usize, &mut x, &mut y)
+    }
 }
 
 /// Slots that showed a texture and were written with a view of another,
@@ -11432,9 +11439,9 @@ void main() {
         assert!(q.evicted > 0);
         // 4 threads * 25,000 disjoint records = 100,000 records with periodic snapshots.
         // Each snapshot resets cooldown so a fresh burst can compact; geometric doubling
-        // bounds compactions to O(log2(REMAP_LIMIT)) per snapshot (at most ~16 per snapshot)
+        // bounds compactions to O(log2(REMAP_LIMIT)) per snapshot (at most ~20 per snapshot)
         // instead of 100,000 O(N log N) sorts under the global mutex.
-        let max_expected = (snapshots + 2) * 16;
+        let max_expected = (snapshots + 2) * 20;
         assert!(
             q.compactions <= max_expected,
             "concurrent overflow storm compacted too often: {} > {max_expected} (snapshots={snapshots})",

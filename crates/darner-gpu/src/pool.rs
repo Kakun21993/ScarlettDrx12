@@ -1194,7 +1194,7 @@ pub(crate) fn card_headroom(room: bool, memory: Option<[u64; 4]>, target: u64) -
 /// Takes a block's bytes from `headroom` if it has them ([`CARD_HEADROOM`]).
 fn take_headroom(headroom: &AtomicU64) -> bool {
     headroom
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
             u64::MAX => Some(u64::MAX),
             left if left >= BLOCK => Some(left - BLOCK),
             _ => None,

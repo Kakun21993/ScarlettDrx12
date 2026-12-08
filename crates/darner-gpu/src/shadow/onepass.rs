@@ -147,7 +147,7 @@ pub(crate) fn close() -> Option<Closed> {
 /// `len` bytes of the window at an offset aligned to `align`.
 fn alloc(len: usize, align: usize) -> Option<usize> {
     let cap = CAP.load(Ordering::Relaxed);
-    TOP.fetch_update(Ordering::AcqRel, Ordering::Acquire, |top| {
+    TOP.try_update(Ordering::AcqRel, Ordering::Acquire, |top| {
         let at = top.checked_next_multiple_of(align)?;
         (at.checked_add(len)? <= cap).then_some(at + len)
     })

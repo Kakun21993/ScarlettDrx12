@@ -20,7 +20,7 @@
 //! `ds_write2_b32` before the group's first `s_barrier`: 400 meetings of console wave 0's two
 //! host waves, one after the other, now one.
 
-use std::collections::HashMap;
+use darner_core::FastHashMap as HashMap;
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg};
@@ -49,7 +49,7 @@ thread_local! {
 /// with that half (0: lanes 0..31, 1: lanes 32..63). Empty unless [`on`] and a console wave64
 /// compute program with groups of `threads` whose first dimension is a multiple of 64.
 pub(super) fn one_half(p: &Program, st: &Structured, threads: [u32; 3]) -> HashMap<(usize, usize), u8> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     if !on() || !p.wave64 || !threads[0].is_multiple_of(64) {
         return out;
     }

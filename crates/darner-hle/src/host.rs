@@ -74,12 +74,13 @@ impl HostPolicy {
         if !is_bare_dll_name(dll) {
             return false;
         }
-        let dll = dll.to_ascii_lowercase();
         self.allow
             .iter()
             .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
+                Some(prefix) => dll
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix)),
+                None => dll.eq_ignore_ascii_case(pattern),
             })
     }
 
@@ -119,17 +120,17 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::HashMap;
     use std::ffi::CString;
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{LazyLock, RwLock};
 
+    use darner_core::FastHashMap;
     use darner_pe::ImportSymbol;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
     };
 
     /// Module handles by lower-case DLL name (stored as usize: Send + Sync).
-    static MODULES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+    static MODULES: LazyLock<RwLock<FastHashMap<String, usize>>> = LazyLock::new(Default::default);
 
     pub(super) fn resolve(dll: &str, symbol: &ImportSymbol) -> Option<usize> {
         let module = module(dll)?;
@@ -149,11 +150,20 @@ mod imp {
         if !super::is_bare_dll_name(dll) {
             return None;
         }
+        if dll.is_ascii() && dll.len() <= 256 {
+            let mut stack = [0u8; 256];
+            for (dst, &src) in stack.iter_mut().zip(dll.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&stack[..dll.len()])
+                && let Some(cached) = MODULES.read().unwrap_or_else(|e| e.into_inner()).get(lower).copied()
+            {
+                return Some(cached);
+            }
+        }
         let key = dll.to_ascii_lowercase();
-        let cache = || MODULES.lock().unwrap_or_else(|e| e.into_inner());
-        let cached = cache().get(&key).copied();
-        if cached.is_some() {
-            return cached;
+        if let Some(cached) = MODULES.read().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
+            return Some(cached);
         }
         let name = CString::new(key.as_str()).ok()?;
         // Not under the cache's lock: loading takes the OS loader lock, and
@@ -169,7 +179,13 @@ mod imp {
             )
         } as usize;
         // A thread that loaded it meanwhile got the same module, which stays loaded.
-        (handle != 0).then(|| *cache().entry(key).or_insert(handle))
+        (handle != 0).then(|| {
+            *MODULES
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key)
+                .or_insert(handle)
+        })
     }
 
     #[cfg(test)]

@@ -565,7 +565,7 @@ impl Tiled {
             // `runs.len()` ranges whose counts add up to `tiles`, in three
             // arrays of that length that live through the call.
             unsafe {
-                let _cq = crate::host::compute_queue::to_queue(&queue);
+                let _cq = crate::host::compute_queue::to_queue(queue);
                 queue.UpdateTileMappings(
                     texture,
                     1,

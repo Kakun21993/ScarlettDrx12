@@ -46,6 +46,8 @@ struct Block {
     layout: Layout,
     /// From the non-cached heap (`APU_ALLOC_NONCACHED`).
     non_cached: bool,
+    /// Whether physical pages were pinned with `VirtualLock`.
+    locked: bool,
 }
 
 struct Heap {
@@ -153,8 +155,18 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
             len_bytes: layout.size(),
         });
     }
+    #[cfg(windows)]
+    let locked = if layout.align() >= 4096 && layout.size() <= (16 << 20) {
+        // SAFETY: `ptr` points to a live allocation of `layout.size()` bytes; failure under
+        // working-set quota returns 0 and leaves the allocation valid without panicking.
+        unsafe { windows_sys::Win32::System::Memory::VirtualLock(ptr.cast(), layout.size()) != 0 }
+    } else {
+        false
+    };
+    #[cfg(not(windows))]
+    let locked = false;
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout, non_cached });
+        .insert(ptr as usize, Block { size, apu, layout, non_cached, locked });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -172,6 +184,13 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
+    #[cfg(windows)]
+    if block.locked {
+        // SAFETY: `ptr` was locked with `VirtualLock(ptr, block.layout.size())` and is still live.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualUnlock(ptr.cast(), block.layout.size());
+        }
+    }
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
 }
@@ -913,6 +932,64 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+#[cfg(windows)]
+struct MmcssProAudio {
+    module: windows_sys::Win32::Foundation::HMODULE,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    revert: unsafe extern "system" fn(windows_sys::Win32::Foundation::HANDLE) -> i32,
+}
+
+#[cfg(windows)]
+impl MmcssProAudio {
+    fn enter() -> Option<Self> {
+        use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        const AVRT_DLL: &[u16] = &[b'a' as u16, b'v' as u16, b'r' as u16, b't' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0];
+        const PRO_AUDIO: &[u16] = &[
+            b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16, b'u' as u16,
+            b'd' as u16, b'i' as u16, b'o' as u16, 0,
+        ];
+
+        // SAFETY: `AVRT_DLL` is a valid NUL-terminated UTF-16 string and symbol names are
+        // NUL-terminated ASCII; `avrt.dll` exports these standard MMCSS entrypoints.
+        unsafe {
+            let module: HMODULE = LoadLibraryW(AVRT_DLL.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let set_sym = GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast());
+            let revert_sym = GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr().cast());
+            let (Some(set_sym), Some(revert_sym)) = (set_sym, revert_sym) else {
+                FreeLibrary(module);
+                return None;
+            };
+            let set_fn: unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE =
+                std::mem::transmute(set_sym);
+            let revert: unsafe extern "system" fn(HANDLE) -> i32 = std::mem::transmute(revert_sym);
+            let mut task_index = 0u32;
+            let handle = set_fn(PRO_AUDIO.as_ptr(), &raw mut task_index);
+            if handle.is_null() {
+                FreeLibrary(module);
+                return None;
+            }
+            Some(Self { module, handle, revert })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MmcssProAudio {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` was returned by `AvSetMmThreadCharacteristicsW` on `self.module`,
+        // which stays loaded until after `AvRevertMmThreadCharacteristics` finishes.
+        unsafe {
+            (self.revert)(self.handle);
+            windows_sys::Win32::System::LibraryLoader::FreeLibrary(self.module);
+        }
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `DARNER_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -934,7 +1011,9 @@ fn wake_decoder() -> bool {
             .name("darner XMA decoder".into())
             .spawn(move || {
                 #[cfg(windows)]
-                if priority != 0 {
+                let _mmcss = MmcssProAudio::enter();
+                #[cfg(windows)]
+                if _mmcss.is_none() && priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };

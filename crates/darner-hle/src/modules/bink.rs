@@ -36,7 +36,7 @@
 //! code written anew for Darner's loader), as carried in
 //! CuteBooty and contributors; moved under `modules` for this tree.
 
-use std::collections::HashMap;
+use darner_core::FastHashMap as HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -209,7 +209,7 @@ fn skipped(movie: *mut Movie) -> bool {
     let mut first = false;
     let skip = {
         let mut movies = movies();
-        let movies = movies.get_or_insert_with(HashMap::new);
+        let movies = movies.get_or_insert_with(HashMap::default);
         *movies.entry(movie as usize).or_insert_with(|| {
             // SAFETY: the title passes the handle the DLL opened; it points at
             // the movie structure, which starts with `Movie`.

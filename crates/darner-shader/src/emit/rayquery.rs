@@ -23,7 +23,8 @@
 //! this tree's lowering; their tests (which read the title's shader cache) are
 //! left out, ours are synthetic (`rayquery_tests.rs`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use darner_core::FastHashMap as HashMap;
 
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
 use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
@@ -399,11 +400,11 @@ struct IrIndex<'a> {
 
 impl<'a> IrIndex<'a> {
     fn build(p: &'a Program) -> Self {
-        let mut def_inst = HashMap::new();
-        let mut def_phi = HashMap::new();
-        let mut def_block = HashMap::new();
-        let mut inst_uses: HashMap<Value, Vec<Site>> = HashMap::new();
-        let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+        let mut def_inst = HashMap::default();
+        let mut def_phi = HashMap::default();
+        let mut def_block = HashMap::default();
+        let mut inst_uses: HashMap<Value, Vec<Site>> = HashMap::default();
+        let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (pi, phi) in block.phis.iter().enumerate() {
                 def_phi.insert(phi.value, (b, pi));
@@ -4280,7 +4281,7 @@ fn compute_live_outside(
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
 ) -> HashSet<Value> {
-    let mut obs: HashMap<Value, ObsState> = HashMap::new();
+    let mut obs: HashMap<Value, ObsState> = HashMap::default();
     let mut work: Vec<Value> = Vec::new();
     let mut meets = crate::structure::Meets::default();
 
@@ -4503,7 +4504,7 @@ fn classify_live_outs(
     // inside `loop_blocks` that preserve that register down to `latch`).
     let mut live_outs: Vec<(Value, LiveOutKind, Option<Value>)> = Vec::new();
     let mut accumulators: Vec<Accumulator> = Vec::new();
-    let mut acc_by_phi: HashMap<Value, usize> = HashMap::new();
+    let mut acc_by_phi: HashMap<Value, usize> = HashMap::default();
     let mut committed_inst_vals: HashSet<Value> = HashSet::new();
     let mut committed_tri_vals: HashSet<Value> = HashSet::new();
 
@@ -4518,7 +4519,7 @@ fn classify_live_outs(
     if back_edge_indices.is_empty() {
         return Err("no back-edge pred in header preds".to_owned());
     }
-    let mut back_to_header_phi: HashMap<Value, Value> = HashMap::new();
+    let mut back_to_header_phi: HashMap<Value, Value> = HashMap::default();
     for phi in &p.blocks[header].phis {
         for &bi in &back_edge_indices {
             back_to_header_phi.insert(phi.args[bi], phi.value);
@@ -5288,12 +5289,12 @@ fn find_merged_attr_loads(
     let st = parts.st;
 
     // Build reverse maps from per-query committed sentinel values & TLAS shifted-base values.
-    let mut inst_owner: HashMap<Value, usize> = HashMap::new();
+    let mut inst_owner: HashMap<Value, usize> = HashMap::default();
     let mut inst_ambig: HashSet<Value> = HashSet::new();
-    let mut tri_owner: HashMap<Value, usize> = HashMap::new();
+    let mut tri_owner: HashMap<Value, usize> = HashMap::default();
     let mut tri_ambig: HashSet<Value> = HashSet::new();
-    let mut tlas_shr8_owner: HashMap<Value, Vec<usize>> = HashMap::new();
-    let mut tlas_lo_owner: HashMap<Value, Vec<usize>> = HashMap::new();
+    let mut tlas_shr8_owner: HashMap<Value, Vec<usize>> = HashMap::default();
+    let mut tlas_lo_owner: HashMap<Value, Vec<usize>> = HashMap::default();
 
     for (qidx, meta) in surviving.iter().enumerate() {
         for &v in &meta.committed_inst_vals {

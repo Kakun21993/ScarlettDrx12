@@ -28,7 +28,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use darner_core::FastHashMap as HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -139,7 +140,7 @@ fn patch(object: Ptr, methods: usize, ours: &[(usize, usize)]) {
     static COPIES: Mutex<Option<HashMap<(usize, usize), usize>>> = Mutex::new(None);
     let host = table(object);
     let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
-    let copy = *copies.get_or_insert_with(HashMap::new).entry((host as usize, methods)).or_insert_with(|| {
+    let copy = *copies.get_or_insert_with(HashMap::default).entry((host as usize, methods)).or_insert_with(|| {
         // SAFETY: the host's table has `methods` entries.
         let mut copy: Vec<usize> = (0..methods).map(|i| unsafe { *host.add(i) }).collect();
         for &(slot, f) in ours {

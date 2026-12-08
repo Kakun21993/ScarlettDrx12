@@ -1063,7 +1063,12 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+    let host = |r: This| {
+        crate::resource::host_resource(r).map(|h| {
+            list.keep(h);
+            h.as_raw().cast_const().cast()
+        })
+    };
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -1107,7 +1112,10 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write.
                 match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
+                    Some(twin) => {
+                        list.keep(twin);
+                        twin.as_raw().cast_const().cast()
+                    }
                     None => host(b.first)?,
                 }
             },
@@ -1743,6 +1751,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             }
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
+            list.keep(to);
+            list.keep(from);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
@@ -1785,6 +1795,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 crate::texture::host_written_view(twin);
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
+                list.keep(other);
                 if alike {
                     // SAFETY: an open list; live textures laid out alike.
                     { let _m = crate::marks::copy(&*list.list, "title: copy resource, placed twin"); unsafe { list.list.CopyResource(other, from) }; }
@@ -1939,6 +1950,7 @@ extern "system" fn copy_texture_region(
                 // SAFETY: a live buffer.
                 read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
             }
+            list.keep(&buffer);
             _upload = buffer;
         } else {
             let Some(texture) = crate::resource::host_resource(src.resource) else {
@@ -2043,6 +2055,10 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        list.keep(to);
+        if let Some(t) = source_texture {
+            list.keep(t);
+        }
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
@@ -2127,6 +2143,7 @@ extern "system" fn copy_texture_region(
             crate::texture::host_written_view(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
+            list.keep(other);
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
             location.footprint.offset = u64::from(host_sub);

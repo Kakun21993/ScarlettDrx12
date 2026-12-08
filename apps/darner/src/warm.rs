@@ -242,13 +242,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         println!("DARNER_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
     }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let name_jobs = jobs.unwrap_or(cores).max(1);
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let naming = Instant::now();
-    let names = known::names(&dir, &candidates, jobs);
+    let names = known::names(&dir, &candidates, name_jobs);
     let unnamed = names.iter().filter(|n| n.is_none()).count();
     let (mut all, reused, twins) = to_make(&candidates, &names, &done, again);
     all.truncate(limit.unwrap_or(usize::MAX));
-    let names: std::collections::HashMap<usize, String> =
+    let names: darner_core::FastHashMap<usize, String> =
         candidates.iter().copied().zip(names).filter_map(|(n, name)| Some((n, name?))).collect();
     println!(
         "{} pipelines known, {} to warm, named in {:.1} s ({unnamed} have no host pipeline here); \
@@ -278,8 +279,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         let answered = Mutex::new(HashSet::<usize>::new());
         let threads = jobs.min(chunks.len());
         std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
+            for worker_idx in 0..threads {
+                let _ = std::thread::Builder::new()
+                    .name(format!("darner-pipelines-{worker_idx}"))
+                    .spawn_scoped(s, || {
                     let slot = slots.fetch_add(1, Ordering::Relaxed);
                     // Parked here while paused or over the preload's limit (off unless
                     // DARNER_PRELOAD_CONTROLS=1): no chunk is taken and no child started, so
@@ -465,7 +468,7 @@ impl Throttle {
 /// done after a save that has it, so an interrupted pass keeps its marks true.
 fn fill_library(
     dir: &Path,
-    names: &std::collections::HashMap<usize, String>,
+    names: &darner_core::FastHashMap<usize, String>,
     marks: &str,
     made: &[usize],
     done_out: &Mutex<std::fs::File>,

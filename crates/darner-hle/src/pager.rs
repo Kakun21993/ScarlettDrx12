@@ -209,7 +209,7 @@ impl Buddy {
         while at < pages {
             let order = (0..=MAX_ORDER as u32)
                 .rev()
-                .find(|&k| at % (1 << k) == 0 && at as u64 + (1u64 << k) <= pages as u64)
+                .find(|&k| at.is_multiple_of(1 << k) && at as u64 + (1u64 << k) <= pages as u64)
                 .unwrap_or(0);
             free[order as usize].insert(at);
             at += 1 << order;
@@ -470,7 +470,7 @@ impl State {
             return;
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
-        if n == 0 || slot + n > 16 || address % SLOT != 0 {
+        if n == 0 || slot + n > 16 || !address.is_multiple_of(SLOT) {
             breach(format_args!("{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"));
             return;
         }

@@ -255,7 +255,7 @@ pub(crate) fn frame_end(frame: u64) {
                 p.fetch_add(a, Ordering::Relaxed);
             }
             if let Some(s) = reads.since.get(page as usize) {
-                let _ = s.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| Some(s.saturating_add(a as u32)));
+                let _ = s.try_update(Ordering::Relaxed, Ordering::Relaxed, |s| Some(s.saturating_add(a as u32)));
             }
             match place.of(page as usize) {
                 0 => {

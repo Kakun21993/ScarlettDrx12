@@ -268,7 +268,7 @@ pub(crate) struct Sample {
 /// Takes `n` from a figure, not below zero should something be taken that
 /// was never added.
 fn take(from: &AtomicU64, n: u64) {
-    let _ = from.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+    let _ = from.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
 }
 
 impl Ledger {

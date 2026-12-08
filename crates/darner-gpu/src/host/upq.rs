@@ -51,6 +51,7 @@ pub(super) struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     bounce: Option<(ID3D12Resource, u64)>,
+    source: Option<ID3D12Resource>,
 }
 
 impl Slot {
@@ -131,6 +132,7 @@ pub(super) unsafe fn send(
                         allocator,
                         list,
                         bounce: None,
+                        source: None,
                     }
                 }
             };
@@ -141,6 +143,7 @@ pub(super) unsafe fn send(
                 crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
                 slot.bounce = Some((buffer, size));
             }
+            slot.source = Some(source.clone());
             let bounce = slot.bounce().unwrap();
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
@@ -179,7 +182,8 @@ pub(super) unsafe fn send(
 }
 
 /// Called only after the plan's DIRECT fence, which follows the COPY fence.
-pub(super) fn give_back(slot: Slot) {
+pub(super) fn give_back(mut slot: Slot) {
+    slot.source = None;
     if slot.bounce.as_ref().is_some_and(|b| b.1 > RETAINED_BYTES) {
         return; // Never pooled; release without holding the shared queue lock.
     }
@@ -279,7 +283,7 @@ mod tests {
             list.CopyBufferRegion(&back, 0, bounce, 0, 16);
             list.CopyBufferRegion(&back, 16, bounce, (SIZE - 16) as u64, 16);
             list.Close().unwrap();
-            let _cq = crate::host::compute_queue::to_queue(&host.queue());
+            let _cq = crate::host::compute_queue::to_queue(host.queue());
             host.queue().ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             drop(_cq);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();

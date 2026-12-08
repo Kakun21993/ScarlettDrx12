@@ -2356,7 +2356,7 @@ pub fn bink_movie_opened() {
 /// The title closed a Bink movie. Keep a short lease so the last frame still
 /// shown while the close is processed is classed as a movie.
 pub fn bink_movie_closed() {
-    if BINK_MOVIES_OPEN.fetch_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok() {
+    if BINK_MOVIES_OPEN.try_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok() {
         BINK_MOVIES_CLOSED.fetch_add(1, Relaxed);
     }
     note_movie_plane();

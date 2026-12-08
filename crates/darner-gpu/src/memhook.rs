@@ -75,7 +75,7 @@ unsafe fn hook_release(object: *mut c_void) {
     unsafe {
         o.store(*slot, Relaxed);
         v.store(vtable, Relaxed);
-        patch(slot, release as usize);
+        patch(slot, release as *const () as usize);
     }
 }
 
@@ -267,18 +267,18 @@ pub fn install(device: &ID3D12Device) {
         let vtable = unsafe { *(device.as_raw() as *const usize) };
         let at = |offset: usize| (vtable + offset) as *mut usize;
         let mut slots: Vec<(usize, usize, usize)> = vec![
-            (std::mem::offset_of!(ID3D12Device_Vtbl, CreateCommittedResource), 0, committed as usize),
-            (std::mem::offset_of!(ID3D12Device_Vtbl, CreateHeap), 1, heap as usize),
+            (std::mem::offset_of!(ID3D12Device_Vtbl, CreateCommittedResource), 0, committed as *const () as usize),
+            (std::mem::offset_of!(ID3D12Device_Vtbl, CreateHeap), 1, heap as *const () as usize),
         ];
         if device.cast::<ID3D12Device4>().is_ok() {
-            slots.push((std::mem::offset_of!(ID3D12Device4_Vtbl, CreateCommittedResource1), 2, committed1 as usize));
-            slots.push((std::mem::offset_of!(ID3D12Device4_Vtbl, CreateHeap1), 3, heap1 as usize));
+            slots.push((std::mem::offset_of!(ID3D12Device4_Vtbl, CreateCommittedResource1), 2, committed1 as *const () as usize));
+            slots.push((std::mem::offset_of!(ID3D12Device4_Vtbl, CreateHeap1), 3, heap1 as *const () as usize));
         }
         if device.cast::<ID3D12Device8>().is_ok() {
-            slots.push((std::mem::offset_of!(ID3D12Device8_Vtbl, CreateCommittedResource2), 4, committed2 as usize));
+            slots.push((std::mem::offset_of!(ID3D12Device8_Vtbl, CreateCommittedResource2), 4, committed2 as *const () as usize));
         }
         if device.cast::<ID3D12Device10>().is_ok() {
-            slots.push((std::mem::offset_of!(ID3D12Device10_Vtbl, CreateCommittedResource3), 5, committed3 as usize));
+            slots.push((std::mem::offset_of!(ID3D12Device10_Vtbl, CreateCommittedResource3), 5, committed3 as *const () as usize));
         }
         for (offset, i, to) in slots {
             // SAFETY: a slot of the device's vtable, within the interface the device answers to.

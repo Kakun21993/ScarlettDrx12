@@ -743,17 +743,24 @@ pub(crate) struct State {
     topology: u32,
     /// Whether the title has supplied a topology to restore after internal work.
     topology_set: bool,
+    /// Host primitive topology currently bound on `host_list`, if known.
+    host_topology: Option<u32>,
     host_targets: Option<BoundTargets>,
     /// Smallest effective `(width, height)` across the bound render target and
     /// depth views (`None` when none is bound), for clamping host scissors.
     target_bounds: Option<(i32, i32)>,
     viewports: Vec<D3D12_VIEWPORT>,
+    host_viewports_set: bool,
     scissors: Vec<RECT>,
     /// Scissor rectangles last sent to the host list.
     host_scissors: Vec<RECT>,
+    host_scissors_set: bool,
     blend: Option<[f32; 4]>,
+    host_blend_set: bool,
     stencil: Option<u32>,
+    host_stencil_set: bool,
     depth_bounds: Option<[f32; 2]>,
+    host_depth_bounds_set: bool,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -829,7 +836,7 @@ pub(crate) struct State {
     /// to it. Forgotten when the epoch moves (it moves at every title
     /// write the list records, and at more). The copies are held by
     /// `root_srv_slots`, so a key is not another copy's.
-    root_tails: std::collections::HashMap<usize, (u64, u64)>,
+    root_tails: darner_core::FastHashMap<usize, (u64, u64)>,
     /// The versions of the tables the title filled (`DARNER_TABLEFILL`).
     tablefill: crate::tablefill::ListTables,
     /// The list ran and its dynamic slots were given back.
@@ -847,6 +854,10 @@ pub(crate) struct State {
     pub(crate) root_binds: [u64; 2],
     /// `DARNER_BARRIER_STATS`: the title's waits and dispatches in this list.
     pub(crate) bar: crate::barstat::Track,
+    /// Persistent per-state scratch buffers reused by `memory_ready` across binds.
+    scratch_addresses: Vec<u64>,
+    scratch_written: Vec<u64>,
+    scratch_constants: Vec<u32>,
 }
 
 impl Drop for State {
@@ -899,9 +910,9 @@ impl State {
         self.fresh_tables.trim();
         self.recording = 0;
         self.root_srv_slots.trim();
-        self.root_uav_slots.clear();
+        self.root_uav_slots.trim();
         self.root_views.trim();
-        self.root_tails.clear();
+        self.root_tails.trim();
         self.tables_gone = true;
     }
 }
@@ -1096,7 +1107,7 @@ pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
-    unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    unwatched: darner_core::FastHashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
 }
 
@@ -2168,7 +2179,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     });
     let mut found = Vec::with_capacity(spans.len());
     if every > 1 {
-        let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
+        let mut next_unwatched =
+            darner_core::FastHashMap::with_capacity_and_hasher(unwatched.len(), Default::default());
         for (_, (shadow, from, to)) in spans {
             if shadow.unwatched() {
                 let id = shadow.id();
@@ -2218,6 +2230,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     found
 }
 
+fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
+                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
+                && x.Width.to_bits() == y.Width.to_bits()
+                && x.Height.to_bits() == y.Height.to_bits()
+                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
+                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
+        })
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         for (heap, id, first, n) in self.dynamic.drain(..) {
@@ -2240,14 +2268,20 @@ impl State {
         self.last_depth_state = 0;
         self.topology = 0;
         self.topology_set = false;
+        self.host_topology = None;
         self.host_targets = None;
         self.target_bounds = None;
         self.viewports.clear();
+        self.host_viewports_set = false;
         self.scissors.clear();
         self.host_scissors.clear();
+        self.host_scissors_set = false;
         self.blend = None;
+        self.host_blend_set = false;
         self.stencil = None;
+        self.host_stencil_set = false;
         self.depth_bounds = None;
+        self.host_depth_bounds_set = false;
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
@@ -2257,11 +2291,14 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.scratch_addresses.clear();
+        self.scratch_written.clear();
+        self.scratch_constants.clear();
         self.fresh_tables.trim();
         self.root_srv_slots.trim();
-        self.root_uav_slots.clear();
+        self.root_uav_slots.trim();
         self.root_views.trim();
-        self.root_tails.clear();
+        self.root_tails.trim();
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
@@ -2288,14 +2325,20 @@ impl State {
         self.last_depth_state = 0;
         self.topology = 0;
         self.topology_set = false;
+        self.host_topology = None;
         self.host_targets = None;
         self.target_bounds = None;
         self.viewports.clear();
+        self.host_viewports_set = false;
         self.scissors.clear();
         self.host_scissors.clear();
+        self.host_scissors_set = false;
         self.blend = None;
+        self.host_blend_set = false;
         self.stencil = None;
+        self.host_stencil_set = false;
         self.depth_bounds = None;
+        self.host_depth_bounds_set = false;
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
@@ -2310,6 +2353,8 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        self.follow_host_list(list);
+        self.rested(list);
         self.topology = topology;
         self.topology_set = true;
         let host = match topology {
@@ -2320,6 +2365,10 @@ impl State {
             }
             t => t,
         };
+        if self.host_topology == Some(host) {
+            return;
+        }
+        self.host_topology = Some(host);
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -2353,8 +2402,11 @@ impl State {
         self.host_rests = rests;
         self.host_pipeline = 0;
         self.host_roots[0] = 0;
-        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
-            self.set_topology(list, self.topology);
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw {
+            self.host_topology = None;
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
         }
     }
 
@@ -2565,24 +2617,34 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        self.follow_host_list(list);
         #[cfg(feature = "diagnostics")]
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
+        if self.host_viewports_set && viewports_eq(&self.viewports, viewports) {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
+        self.host_viewports_set = true;
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        self.follow_host_list(list);
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if rects.is_empty() {
+            if self.host_scissors_set && self.host_scissors.is_empty() {
+                return;
+            }
             self.host_scissors.clear();
+            self.host_scissors_set = true;
             crate::draw::scissors(list, rects);
             return;
         }
-        self.sync_scissors(list, true);
+        self.sync_scissors(list, false);
     }
 
     /// Sends `self.scissors` to `list`, clamped to `self.target_bounds` when a
@@ -2603,31 +2665,54 @@ impl State {
             let base = if scissor_test() { full } else { r };
             clamped.push(clamp_scissor(base, self.target_bounds));
         }
-        if force || self.host_scissors.as_slice() != &*clamped {
+        if force || !self.host_scissors_set || self.host_scissors.as_slice() != &*clamped {
             self.host_scissors.clear();
             self.host_scissors.extend_from_slice(&clamped);
+            self.host_scissors_set = true;
             crate::draw::scissors(list, &clamped);
         }
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
+        self.follow_host_list(list);
+        let next = factor.copied();
+        let same = match (self.blend, next) {
+            (Some(a), Some(b)) => f32_array_eq(&a, &b),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.host_blend_set && same {
+            return;
+        }
+        self.blend = next;
+        self.host_blend_set = true;
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        self.follow_host_list(list);
+        if self.host_stencil_set && self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
+        self.host_stencil_set = true;
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        self.follow_host_list(list);
+        if self.host_depth_bounds_set && self.depth_bounds.is_some_and(|b| f32_array_eq(&b, &[min, max])) {
+            return;
+        }
         self.depth_bounds = Some([min, max]);
+        self.host_depth_bounds_set = true;
         crate::draw::depth_bounds(list, min, max);
     }
 
     /// Restore guest bindings after a list cut or an internal depth pass.
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.host_list = (std::ptr::from_ref(list) as usize, list.epoch());
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.host_pipeline = 0;
@@ -2635,6 +2720,12 @@ impl State {
         self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.host_topology = None;
+        self.host_viewports_set = false;
+        self.host_scissors_set = false;
+        self.host_blend_set = false;
+        self.host_stencil_set = false;
+        self.host_depth_bounds_set = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2644,18 +2735,22 @@ impl State {
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            self.host_viewports_set = true;
         }
         if !self.scissors.is_empty() && self.host_scissors.is_empty() {
             self.sync_scissors(list, true);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
+            self.host_blend_set = true;
         }
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
+            self.host_stencil_set = true;
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+            self.host_depth_bounds_set = true;
         }
     }
 
@@ -2771,7 +2866,7 @@ impl State {
     /// the views whose addresses it takes (`t`: the ray-tracing structures
     /// it walks).
     fn memory_ready(
-        &self,
+        &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         compute: bool,
@@ -2782,28 +2877,41 @@ impl State {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
-        // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
-        for root in self.roots_ref(compute) {
-            match root {
-                // (Of a program that only walks structures, the structures'
-                // views below: its root views are constants and tables.)
-                Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
-                Root::Constants(values) => constants.extend_from_slice(values),
-                _ => {}
+        self.scratch_addresses.clear();
+        self.scratch_written.clear();
+        self.scratch_constants.clear();
+        {
+            let roots = if compute { &self.compute } else { &self.graphics };
+            // (What it may write: its root views of unordered access.)
+            for u in t
+                .used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+            {
+                if let Some(&Root::View(address)) = roots.get(usize::from(u.slot)) {
+                    self.scratch_written.push(address);
+                }
+            }
+            for root in roots {
+                match root {
+                    // (Of a program that only walks structures, the structures'
+                    // views below: its root views are constants and tables.)
+                    Root::View(address) if use_ != crate::memory::Use::Reads => self.scratch_addresses.push(*address),
+                    Root::Constants(values) => self.scratch_constants.extend_from_slice(values),
+                    _ => {}
+                }
             }
         }
-        addresses.extend(view_addresses.iter().map(|&(_, address)| address));
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        self.scratch_addresses.extend(view_addresses.iter().map(|&(_, address)| address));
+        crate::memory::ready(
+            list,
+            heap,
+            &self.scratch_addresses,
+            &self.scratch_written,
+            &self.scratch_constants,
+            use_,
+            t.threads,
+        )
     }
 
     /// The bound heap holding `handle`.
@@ -3045,6 +3153,15 @@ impl State {
             self.host_roots = [0; 2];
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
+            self.host_topology = None;
+            self.host_viewports_set = false;
+            self.host_scissors_set = false;
+            self.host_blend_set = false;
+            self.host_stencil_set = false;
+            self.host_depth_bounds_set = false;
+            self.scratch_addresses.clear();
+            self.scratch_written.clear();
+            self.scratch_constants.clear();
         }
     }
 
@@ -6351,7 +6468,10 @@ impl State {
         if on {
             let one = clamp_scissor(RECT { left: 0, top: 0, right: 1, bottom: 1 }, self.target_bounds);
             self.host_scissors.clear();
-            crate::draw::scissors(list, &vec![one; self.scissors.len().max(1)]);
+            self.host_scissors.resize(self.scissors.len().max(1), one);
+            crate::draw::scissors(list, &self.host_scissors);
+            self.host_scissors.clear();
+            self.host_scissors_set = false;
         } else {
             self.sync_scissors(list, true);
         }
@@ -8451,13 +8571,13 @@ type FreshKey = (usize, (u64, u32, u64));
 struct SharedTables {
     frame: u64,
     /// Key and host heap id: first dynamic slot, made this frame.
-    made: std::collections::HashMap<(FreshKey, u64), u32>,
+    made: darner_core::FastHashMap<(FreshKey, u64), u32>,
     /// (title heap, host heap id, first dynamic slot): slot count, lists
     /// using it (0: parked), key.
-    held: std::collections::HashMap<(usize, u64, u32), (u32, u32, (u64, u32, u64))>,
+    held: darner_core::FastHashMap<(usize, u64, u32), (u32, u32, (u64, u32, u64))>,
     /// (title heap, host heap id, slot count, contents): the run of `made`
     /// last made from them, at whichever table ([`same_tables`]).
-    same: std::collections::HashMap<(usize, u64, u32, u64), u32>,
+    same: darner_core::FastHashMap<(usize, u64, u32, u64), u32>,
     /// Runs parked.
     parked: u32,
     /// Parked runs of past frames, to go back once the lock is let go:
@@ -8471,8 +8591,8 @@ impl SharedTables {
     fn this_frame(&mut self, frame: u64) {
         if self.frame != frame {
             self.frame = frame;
-            self.made.clear();
-            self.same.clear();
+            self.made.trim();
+            self.same.trim();
             self.unparked(None);
         }
     }

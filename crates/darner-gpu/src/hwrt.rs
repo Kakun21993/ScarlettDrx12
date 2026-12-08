@@ -33,7 +33,7 @@
 // (`darner-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use darner_core::FastHashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -1234,9 +1234,9 @@ struct LiveBlas {
 /// each (what it is built again from), and those evicted.
 struct BlasLru {
     keep: u64,
-    last: HashMap<u64, u64>,
-    recipes: HashMap<u64, OwnedBuild>,
-    evicted: HashMap<u64, OwnedBuild>,
+    last: FastHashMap<u64, u64>,
+    recipes: FastHashMap<u64, OwnedBuild>,
+    evicted: FastHashMap<u64, OwnedBuild>,
     /// TLAS builds whose marks have not come back: stamp, frame.
     in_flight: std::collections::BTreeMap<u32, u64>,
     stamp: u32,
@@ -1250,9 +1250,9 @@ impl BlasLru {
     fn new(keep: u64) -> Self {
         BlasLru {
             keep,
-            last: HashMap::new(),
-            recipes: HashMap::new(),
-            evicted: HashMap::new(),
+            last: FastHashMap::default(),
+            recipes: FastHashMap::default(),
+            evicted: FastHashMap::default(),
             in_flight: std::collections::BTreeMap::new(),
             stamp: 0,
             wanted: Vec::new(),
@@ -1562,12 +1562,12 @@ struct Waiting<T> {
 /// request.
 struct Backlog<T> {
     order: std::collections::VecDeque<u64>,
-    items: HashMap<u64, Waiting<T>>,
+    items: FastHashMap<u64, Waiting<T>>,
 }
 
 impl<T> Backlog<T> {
     fn new() -> Self {
-        Backlog { order: std::collections::VecDeque::new(), items: HashMap::new() }
+        Backlog { order: std::collections::VecDeque::new(), items: FastHashMap::default() }
     }
 
     fn len(&self) -> usize {
@@ -2135,7 +2135,7 @@ struct MeshletCacheEntry<T> {
 }
 
 struct MeshletCache<T> {
-    entries: HashMap<MeshletKey, MeshletCacheEntry<T>>,
+    entries: FastHashMap<MeshletKey, MeshletCacheEntry<T>>,
     bytes: u64,
     limit: u64,
     /// Frees may happen while a cache miss is being decoded outside the lock.
@@ -2144,7 +2144,7 @@ struct MeshletCache<T> {
 
 impl<T> MeshletCache<T> {
     fn new(limit: u64) -> Self {
-        Self { entries: HashMap::new(), bytes: 0, limit, generation: 0 }
+        Self { entries: FastHashMap::default(), bytes: 0, limit, generation: 0 }
     }
 
     fn get(&self, key: &MeshletKey, frame: u64) -> Option<&T> {
@@ -2243,7 +2243,7 @@ struct HwRtManager {
     inactive: ID3D12Resource,
     leases: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
-    as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
+    as_map: RwLock<FastHashMap<u64, Arc<HostAs>>>,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
@@ -2254,7 +2254,7 @@ struct HwRtManager {
     /// list is submitted: filled from `as_map` it named structures the card had not built yet,
     /// whose memory rays then walked (a lost card with no list of ours stopped; RTX 4080, 30 Nov 2026).
     /// Lock order: after `as_map`.
-    shown: RwLock<HashMap<u64, Shown>>,
+    shown: RwLock<FastHashMap<u64, Shown>>,
     /// Cache of decoded title meshlet index buffers, bounded in committed upload bytes.
     /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
     decoded_ibs: RwLock<MeshletCache<Arc<DecodedIb>>>,
@@ -2262,7 +2262,7 @@ struct HwRtManager {
     /// per-frame dynamic BLAS updates skip `VirtualQuery` + linear CPU scans.
     /// Only a hint for widening `VertexCount`: every build's indices are
     /// clamped on the card against the count given (`clamp_ib`).
-    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
+    validated_ibs: RwLock<FastHashMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
     /// BLAS requests past the frame's budget (#3706). Lock order:
     /// `blas_table`, this, `as_map`.
@@ -3360,12 +3360,12 @@ impl HwRtManager {
             inactive,
             leases: Mutex::new(LeasePool::new()),
             empty_tlas,
-            as_map: RwLock::new(HashMap::new()),
+            as_map: RwLock::new(FastHashMap::default()),
             as_map_version: AtomicU64::new(1),
-            shown: RwLock::new(HashMap::new()),
+            shown: RwLock::new(FastHashMap::default()),
             blas_table: Mutex::new(CachedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new(MESHLET_CACHE_BYTES)),
-            validated_ibs: RwLock::new(HashMap::new()),
+            validated_ibs: RwLock::new(FastHashMap::default()),
             pool: Mutex::new(ScratchPool {
                 postbuild,
                 stats,
@@ -3546,7 +3546,7 @@ impl HwRtManager {
         let budget = self.blas_budget_now(frame);
         let live: Vec<LiveBlas> = {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-            let mut by_buffer: HashMap<usize, LiveBlas> = HashMap::new();
+            let mut by_buffer: FastHashMap<usize, LiveBlas> = FastHashMap::default();
             for (&key, entry) in map.iter() {
                 if entry.kind != AsKind::Blas || key == 0 {
                     continue;
@@ -4420,7 +4420,7 @@ impl HwRtManager {
                 let held: std::collections::HashSet<u64> = waiting.keys().collect();
                 self.evict_over_budget(frame, &held);
             }
-            let mut taken: HashMap<u64, usize> = HashMap::new();
+            let mut taken: FastHashMap<u64, usize> = FastHashMap::default();
             for (key, b, job) in waiting.take(budget) {
                 moved = true;
                 taken.insert(key, go.len());

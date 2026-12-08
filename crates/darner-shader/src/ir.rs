@@ -16,7 +16,8 @@
 //! operand's whole possible range: from the encoded register up to the
 //! program's VGPR count, all read (and all written, for a destination).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use darner_core::FastHashMap as HashMap;
 
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
@@ -149,7 +150,8 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
     let mut flows = Vec::with_capacity(list.len());
-    let mut leaders = vec![0];
+    let mut leaders = Vec::with_capacity((list.len() / 6).max(4));
+    leaders.push(0);
     for (i, inst) in list.iter().enumerate() {
         let flow = gfx10::control(inst, code.len(), |at| {
             list[..list.partition_point(|i| i.offset < at)].last()
@@ -173,13 +175,14 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             .map_err(|_| isa(offset, "jump into a block"))
     };
 
+    let avg_block_insts = (list.len() / leaders.len().max(1)).max(2);
     let mut blocks: Vec<Block> = leaders
         .iter()
         .map(|&offset| Block {
             offset,
             preds: Vec::new(),
             phis: Vec::new(),
-            insts: Vec::new(),
+            insts: Vec::with_capacity(avg_block_insts),
             exit: Exit::End,
         })
         .collect();
@@ -484,7 +487,7 @@ fn unspill(
                 first[i] = root(&mut first, i);
             }
         } else {
-            let mut of: HashMap<(u16, u32), usize> = HashMap::new();
+            let mut of: HashMap<(u16, u32), usize> = HashMap::default();
             for i in 0..list.len() {
                 if let Some(s) = slot(i) {
                     first[i] = *of.entry(s).or_insert(i);
@@ -799,7 +802,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    let mut copy: HashMap<Value, Value> = Default::default();
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).

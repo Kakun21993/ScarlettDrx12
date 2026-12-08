@@ -2179,7 +2179,7 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
     if first == 0 || !held_only() {
         return placed_bytes(desc);
     }
-    type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
+    type Known = darner_core::FastHashMap<([u32; 14], u32), Option<u64>>;
     thread_local! {
         static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
     }
@@ -5617,7 +5617,7 @@ fn reclaim_dead_render_targets_with(
     if !slot_candidates.is_empty() {
         let frame = crate::frame::current();
         if let Some(cutoff) = record_frame_ring(frame, now_ms, superseded_idle_ms) {
-            let mut raws = std::collections::HashMap::with_capacity(slot_candidates.len());
+            let mut raws = darner_core::FastHashMap::with_capacity_and_hasher(slot_candidates.len(), Default::default());
             for &(at, raw, ..) in &slot_candidates {
                 raws.insert(raw, at);
             }
@@ -5826,7 +5826,7 @@ struct SlotJob {
 #[derive(Default)]
 struct SlotLook {
     copies: Vec<(usize, u64, u64)>,
-    raws: std::collections::HashMap<usize, usize>,
+    raws: darner_core::FastHashMap<usize, usize>,
 }
 
 /// A texture [`slot_choose`] picked: its address, its host texture (raw
@@ -5889,7 +5889,7 @@ fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
         crate::sampled::COLD[2].store(bytes, Relaxed);
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
-    let raw_of: std::collections::HashMap<usize, usize> = raws.iter().map(|(&raw, &at)| (at, raw)).collect();
+    let raw_of: darner_core::FastHashMap<usize, usize> = raws.iter().map(|(&raw, &at)| (at, raw)).collect();
     oldest_covering(copies, job.need)
         .into_iter()
         .filter_map(|at| Some(SlotVictim { at, raw: *raw_of.get(&at)?, slots: slots.remove(&at)? }))
@@ -11550,7 +11550,7 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(host_heap.made(0), "slot 0 must be made before eviction");
 
         // Discovery finds slot 0 for this dead RT candidate.
-        let mut raws = std::collections::HashMap::new();
+        let mut raws = darner_core::FastHashMap::default();
         raws.insert(raw, rt as usize);
         let found = crate::descriptor::evictable_dead_rt_slots(&raws, 100, 10);
         assert_eq!(found.get(&(rt as usize)).map(Vec::as_slice), Some([(heap_at, 0u32)].as_slice()));

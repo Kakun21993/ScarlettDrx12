@@ -3,6 +3,116 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+/// Asks NVIDIA's driver for the discrete card on a hybrid (Optimus) laptop: the
+/// driver looks for this export in the process's executable when it loads.
+/// build.rs exports it (an executable exports nothing by itself), as it does
+/// `D3D12SDKVersion`.
+#[cfg(windows)]
+// SAFETY: Exported symbol read by the NVIDIA graphics driver loader at process startup to select the discrete GPU.
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static NvOptimusEnablement: u32 = 1;
+
+/// AMD's (PowerXpress / switchable graphics) equivalent of [`NvOptimusEnablement`].
+#[cfg(windows)]
+// SAFETY: Exported symbol read by the AMD graphics driver loader at process startup to select the discrete GPU.
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
+
+/// The process-wide settings every command but a look at the help gets: the 1 ms
+/// timer for as long as `main` runs, the scheduling boost, and a working-set trim
+/// for after shader work. `darner_hle::runtime::use_console_timers` makes the same
+/// timer and throttling requests again when a title starts (each request is
+/// counted by Windows, so asking twice is harmless).
+#[cfg(windows)]
+mod win_runtime {
+    use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+        SetPriorityClass, SetProcessInformation,
+    };
+
+    /// Holds a 1 ms system timer resolution until dropped.
+    pub(super) struct TimerResolutionGuard;
+
+    impl TimerResolutionGuard {
+        pub(super) fn lock_1ms() -> Self {
+            // SAFETY: timeBeginPeriod(1) takes a scalar period value with no pointers.
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            Self
+        }
+    }
+
+    impl Drop for TimerResolutionGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the 1 ms timer resolution acquired in lock_1ms.
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+
+    /// Above-normal priority class and no execution-speed throttling, honouring the
+    /// same opt-outs as `darner_hle::runtime::use_console_timers`:
+    /// `DARNER_PROCESS_PRIORITY=normal` (or `0`) keeps the priority it was started
+    /// with, and `DARNER_EFFICIENCY_MODE=1` leaves execution speed to Windows.
+    pub(super) fn boost_process_scheduling() {
+        let priority_normal = std::env::var_os("DARNER_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0");
+        let efficiency = std::env::var_os("DARNER_EFFICIENCY_MODE").is_some_and(|v| v == "1");
+        // SAFETY: GetCurrentProcess() returns a valid pseudo-handle for the current process
+        // that never needs closing; SetPriorityClass only takes it and a scalar class.
+        unsafe {
+            let process = GetCurrentProcess();
+            if !priority_normal {
+                SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS);
+            }
+        }
+        if efficiency {
+            return;
+        }
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // SAFETY: GetCurrentProcess() returns a valid pseudo-handle for the current process,
+        // and `state` is a live PROCESS_POWER_THROTTLING_STATE whose exact size is passed;
+        // Windows only reads it during the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+
+    /// Hands the pages the shader work touched back to Windows (they come back on
+    /// the next touch). Not with `DARNER_KEEP_RAM_GB`, whose hard working-set
+    /// minimum the user asked for (`play::keep_ram`).
+    pub(crate) fn trim_working_set() {
+        if std::env::var_os("DARNER_KEEP_RAM_GB").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        // SAFETY: GetCurrentProcess() returns the current process pseudo-handle, and passing
+        // usize::MAX for both min and max working set sizes instructs Windows to trim unused
+        // physical pages without altering virtual allocations or raising exceptions on failure.
+        unsafe {
+            let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        }
+    }
+}
+
+// Global mimalloc allocator is registered once in `darner-gpu` so the binary
+// and all workspace crates share it without a duplicate `#[global_allocator]` symbol.
 mod census;
 mod inspect;
 #[cfg(windows)]
@@ -627,8 +737,14 @@ fn main() -> Result<()> {
     let only_looking = command_line.iter().skip(1).filter_map(|arg| arg.to_str())
         .any(|arg| matches!(arg, "-h" | "--help" | "-V" | "--version" | "help"));
     darner_core::renamed::carry_over_with(!only_looking);
+    // The 1 ms timer for the whole run, as long as `main` does (not for a look at the help).
+    #[cfg(windows)]
+    let _timer_guard = (!only_looking).then(win_runtime::TimerResolutionGuard::lock_1ms);
     // The folders picked in F1 (TOOLS), and the first start after a pick moves the old ones' files.
     if !only_looking {
+        #[cfg(windows)]
+        win_runtime::boost_process_scheduling();
+
         // SAFETY: no other thread is started yet.
         for line in unsafe { darner_core::folders::apply() } {
             println!("{line}");
@@ -723,6 +839,8 @@ fn main() -> Result<()> {
             if preload || mark.is_some() {
                 // F1's PRELOAD SHADERS records a completed preload too: the next start does not ask again.
                 play::preload(&ready.exe, mark.as_deref().or(ready.preload_mark.as_deref()));
+                // Before the title's device and frames: what the preload left touched goes back.
+                win_runtime::trim_working_set();
             }
             darner_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
@@ -732,6 +850,7 @@ fn main() -> Result<()> {
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             // Every question is asked and answered: the console goes out of the way.
             play::minimise_console(own_console);
+            play::elevate_render_thread();
             run::run(&ready.exe, Unimplemented::Trap, false, true, console).inspect_err(|error| {
                 darner_core::logging::flush(std::time::Duration::from_millis(250));
                 if let Err(log_error) = ready.log_run_error(error) {
@@ -794,16 +913,26 @@ fn main() -> Result<()> {
                 darner_shader::emit::set_host_max_wave(n);
             }
             let jobs = jobs.map(NonZeroUsize::get);
-            if let Some(file) = warm {
-                return translate::warm(paths, &file, jobs);
-            }
-            translate::run(paths, validate, pipelines, list, jobs)
+            let done = match warm {
+                Some(file) => translate::warm(paths, &file, jobs),
+                None => translate::run(paths, validate, pipelines, list, jobs),
+            };
+            #[cfg(windows)]
+            win_runtime::trim_working_set();
+            done
         }
         Command::Shaders { paths, jobs } => {
-            translate::precompile(paths, jobs.map(NonZeroUsize::get))
+            let done = translate::precompile(paths, jobs.map(NonZeroUsize::get));
+            #[cfg(windows)]
+            win_runtime::trim_working_set();
+            done
         }
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these } => {
+            let done = warm::run(jobs, limit, again, used, these);
+            win_runtime::trim_working_set();
+            done
+        }
         #[cfg(windows)]
         Command::Preload { paths, jobs, used, all } => {
             // The launcher and the F1 menu's restart pass it as a switch.
@@ -834,6 +963,8 @@ fn main() -> Result<()> {
             );
             warm::run(jobs, None, false, used, None)?;
             warm::into_library(jobs)?;
+            // The translations and pipelines are made: their scratch memory goes back to Windows.
+            win_runtime::trim_working_set();
             // Every known pipeline made, for the whole title: what the first start's preload
             // window runs, so recorded the same way (the next start of this darner.exe does not
             // preload again).

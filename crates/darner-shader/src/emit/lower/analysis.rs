@@ -1,6 +1,7 @@
 //! Wave and LDS analysis helpers moved out of `emit/lower.rs` to stay under the file-size limit.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use darner_core::FastHashMap as HashMap;
 
 use super::{
     MASK_ELSEWHERE, NEEDS, Why, has_memory_or_export_side_effect,
@@ -513,7 +514,7 @@ pub(super) fn lane_uniform(
     };
     // other waves of the dispatch write too, between the two halves' loads: a load counts only
     // from a table slot no write of the program takes its descriptor from
-    let mut defs: HashMap<Value, (&Inst, i32)> = HashMap::new();
+    let mut defs: HashMap<Value, (&Inst, i32)> = HashMap::default();
     for block in &p.blocks {
         for inst in &block.insts {
             for (k, w) in inst.writes.iter().enumerate() {
@@ -980,7 +981,7 @@ pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (u
         }
         Ok(())
     };
-    let mut kind: HashMap<Value, Wave> = HashMap::new();
+    let mut kind: HashMap<Value, Wave> = HashMap::default();
     let mut firsts: HashSet<Value> = HashSet::new();
     // to a fixpoint (values carried around loops), then once more to say what is wrong
     let mut settled = false;

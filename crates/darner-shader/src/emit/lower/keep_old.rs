@@ -34,7 +34,8 @@
 //! of its result, and across a join over a forward edge. The conditions are thus all of the same
 //! lane at one time. Over a back edge they are not (the loop's values change), hence the refusal.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use darner_core::FastHashMap as HashMap;
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value};
@@ -156,7 +157,7 @@ pub(super) fn free_writes_of(p: &Program, st: &Structured) -> HashSet<Value> {
     for (k, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
         rpo[b] = k;
     }
-    let mut uses: HashMap<Value, Vec<Use>> = HashMap::new();
+    let mut uses: HashMap<Value, Vec<Use>> = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for (k, phi) in block.phis.iter().enumerate() {
             for (at, &a) in phi.args.iter().enumerate() {

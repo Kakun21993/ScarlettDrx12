@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use darner_core::FastHashMap as HashMap;
 
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
@@ -10,8 +11,8 @@ use crate::resource::{Address, Resources, Role, Site, Source};
 /// channel 2 (the face count) of `image_get_resinfo`. Any cube site sharing a
 /// descriptor with an array site takes the array kind as well.
 pub(super) fn cube_arrays(p: &Program, res: &Resources) -> HashSet<Site> {
-    let mut defs = HashMap::new();
-    let mut phis = HashMap::new();
+    let mut defs = HashMap::default();
+    let mut phis = HashMap::default();
     let mut live = HashSet::new();
     for b in &p.blocks {
         for phi in &b.phis {

@@ -14,7 +14,7 @@
 //! physical `(section, page_index)`, matching console VRAM usage while emitting
 //! D3D12 aliasing barriers on write transitions.
 
-use std::collections::HashMap;
+use darner_core::FastHashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -750,7 +750,7 @@ impl AliasFootprint {
 /// the [`Via`] of that write in the top bits ([`VIA_SHIFT`]).
 #[derive(Default)]
 pub(crate) struct OwnerTable {
-    sections: HashMap<usize, Vec<u64>>,
+    sections: FastHashMap<usize, Vec<u64>>,
 }
 
 /// Where an owner's [`Via`] sits in an [`OwnerTable`] entry (three bits).
@@ -1591,7 +1591,7 @@ fn described() -> bool {
 
 /// What each aliased texture is, by serial, for the warnings
 /// ([`described`]).
-static DESCRIPTIONS: std::sync::LazyLock<Mutex<HashMap<u64, String>>> = std::sync::LazyLock::new(Default::default);
+static DESCRIPTIONS: std::sync::LazyLock<Mutex<FastHashMap<u64, String>>> = std::sync::LazyLock::new(Default::default);
 
 /// A new aliased host texture: counted alive, and described if checked.
 pub(crate) fn made(serial: u64, fp: &AliasFootprint, describe: impl FnOnce() -> String) {
@@ -1971,7 +1971,7 @@ pub(crate) fn covers_exactly(total: usize, plans: &[(usize, usize)]) -> bool {
 #[derive(Default)]
 struct State {
     /// `section_handle -> (chunk_idx -> 16 MiB Tier-2 ID3D12Heap)`.
-    sections: HashMap<usize, HashMap<u32, HeapChunk>>,
+    sections: FastHashMap<usize, FastHashMap<u32, HeapChunk>>,
     overflow: Option<OverflowPool>,
     owners: OwnerTable,
 }
@@ -2028,11 +2028,11 @@ fn ensure_chunks(
     device: &ID3D12Device,
     section: usize,
     pages: &[u32],
-) -> Option<HashMap<u32, ID3D12Heap>> {
+) -> Option<FastHashMap<u32, ID3D12Heap>> {
     let mut needed: Vec<u32> = pages.iter().map(|&p| p / CHUNK_TILES).collect();
     needed.sort_unstable();
     needed.dedup();
-    let mut out = HashMap::with_capacity(needed.len());
+    let mut out = FastHashMap::with_capacity_and_hasher(needed.len(), Default::default());
     let mut missing = Vec::new();
     {
         let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2419,7 +2419,7 @@ pub(crate) fn try_create(
                 };
                 // SAFETY: live reserved texture, live Tier-2 heap chunk, valid coordinate and runs summing to `span`.
                 unsafe {
-                    let _cq = crate::host::compute_queue::to_queue(&queue);
+                    let _cq = crate::host::compute_queue::to_queue(queue);
                     queue.UpdateTileMappings(
                         &texture,
                         1,

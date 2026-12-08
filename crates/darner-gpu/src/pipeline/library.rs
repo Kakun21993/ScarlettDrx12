@@ -48,9 +48,10 @@
 //! open (the test below). `DARNER_LIBRARY_HANDLE=0`: closed, as before.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{
@@ -1069,13 +1070,74 @@ pub(crate) fn naming_only() -> bool {
     NAME_ONLY.with(|n| n.borrow().is_some())
 }
 
+/// Per-key slot synchronizing concurrent attempts to build/load the same PSO.
+struct FlightSlot<T> {
+    built: Mutex<Option<T>>,
+}
+
+type FlightMap<T> = Mutex<darner_core::FastHashMap<(usize, String), Weak<FlightSlot<T>>>>;
+
+struct FlightLease<'a, T> {
+    registry: &'a FlightMap<T>,
+    key: (usize, String),
+    slot: Option<Arc<FlightSlot<T>>>,
+}
+
+impl<'a, T> FlightLease<'a, T> {
+    fn acquire(registry: &'a FlightMap<T>, key: (usize, String)) -> Self {
+        let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = map.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let slot = Arc::new(FlightSlot { built: Mutex::new(None) });
+            map.insert(key.clone(), Arc::downgrade(&slot));
+            slot
+        });
+        Self { registry, key, slot: Some(slot) }
+    }
+}
+
+impl<T> Drop for FlightLease<'_, T> {
+    fn drop(&mut self) {
+        let mut map = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.slot.take());
+        if map.get(&self.key).is_some_and(|weak| weak.strong_count() == 0) {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn in_flight_run<T: Clone + Send + 'static>(
+    registry: &FlightMap<T>,
+    key: (usize, String),
+    build: impl FnOnce() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let lease = FlightLease::acquire(registry, key);
+    let mut built = lease
+        .slot
+        .as_ref()
+        .expect("live flight lease")
+        .built
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = built.as_ref() {
+        return Ok(existing.clone());
+    }
+    let result = build();
+    if let Ok(value) = &result {
+        *built = Some(value.clone());
+    }
+    result
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
+/// Concurrent callers for the same `(device, name)` share one build/load
+/// via [`in_flight_run`] without blocking unrelated pipeline keys.
 pub(crate) fn pipeline(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    static IN_FLIGHT: OnceLock<FlightMap<Later>> = OnceLock::new();
     let named = NAME_ONLY.with(|n| match n.borrow_mut().as_mut() {
         Some(first) => {
             first.get_or_insert_with(|| name.to_owned());
@@ -1086,110 +1148,115 @@ pub(crate) fn pipeline(
     if named {
         return Err(windows::core::Error::new(windows::Win32::Foundation::E_ABORT, "named only"));
     }
-    let wide = HSTRING::from(name);
-    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
-        // The driver's compiler takes gigabytes for a big program, and where
-        // it finds no memory it ends the process: not started while the PC is
-        // short (`crate::compilemem`); the maker is told, and makes the
-        // pipeline again later.
-        let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
+    let device_key = crate::host::host_made().map_or(0, |h| h.device.as_raw() as usize);
+    let flight_map = IN_FLIGHT.get_or_init(Mutex::default);
+    in_flight_run(flight_map, (device_key, name.to_owned()), || {
+        let wide = HSTRING::from(name);
+        let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+            // The driver's compiler takes gigabytes for a big program, and where
+            // it finds no memory it ends the process: not started while the PC is
+            // short (`crate::compilemem`); the maker is told, and makes the
+            // pipeline again later.
+            let Some(_permit) = crate::compilemem::begin(name) else {
+                return Err(crate::memguard::refusal());
+            };
+            MADE.fetch_add(1, Ordering::Relaxed);
+            // Named for a crash report too: a driver's compiler that faults here (AMD's amdxc64,
+            // the same offsets on several PCs) was otherwise named by its offset alone.
+            let _call = call("make", name);
+            return create().map(Later);
+        };
+        let began = std::time::Instant::now();
+        let (loaded, named, held, during_save) = if never_load() {
+            let none = std::time::Duration::ZERO;
+            (Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "DARNER_LIBRARY_LOADS=never")), none, none, false)
+        } else {
+            let loaded = {
+                let _turn = load_turn();
+                let _all = one_call();
+                let _one = same_name(name);
+                let named = began.elapsed();
+                let _save = hold_for_save().then(|| library.saving.read().unwrap_or_else(|e| e.into_inner()));
+                let held = began.elapsed();
+                let during_save = SAVING.load(Ordering::Relaxed);
+                let _call = call("load", name);
+                let loaded = if shard_count() > 1 {
+                    load_sharded(library, PCWSTR(wide.as_ptr()), name, load)
+                } else {
+                    load(&library.library, PCWSTR(wide.as_ptr()))
+                };
+                (loaded, named, held, during_save)
+            };
+            // The load read the library's file (see `trim`).
+            LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+            TRIMMED.store(false, Ordering::Relaxed);
+            loaded
+        };
+        let load_took = began.elapsed();
+        if load_took >= std::time::Duration::from_secs(2) {
+            // Splits a slow load into the wait for a turn and the same name,
+            // the wait for a save, and the driver's own call.
+            tracing::info!(
+                name,
+                ms = load_took.as_millis() as u64,
+                name_wait_ms = named.as_millis() as u64,
+                save_wait_ms = (held - named).as_millis() as u64,
+                call_ms = (load_took - held).as_millis() as u64,
+                during_save = during_save || SAVING.load(Ordering::Relaxed),
+                loaded = loaded.is_ok(),
+                "pipeline library: slow load"
+            );
+        }
+        let refused = match loaded {
+            Ok(pso) => {
+                LOADED.fetch_add(1, Ordering::Relaxed);
+                note_live(&wide, &pso);
+                LOAD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                crate::host::trail(|| {
+                    let label = LABEL.with(|l| l.borrow().clone());
+                    format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+                });
+                return Ok(Later(pso));
+            }
+            Err(e) => e,
+        };
+        // Compiled outside any lock: compiles take up to seconds.
+        let pso = {
+            let Some(_permit) = crate::compilemem::begin(name) else {
+                return Err(crate::memguard::refusal());
+            };
+            let _call = call("make", name);
+            create()?
         };
         MADE.fetch_add(1, Ordering::Relaxed);
-        // Named for a crash report too: a driver's compiler that faults here (AMD's amdxc64,
-        // the same offsets on several PCs) was otherwise named by its offset alone.
-        let _call = call("make", name);
-        return create();
-    };
-    let began = std::time::Instant::now();
-    let (loaded, named, held, during_save) = if never_load() {
-        let none = std::time::Duration::ZERO;
-        (Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "DARNER_LIBRARY_LOADS=never")), none, none, false)
-    } else {
-        let loaded = {
-            let _turn = load_turn();
-            let _all = one_call();
-            let _one = same_name(name);
-            let named = began.elapsed();
-            let _save = hold_for_save().then(|| library.saving.read().unwrap_or_else(|e| e.into_inner()));
-            let held = began.elapsed();
-            let during_save = SAVING.load(Ordering::Relaxed);
-            let _call = call("load", name);
-            let loaded = if shard_count() > 1 {
-                load_sharded(library, PCWSTR(wide.as_ptr()), name, load)
+        MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::host::trail(|| {
+            let label = LABEL.with(|l| l.borrow().clone());
+            // E_INVALIDARG is how a library answers for a name it does not hold: a pipeline not
+            // stored yet, not a fault (it read as one in #297's removal report).
+            let why = if refused.code() == windows::Win32::Foundation::E_INVALIDARG {
+                "not in the library yet".to_owned()
             } else {
-                load(&library.library, PCWSTR(wide.as_ptr()))
+                format!("the library did not load it: {refused}")
             };
-            (loaded, named, held, during_save)
-        };
-        // The load read the library's file (see `trim`).
-        LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-        TRIMMED.store(false, Ordering::Relaxed);
-        loaded
-    };
-    let load_took = began.elapsed();
-    if load_took >= std::time::Duration::from_secs(2) {
-        // Splits a slow load into the wait for a turn and the same name,
-        // the wait for a save, and the driver's own call.
-        tracing::info!(
-            name,
-            ms = load_took.as_millis() as u64,
-            name_wait_ms = named.as_millis() as u64,
-            save_wait_ms = (held - named).as_millis() as u64,
-            call_ms = (load_took - held).as_millis() as u64,
-            during_save = during_save || SAVING.load(Ordering::Relaxed),
-            loaded = loaded.is_ok(),
-            "pipeline library: slow load"
-        );
-    }
-    let refused = match loaded {
-        Ok(pso) => {
-            LOADED.fetch_add(1, Ordering::Relaxed);
-            note_live(&wide, &pso);
-            LOAD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-            crate::host::trail(|| {
-                let label = LABEL.with(|l| l.borrow().clone());
-                format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
-            });
-            return Ok(pso);
+            format!("pipeline library: made {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
+        });
+        note_live(&wide, &pso);
+        let _all = one_call();
+        match library.saving.try_read() {
+            Ok(_stores) => store(library, &wide, &pso),
+            // A save is writing the library out: stored after it ([`store_later`]).
+            Err(std::sync::TryLockError::WouldBlock) if store_later() => {
+                LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
+            }
+            Err(_) => {
+                let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+                store(library, &wide, &pso);
+            }
         }
-        Err(e) => e,
-    };
-    // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
-        let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
-        };
-        let _call = call("make", name);
-        create()?
-    };
-    MADE.fetch_add(1, Ordering::Relaxed);
-    MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
-        // E_INVALIDARG is how a library answers for a name it does not hold: a pipeline not
-        // stored yet, not a fault (it read as one in #297's removal report).
-        let why = if refused.code() == windows::Win32::Foundation::E_INVALIDARG {
-            "not in the library yet".to_owned()
-        } else {
-            format!("the library did not load it: {refused}")
-        };
-        format!("pipeline library: made {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
-    });
-    note_live(&wide, &pso);
-    let _all = one_call();
-    match library.saving.try_read() {
-        Ok(_stores) => store(library, &wide, &pso),
-        // A save is writing the library out: stored after it ([`store_later`]).
-        Err(std::sync::TryLockError::WouldBlock) if store_later() => {
-            LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
-        }
-        Err(_) => {
-            let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-            store(library, &wide, &pso);
-        }
-    }
-    Ok(pso)
+        Ok(Later(pso))
+    })
+    .map(|Later(pso)| pso)
 }
 
 /// Whether any library call (load, make, store, serialise) is running on any
@@ -1302,6 +1369,7 @@ fn store_later() -> bool {
 }
 
 /// A pipeline made during a save, for [`LATER`].
+#[derive(Clone)]
 struct Later(ID3D12PipelineState);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Later {}
@@ -1890,7 +1958,14 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}-{n}", std::process::id()));
     let tmp = path.with_file_name(name);
-    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let res = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp)?;
+        let mut writer = std::io::BufWriter::with_capacity((128 << 10).min(bytes.len().max(4096)), file);
+        writer.write_all(bytes)?;
+        writer.flush()?;
+        drop(writer);
+        std::fs::rename(&tmp, path)
+    })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1902,9 +1977,9 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
-static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+static SLOW: Mutex<Option<darner_core::FastHashMap<String, u64>>> = Mutex::new(None);
 
-fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
+fn slow_ones() -> std::sync::MutexGuard<'static, Option<darner_core::FastHashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
         let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
@@ -2778,5 +2853,61 @@ mod tests {
         assert!(note_used("a-used-key-is-new-once"));
         assert!(!note_used("a-used-key-is-new-once"));
         assert!(wanted_early("a-used-key-is-new-once"));
+    }
+
+    #[test]
+    fn concurrent_in_flight_pso_deduplicates_same_key_and_allows_distinct_keys() {
+        use std::sync::atomic::AtomicUsize;
+        let registry: FlightMap<u64> = Mutex::new(darner_core::FastHashMap::default());
+        let builds = AtomicUsize::new(0);
+        const WORKERS: usize = 8;
+        let same_key_barrier = std::sync::Barrier::new(WORKERS);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        same_key_barrier.wait();
+                        in_flight_run(&registry, (1, "same-pso".to_owned()), || {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            Ok((builds.fetch_add(1, Ordering::Relaxed) + 1) as u64)
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                assert_eq!(h.join().unwrap(), 1);
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert!(registry.lock().unwrap().is_empty());
+
+        // Distinct keys must not serialize on each other.
+        let entered = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                in_flight_run(&registry, (1, "pso-a".to_owned()), || {
+                    if entered.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                        while entered.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Ok(10u64)
+                })
+                .unwrap()
+            });
+            let b = s.spawn(|| {
+                in_flight_run(&registry, (1, "pso-b".to_owned()), || {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    Ok(20u64)
+                })
+                .unwrap()
+            });
+            assert_eq!(a.join().unwrap(), 10);
+            assert_eq!(b.join().unwrap(), 20);
+        });
+        assert_eq!(entered.load(Ordering::SeqCst), 2);
+        assert!(registry.lock().unwrap().is_empty());
     }
 }

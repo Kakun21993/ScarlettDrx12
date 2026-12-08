@@ -267,7 +267,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let contained = CONTENDED.load(Relaxed) && admit();
     if contained {
         let limit = most.min(admit_bytes());
-        if BYTES.fetch_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
+        if BYTES.try_update(Relaxed, Relaxed, |used| reservation(used, bytes, limit)).is_err() {
             DEFERRED_BYTES.fetch_add(bytes, Relaxed);
             copy.ahead.store(LISTED, Relaxed);
             return turned_down();

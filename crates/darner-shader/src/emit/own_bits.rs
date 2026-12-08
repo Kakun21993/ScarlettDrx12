@@ -39,7 +39,8 @@
 //! skips left out, the branches around it taken wave-wide), where the halves do exchange.
 //! `DARNER_WAVE_OWN_BITS=0` turns this off.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use darner_core::FastHashMap as HashMap;
 
 use super::wave::{self, Op, Shape};
 use crate::gfx10::{Fields, NULL, Operand};
@@ -179,8 +180,8 @@ fn effect(inst: &Inst) -> bool {
 
 impl Ctx<'_> {
     fn new<'a>(p: &'a Program, st: &'a Structured) -> Ctx<'a> {
-        let mut users: HashMap<Value, Vec<User>> = HashMap::new();
-        let mut def = HashMap::new();
+        let mut users: HashMap<Value, Vec<User>> = HashMap::default();
+        let mut def = HashMap::default();
         let mut live: HashSet<Value> = HashSet::new();
         for (b, block) in p.blocks.iter().enumerate() {
             for (k, phi) in block.phis.iter().enumerate() {
@@ -621,7 +622,7 @@ impl Ctx<'_> {
         if tests.is_empty() {
             return Err((head, TEST));
         }
-        let mut memo: Vec<HashMap<Bool, bool>> = vec![HashMap::new(); tests.len()];
+        let mut memo: Vec<HashMap<Bool, bool>> = vec![HashMap::default(); tests.len()];
         // what a lane only reaches with its own bit set, in the round of that test
         let mut body_block = vec![false; n];
         for b in (0..n).filter(|&b| lp[b]) {
@@ -707,7 +708,7 @@ impl Ctx<'_> {
                 }
             }
         }
-        let mut seen: HashMap<Bool, bool> = HashMap::new();
+        let mut seen: HashMap<Bool, bool> = HashMap::default();
         let mut tainted = |b: Bool| -> bool {
             *seen
                 .entry(b)

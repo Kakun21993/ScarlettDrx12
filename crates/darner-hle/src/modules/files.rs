@@ -16,7 +16,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -39,16 +39,20 @@ pub(crate) use host;
 
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
 /// separator, no NUL).
-static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
+static DRIVES: RwLock<Vec<(u16, Vec<u16>)>> = RwLock::new(Vec::new());
 
-fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+fn drives_read() -> RwLockReadGuard<'static, Vec<(u16, Vec<u16>)>> {
+    DRIVES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn drives_write() -> RwLockWriteGuard<'static, Vec<(u16, Vec<u16>)>> {
+    DRIVES.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
-    mount_in(&mut drives(), root, || {
+    mount_in(&mut drives_write(), root, || {
         // SAFETY: no arguments.
         unsafe { GetLogicalDrives() }
     })
@@ -90,7 +94,7 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::info!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive");
-    let mut drives = drives();
+    let mut drives = drives_write();
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
     drives.push((letter as u16, root_wide(root)));
 }
@@ -193,7 +197,7 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
     let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
+    let drives = drives_read();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
@@ -207,7 +211,8 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     // them would leave the folder the drive stands for (a save file written
     // beside its own).
     if let Some((parts, trailing)) = clean_path(tail) {
-        let mut out = prefix.to_vec();
+        let mut out = Vec::with_capacity(prefix.len() + root.len() + tail.len() + 2);
+        out.extend_from_slice(prefix);
         out.extend_from_slice(root);
         for part in parts {
             out.push(b'\\'.into());
@@ -219,7 +224,8 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         out.push(0);
         return Some(out);
     }
-    let mut out = prefix.to_vec();
+    let mut out = Vec::with_capacity(prefix.len() + root.len() + tail.len() + 2);
+    out.extend_from_slice(prefix);
     out.extend_from_slice(root);
     // `X:` and `X:name` are relative to the root.
     if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
@@ -365,19 +371,27 @@ mod title_io {
 
     /// The flags an open goes to the host with; the first open of each kind
     /// of flags is logged with its path.
-    pub(super) fn flags(path: &str, access: u32, flags: u32) -> u32 {
+    pub(super) fn flags(access: u32, flags: u32, path: impl FnOnce() -> String) -> u32 {
         let out = sent(access, flags, buffered());
         let read_only = access & WRITES == 0;
         static KINDS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-        let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
         let kind = (flags & 0xFFFF_0000, read_only);
-        if !kinds.contains(&kind) {
-            kinds.push(kind);
+        let first = {
+            let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+            if kinds.contains(&kind) {
+                false
+            } else {
+                kinds.push(kind);
+                true
+            }
+        };
+        if first {
+            let path = path();
             tracing::info!(
                 flags = format_args!("{flags:#010x}"),
                 sent = format_args!("{out:#010x}"),
                 access = format_args!("{access:#010x}"),
-                path,
+                path = path.as_str(),
                 "title file opened, the first with these flags"
             );
         }
@@ -449,7 +463,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    let flags = title_io::flags(&p.shown(), access, flags);
+    let flags = title_io::flags(access, flags, || p.shown());
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -472,11 +486,9 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            let flags = title_io::flags(
-                &String::from_utf16_lossy(&p[..p.len().saturating_sub(1)]),
-                access,
-                flags,
-            );
+            let flags = title_io::flags(access, flags, || {
+                String::from_utf16_lossy(&p[..p.len().saturating_sub(1)])
+            });
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -488,15 +500,16 @@ pub extern "system" fn CreateFileA(
             )
         }
         None => {
-            // SAFETY: the title passes a NUL-terminated path, or none.
-            let shown = if path.is_null() {
-                String::new()
-            } else {
-                unsafe { CStr::from_ptr(path) }
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let flags = title_io::flags(&shown, access, flags);
+            let flags = title_io::flags(access, flags, || {
+                // SAFETY: the title passes a NUL-terminated path, or none.
+                if path.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(path) }
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            });
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path,
                 access,
@@ -531,7 +544,7 @@ pub extern "system" fn CreateFile2(
             // SAFETY: as above, `size` bytes of it.
             unsafe { std::ptr::copy_nonoverlapping(params as *const u8, copy.as_mut_ptr(), size) };
             let flags = u32::from_le_bytes([copy[8], copy[9], copy[10], copy[11]]);
-            let sent = title_io::flags(&p.shown(), access, flags);
+            let sent = title_io::flags(access, flags, || p.shown());
             if sent != flags {
                 copy[8..12].copy_from_slice(&sent.to_le_bytes());
                 params = copy.as_ptr() as *const c_void;

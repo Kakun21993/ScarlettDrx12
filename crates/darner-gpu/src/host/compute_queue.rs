@@ -365,9 +365,11 @@ pub(crate) unsafe fn send(
         let mut from = 0;
         for &to in cuts.iter().chain([&lists.len()]) {
             // Every send through a queue runs the pre-send work first (#190).
-            super::before_send(queue);
-            // SAFETY: the caller's closed lists.
-            unsafe { queue.ExecuteCommandLists(&lists[from..to]) };
+            if from < to {
+                super::before_send(queue);
+                // SAFETY: the caller's closed lists.
+                unsafe { queue.ExecuteCommandLists(&lists[from..to]) };
+            }
             from = to;
         }
     };

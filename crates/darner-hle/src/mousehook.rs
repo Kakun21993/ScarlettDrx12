@@ -194,7 +194,7 @@ pub fn sync_vehicle_auto_center_from_env() {
 /// `disabled` state (`true` = auto-center bypassed).
 pub fn toggle_vehicle_auto_center() -> bool {
     let prev = AUTO_CENTER_DISABLED
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(!v))
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(!v))
         .unwrap_or_else(|v| v);
     let disabled = !prev;
     // SAFETY: Windows environment block is synchronized by std's lock;

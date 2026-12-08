@@ -317,7 +317,7 @@ impl Drop for Freed {
         pack.inner.lock().unwrap_or_else(|e| e.into_inner()).slab.give(usize::from(self.class), (self.chunk, self.offset));
         let f = &pack.figures;
         let take = |a: &AtomicU64, n: u64| {
-            let _ = a.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
+            let _ = a.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(n)));
         };
         take(&f.slots, 1);
         take(&f.asked, self.asked);

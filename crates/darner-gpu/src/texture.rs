@@ -19,7 +19,7 @@ pub(crate) mod ahead;
 pub(crate) mod claim;
 pub(crate) mod hoist;
 
-use std::collections::HashMap;
+use darner_core::FastHashMap;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -333,7 +333,7 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+static STAGING: Mutex<Option<FastHashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -494,7 +494,7 @@ fn direct(
 }
 
 /// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+static THROUGH: Mutex<Option<FastHashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -550,7 +550,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
+        let map = map.get_or_insert_with(FastHashMap::default);
         // Made for these two textures as they are, or made again
         // ([`through_fits`]).
         let stale = match map.get(&(placed as usize)) {
@@ -1293,7 +1293,7 @@ pub(crate) fn host_written_like(address: u64, desc: &[u32; 14]) -> Option<This> 
 /// Behind a `RwLock`: asked of every texture read on every recording
 /// thread (two to five times cheaper than a `Mutex` with eight of them
 /// asking, 2026-11-29 under Wine), written only when a view is seeded or forgotten.
-static SEEDS: std::sync::RwLock<Option<HashMap<usize, usize>>> = std::sync::RwLock::new(None);
+static SEEDS: std::sync::RwLock<Option<FastHashMap<usize, usize>>> = std::sync::RwLock::new(None);
 
 /// A title texture the host copied into at `address` whose levels a view
 /// with description words `desc` can take: the same width, height and
@@ -1315,7 +1315,7 @@ pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<
 /// never from title memory (which the host's copies into `source` did not
 /// reach). Later copies into `source` reach it too (`crate::resource::placed_twins`).
 pub(crate) fn seed_later(view: This, source: This) {
-    SEEDS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(view as usize, source as usize);
+    SEEDS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(FastHashMap::default).insert(view as usize, source as usize);
     host_written_view(view);
     tracing::info!(view = ?view, source = ?source, "a view over a texture the host copied into takes its levels from it");
 }
@@ -2695,7 +2695,7 @@ fn give_up_staging(resource: usize, staging: &Arc<Staging>, once: bool) {
     }
     // The texture's staging buffer still (a one-shot one may have been let
     // go since; never another one in its place).
-    let mine = |map: &Option<HashMap<usize, Arc<Staging>>>| {
+    let mine = |map: &Option<FastHashMap<usize, Arc<Staging>>>| {
         let now = map.as_ref().and_then(|m| m.get(&resource));
         now.is_some_and(|s| Arc::ptr_eq(s, staging)) || once && now.is_none()
     };
@@ -3930,7 +3930,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let map = map.get_or_insert_with(FastHashMap::default);
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
@@ -5056,7 +5056,7 @@ mod host_written_lifecycle_tests {
         SEEDS
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
+            .get_or_insert_with(FastHashMap::default)
             .insert(VIEW_A, SOURCE);
         assert!(mark_host_written(VIEW_A));
         record_host_written_view(VIEW_A, ADDR, BYTES);
@@ -5141,7 +5141,7 @@ mod host_written_lifecycle_tests {
         SEEDS
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
+            .get_or_insert_with(FastHashMap::default)
             .insert(SEEDED_VIEW, OUTER);
 
         // Remap strictly inside OUTER and past INNER's end: must still catch OUTER despite INNER sitting in between.

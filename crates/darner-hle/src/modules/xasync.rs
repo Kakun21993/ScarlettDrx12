@@ -11,7 +11,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use darner_core::FastHashMap as HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
@@ -1597,7 +1598,7 @@ pub fn XAsyncRun(block: *mut AsyncBlock, work: Option<Work>) -> HRESULT {
 /// A call still pending, or a routine still waiting to run, gets a line once
 /// it has waited `DARNER_ASYNC_LOG_MS` (default 5000).
 mod log {
-    use std::collections::HashMap;
+    use darner_core::FastHashMap as HashMap;
     use std::ffi::{CStr, c_void};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock, Mutex, Once};

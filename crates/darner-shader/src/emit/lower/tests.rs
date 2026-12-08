@@ -1273,7 +1273,7 @@ fn divergent_broadcast_quad_read_is_guarded() {
         prims: vec![],
         mesh_stride: 0,
     };
-    let bad = std::collections::HashMap::new();
+    let bad = darner_core::FastHashMap::default();
     let mut l = Lower::new(&parts, &bad);
     let ballot = "dx.op.waveActiveBallot";
 
@@ -1326,7 +1326,7 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         prims: vec![],
         mesh_stride: 0,
     };
-    let bad = std::collections::HashMap::new();
+    let bad = darner_core::FastHashMap::default();
     let mut l = Lower::new(&parts, &bad);
 
     let sample = l.s.m.f32(1.5f32.to_bits());

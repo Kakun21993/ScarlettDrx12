@@ -517,12 +517,12 @@ fn find_module(path: &str, ask: Ask) -> ModuleLookup {
 
 /// The file name a module name means: its last component, and, as the
 /// Windows loader reads it, a name without extension is a DLL.
-fn dll_file(path: &str) -> String {
+fn dll_file(path: &str) -> std::borrow::Cow<'_, str> {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
     if file.contains('.') {
-        file.to_owned()
+        std::borrow::Cow::Borrowed(file)
     } else {
-        format!("{file}.dll")
+        std::borrow::Cow::Owned(format!("{file}.dll"))
     }
 }
 

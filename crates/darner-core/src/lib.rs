@@ -18,3 +18,87 @@ pub mod renamed;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
+
+/// Zero-dependency deterministic 64-bit FxHash-style hasher for internal lookup
+/// tables keyed by GPU addresses, handles, hashes, and integer tuples.
+pub struct FastHasher(u64);
+
+impl Default for FastHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(0x517c_c1b7_2722_0a95)
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u64(i as u32 as u64);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_isize(&mut self, i: isize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FastHashMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
+#[cfg(test)]
+mod tests {
+    use super::FastHashMap;
+
+    #[test]
+    fn fast_hash_map_inserts_and_looks_up_deterministically() {
+        let mut map: FastHashMap<(u64, u32), usize> =
+            FastHashMap::with_capacity_and_hasher(8, Default::default());
+        map.insert((0x1_0000_0000, 7), 42);
+        map.insert((0x2_0000_0000, 9), 99);
+        assert_eq!(map.get(&(0x1_0000_0000, 7)), Some(&42));
+        assert_eq!(map.get(&(0x2_0000_0000, 9)), Some(&99));
+        assert_eq!(map.get(&(0x1_0000_0000, 8)), None);
+    }
+}

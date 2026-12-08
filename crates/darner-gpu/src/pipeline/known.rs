@@ -18,7 +18,8 @@
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
+use darner_core::FastHashMap;
 use std::ffi::CString;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -363,7 +364,7 @@ fn flush_with(
 fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
     let len = file.metadata().map_or(0, |m| m.len());
-    let mut file = std::io::BufReader::new(file);
+    let mut file = std::io::BufReader::with_capacity(64 << 10, file);
     let mut at = 0;
     let mut head = [0u8; 37];
     while file.read_exact(&mut head).is_ok() {
@@ -388,7 +389,7 @@ fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
     };
     let len = file.metadata()?.len();
     // Snapshot the length: writers may append while warm workers scan.
-    scan_records(BufReader::with_capacity(64 << 10, file.take(len)), len, f)
+    scan_records(BufReader::with_capacity(128 << 10, file.take(len)), len, f)
 }
 
 fn scan_records(mut reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
@@ -471,11 +472,11 @@ pub fn made_for() -> String {
 /// it has no host pipeline here (a translation that fails, a stage the host
 /// lacks). Named on `threads` threads; nothing is compiled.
 pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>> {
-    let mut places = HashMap::new();
+    let mut places = FastHashMap::default();
     walk_shaders(dir, |_, hash, at, len| {
         places.insert(hash, (at, len));
     });
-    let wanted: HashMap<usize, usize> = which.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+    let wanted: FastHashMap<usize, usize> = which.iter().enumerate().map(|(i, &n)| (n, i)).collect();
     let mut entries = vec![Vec::new(); which.len()];
     if walk_pipelines(dir, |n, bytes| {
         if let Some(&i) = wanted.get(&n) {
@@ -491,25 +492,29 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
     let mut named = vec![None; which.len()];
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
-            .map(|t| {
-                s.spawn(move || {
-                    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
-                    let mut read = |hash: &[u8; 32]| {
-                        let &(at, len) = places.get(hash)?;
-                        let mut bytes = vec![0; len as usize];
-                        file.seek(SeekFrom::Start(at)).ok()?;
-                        file.read_exact(&mut bytes).ok()?;
-                        Some(bytes)
-                    };
-                    (t..entries.len())
-                        .step_by(threads)
-                        .map(|i| {
-                            let name = parse(&entries[i], &mut read)
-                                .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
-                            (i, name)
-                        })
-                        .collect()
-                })
+            .filter_map(|t| {
+                std::thread::Builder::new()
+                    .name(format!("darner-pipelines-{t}"))
+                    .spawn_scoped(s, move || {
+                        let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+                        let mut file = BufReader::with_capacity(64 << 10, file);
+                        let mut read = |hash: &[u8; 32]| {
+                            let &(at, len) = places.get(hash)?;
+                            let mut bytes = vec![0u8; len as usize];
+                            file.seek(SeekFrom::Start(at)).ok()?;
+                            file.read_exact(&mut bytes).ok()?;
+                            Some(bytes)
+                        };
+                        (t..entries.len())
+                            .step_by(threads)
+                            .map(|i| {
+                                let name = parse(&entries[i], &mut read)
+                                    .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
+                                (i, name)
+                            })
+                            .collect()
+                    })
+                    .ok()
             })
             .collect();
         for worker in workers {
@@ -550,13 +555,14 @@ pub fn keep_preloaded_library() -> std::io::Result<()> {
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
-    let mut places = HashMap::new();
+    let mut places = FastHashMap::default();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
     });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let mut file = BufReader::with_capacity(64 << 10, file);
     let wanted: HashSet<usize> = which.iter().copied().collect();
-    let mut entries = HashMap::new();
+    let mut entries = FastHashMap::default();
     if walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
@@ -584,11 +590,12 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
 /// `wanted` holds (as the early list writes them), in the file's order.
 #[allow(clippy::type_complexity)]
 pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
-    let mut places = HashMap::new();
+    let mut places = FastHashMap::default();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
     });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let mut file = BufReader::with_capacity(64 << 10, file);
     let mut entries = Vec::new();
     // (A failed read leaves the entries read before it.)
     let _ = walk_pipelines(dir, |_, bytes| {

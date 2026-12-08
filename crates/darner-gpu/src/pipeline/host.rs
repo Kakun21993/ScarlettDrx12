@@ -181,6 +181,16 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+fn normalize_depth_func(depth: &mut D3D12_DEPTH_STENCIL_DESC) {
+    if !(1..=8).contains(&depth.DepthFunc.0) {
+        depth.DepthFunc = if depth.DepthEnable.as_bool() {
+            D3D12_COMPARISON_FUNC_LESS
+        } else {
+            D3D12_COMPARISON_FUNC_ALWAYS
+        };
+    }
+}
+
 impl GraphicsState {
     /// Whether its vertices carry bone indices or weights: a skinned mesh,
     /// in the title a person's skin, hair, clothes, or body.
@@ -214,10 +224,21 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    for bias in [
+                        &mut self.rasterizer.DepthBiasClamp,
+                        &mut self.rasterizer.SlopeScaledDepthBias,
+                    ] {
+                        if !bias.is_finite() {
+                            *bias = 0.0;
+                        }
+                    }
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
+                    normalize_depth_func(&mut self.depth);
                 }
                 21 => {
                     let d = data.cast::<D3D12_DEPTH_STENCIL_DESC1>().read_unaligned();
@@ -232,6 +253,7 @@ impl GraphicsState {
                         FrontFace: d.FrontFace,
                         BackFace: d.BackFace,
                     };
+                    normalize_depth_func(&mut self.depth);
                 }
                 12 => {
                     let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
@@ -242,21 +264,21 @@ impl GraphicsState {
                         layout.pInputElementDescs,
                         layout.NumElements as usize,
                     );
-                    self.names = elements
-                        .iter()
-                        .map(|e| CStr::from_ptr(e.SemanticName.0.cast()).to_owned())
-                        .collect();
-                    self.inputs = elements
-                        .iter()
-                        .zip(&self.names)
-                        .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                    self.names = Vec::with_capacity(elements.len());
+                    for e in elements {
+                        self.names
+                            .push(CStr::from_ptr(e.SemanticName.0.cast()).to_owned());
+                    }
+                    self.inputs = Vec::with_capacity(elements.len());
+                    for (e, name) in elements.iter().zip(&self.names) {
+                        self.inputs.push(D3D12_INPUT_ELEMENT_DESC {
                             SemanticName: PCSTR(name.as_ptr().cast()),
                             Format: DXGI_FORMAT(
                                 crate::resource::pc_format(e.Format.0 as u32) as i32
                             ),
                             ..*e
-                        })
-                        .collect();
+                        });
+                    }
                 }
                 13 => {
                     self.strip_cut =
@@ -301,17 +323,13 @@ impl GraphicsState {
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
-        let inputs: Vec<String> = self
-            .inputs
-            .iter()
-            .zip(&self.names)
-            .map(|(e, name)| {
-                format!(
-                    "{name:?} {} {} {} {} {} {}",
-                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
-                )
-            })
-            .collect();
+        let mut inputs: Vec<String> = Vec::with_capacity(self.inputs.len());
+        for (e, name) in self.inputs.iter().zip(&self.names) {
+            inputs.push(format!(
+                "{name:?} {} {} {} {} {} {}",
+                e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+            ));
+        }
         let bounds = if self.depth_bounds {
             " depth-bounds"
         } else {
@@ -537,20 +555,35 @@ impl HostPipeline {
         let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
         // The root signature the translated shaders' bindings define.
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        let bounded = bounded_root_srvs();
+        let mut param_cap = 0usize;
+        let mut range_cap = 0usize;
+        let mut sampler_cap = 0usize;
+        for &(shader, _) in &stages {
+            let h = &shader.translated()?.host;
+            param_cap += usize::from(h.user_data_dwords() > 0)
+                + h.root_cbvs.len()
+                + h.root_srvs.len()
+                + h.root_uavs.len();
+            if bounded {
+                range_cap += h.root_srvs.len() + h.root_uavs.len();
+            }
+            sampler_cap += h.static_samplers.len();
+        }
+        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::with_capacity(param_cap);
         // The ranges table parameters point at, alive until the root
         // signature is made.
-        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
-        let mut samplers = Vec::new();
-        let mut bound = Vec::new();
+        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::with_capacity(range_cap);
+        let mut samplers = Vec::with_capacity(sampler_cap);
+        let mut bound = Vec::with_capacity(stages.len());
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
+                root_cbvs: Vec::with_capacity(t.root_cbvs.len()),
+                root_srvs: Vec::with_capacity(t.root_srvs.len()),
+                root_uavs: Vec::with_capacity(t.root_uavs.len()),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -651,13 +684,20 @@ impl HostPipeline {
             }
             super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
+                let (filter, max_anisotropy) = crate::sampler::enhance_static_sampler(
+                    s.filter_for_host(aniso_point_mip_supported),
+                    s.max_anisotropy,
+                    s.comparison,
+                    s.min_lod,
+                    s.max_lod,
+                );
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                    Filter: D3D12_FILTER(filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
                     MipLODBias: s.mip_lod_bias_for_host(),
-                    MaxAnisotropy: s.max_anisotropy,
+                    MaxAnisotropy: max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
                     MinLOD: s.min_lod,
@@ -697,13 +737,14 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
+            let cs = code(0);
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
+                CS: cs,
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[code_slice(&cs)], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -809,7 +850,7 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&ms), &code_bytes(&ps)],
+                &[code_slice(&ms), code_slice(&ps)],
                 &state,
             );
             let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
@@ -884,19 +925,22 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::library::name(
-                "graphics rectangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
-                &state,
-            ),
-            None => super::library::name(
-                "graphics",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            ),
+        let name = |gs: Option<&Vec<u8>>| {
+            let (vs, ps) = (code(0), code(1));
+            match gs {
+                Some(gs) => super::library::name(
+                    "graphics rectangles",
+                    &root_blob,
+                    &[code_slice(&vs), code_slice(&ps), &gs[..]],
+                    &state,
+                ),
+                None => super::library::name(
+                    "graphics",
+                    &root_blob,
+                    &[code_slice(&vs), code_slice(&ps)],
+                    &state,
+                ),
+            }
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1168,13 +1212,13 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+/// Borrowed slice of shader bytecode (empty for an absent stage).
+fn code_slice(code: &D3D12_SHADER_BYTECODE) -> &[u8] {
     if code.pShaderBytecode.is_null() {
-        return Vec::new();
+        return &[];
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    // SAFETY: `pShaderBytecode` points at `BytecodeLength` live bytes owned by the shader for this call.
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
 
 /// Whether host pipelines with identical root-signature descriptions on the
@@ -1337,7 +1381,7 @@ unsafe impl Send for CachedRootSig {}
 // SAFETY: as above; concurrent readers only clone `root` and `blob`.
 unsafe impl Sync for CachedRootSig {}
 
-type RootSigMap = std::collections::HashMap<Box<[u32]>, CachedRootSig>;
+type RootSigMap = darner_core::FastHashMap<Box<[u32]>, CachedRootSig>;
 
 static ROOT_SIGNATURES: std::sync::RwLock<Option<RootSigMap>> = std::sync::RwLock::new(None);
 
@@ -1412,7 +1456,7 @@ fn root_signature_in(
     if let Some(key) = key {
         let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
         let entry = guard
-            .get_or_insert_with(std::collections::HashMap::new)
+            .get_or_insert_with(darner_core::FastHashMap::default)
             .entry(key.into_boxed_slice())
             .or_insert_with(|| CachedRootSig {
                 _device: device.clone(),
@@ -3525,5 +3569,80 @@ mod tests {
         // SAFETY: valid graphics PSO desc.
         unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) }
             .expect("color-only stream with ForcedSampleCount=1 must build PSO");
+    }
+
+    #[test]
+    fn depth_comparison_and_bias_sanitization_preserve_standard_and_reversed_z() {
+        for func in [
+            D3D12_COMPARISON_FUNC_LESS,
+            D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            D3D12_COMPARISON_FUNC_GREATER,
+            D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        ] {
+            let depth = [
+                11u32,
+                1,
+                D3D12_DEPTH_WRITE_MASK_ALL.0 as u32,
+                func.0 as u32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            let raster = D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_BACK,
+                DepthBias: -4,
+                DepthBiasClamp: 0.01,
+                SlopeScaledDepthBias: -1.5,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            #[repr(C)]
+            struct Stream {
+                depth: [u32; 14],
+                raster_kind: u32,
+                raster: D3D12_RASTERIZER_DESC,
+            }
+            let stream = Stream { depth, raster_kind: 10, raster };
+            // SAFETY: packed sequence of initialized stream subobjects.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(std::ptr::from_ref(&stream).cast::<u8>(), size_of_val(&stream))
+            };
+            let state = super::super::read_stream_graphics(bytes);
+            assert_eq!(state.depth.DepthFunc, func);
+            assert_eq!(state.rasterizer.DepthBias, -4);
+            assert_eq!(state.rasterizer.DepthBiasClamp, 0.01);
+            assert_eq!(state.rasterizer.SlopeScaledDepthBias, -1.5);
+        }
+
+        // Invalid 0 DepthFunc normalizes to LESS (enabled) / ALWAYS (disabled); non-finite bias zeroes.
+        let bad_depth = [11u32, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let bad_raster = D3D12_RASTERIZER_DESC {
+            DepthBiasClamp: f32::NAN,
+            SlopeScaledDepthBias: f32::INFINITY,
+            ..Default::default()
+        };
+        #[repr(C)]
+        struct BadStream {
+            depth: [u32; 14],
+            raster_kind: u32,
+            raster: D3D12_RASTERIZER_DESC,
+        }
+        let bad = BadStream { depth: bad_depth, raster_kind: 10, raster: bad_raster };
+        // SAFETY: packed sequence of initialized stream subobjects.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(std::ptr::from_ref(&bad).cast::<u8>(), size_of_val(&bad))
+        };
+        let sanitized = super::super::read_stream_graphics(bytes);
+        assert_eq!(sanitized.depth.DepthFunc, D3D12_COMPARISON_FUNC_LESS);
+        assert_eq!(sanitized.rasterizer.DepthBiasClamp, 0.0);
+        assert_eq!(sanitized.rasterizer.SlopeScaledDepthBias, 0.0);
     }
 }
