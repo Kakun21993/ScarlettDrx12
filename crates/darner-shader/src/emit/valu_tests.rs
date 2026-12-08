@@ -2658,6 +2658,47 @@ fn table_buffer(kind: ResourceType, entry: u32) -> UsedResource {
 #[test]
 fn unaligned_raw_table_views_add_the_remainder_and_obey_logical_bounds() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    super::shader::with_view_start_fast(false, unaligned_raw_table_views);
+}
+
+/// DARNER_VIEW_START_FAST: the same reads and writes, as the card runs them,
+/// for views that start early (bias 4, 8, 12) and an aligned one (16), with
+/// the negative offset that must stay out of the view.
+#[test]
+fn fast_view_starts_add_the_remainder_and_obey_logical_bounds() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    super::shader::with_view_start_fast(true, unaligned_raw_table_views);
+}
+
+/// DARNER_VIEW_START_FAST: no size query and no select on the address of
+/// any access; the remainder (0 for an aligned view) is still added to
+/// every access, after a minimum.
+#[test]
+fn fast_view_starts_skip_the_size_query_and_the_address_selects() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if !super::view_start_remainder() {
+        return;
+    }
+    let (body, used) = unaligned_raw_table_body();
+    let census = |fast: bool| {
+        let shader = super::shader::with_view_start_fast(fast, || {
+            super::bitcode::census::counting(|| build_table_typed_cs(&body, used.clone()))
+        }).expect("lower");
+        let counts = super::bitcode::census::take(&shader.dxil).expect("census of the module").counts;
+        let kind = |name: &str| counts[super::bitcode::census::KINDS.iter().position(|k| *k == name).unwrap()];
+        (kind("dimensions"), kind("select") + kind("guard_select"), kind("buffer_load") + kind("buffer_store"))
+    };
+    let (dims, selects, accesses) = census(false);
+    let (fast_dims, fast_selects, fast_accesses) = census(true);
+    assert!(dims > 0, "the checked path asks each view's size");
+    assert_eq!(fast_dims, 0, "the fast path asks no view's size");
+    assert_eq!(fast_accesses, accesses, "the same accesses");
+    // The checked path picks each address by a select; the fast path adds.
+    assert!(selects > 0, "the checked path selects addresses");
+    assert_eq!(fast_selects, 0, "the fast path selects no address ({accesses} accesses)");
+}
+
+fn unaligned_raw_table_body() -> (Vec<u32>, Vec<UsedResource>) {
     let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
     body.extend(s_load_dwordx4_off(12, 4, 32));
     body.extend(s_load_dwordx4_off(16, 4, 64));
@@ -2678,10 +2719,17 @@ fn unaligned_raw_table_views_add_the_remainder_and_obey_logical_bounds() {
     for entry in &mut used {
         entry.stride = 4;
     }
+    (body, used)
+}
+
+fn unaligned_raw_table_views() {
+    let (body, used) = unaligned_raw_table_body();
     let shader = build_table_typed_cs(&body, used).expect("lower");
     assert!(shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES));
+    let mut ran = 0;
     for (label, warp) in [("hardware", false), ("WARP", true)] {
         let Ok(host) = Host::new(warp) else { continue };
+        ran += 1;
         let (root, pso) = host.compute_pipeline(&shader).expect("pipeline with view metadata");
         for stride in [4u32, 8, 12, 24, 36, 68, 16, 4] {
             let first = (stride & !15) / 4;
@@ -2713,6 +2761,7 @@ fn unaligned_raw_table_views_add_the_remainder_and_obey_logical_bounds() {
             assert_eq!(words[0], expected, "{label} stride {stride} writes and guard bytes");
         }
     }
+    assert!(ran > 0, "no device ran the views");
 }
 
 #[test]
