@@ -24,7 +24,7 @@ impl Lower<'_> {
         props: (u32, u32),
         buffer: bool,
     ) -> Result<V, Why> {
-        if !buffer || self.x.res.waterfall.loads.contains(&site) {
+        if !buffer || self.x.res.waterfall.loads.contains(&site) || self.own_lane.loads.contains(&site) {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;

@@ -470,6 +470,31 @@ pub fn hw_rt_cap() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_CAP").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_own_lane`], for its thread only.
+    pub(crate) static TEST_HW_RT_OWN_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_HW_RT_OWN_LANE` (off unless `1`): with [`hw_rt`], a first-lane read
+/// (`v_readfirstlane_b32`) inside a lifted query's candidate callback gives the
+/// lane's own value, and a scalar descriptor load at an address made from such
+/// a read is indexed non-uniformly (`NonUniformResourceIndex`). On the console
+/// the wave walks the top level together, so every lane in the callback sits
+/// on the same candidate and the first lane's material is everyone's; each
+/// host lane's `Proceed` loop has a candidate of its own, and the first lane's
+/// material alpha-tested the other lanes' triangles (dark stripes in the
+/// distant ray-traced shadows of trees and grass). `rayquery::own_lane`. Part
+/// of the translation: the shader cache keys on it.
+pub fn hw_rt_own_lane() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_OWN_LANE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_OWN_LANE").is_some_and(|v| v == "1"))
+}
+
 /// `DARNER_HW_RT_FORM` (`auto`, the default; `folded`: as before): with
 /// [`hw_rt`], a console wave64 compute program that the ladder folds for a
 /// 32-lane host ([`crate::fold`]) and one of whose structure walks the

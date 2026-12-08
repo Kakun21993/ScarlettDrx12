@@ -987,6 +987,9 @@ struct Lower<'a> {
     group_sync_blocks: Vec<usize>,
     /// The lifted ray queries (`DARNER_HW_RT=1`, [`rayquery`]); empty otherwise.
     rq: rayquery::Plan,
+    /// `DARNER_HW_RT_OWN_LANE`: the first-lane reads in the lifted queries' callbacks that give
+    /// the lane's own value, and the scalar loads made from them ([`rayquery::OwnLane`]).
+    own_lane: rayquery::OwnLane,
     /// `RayQuery` handle per lifted query.
     rq_handles: HashMap<usize, V>,
     /// Selector join per merged query ([`rayquery::MergedQuery`]).
@@ -3314,6 +3317,7 @@ impl<'a> Lower<'a> {
             tlas_srvs: rq.tlas_bindings.clone(),
             table_cbv_plan: None,
             table_cbvs: Vec::new(),
+            own_lane: rayquery::own_lane(p, &rq),
             rq,
             rq_handles: HashMap::new(),
             rq_merge_phis: HashMap::new(),
@@ -10821,8 +10825,9 @@ impl<'a> Lower<'a> {
         if let Some(value) = a.dynamic {
             let mut d = self.i32_of(value)?;
             // A term held per lane reached the address through
-            // `v_readfirstlane_b32`: the first lane's.
-            let per_lane = self.def_block.get(&value).is_some_and(|&b| {
+            // `v_readfirstlane_b32`: the first lane's (the lane's own in a lifted query's
+            // callback, `DARNER_HW_RT_OWN_LANE`).
+            let per_lane = !self.own_lane.loads.contains(&self.cur_site) && self.def_block.get(&value).is_some_and(|&b| {
                 let writes = |i: &Inst| i.writes.iter().any(|w| w.1 == value && matches!(w.0, Reg::V(_)));
                 self.x.p.blocks[b].insts.iter().any(writes)
             });
@@ -11673,6 +11678,13 @@ impl<'a> Lower<'a> {
         self.end_guarded(at, &[]);
     }
 
+    /// Whether a scalar load `src` is made of (a leaf) reads at an address made from a lifted
+    /// query callback's first-lane read: the lane's own ([`rayquery::OwnLane`]).
+    fn own_lane_source(&self, src: &Source) -> bool {
+        !self.own_lane.loads.is_empty()
+            && src.leaves().iter().any(|l| matches!(l, Source::Loaded { load, .. } if self.own_lane.loads.contains(load)))
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -11691,8 +11703,10 @@ impl<'a> Lower<'a> {
                 // (ported) the word through a table's list (`DARNER_PORTED_SLOT_TABLES`), noted
                 let index = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
+                // each lane's own entry (see `resource::Waterfall`); so does a
+                // load at an address made from a lifted query callback's
+                // first-lane read (`DARNER_HW_RT_OWN_LANE`, `rayquery::OwnLane`).
+                let per_lane = self.x.res.waterfall.loads.contains(load) || self.own_lane.loads.contains(load);
                 let mark_key = (!sampler).then(|| self.loaded_mark_key(*load, *first));
                 let h = self.source_heap_handle(src, index, sampler, per_lane, props, mark_key);
                 self.handles.insert(key, h);
@@ -11740,7 +11754,7 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
-                let per_lane = self.split_join(src)?;
+                let per_lane = self.own_lane_source(src) || self.split_join(src)?;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let phi = self.listed(src, phi, sampler, props);
                 Ok(self.source_heap_handle(src, phi, sampler, per_lane, props, None))
@@ -11763,7 +11777,8 @@ impl<'a> Lower<'a> {
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let index = self.listed(src, index, sampler, props);
                 let mark_key = (!sampler).then_some(MarkKey::Select(*scc, a, fa, b, fb));
-                Ok(self.source_heap_handle(src, index, sampler, false, props, mark_key))
+                let per_lane = self.own_lane_source(src);
+                Ok(self.source_heap_handle(src, index, sampler, per_lane, props, mark_key))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -13901,6 +13916,13 @@ impl<'a> Lower<'a> {
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
+            }
+            "v_readfirstlane_b32" if self.own_lane.reads.contains(&self.cur_site) => {
+                // `DARNER_HW_RT_OWN_LANE`: in a lifted query's candidate callback each lane's
+                // `Proceed` loop has a candidate of its own, where the console's lanes all
+                // shared one: the lane's own value ([`rayquery::OwnLane`]).
+                let a = s(self, 0)?;
+                int(self, a)
             }
             "v_readfirstlane_b32"
                 if inst

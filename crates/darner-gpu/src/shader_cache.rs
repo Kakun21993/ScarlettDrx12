@@ -119,7 +119,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 70] = [
+const KEYED: [&str; 71] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -196,6 +196,8 @@ const KEYED: [&str; 70] = [
     "DARNER_JOIN_EDGES",
     // (a folded program whose walks are refused in the wave-wide branches instead)
     "DARNER_HW_RT_FORM",
+    // (a lifted query callback's first-lane reads the lane's own, `hw_rt_own_lane`; off unless 1)
+    "DARNER_HW_RT_OWN_LANE",
 ];
 
 /// What identifies a translation beside its container: the translator

@@ -4503,6 +4503,118 @@ fn callback_sites(p: &Program, cb: &Callback) -> Vec<Site> {
     }
 }
 
+/// `DARNER_HW_RT_OWN_LANE=1` ([`super::super::hw_rt_own_lane`], off by default): what in a
+/// lifted query's candidate callback is each lane's own.
+///
+/// On the console the wave walks the top level together: every lane that runs the callback
+/// sits on the same candidate, so the compiler takes the candidate's material and UV-matrix
+/// indices from the first lane (`v_readfirstlane_b32`) and the texture's descriptor by a scalar
+/// load at an address made from them. On the host each lane's `Proceed` loop has a candidate of
+/// its own: the first lane's read would alpha-test every lane's triangle with that lane's
+/// material. So each such read gives the lane's own value, and a scalar descriptor load whose
+/// address is made from one is indexed non-uniformly (as a waterfall loop's are).
+#[derive(Default, Debug)]
+pub(super) struct OwnLane {
+    /// `v_readfirstlane_b32` sites inside a callback: the lane's own value.
+    pub reads: HashSet<Site>,
+    /// Scalar loads (`s_load_*`, `s_buffer_load_*`) whose address is made from one of
+    /// `reads`, through scalar instructions: a descriptor they read differs between lanes.
+    pub loads: HashSet<Site>,
+}
+
+/// [`OwnLane`] of the lifted queries of `plan` (empty with the switch off).
+pub(super) fn own_lane(p: &Program, plan: &Plan) -> OwnLane {
+    if !super::super::hw_rt_own_lane() {
+        return OwnLane::default();
+    }
+    let sites: HashSet<Site> = plan
+        .query_list
+        .iter()
+        .filter_map(|q| q.callback.as_ref())
+        .flat_map(|cb| callback_sites(p, cb))
+        .collect();
+    let own = own_lane_in(p, &sites);
+    #[cfg(test)]
+    {
+        let at = |s: &Site| p.blocks[s.0].insts[s.1].machine.offset;
+        let mut reads: Vec<usize> = own.reads.iter().map(at).collect();
+        let mut loads: Vec<usize> = own.loads.iter().map(at).collect();
+        reads.sort_unstable();
+        loads.sort_unstable();
+        TEST_LAST_OWN_LANE.with(|l| l.borrow_mut().push((reads, loads)));
+    }
+    own
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the byte offsets of each [`own_lane`]'s reads and loads on this thread.
+    pub(in crate::emit) static TEST_LAST_OWN_LANE: std::cell::RefCell<Vec<(Vec<usize>, Vec<usize>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: [`own_lane_in`]'s reads and loads, sorted.
+#[cfg(test)]
+pub(in crate::emit) fn test_own_lane(p: &Program, sites: &HashSet<Site>) -> (Vec<Site>, Vec<Site>) {
+    let own = own_lane_in(p, sites);
+    let mut reads: Vec<Site> = own.reads.into_iter().collect();
+    let mut loads: Vec<Site> = own.loads.into_iter().collect();
+    reads.sort_unstable();
+    loads.sort_unstable();
+    (reads, loads)
+}
+
+/// [`OwnLane`] for the callback instructions `sites` of `p`.
+fn own_lane_in(p: &Program, sites: &HashSet<Site>) -> OwnLane {
+    let mut out = OwnLane::default();
+    let lane_mask = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(_)) && !lane_mask(r);
+    let mut own: HashSet<Value> = HashSet::new();
+    for &(b, i) in sites {
+        let inst = &p.blocks[b].insts[i];
+        if inst.name() == "v_readfirstlane_b32" {
+            out.reads.insert((b, i));
+            own.extend(inst.writes.iter().filter(|w| scalar(w.0)).map(|w| w.1));
+        }
+    }
+    if own.is_empty() {
+        return out;
+    }
+    // What scalar instructions make of them (a VALU's result is per lane already, and its
+    // scalar writes are lane masks).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &p.blocks {
+            for phi in &block.phis {
+                if scalar(phi.reg) && phi.args.iter().any(|a| own.contains(a)) {
+                    changed |= own.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                if matches!(inst.fields, Fields::Valu(_)) || !inst.reads.iter().any(|r| own.contains(&r.1)) {
+                    continue;
+                }
+                for w in inst.writes.iter().filter(|w| scalar(w.0)) {
+                    changed |= own.insert(w.1);
+                }
+            }
+        }
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let name = inst.name();
+            if matches!(inst.fields, Fields::Smem { .. })
+                && (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
+                && inst.reads.iter().any(|r| own.contains(&r.1))
+            {
+                out.loads.insert((b, i));
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Step 8: Live-Out & User Accumulator Classification
 // ---------------------------------------------------------------------------

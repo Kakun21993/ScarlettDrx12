@@ -1188,7 +1188,7 @@ fn safe_start() -> bool {
 }
 
 /// The version of the settings file this build writes (`SETTINGS_VERSION_KEY`).
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 /// A `DARNER_MENU_` name: kept in the file by the menu, never a switch of the run.
 const SETTINGS_VERSION_KEY: &str = "DARNER_MENU_SETTINGS_VERSION";
 const UPDATE_CHECK: &str = "DARNER_UPDATE_CHECK";
@@ -1276,6 +1276,32 @@ fn players_own(key: &str) -> bool {
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
 }
 
+/// What the reset of settings version 3 keeps: how the player plays (controls, pads, mouse and
+/// keys, sound, language of prompts), which card, and the housekeeping choices. The picture,
+/// the look, the stats panel and every engine switch go: this build's defaults replace them.
+fn kept_at_reset(key: &str) -> bool {
+    const PREFIXES: &[&str] = &["DARNER_MNK", "DARNER_MOUSE_", "DARNER_WHEEL_", "DARNER_MAP_DRAG_", "DARNER_PAD_", "DARNER_DS_"];
+    const NAMES: &[&str] = &[
+        "DARNER_ADAPTER",
+        UPDATE_CHECK,
+        "DARNER_CONTROLS",
+        "DARNER_NATIVE_MOUSE",
+        "DARNER_VEHICLE_AUTO_CENTER",
+        "DARNER_IME_ENGLISH",
+        "DARNER_PROMPTS",
+        "DARNER_GENERIC_PADS",
+        "DARNER_DUALSENSE",
+        "DARNER_HID_PADS",
+        "DARNER_KEY_STICK_MENU",
+        "DARNER_DSP_GAIN",
+        "DARNER_HUD_SIDE",
+        "DARNER_SHOW_CONSOLE",
+        "DARNER_KEEP_AWAKE",
+        "DARNER_PAUSE_IDLE_SECS",
+    ];
+    players_own(key) && (PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key))
+}
+
 /// What a settings file of `text` becomes for this build, and the lines taken
 /// out: `None` when it is of this version already (or newer). Every other
 /// line stays as it is, in its place; the version line goes last.
@@ -1295,7 +1321,7 @@ pub(crate) fn migrated(text: &str) -> Option<(String, Vec<String>)> {
     for line in text.lines() {
         match key_of(line) {
             Some(k) if k == SETTINGS_VERSION_KEY => {}
-            Some(k) if k.starts_with("DARNER_") && !players_own(&k) => gone.push(line.trim().to_owned()),
+            Some(k) if k.starts_with("DARNER_") && !kept_at_reset(&k) => gone.push(line.trim().to_owned()),
             _ => {
                 kept.push_str(line);
                 kept.push_str("\r\n");
@@ -1332,7 +1358,9 @@ fn migrate_settings(file: &Path) -> Vec<String> {
     let Some((new, gone)) = migrated(&text) else { return Vec::new() };
     // The player decides: asked once, with the lines named. "No" keeps every
     // line and only notes the version, so the question does not come again.
-    if !gone.is_empty() && !ask_reset(&gone) {
+    // Version 3 asks nothing: so much changed under the picture rows that every start of this
+    // build begins from its tested defaults (`DARNER_SETTINGS_ASK=1` brings the question back).
+    if !gone.is_empty() && std::env::var("DARNER_SETTINGS_ASK").as_deref() == Ok("1") && !ask_reset(&gone) {
         let mut same = text.clone();
         if !same.is_empty() && !same.ends_with('\n') {
             same.push_str("\r\n");
@@ -1354,7 +1382,7 @@ fn migrate_settings(file: &Path) -> Vec<String> {
         return Vec::new();
     }
     let mut said = vec![format!(
-        "Settings updated for this version: {} engine switch line(s) were removed so the tested defaults apply (your file as it was: darner-settings.txt.before-v{SETTINGS_VERSION}):",
+        "Settings reset for this version: {} line(s) were removed so the tested defaults apply; controls and input choices are kept (your file as it was: darner-settings.txt.before-v{SETTINGS_VERSION}):",
         gone.len()
     )];
     said.extend(gone.iter().map(|l| format!("  {l}")));
@@ -1581,7 +1609,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // the player saved, the environment and `--set`, so that the bare exe runs as the test runs do.
     if !cfg!(test) && std::env::var("DARNER_TEST_PROFILE").as_deref() != Ok("0") {
         for (k, v) in TEST_PROFILE {
-            if saved(k).is_none() && std::env::var_os(k).is_none() {
+            // A start from the menu's restart inherits what the start before it set: a value that is
+            // the profile's own is not the player's, or every other start would run without the profile.
+            let own = std::env::var(k).map_or(true, |had| had == *v);
+            if saved(k).is_none() && own {
                 s.insert((*k).to_owned(), (*v).to_owned());
             }
         }
@@ -1989,6 +2020,31 @@ fn amd_loss_guard(guard: Option<&str>, upload_heaps: impl FnOnce() -> bool) -> V
 }
 
 /// The switches a test build starts with (`settings`): the bench configuration and what is under test.
+/// The picture and comfort choices a start has when the player saved none of their own: what
+/// the build was play-tested with (native 2560x1440 through DLAA, hardware ray tracing, high
+/// textures, no frame generation). Under the saved file, see `play`.
+const PLAY_DEFAULTS: &[(&str, &str)] = &[
+    ("DARNER_MENU_CONSOLE", "series-x"),
+    ("DARNER_MENU_PRESET", "custom"),
+    ("DARNER_MENU_RES", "1080to1440"),
+    ("DARNER_MENU_DLSS", "dlaa"),
+    ("DARNER_MENU_FRAMEGEN", "0"),
+    ("DARNER_MENU_FG_TYPE", "auto"),
+    ("DARNER_MENU_RT", "hardware"),
+    ("DARNER_TEXTURE_QUALITY", "high"),
+    ("DARNER_REFLEX", "boost"),
+    ("DARNER_GPU_UPLOAD", "0"),
+    ("DARNER_AMBIENT", "0.8"),
+    ("DARNER_AMBIENT_AIR", "1"),
+    ("DARNER_WATER_LIGHT", "1"),
+    ("DARNER_NO_VIGNETTE", "1"),
+    ("DARNER_NO_AIM_VIGNETTE", "1"),
+    ("DARNER_NO_SCREEN_GRADIENT", "1"),
+    ("DARNER_NO_SCREEN_OVERLAY", "1"),
+    ("DARNER_NO_LENS_FLARE", "1"),
+    ("DARNER_NO_DOF", "1"),
+];
+
 const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_PORTED_CORE_UPLOAD", "1"),
     ("DARNER_PORTED_CORE_TRACK", "1"),
@@ -1997,7 +2053,7 @@ const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_PORTED_CORE_CONST", "1"),
     ("DARNER_PORTED_CORE_DESC", "1"),
     ("DARNER_HEAP_TWIN", "0"),
-    ("DARNER_LEAVE_OUT", "0"),
+    ("DARNER_LEAVE_OUT", "a1b20bc47e3c9597,e8c962358d862e3f,17829ac71aab4e8d,afeea48bbb9913ad"),
     ("DARNER_MEMORY_REPORT", "1"),
     ("DARNER_PORTED_OWNED_MEMORY", "1"),
     ("DARNER_PORTED_CORE_OWNED_READS", "1"),
@@ -2021,8 +2077,6 @@ const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_PREMAKE_DRAWN", "1"),
     ("DARNER_HEAP_ONE", "1"),
     ("DARNER_STALL_SAMPLE_MS", "250"),
-    ("DARNER_PORTED_SHADER_REPLACE", "1"),
-    ("DARNER_SHADER_REPLACE", "C:/b/shader-replace-water"),
 ];
 
 /// Whether the game's card has GPU upload heaps, asked by a process of our own (`darner
@@ -2752,6 +2806,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     #[cfg(windows)]
     offer_auto_detect(&home);
     let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // The build's own picture defaults stand under what the player saved: a line of the file
+    // (an empty one too: F1's "unset") wins, as does `DARNER_PLAY_DEFAULTS=0`.
+    if !cfg!(test) && std::env::var("DARNER_PLAY_DEFAULTS").as_deref() != Ok("0") {
+        let own: Vec<(String, String)> = PLAY_DEFAULTS
+            .iter()
+            .filter(|(k, _)| !menu.iter().any(|(had, _)| had == k))
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        menu.splice(0..0, own);
+    }
     // After the settings file is read: its `DARNER_UPDATE_CHECK=0` (and `--set`'s) count too.
     let update_check = std::env::var(UPDATE_CHECK).ok();
     check_for_update(update_check_off(&menu, &o.more, update_check.as_deref()));
@@ -3312,26 +3376,17 @@ mod tests {
     }
 
     #[test]
-    fn an_older_settings_file_loses_its_engine_switches_once() {
-        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\n";
+    fn an_older_settings_file_is_reset_once_and_keeps_the_controls() {
+        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_AMBIENT=0.8\r\nDARNER_CONTROLS=gamepad\r\nDARNER_PAD_BUTTONS=a\r\nDARNER_UPDATE_CHECK=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n";
         let (new, gone) = migrated(old).unwrap();
-        assert_eq!(
-            new,
-            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
-        );
-        assert_eq!(gone, ["DARNER_ALIAS_TARGETS=0", "DARNER_TEX_PARK=", "DARNER_RELAY=2"]);
+        assert_eq!(new, "# Saved\r\nDARNER_CONTROLS=gamepad\r\nDARNER_PAD_BUTTONS=a\r\nDARNER_UPDATE_CHECK=0\r\nDARNER_MENU_SETTINGS_VERSION=3\r\n");
+        assert_eq!(gone, ["DARNER_MENU_RES=1440", "DARNER_ALIAS_TARGETS=0", "DARNER_AMBIENT=0.8"]);
         assert!(migrated(&new).is_none());
-        // Set by hand again afterwards: the player's line stays.
-        assert!(migrated(&format!("{new}DARNER_ALIAS_TARGETS=0\r\n")).is_none());
-        // A file of version 1 (the test build's question) is asked once more: the rule is wider now.
-        let (again, more) = migrated("DARNER_MENU_SETTINGS_VERSION=1\r\nDARNER_THIN=1\r\nDARNER_MENU_RT=off\r\n").unwrap();
-        assert_eq!((again.as_str(), more), ("DARNER_MENU_RT=off\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", vec!["DARNER_THIN=1".to_owned()]));
+        // Chosen again afterwards: the player's lines stay.
+        assert!(migrated(&format!("{new}DARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\n")).is_none());
         // Nothing to take out: only the version is added.
-        let (plain, none) = migrated("DARNER_MENU_RES=1440\r\nDARNER_LOG=warn,darner_gpu::streamline=info\r\n").unwrap();
-        assert_eq!(
-            plain,
-            "DARNER_MENU_RES=1440\r\nDARNER_LOG=warn,darner_gpu::streamline=info\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
-        );
+        let (plain, none) = migrated("DARNER_CONTROLS=gamepad\r\n").unwrap();
+        assert_eq!(plain, "DARNER_CONTROLS=gamepad\r\nDARNER_MENU_SETTINGS_VERSION=3\r\n");
         assert!(none.is_empty());
     }
 

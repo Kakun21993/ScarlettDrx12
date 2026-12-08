@@ -443,6 +443,107 @@ fn a_register_taken_over_for_another_value_is_no_copy_of_the_hit() {
     assert_eq!(rayquery::test_ptr_copies(&p), [true, true, false, true]);
 }
 
+/// `DARNER_HW_RT_OWN_LANE`: a first-lane read inside a lifted query's callback is the lane's own,
+/// and so is a scalar load at an address made from it (through scalar instructions); a
+/// first-lane read outside the callback and a load made from that keep the first lane's.
+#[test]
+fn rayquery_callback_first_lane_reads_are_the_lanes_own() {
+    use crate::fold::{Asm, int, sgpr, vgpr};
+    use crate::gfx10::{Encoding, NULL};
+    // GFX10 SMEM: `s_load_dwordx8 s[sdata:+7], s[0:1], s<soffset>`.
+    let s_load_x8 = |a: &mut Asm, sdata: u32, soffset: u32| {
+        let op = u32::from(crate::gfx10::opcode(Encoding::Smem, "s_load_dwordx8").expect("s_load_dwordx8"));
+        a.words.push(0b11_1101 << 26 | op << 18 | sdata << 6);
+        a.words.push(soffset << 25);
+    };
+    let mut a = Asm::default();
+    a.vop1("v_readfirstlane_b32", 4, vgpr(0)); // the callback's: the material index
+    a.sop2("s_lshl_b32", 5, sgpr(4), int(5));
+    s_load_x8(&mut a, 8, 5); // the texture's descriptor at that index
+    a.vop1("v_readfirstlane_b32", 6, vgpr(1)); // outside the callback
+    s_load_x8(&mut a, 16, 6);
+    s_load_x8(&mut a, 24, u32::from(NULL)); // at a fixed place
+    a.sopp("s_endpgm", 0);
+    let code: Vec<u8> = a.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 8).expect("ir::build");
+    let site = |name: &str, n: usize| -> (usize, usize) {
+        p.blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, blk)| blk.insts.iter().enumerate().map(move |(i, inst)| ((b, i), inst.name())))
+            .filter(|(_, x)| *x == name)
+            .nth(n)
+            .unwrap_or_else(|| panic!("{name} #{n}"))
+            .0
+    };
+    let (first, second) = (site("v_readfirstlane_b32", 0), site("v_readfirstlane_b32", 1));
+    let shift = site("s_lshl_b32", 0);
+    let loads = [site("s_load_dwordx8", 0), site("s_load_dwordx8", 1), site("s_load_dwordx8", 2)];
+    let callback: std::collections::HashSet<_> = [first, shift, loads[0]].into_iter().collect();
+    let (reads, own_loads) = rayquery::test_own_lane(&p, &callback);
+    assert_eq!(reads, [first], "only the callback's first-lane read");
+    assert_eq!(own_loads, [loads[0]], "only the load made from it");
+    assert!(!own_loads.contains(&site("s_load_dwordx8", 1)) && reads.iter().all(|&r| r != second));
+    // No callback, nothing of its own.
+    let (reads, own_loads) = rayquery::test_own_lane(&p, &std::collections::HashSet::new());
+    assert!(reads.is_empty() && own_loads.is_empty());
+}
+
+/// The distant ray-traced shadow programs (in the folders of [`ported_rt_dirs`]): with
+/// `DARNER_HW_RT=1` their callbacks' first-lane reads and the loads made from them (byte
+/// offsets), and that the program with `DARNER_HW_RT_OWN_LANE` differs from the one without and
+/// validates. Prints hashes, offsets and counts only.
+#[test]
+#[ignore = "reads the title's programs (DARNER_PORTED_RT_SHADERS)"]
+fn rayquery_own_lane_on_the_distant_shadow_programs() {
+    struct OwnLane(Option<bool>);
+    impl Drop for OwnLane {
+        fn drop(&mut self) {
+            super::TEST_HW_RT_OWN_LANE.set(self.0);
+        }
+    }
+    let dirs = ported_rt_dirs();
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    let mut seen = 0;
+    for hash in ["a1b20bc47e3c9597", "e8c962358d862e3f", "17829ac71aab4e8d", "afeea48bbb9913ad"] {
+        let name = format!("{hash}.compute.cdxil");
+        let Some(bytes) = dirs.iter().find_map(|d| std::fs::read(d.join(&name)).ok()) else {
+            eprintln!("OWN-LANE {hash}: not found");
+            continue;
+        };
+        seen += 1;
+        let _hw = HwRt::on(true);
+        let translate = |on: bool| {
+            let _g = OwnLane(super::TEST_HW_RT_OWN_LANE.replace(Some(on)));
+            rayquery::TEST_LAST_OWN_LANE.with(|l| l.borrow_mut().clear());
+            super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            let r = super::translate(&bytes);
+            let nonuniform = super::shader::HEAP_HANDLES.with(|h| h.borrow().iter().filter(|x| x.1).count());
+            (r, rayquery::TEST_LAST_OWN_LANE.with(|l| l.borrow().clone()), nonuniform)
+        };
+        let (off, _, nu_off) = translate(false);
+        let (on, found, nu_on) = translate(true);
+        eprintln!("OWN-LANE {hash}: non-uniform heap handles made {nu_off} -> {nu_on} (all lowerings tried)");
+        let fmt = |v: &[usize]| v.iter().map(|o| format!("{o:#x}")).collect::<Vec<_>>().join(",");
+        for (reads, loads) in &found {
+            eprintln!("OWN-LANE {hash}: reads [{}] loads [{}]", fmt(reads), fmt(loads));
+        }
+        let (Ok(off), Ok(mut on)) = (off, on) else {
+            panic!("{hash}: a translation failed");
+        };
+        eprintln!(
+            "OWN-LANE {hash}: lifted {}/{}; program changed: {}",
+            on.ray_queries.lifted(),
+            on.ray_queries.found(),
+            on.dxil != off.dxil
+        );
+        if let Some(v) = validator.as_mut() {
+            v.validate(&mut on.dxil).unwrap_or_else(|e| panic!("{hash}: {e}"));
+        }
+    }
+    eprintln!("OWN-LANE: {seen} of 4 programs found in {dirs:?}");
+}
+
 /// `cargo test -p darner-shader --features host rayquery_tests -- --ignored --nocapture`
 /// with `DARNER_KNOWN_SHADERS` the path of a local `known-shaders.bin`
 /// (`DARNER_KNOWN_SHADERS_ONLY=<hash>,...`: only the programs of those hashes).

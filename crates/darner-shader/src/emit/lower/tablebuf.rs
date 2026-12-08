@@ -205,8 +205,9 @@ impl Lower<'_> {
         }
         let a = self.scalar[&load];
         let slot = self.x.native.layout[a.param].slot;
+        let own = self.own_lane.loads.contains(&load);
         let sites = &mut self.table_sites;
-        if a.dynamic.is_some() || a.dynamic2.is_some() || self.x.res.waterfall.loads.contains(&load) {
+        if a.dynamic.is_some() || a.dynamic2.is_some() || self.x.res.waterfall.loads.contains(&load) || own {
             sites.lane_index += 1;
             return None;
         }
