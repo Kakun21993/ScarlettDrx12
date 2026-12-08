@@ -9761,6 +9761,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::ported_core_const::log(frames);
+    crate::ported_core_owned_reads::log(frames);
     card_copy::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -9806,6 +9807,7 @@ mod panel;
 mod overlay;
 mod specs;
 pub(crate) mod place;
+mod owned_constants;
 mod pacing;
 mod smooth;
 // Its judging is tested in every build; the present path that drives it is
