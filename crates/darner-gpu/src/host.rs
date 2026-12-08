@@ -6571,6 +6571,8 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// Readback objects' ranges noted and copied back (`ported_core_readback`).
+    ported_readback: ported_core_readback::Noted,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -6667,6 +6669,7 @@ impl Deferred {
         self.backs.trim();
         self.back_wanted.clear();
         self.texture_backs.clear();
+        self.ported_readback.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.skipped_heap_pass = false;
@@ -9842,6 +9845,8 @@ pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
 mod heapfeed;
+/// Readback objects copied back behind their writers (`DARNER_PORTED_CORE_READBACK`, from the port source).
+pub(crate) mod ported_core_readback;
 /// The mip handles' copies ahead of a submission (`crate::mips`, from the port source).
 mod mipsend;
 pub(crate) mod watch_pipe;
@@ -10083,6 +10088,7 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
+    ported_core_readback::land(list);
     for (buffer, at, shape) in &list.deferred().backs {
         let crate::resource::ReadbackRows { row, rows, depth, pitch, slice_pitch } = *shape;
         let stride = row.next_multiple_of(256);
@@ -13467,6 +13473,9 @@ impl Host {
         }
         if let Some(ap) = async_preludes {
             ap.join(&mut lists);
+        }
+        if let Some(behind) = ported_core_readback::behind(self, runs, this_submission) {
+            lists.push(Some(behind));
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));

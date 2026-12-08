@@ -205,15 +205,45 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-// Merge note: the port source's `behind` (the list behind a submission that copies the
+// Merge note: of the port source's `behind` (the list behind a submission that copies the
 // textures and readback objects its lists wrote into their readback buffers)
-// is cut. It needs the port source's host-list design (`HostList::record_behind`,
-// `wrote`, `readback_writes`, `defer_texture_backs`, `defer_readback_backs`,
-// `layouts_submitted`), the enhanced-barrier layouts (`crate::barriers`
-// `bracket`, `record_textures`) and the port source's `Host::submit` to call it; none
-// was ported. So with `DARNER_PORTED_HOOKS=1` (the front end's copyback hooks)
-// and `DARNER_PORTED_OWNED=1` (readback objects taken as the GPU's) nothing is
-// ever copied back; Darner's defaults never reach this module.
+// the textures' half is cut. It needs the port source's `HostList::wrote`,
+// `defer_texture_backs` and `layouts_submitted`, and the enhanced-barrier
+// layouts (`crate::barriers` `bracket`, `record_textures`); none was ported.
+// So with `DARNER_PORTED_HOOKS=1` (the front end's copyback hooks) no texture
+// is ever copied into its readback buffer.
+
+/// (the port source, `DARNER_PORTED_CORE_READBACK=1`.) The list behind
+/// submission `number` of `runs` that copies the readback objects' ranges
+/// their lists declared written (`readbacks`) into read-back buffers, to
+/// land once the submission has run. Called with the submission's lists
+/// gathered (`crate::host`, `ported_core_readback::behind`); the list it
+/// returns goes to the card right behind them, in the same call. The
+/// buffers copied need no state of their own: card copies and read-back
+/// buffers are used as they were made.
+pub(crate) fn behind(
+    host: &crate::host::Host,
+    runs: &[&crate::host::HostList],
+    number: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList> {
+    let last = runs.last()?;
+    // The readback objects the runs' lists wrote, and the check's compares.
+    let buffer_copies = readbacks::copies(host, runs, number);
+    if buffer_copies.is_empty() {
+        return None;
+    }
+    let frame = crate::frame::current();
+    let list = last.record_behind(host, |list| {
+        // The card buffers are live (the runs and the copies hold them).
+        readbacks::record(list, &buffer_copies);
+    });
+    let Some(list) = list else {
+        readbacks::not_recorded(&buffer_copies);
+        return None;
+    };
+    readbacks::recorded(last, buffer_copies, frame);
+    Some(list)
+}
 
 /// The copies into textures' readback buffers of a submission that has
 /// run: counted (`buffers::ran`); nothing else is done with them.
