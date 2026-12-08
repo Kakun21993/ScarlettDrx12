@@ -35,8 +35,8 @@ use std::sync::Weak;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::host::Host;
-use crate::shadow::Shadow;
+use crate::host::{Host, HostList};
+use crate::shadow::{Shadow, joined};
 
 // Merge note: the port source's tests (`readbacks/tests.rs`, kept on disk) drive
 // `super::behind` and `crate::barriers`, both cut: not compiled.
@@ -356,8 +356,74 @@ pub(crate) struct Back {
     frame: u64,
 }
 
-// Merge note: the port source's `copies` (the ranges `HostList::readback_writes` declared
-// written, behind a submission) is cut with `super::behind` (see there).
+/// The ranges of readback objects the lists of `runs` declared written
+/// (`HostList::readback_writes`), joined per object generation, with one
+/// read-back buffer per object; with the check,
+/// the compares asked for at reads of objects this submission does not
+/// write.
+pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
+    if !ANY.load(Relaxed) {
+        return Vec::new();
+    }
+    let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
+    for run in runs {
+        for Writes { shadow, mut ranges } in run.readback_writes() {
+            let Some(rb) = shadow.readback().cloned() else { continue };
+            ranges.retain_mut(|(from, to)| {
+                *from = from.saturating_sub(rb.start);
+                *to = to.saturating_sub(rb.start).min(rb.len);
+                *from < *to
+            });
+            if ranges.is_empty() {
+                continue;
+            }
+            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
+                Some((_, _, merged)) => merged.extend(ranges),
+                None => writes.push((rb, shadow, ranges)),
+            }
+        }
+    }
+    if !writes.is_empty() {
+        add(WRITER_SUBMISSIONS, 1);
+    }
+    let mut out = Vec::with_capacity(writes.len());
+    for (rb, shadow, ranges) in writes {
+        if !*rb.lock_alive() {
+            continue;
+        }
+        let Some(buffer) = rb.buffer(host, number) else {
+            add(NO_BUFFER, 1);
+            continue;
+        };
+        out.push(Copy {
+            rb,
+            shadow,
+            buffer,
+            ranges: joined(ranges),
+            #[cfg(feature = "diagnostics")]
+            verify: None,
+        });
+    }
+    #[cfg(feature = "diagnostics")]
+    if VERIFY_WAITING.swap(false, Relaxed) {
+        let all: Vec<Arc<Readback>> = objects().values().cloned().collect();
+        for rb in all {
+            let Some(v) = rb.verify.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
+            let copy = rb.copy.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+            let Some(shadow) = copy.filter(|_| !out.iter().any(|c| Arc::ptr_eq(&c.rb, &rb))) else {
+                add(VERIFY_SKIPPED, 1);
+                continue;
+            };
+            let Some(buffer) = rb.buffer(host, number) else {
+                add(VERIFY_SKIPPED, 1);
+                continue;
+            };
+            let len = rb.len;
+            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+        }
+    }
+    out
+}
 
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
@@ -382,8 +448,31 @@ pub(super) fn not_recorded(copies: &[Copy]) {
     add(NO_LIST, copies.len() as u64);
 }
 
-// Merge note: the port source's `recorded` (`HostList::defer_readback_backs`) is cut with
-// `super::behind`.
+/// `copies` are recorded behind the submission `last` ends, sent in
+/// `frame`: they land with it ([`land`]).
+pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
+    if copies.is_empty() {
+        return;
+    }
+    let mut backs = Vec::with_capacity(copies.len());
+    for c in copies {
+        #[cfg(feature = "diagnostics")]
+        let compare = c.verify.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let compare = false;
+        if compare {
+            #[cfg(feature = "diagnostics")]
+            add(VERIFY_COPIES, 1);
+        } else {
+            add(COPIES, 1);
+            add(COPY_BYTES, c.bytes());
+            c.rb.sent.fetch_add(1, Relaxed);
+            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+        }
+        backs.push(Back { copy: c, frame });
+    }
+    last.defer_readback_backs(backs);
+}
 
 /// The hash of the object's title memory now; `None` if not readable.
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {

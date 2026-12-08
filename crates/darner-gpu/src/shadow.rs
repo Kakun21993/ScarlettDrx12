@@ -16605,9 +16605,12 @@ impl Shadow {
             crate::pieces::gpu_written(address, len);
         }
         hold_copy(list, self);
-        // (the port source notes a readback object's written range on the list here,
-        // `HostList::note_readback`, for the copy back behind the
-        // submission: cut with `crate::copyback`'s `behind`.)
+        // The port source notes a readback object's written range on the list here,
+        // for the copy back behind the submission (`DARNER_PORTED_CORE_READBACK=1`;
+        // off: nothing of it comes back, as before).
+        if self.readback.is_some() && crate::host::ported_core_readback::on() {
+            list.note_readback(self, address as usize, len as usize);
+        }
         #[cfg(feature = "diagnostics")]
         crate::regions::unbacked(address as usize, len as usize);
     }
