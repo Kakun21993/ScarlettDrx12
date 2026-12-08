@@ -2104,6 +2104,10 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
             crate::book::root(gpu, len);
             return Some((gpu, Some(len)));
         }
+        // `DARNER_PORTED_CORE_OWNED_READS`: memory the GPU owns, from its host copy.
+        if let Some(gpu) = crate::ported_core_owned_reads::root_constant(list, &shadow, address, len) {
+            return Some((gpu, None));
+        }
     }
     if let Some((_, gpu)) = list.place_constant(address as usize, len as usize) {
         return Some((gpu, None));
@@ -7432,6 +7436,11 @@ impl State {
                                 crate::ported_core_const::bound(how);
                                 continue;
                             }
+                        }
+                        // `DARNER_PORTED_CORE_OWNED_READS`: memory the GPU owns, from its host copy.
+                        if let Some((buffer, gpu)) = crate::ported_core_owned_reads::table_constant(list, address, size) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
                         }
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
