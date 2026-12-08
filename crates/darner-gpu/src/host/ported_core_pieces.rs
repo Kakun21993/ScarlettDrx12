@@ -232,7 +232,14 @@ pub(super) fn ahead(host: &Host) {
     }
 }
 
-/// The frame line's part: the tile mappings' sends since the last one.
+/// Whether the heaps buffers and tiles are cut from (`crate::heaps`) are counted in the card
+/// ledger (`crate::cardledger::Kind::PieceHeaps`): with the pieces path or reserved buffers on,
+/// where they hold the streamed geometry's memory. Off, the ledger is as before.
+pub(crate) fn ledger_heaps() -> bool {
+    on() || sparse_any()
+}
+
+/// The frame line's part: the tile mappings' sends since the last one, then the pieces' memory.
 pub(super) fn line(frames: f64) {
     if !on() && !sparse_any() {
         return;
@@ -245,4 +252,91 @@ pub(super) fn line(frames: f64) {
         c[1],
         c[2],
     );
+    let (heaps, tiles) = crate::heaps::card_figures();
+    tracing::info!(
+        "{}",
+        memory_line(
+            &crate::pieces::memory(),
+            &crate::sparse::held(crate::sparse::Class::Geometry),
+            crate::sparse::held_all(),
+            &heaps,
+            tiles,
+        )
+    );
+}
+
+/// The pieces' memory line: what the pieces hold, what of the card the reserved buffers hold
+/// for them, and the heaps that memory is cut from with what no tile or buffer takes of them.
+/// "retired" is tiles let go by a reserved buffer and waiting for the submissions that may still
+/// use them (`crate::host::retire`).
+fn memory_line(p: &crate::pieces::Memory, g: &crate::sparse::Held, held_all: u64, h: &crate::heaps::Figures, tiles: u64) -> String {
+    let mb = |b: u64| (b + (1 << 19)) >> 20;
+    format!(
+        "DARNER_PORTED_CORE_PIECES: the pieces' memory, MB: live pieces {} ({}), released and waiting for their \
+         submissions {}; large buffers {} ({} reserved), own buffers {} ({} on the card, in the ledger as other-local); \
+         chunks with memory {} (of them mapped with no user {}, {} chunks mapped); tiles alive {} (retired, waiting {}); \
+         heaps on the card {} ({} MB, in the ledger as piece-heaps), taken {}, slack {} (of it in empty heaps {}); \
+         heaps by fill <=1/4 {}, <=1/2 {}, <=3/4 {}, more {}",
+        mb(p.live_bytes),
+        p.live,
+        mb(p.resting_bytes),
+        p.large,
+        mb(g.reserved),
+        p.own,
+        mb(p.own_bytes),
+        mb(g.held),
+        mb(g.idle),
+        g.mapped,
+        mb(tiles),
+        mb(tiles.saturating_sub(held_all)),
+        h.heaps,
+        mb(h.bytes),
+        mb(h.bytes - h.free),
+        mb(h.free),
+        mb(h.empty),
+        h.by_fill[0],
+        h.by_fill[1],
+        h.by_fill[2],
+        h.by_fill[3],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_memory_line_names_every_figure() {
+        const MIB: u64 = 1 << 20;
+        let p = crate::pieces::Memory {
+            live: 1200,
+            live_bytes: 956 * MIB,
+            resting_bytes: 40 * MIB,
+            large: 5,
+            own: 2,
+            own_bytes: 300 * MIB,
+        };
+        let g = crate::sparse::Held { buffers: 5, reserved: 1280 * MIB, held: 1100 * MIB, idle: 80 * MIB, mapped: 275 };
+        let h = crate::heaps::Figures {
+            heaps: 12,
+            bytes: 12 * 128 * MIB,
+            free: 336 * MIB,
+            empty: 128 * MIB,
+            by_fill: [2, 1, 3, 6],
+        };
+        let line = memory_line(&p, &g, 1100 * MIB, &h, 1200 * MIB);
+        for part in [
+            "live pieces 956 (1200)",
+            "released and waiting for their submissions 40",
+            "large buffers 5 (1280 reserved)",
+            "own buffers 2 (300 on the card",
+            "chunks with memory 1100 (of them mapped with no user 80, 275 chunks mapped)",
+            "tiles alive 1200 (retired, waiting 100)",
+            "heaps on the card 12 (1536 MB",
+            "taken 1200, slack 336 (of it in empty heaps 128)",
+            "<=1/4 2, <=1/2 1, <=3/4 3, more 6",
+        ] {
+            assert!(line.contains(part), "{part:?} not in {line}");
+        }
+    }
 }
