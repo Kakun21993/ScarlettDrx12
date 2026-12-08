@@ -12442,6 +12442,41 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
+/// (`DARNER_PORTED_CORE_FINDCACHE=1`) The copy a kept answer of the calling
+/// thread gives for the ask, counted on the thread alone
+/// (`crate::ported_core_findcache`).
+fn kept_answer(address: u64, len: u64) -> Option<std::rc::Rc<Arc<Shadow>>> {
+    let end = address.checked_add(len.max(1))?;
+    let copy = crate::ported_core_findcache::kept(address, end, BUFFERS_CHANGED.load(Ordering::SeqCst))?;
+    #[cfg(feature = "diagnostics")]
+    KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+    Some(copy)
+}
+
+/// (`DARNER_PORTED_CORE_FINDCACHE=1`) Under the table's read lock (`state`),
+/// the thread keeps the table's answer for `[address, end)`: the copy
+/// `shadow` of the buffer `key` (`entry`), for the span of asks it answers
+/// alike while the table is as it is. A buffer object's uploaded copy is
+/// kept with the object, and answered only while it is in its class (as
+/// [`stale_uploaded`] has it).
+fn keep_answer(state: &Buffers, key: (u64, usize), address: u64, end: u64, entry: &Entry, shadow: &Arc<Shadow>) {
+    let below = state.map.range(..=(address, usize::MAX)).rev().map(|(k, e)| (*k, e.end));
+    let next = state
+        .map
+        .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+        .next()
+        .map(|(k, _)| k.0);
+    let Some(span) = crate::ported_core_findcache::span(address, below, next, key) else {
+        return;
+    };
+    let object = entry.object.as_ref().filter(|_| shadow.uploaded.is_some());
+    #[cfg(feature = "diagnostics")]
+    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+    // (Nobody changes the table while its lock is held: the count is the
+    // table's as read.)
+    crate::ported_core_findcache::keep(BUFFERS_CHANGED.load(Ordering::SeqCst), address, end, span, entry.end, shadow, object);
+}
+
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -13119,7 +13154,32 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if ported_owned() && crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
+    // (`DARNER_PORTED_CORE_FINDCACHE=1`) A kept answer: the copy as the
+    // thread has it, with what [`find`] does ahead of the table.
+    if quick_find() && crate::ported_core_findcache::on() && !(ported_owned() && crate::pieces::holds(address, len)) {
+        if let Some(copy) = kept_answer(address, len) {
+            if crate::pager::in_arena(address as usize, 1) {
+                crate::host::hang_watch::arena_asked(len);
+            }
+            return Some(Found::Kept(copy));
+        }
+    }
     find(address, len).map(Found::Shared)
+}
+
+/// [`find_any`], with the copy as the calling thread has it ([`Found`]).
+#[track_caller]
+pub(crate) fn found_any(address: u64, len: u64) -> Option<Found> {
+    if !fine() && !take_longer() {
+        return found(address, len);
+    }
+    if quick_find()
+        && crate::ported_core_findcache::on()
+        && let Some(copy) = kept_answer(address, len)
+    {
+        return Some(Found::Kept(copy));
+    }
+    lookup(address, len, true).map(Found::Shared)
 }
 
 /// Asks for the fed heap answered by a kept answer, and by the table
@@ -13441,7 +13501,13 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
 
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let quick = quick_find();
-    if quick && let Some(shadow) = remembered(address, len) {
+    // (`DARNER_PORTED_CORE_FINDCACHE=1`) The thread's kept answers in place
+    // of [`FOUND`] (`crate::ported_core_findcache`).
+    let kept = quick && crate::ported_core_findcache::on();
+    if kept && let Some(copy) = kept_answer(address, len) {
+        return BufferHit::Found(Some(Arc::clone(&copy)));
+    }
+    if quick && !kept && let Some(shadow) = remembered(address, len) {
         return BufferHit::Found(Some(shadow));
     }
     let Some(end) = address.checked_add(len.max(1)) else {
@@ -13449,13 +13515,17 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     };
     {
         let state = buffers_read();
-        match state.find(address, end).and_then(|k| state.map.get(&k)) {
+        let key = state.find(address, end);
+        match key.and_then(|k| state.map.get(&k)) {
             // The copy is made already (nearly always). (the port source: not an
             // uploaded copy of a buffer object that left its class.)
             Some(e @ Entry { shadow: Some(shadow), .. }) if !stale_uploaded(e) => {
+                if kept && let Some(key) = key {
+                    keep_answer(&state, key, address, end, e, shadow);
+                }
                 // (ported) A buffer object's copy is not kept by the thread:
                 // its class may change with no change of the table.
-                if quick && e.object.is_none() {
+                if quick && !kept && e.object.is_none() {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
                 }
@@ -14281,6 +14351,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let named = named_window(address, end, unsized_ask, window(), reach());
     // (the port source, `DARNER_PORTED_OWNED`) Every ask is checked as when a window is
     // made: a buffer taken since the window was made may lie in its reach.
+    // (`DARNER_PORTED_CORE_FINDCACHE=1`: as the port source, only where a
+    // window is made, not for one found there; the check only reports.)
+    let checked_on_hit = !crate::ported_core_findcache::on();
     let reach_check = |start: u64, len: u64| {
         if ported_owned() {
             let (at, bytes) = ask_reach(address, end, start + len, unsized_ask);
@@ -14326,7 +14399,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
-            reach_check(named.0, named.1);
+            if checked_on_hit {
+                reach_check(named.0, named.1);
+            }
             note(shadow);
             return Some(shadow.clone());
         }
@@ -14354,7 +14429,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         named
     };
     if let Some(shadow) = map.get(&(start, len)) {
-        reach_check(start, len);
+        if checked_on_hit {
+            reach_check(start, len);
+        }
         note(shadow);
         return Some(shadow.clone());
     }
@@ -16439,6 +16516,10 @@ fn windows_in_heaps() -> (u64, u64) {
 /// until it is reset (Darner's [`HostList::hold`]). Whether this was the
 /// list's first hold of it: Darner's list does not tell, so always.
 fn hold_copy(list: &HostList, copy: &Arc<Shadow>) -> bool {
+    // (`DARNER_PORTED_CORE_FINDCACHE=1`) The port source's: once per list.
+    if crate::ported_core_findcache::on() {
+        return list.findcache.hold_copy(copy);
+    }
     list.hold(Box::new(copy.clone()));
     true
 }

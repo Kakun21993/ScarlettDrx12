@@ -461,6 +461,15 @@ pub(crate) fn note_open_use(list: &HostList, object: &std::sync::Arc<crate::bufo
     if !on() {
         return false;
     }
+    // (`DARNER_PORTED_CORE_FINDCACHE=1`) In the list itself, as the port
+    // source keeps them.
+    if crate::ported_core_findcache::on() {
+        let first = list.findcache.note_open_use(object);
+        if first {
+            OPEN_USED.store(true, Ordering::Release);
+        }
+        return first;
+    }
     let key = list.list.as_raw() as usize;
     let mut uses = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
     let at = match uses.iter().position(|(l, _)| *l == key) {
@@ -482,6 +491,11 @@ pub(crate) fn note_open_use(list: &HostList, object: &std::sync::Arc<crate::bufo
 /// The buffer objects noted for `list` by [`note_open_use`], taken (at the
 /// list's submission).
 fn take_open_uses(list: &HostList) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+    // (`DARNER_PORTED_CORE_FINDCACHE=1`: [`OPEN_USED`] stays set once any
+    // list noted one; each list's own flag says whether it has any.)
+    if crate::ported_core_findcache::on() {
+        return list.findcache.take_open_uses();
+    }
     let key = list.list.as_raw() as usize;
     let mut uses = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
     let taken = match uses.iter().position(|(l, _)| *l == key) {
