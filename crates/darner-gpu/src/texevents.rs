@@ -1269,7 +1269,7 @@ pub(crate) fn drawn_object(resource: crate::object::This) {
     }
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
     let missing = with_objects(|o| o.seen.get(&(resource as usize)).map_or(0, |s| s.missing));
-    let kind = match crate::resource::host_copy_fed(resource) {
+    let kind = match crate::resource::host_copy_made(resource).map(|_| true) {
         Some(true) if missing > 0 => crate::texlevels::OBJ_MISSING,
         Some(true) => crate::texlevels::OBJ_FED,
         _ => return,
@@ -3086,10 +3086,9 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
     if wrote {
         add(LOCK_OF_HOST_WROTE, 1);
     }
-    #[cfg(feature = "diagnostics")]
-    let list_wrote = host.as_ref().is_some_and(|h| h.take_list_write());
-    #[cfg(not(feature = "diagnostics"))]
+    // The host copy's list-write mark is not kept in this tree: no list write is told.
     let list_wrote = false;
+    let _ = &host;
     if first {
         static NAMED: AtomicU64 = AtomicU64::new(0);
         if NAMED.fetch_add(1, Relaxed) < 64 {
@@ -3211,10 +3210,8 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
     let mut unmade = Vec::new();
     let uploaded = feed_made(address, found, fill, counts, from, &mut unmade);
     for resource in unmade {
-        if crate::resource::host_copy_stated(resource) {
-            #[cfg(feature = "diagnostics")]
-            crate::descriptor::MAKINGS[crate::descriptor::COPY_AT_STATEMENT].fetch_add(1, Relaxed);
-        }
+        // The makings counters were cut with the merge (descriptor.rs): the statement is still asked.
+        let _ = crate::resource::host_copy_stated(resource);
     }
     uploaded
 }
@@ -3549,7 +3546,7 @@ fn fed_check(resource: crate::object::This) {
                         size,
                         event = ?fill,
                         frames_since_event = since,
-                        texture = %crate::resource::describe_at(address, Some(resource)),
+                        texture = ?resource,
                         "texture events: a texture object changed after its event (its bytes at a use differ from \
                          those its last event uploaded, and no event came since: a writer with no event)"
                     ),
