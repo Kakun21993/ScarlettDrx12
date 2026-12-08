@@ -56,7 +56,15 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// heap is made once).
 pub(crate) fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_HEAP_TWIN").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("DARNER_HEAP_TWIN").is_some_and(|v| v == "1");
+        // The fed graphics heap is another way of doing the same: one of the two.
+        if asked && crate::ported_core_const::on() {
+            tracing::warn!("DARNER_HEAP_TWIN=1 is left off: DARNER_PORTED_CORE_CONST=1 feeds the graphics heap in the card's memory instead (and DARNER_CBV_ALIGN with it)");
+            return false;
+        }
+        asked
+    })
 }
 
 /// The known build's graphics heap: how the title asks for it, and the bytes

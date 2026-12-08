@@ -313,6 +313,8 @@ mod port;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
+pub mod ported_core_const;
+#[cfg(windows)]
 mod heap_twin;
 #[cfg(windows)]
 mod marks;

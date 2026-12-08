@@ -13463,7 +13463,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     // another is made as for any title buffer; a buffer object in its
     // class, memory the GPU owns and the fed graphics heap get the port source's
     // copies ([`ported_make`]).
-    if ported_owned() {
+    if ported_owned() || crate::ported_core_const::on() {
         match ported_make(&mut state, key) {
             Some(Ported::Hit(hit)) => return hit,
             // The fed heap is made and filled with the table's lock let go:
@@ -13701,8 +13701,9 @@ fn ported_make(state: &mut Buffers, key: (u64, usize)) -> Option<Ported> {
     }
     let bytes = entry.end - key.0;
     let plan = match &entry.object {
-        Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
-        _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
+        // (With `DARNER_PORTED_CORE_CONST=1` alone only the fed heap is made here.)
+        Some(object) if ported_owned() && object.in_class() => Plan::Uploaded(object.clone()),
+        _ if ported_owned() && crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
         _ if crate::regions::in_graphics_heap(key.0 as usize, (key.0 + bytes) as usize)
             && crate::heapfeed::feeding(key.0, bytes) =>
         {

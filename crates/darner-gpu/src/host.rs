@@ -9754,6 +9754,7 @@ fn late_line(frames: f64) {
     crate::barstat::log(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
+    crate::ported_core_const::log(frames);
     card_copy::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -9842,6 +9843,8 @@ pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
 mod heapfeed;
+/// The fed graphics heap's copies ahead of a submission (`DARNER_PORTED_CORE_CONST`).
+mod fed_send;
 /// The mip handles' copies ahead of a submission (`crate::mips`, from the port source).
 mod mipsend;
 pub(crate) mod watch_pipe;
@@ -12585,6 +12588,8 @@ impl Host {
         // What the CPU wrote in the twinned graphics heap, up before the
         // lists run (`crate::heap_twin`, `DARNER_HEAP_TWIN`; nothing without).
         crate::heap_twin::sync(h.twin_needed);
+        // The fed graphics heap's copies, ahead of the lists (`DARNER_PORTED_CORE_CONST`).
+        fed_send::send(self, h.number);
         // The slots its steps on the card fill, after the records.
         if let Some(slots) = h.slots.take() {
             stage.next("sending: the slots steps on the card fill");
@@ -13134,6 +13139,9 @@ impl Host {
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        // The fed graphics heap's copies queued so far are this submission's
+        // (`DARNER_PORTED_CORE_CONST`; nothing without).
+        crate::ported_core_const::taken(this_submission);
         // The mip handles' textures (`crate::mips`, with the mip streaming
         // replacements placed): their copies ahead of this submission's
         // lists, then the slots that show them made again.
@@ -13574,6 +13582,8 @@ impl Host {
         // What the CPU wrote in the twinned graphics heap, up before the
         // lists run (`crate::heap_twin`, `DARNER_HEAP_TWIN`; nothing without).
         crate::heap_twin::sync(crate::heap_twin::needed(runs));
+        // The fed graphics heap's copies, ahead of the lists (`DARNER_PORTED_CORE_CONST`).
+        fed_send::send(self, this_submission);
         // The slots its steps on the card fill, if they were left for the
         // sender and the submission was kept here after all ([`split2`]):
         // after the records, as the sender writes them.

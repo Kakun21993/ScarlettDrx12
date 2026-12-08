@@ -120,15 +120,19 @@ pub fn hooked() {
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
 pub fn on() -> bool {
-    SENT && HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
+    sent() && HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
 }
 
 /// Merge note: the port source sends the queued copies on a copy queue of its own
 /// ahead of each host submission (`Host::copy_send`, `Host::behind_copies`,
-/// The port source's `send`). That two-queue relay was not ported to Darner, so the
-/// heap is never fed: [`on`] is false, [`feeding`] refuses and the heap's
-/// title buffers keep Darner's host copies.
-const SENT: bool = false;
+/// The port source's `send`). That two-queue relay was not ported to Darner, so
+/// without `DARNER_PORTED_CORE_CONST=1` the heap is never fed: [`on`] is
+/// false, [`feeding`] refuses and the heap's title buffers keep Darner's host
+/// copies. With it the copies taken at each title submission go up ahead of
+/// its lists (`crate::ported_core_const`, `crate::host`'s `fed_send`).
+fn sent() -> bool {
+    crate::ported_core_const::on()
+}
 
 /// A title buffer `[start, start + len)` of the graphics heap is asked for
 /// a copy (`crate::shadow`): whether the heap is fed. Says once why not.
@@ -136,8 +140,8 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
     if NOT_FED.load(Ordering::Acquire) {
         return false;
     }
-    if !SENT {
-        refused(start, len, "the copies' sends ahead of submissions (the port source's copy-queue relay) are not in this build");
+    if !sent() {
+        refused(start, len, "the copies' sends ahead of submissions are off (DARNER_PORTED_CORE_CONST=1 turns them on)");
         return false;
     }
     if made() {
@@ -1645,5 +1649,5 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 }
 
 // Merge note: the port source's `send` (every queued copy to the copy queue ahead of a
-// submission, `Host::copy_send`) is not here: Darner has no copy-queue relay
-// ([`SENT`]).
+// submission, `Host::copy_send`) is `crate::host`'s `fed_send::send`, which takes them
+// from [`take_for_send`] by way of `crate::ported_core_const` ([`sent`]).

@@ -124,6 +124,8 @@ pub use darner_gpu::title_wc_heap;
 pub use darner_gpu::descriptor::view_slot_freed;
 pub use darner_gpu::descriptor::view_slot_freeing;
 pub use darner_gpu::heapfeed;
+#[cfg(windows)]
+pub use darner_gpu::ported_core_const;
 pub use darner_gpu::mips;
 pub use darner_gpu::texevents;
 pub use darner_gpu::slotfree;
