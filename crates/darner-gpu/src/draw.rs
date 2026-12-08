@@ -1237,6 +1237,9 @@ pub(crate) struct BufferSweep {
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     last_spans: usize,
+    /// With `DARNER_PORTED_CORE_DESC=1`: the slots by what names them, and
+    /// their copies' spans (`crate::ported_core_desc`).
+    picks: crate::ported_core_desc::Picks<std::sync::Arc<crate::shadow::Shadow>>,
 }
 
 impl<T> HeapRanges<T> {
@@ -2137,10 +2140,24 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, last_spans, picks } = &mut *kept;
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
-    let mut slots = if all {
+    // (the port source, `DARNER_PORTED_CORE_DESC=1`) The slots an event named since the
+    // last pass, and no round over the others (`crate::ported_core_desc`).
+    let ported = crate::ported_core_desc::on();
+    let (changed, named) = if ported {
+        let (slots, all, why) = picks.begin(changed, || host.buffer_slots());
+        (Vec::new(), Some((slots, all, why)))
+    } else {
+        (changed, None)
+    };
+    let all = named.as_ref().map_or(*passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread()), |n| n.1);
+    let mut slots = if let Some((slots, all, _)) = named.as_ref() {
+        if *all {
+            ranges.clear();
+        }
+        slots.clone()
+    } else if all {
         ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
@@ -2156,7 +2173,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     *passes += 1;
     // (the port source's memory line: the slots looked at, by why: written, or every slot.)
     HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-    HEAP_PASS_WHY[if all { 3 } else { 0 }].fetch_add(slots.len() as u64, Ordering::Relaxed);
+    if let Some((_, _, why)) = named {
+        // (By what named them; the fifth: left to a draw's table at the last look.)
+        for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
+            count.fetch_add(n, Ordering::Relaxed);
+        }
+    } else {
+        HEAP_PASS_WHY[if all { 3 } else { 0 }].fetch_add(slots.len() as u64, Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     if crate::shadow::grow() {
         HEAP_LOOKS[1].fetch_add(1, Ordering::Relaxed);
@@ -2251,7 +2275,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     crate::land::each_view(false, parts.len(), &|n| {
         let mut batch = crate::descriptor::host::QueueFlusher::new(host);
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(&mut batch, index))).collect();
+        let looked: Vec<_> = parts[n]
+            .iter()
+            .map(|&index| {
+                let shows = look(&mut batch, index);
+                // (ported) What names the slot from here on, read after the look.
+                let kept = ported.then(|| {
+                    crate::ported_core_desc::look(host, index, heap.handle(index), frame, shows.as_ref().map(|s| &s.0))
+                });
+                (index, shows, kept)
+            })
+            .collect();
         let _ = found[n].set(looked);
     });
     if alive
@@ -2261,7 +2295,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::error!(why, "the host device went while buffer views of the heap were made");
         crate::host::log_removal_context();
     }
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+    for (index, shows, kept) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
                 unordered.push(range.clone());
@@ -2269,6 +2303,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             range
         });
         ranges.set(index, range);
+        if let Some(kept) = kept {
+            picks.looked(index, kept);
+        }
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
@@ -2280,7 +2317,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
     let measured = crate::winreads::on();
-    for (shadow, from, to) in ranges.ranges() {
+    // (ported) The spans as the slots' looks left them: one step a copy, not
+    // one a slot.
+    if ported && !measured {
+        views = picks.views();
+        spans.reserve(picks.copies());
+        for (shadow, from, to) in picks.spans() {
+            crate::shadow::heap_used(shadow);
+            spans.insert(std::sync::Arc::as_ptr(shadow) as usize, (shadow.clone(), from, to));
+        }
+    }
+    for (shadow, from, to) in ranges.ranges().take(if ported && !measured { 0 } else { usize::MAX }) {
         views += 1;
         // Each view shaders may pick (whether one does is not known): `crate::winreads`' wide.
         if measured {

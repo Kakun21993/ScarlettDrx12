@@ -12463,7 +12463,11 @@ pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, allow_u
         insert_class(resource, start, len, allow_uav, class);
         return;
     }
-    buffers().insert_with_flags(resource, start, len, allow_uav);
+    let mut state = buffers();
+    state.insert_with_flags(resource, start, len, allow_uav);
+    // The buffer answers for its range from now on (told under the lock,
+    // as the port source's registration tells it).
+    stage_changed(start, start + len);
 }
 
 /// (ported) The staged buffer views (`crate::descriptor::stage`) are told the
@@ -12472,7 +12476,9 @@ pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, allow_u
 /// Merge note: `descriptor::stage` (the port source's staged views) is cut, so there
 /// are no staged views to tell; kept as the place the port source tells them.
 fn stage_changed(start: u64, end: u64) {
-    let _ = (start, end);
+    // (`DARNER_PORTED_CORE_DESC=1`: the pass over the buffer views shaders
+    // pick by index hears it; nothing without.)
+    crate::ported_core_desc::changed(start, end);
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`;
@@ -13036,6 +13042,8 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     for shadow in gone {
+        // (Out of the tables: another copy answers there from now on.)
+        stage_changed(shadow.start, shadow.start.saturating_add(shadow.len));
         crate::host::retire(shadow);
     }
     n
@@ -14579,6 +14587,8 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
     }
     note(&shadow);
     map.insert((from, to - from), shadow.clone());
+    // (A window made, or one that took the cell's in: told as `loose` tells its own.)
+    stage_changed(from, to);
     Some(shadow)
 }
 
