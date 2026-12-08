@@ -70,7 +70,8 @@ pub(crate) fn mode() -> u8 {
     *MODE.get_or_init(|| match std::env::var("DARNER_ENHANCED_BARRIERS").as_deref().map(str::trim) {
         Ok("1") => 1,
         Ok("2") => 2,
-        _ => 0,
+        // (`DARNER_PORTED_CORE_RECORD`: the title's accesses passed, as 1.)
+        _ => u8::from(crate::ported_core_record::barriers()),
     })
 }
 
