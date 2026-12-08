@@ -84,6 +84,9 @@ impl Host {
                 let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+                // Named, so device-removed data says which list stopped when one of these did
+                // (without markers, which only diagnostics builds keep).
+                let _ = list.SetName(windows::core::w!("darner mips: the mip handles' copies"));
                 list.Close().ok()?;
                 Own { allocator, list, ran: 0 }
             }
@@ -120,6 +123,7 @@ impl Host {
             fail(format_args!("{what} could not be sent ({e})"));
         }
         self.card_sent();
+        super::mipsguard::add(super::mipsguard::LISTS, 1);
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = pool.as_mut() else { return };
         p.signaled += 1;
@@ -241,6 +245,7 @@ impl Host {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         crate::mips::submission();
+        super::mipsguard::tick();
         let ops = crate::mips::take();
         if ops.is_empty() {
             return;
@@ -256,21 +261,50 @@ impl Host {
             end: D3D12_RESOURCE_STATES,
             /// Whether an object's host copy tracks its state.
             object: bool,
+            /// Cut from a block and never drained: an aliasing barrier goes ahead of its first
+            /// copy ([`super::mipsguard`]).
+            fresh: bool,
         }
         // Where the card has each texture: held from the first look to the
         // textures' `drained`, so an object made meanwhile starts where this
         // list leaves the card (`crate::resource::HandleStates`).
         let mut states = crate::resource::handle_states();
-        let find = |seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>| -> Option<usize> {
+        let mut find = |seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>| -> Option<usize> {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let (now, end, object) = states.drain_states(&texture, hosted.ready(), hosted.rest().0 as u32);
+            if object {
+                // The registry's views read it in the shader-read states.
+                const SHADER_READ: u32 = 0x40 | 0x80;
+                super::mipsguard::add(super::mipsguard::FROM_OBJECT, 1);
+                if now & SHADER_READ != SHADER_READ {
+                    super::mipsguard::add(super::mipsguard::OBJECT_AWAY, 1);
+                }
+            }
+            let fresh = !hosted.ready() && !object && crate::pool::is_pooled(&texture);
             let (state, end) = (D3D12_RESOURCE_STATES(now as i32), D3D12_RESOURCE_STATES(end as i32));
-            seen.push(Seen { hosted: hosted.clone(), texture, state, end, object });
+            seen.push(Seen { hosted: hosted.clone(), texture, state, end, object, fresh });
             Some(seen.len() - 1)
         };
+        /// A fresh texture's aliasing barrier, once, ahead of its first copy.
+        fn activate(seen: &mut [Seen], i: usize, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+            if std::mem::take(&mut seen[i].fresh) {
+                super::mipsguard::add(super::mipsguard::ALIASED, 1);
+                barriers.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: a borrowed pointer the barrier never releases.
+                            pResourceAfter: unsafe { std::mem::transmute_copy(&seen[i].texture) },
+                        }),
+                    },
+                });
+            }
+        }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
@@ -294,10 +328,18 @@ impl Host {
                         buffers.push(buffer.clone());
                         let Some(i) = find(&mut seen, into) else { continue };
                         move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                        activate(&mut seen, i, &mut barriers);
                         if !barriers.is_empty() {
                             list.ResourceBarrier(&std::mem::take(&mut barriers));
                         }
+                        // SAFETY: a plain query of a live buffer.
+                        let buffer_len = buffer.GetDesc().Width;
                         for &(subresource, footprint) in copies {
+                            if !super::mipsguard::upload_ok(&self.device, &seen[i].texture, subresource, &footprint, buffer_len) {
+                                super::mipsguard::add(super::mipsguard::UPLOAD_LEFT_OUT, 1);
+                                continue;
+                            }
+                            super::mipsguard::add(super::mipsguard::COPIES, 1);
                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                 pResource: std::mem::transmute_copy(&seen[i].texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -317,10 +359,16 @@ impl Host {
                         };
                         move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                         move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                        activate(&mut seen, i, &mut barriers);
                         if !barriers.is_empty() {
                             list.ResourceBarrier(&std::mem::take(&mut barriers));
                         }
                         for &(source, destination) in subresources {
+                            if !super::mipsguard::copy_ok(&seen[f].texture, source, &seen[i].texture, destination) {
+                                super::mipsguard::add(super::mipsguard::COPY_LEFT_OUT, 1);
+                                continue;
+                            }
+                            super::mipsguard::add(super::mipsguard::COPIES, 1);
                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                 pResource: std::mem::transmute_copy(&seen[i].texture),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,

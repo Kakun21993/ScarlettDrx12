@@ -12548,6 +12548,9 @@ impl Drop for HandleStatesGuard {
         for (raw, state) in gone {
             self.0.note_gone(raw, state);
         }
+        // After the host copies that went meanwhile: a texture made at the
+        // pointer of one let go keeps none of its state.
+        self.0.forget_made_here(true);
     }
 }
 
@@ -12571,9 +12574,10 @@ impl HandleStates {
     /// own (from where the last host copy left it, if one did, to the
     /// resting state).
     /// The third: whether an object's host copy tracks it.
-    pub(crate) fn drain_states(&self, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, ready: bool, rest: u32) -> (u32, u32, bool) {
+    pub(crate) fn drain_states(&mut self, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, ready: bool, rest: u32) -> (u32, u32, bool) {
         use windows::core::Interface;
         const COPY_DEST: u32 = 0x400;
+        self.forget_made_here(false);
         let raw = texture.as_raw() as usize;
         if let Some(host) = self.objects.get(&raw).and_then(std::sync::Weak::upgrade) {
             let state = host.state.load(std::sync::atomic::Ordering::Relaxed);
@@ -12585,6 +12589,10 @@ impl HandleStates {
             return (state, state, true);
         }
         let now = self.left.get(&raw).copied().unwrap_or(if ready { rest } else { COPY_DEST });
+        crate::host::mipsguard::add(
+            if self.left.contains_key(&raw) { crate::host::mipsguard::FROM_LEFT } else { crate::host::mipsguard::GUESSED },
+            1,
+        );
         (now, rest, false)
     }
 
@@ -12600,6 +12608,27 @@ impl HandleStates {
         if self.objects.get(&raw).is_some_and(|w| w.strong_count() == 0) {
             self.objects.remove(&raw);
             self.left.insert(raw, state);
+        }
+    }
+
+    /// A new registry texture took the pointer `raw` ([`handle_texture_made`]).
+    fn forget_made(&mut self, raw: usize) {
+        if self.left.remove(&raw).is_some() {
+            crate::host::mipsguard::add(crate::host::mipsguard::STALE_LEFT, 1);
+        }
+        if self.objects.get(&raw).is_some_and(|w| w.strong_count() == 0) {
+            self.objects.remove(&raw);
+        }
+    }
+
+    /// [`HandleStates::forget_made`] for the textures this thread made while
+    /// it held the lock; `done`: the lock is let go, the list too (until
+    /// then each look forgets them again: a host copy that went under the
+    /// lock is noted only as it is let go).
+    fn forget_made_here(&mut self, done: bool) {
+        let made = HANDLE_MADE.with(|m| if done { std::mem::take(&mut *m.borrow_mut()) } else { m.borrow().clone() });
+        for raw in made {
+            self.forget_made(raw);
         }
     }
 
@@ -12660,4 +12689,32 @@ pub(crate) fn handle_texture_gone(texture: &windows::Win32::Graphics::Direct3D12
     if states.objects.get(&raw).is_some_and(|w| w.strong_count() == 0) {
         states.objects.remove(&raw);
     }
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// Registry textures made while this thread held [`HANDLE_STATES`]
+    /// (a drain makes the texture it is about to look up): their pointers,
+    /// forgotten at the next look or when the guard goes.
+    static HANDLE_MADE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A registry texture was made (`crate::texevents::Hosted::texture`): a
+/// state kept for its pointer is another texture's, one let go whose
+/// pointer the new one took (kept by [`HandleStates::note_gone`] when the
+/// last object's host copy went after the registry let the texture go), and
+/// would be the new texture's first `StateBefore`. Forgotten, counted
+/// (`crate::host::mipsguard`). Only with the mip streaming replacements.
+#[cfg(windows)]
+pub(crate) fn handle_texture_made(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    use windows::core::Interface;
+    if !crate::mips::installed() {
+        return;
+    }
+    let raw = texture.as_raw() as usize;
+    if HANDLE_HOLDING.with(std::cell::Cell::get) {
+        HANDLE_MADE.with(|m| m.borrow_mut().push(raw));
+        return;
+    }
+    handle_states().forget_made(raw);
 }

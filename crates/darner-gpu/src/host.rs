@@ -9872,6 +9872,8 @@ pub(crate) mod ported_core_pieces;
 pub(crate) mod hang_watch;
 /// The mip handles' copies ahead of a submission (`crate::mips`, from the port source).
 mod mipsend;
+/// Checks and counts of the mip handles' copies (with the mip streaming replacements only).
+pub(crate) mod mipsguard;
 pub(crate) mod watch_pipe;
 #[cfg(feature = "diagnostics")]
 mod stamps;

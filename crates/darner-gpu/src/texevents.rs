@@ -605,6 +605,9 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
+                // (With the mip streaming replacements: no state kept for the
+                // pointer of a texture let go is this one's.)
+                crate::resource::handle_texture_made(&texture);
                 Some((texture, bytes))
             })
             .as_ref()
@@ -673,6 +676,11 @@ impl Drop for Hosted {
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
         crate::resource::handle_texture_gone(&texture);
+        // Counted: let go while the title had submissions the host had not
+        // begun (`crate::host::mipsguard`, with the mip replacements only).
+        if crate::mips::installed() && crate::queue::queued() > 0 {
+            crate::host::mipsguard::add(crate::host::mipsguard::RETIRED_QUEUED, 1);
+        }
         // A running submission may still read it.
         crate::host::retire(texture);
     }
