@@ -432,6 +432,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
+        // (`DARNER_PORTED_CORE_TRACK`) The heap is asked about no more: what the kernel held of it
+        // unasked counts as written.
+        crate::watch::ported_core_track::announced(start, end - start);
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
@@ -514,6 +517,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // (`DARNER_PORTED_CORE_TRACK`) What still asks the write watch about the heap is told here.
+    crate::watch::ported_core_track::announced(address, len);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
