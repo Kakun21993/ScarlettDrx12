@@ -9868,6 +9868,8 @@ pub(crate) mod ported_core_upload;
 /// Streamed geometry's pieces on the copy queue and reserved buffers' tile mappings
 /// (`DARNER_PORTED_CORE_PIECES=1`, `DARNER_PORTED_CORE_SPARSE`, from the port source).
 pub(crate) mod ported_core_pieces;
+/// The end of a submission's preparing on a thread of its own (`DARNER_PORTED_CORE_SUBMITPOST=1`).
+pub(crate) mod ported_core_submitpost;
 /// Which queue stood still before the device went, and the streaming arena on the generic path.
 pub(crate) mod hang_watch;
 /// The mip handles' copies ahead of a submission (`crate::mips`, from the port source).
@@ -12947,6 +12949,8 @@ impl Host {
             }
         };
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // `DARNER_PORTED_CORE_SUBMITPOST=1`: after the ends handed before.
+        ported_core_submitpost::before_next();
         // What goes to the queue from here goes behind what was published
         // (with `DARNER_SUBMIT_SPLIT` unset nothing ever is, and this
         // returns at once).
@@ -13612,13 +13616,32 @@ impl Host {
         }
         next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
+        // `DARNER_PORTED_CORE_SUBMITPOST=1`: the wait for the records and
+        // the slots made after them on a thread of their own, the queue
+        // waiting for it ahead of the lists (one queue only).
+        let handed = late && compute_ask.is_none() && ported_core_submitpost::on();
+        let (mut heaps_synced, mut later_slots) = (Some(heaps_synced), later_slots);
+        let tail = if handed {
+            let (heaps, slots) = (heaps_synced.take(), later_slots.take());
+            ported_core_submitpost::hand(self, move || {
+                drop(heaps);
+                crate::descriptor::make_waiting();
+                if let Some(slots) = slots {
+                    slots.write();
+                }
+            })
+        } else {
+            None
+        };
         drop(heaps_synced);
         if crate::heap_marks::on() {
             crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
         }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
-        crate::descriptor::make_waiting();
+        if !handed {
+            crate::descriptor::make_waiting();
+        }
         // What the CPU wrote in the twinned graphics heap, up before the
         // lists run (`crate::heap_twin`, `DARNER_HEAP_TWIN`; nothing without).
         crate::heap_twin::sync(crate::heap_twin::needed(runs));
@@ -13651,6 +13674,11 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // The end handed off above, done before anything of this
+            // submission runs (`DARNER_PORTED_CORE_SUBMITPOST`).
+            if let Some(tail) = &tail {
+                tail.queue_waits(&self.queue);
+            }
             // Fills on learned pages, done when the card gets here
             // ([`card_steps::put_off`]).
             if let Some(fills) = own.as_ref().map(|own| own.put_off()).filter(|fills| !fills.is_empty())
@@ -20794,6 +20822,7 @@ impl Meter {
         upq::line(frames);
         heapfeed::line(frames);
         ported_core_upload::line(frames);
+        ported_core_submitpost::line(frames);
         hang_watch::line(frames);
         crate::shadow::exact_line(frames);
         crate::shadow::class_line(frames);
