@@ -6505,6 +6505,13 @@ struct Deferred {
     /// The list skipped the frame's heap buffer pass, done by another list
     /// (`DARNER_THIN_HEAP_ORDER`): its submission waits for that pass.
     skipped_heap_pass: bool,
+    /// Of such a list: the heap buffer passes opened when it skipped
+    /// (`heap_order::mark`; the most of its skips), with
+    /// `DARNER_PORTED_CORE_SUBMIT=1` the only ones its submission waits for.
+    heap_pass_mark: u64,
+    /// Such a list was submitted since it skipped (its next submission
+    /// with no reset between waits for every pass open).
+    heap_pass_taken: bool,
     /// Texture passes opened when the list closed (`crate::texture::hoist`):
     /// its submission waits for those. `None`: not closed through
     /// [`HostList::close`], all are waited for.
@@ -6676,6 +6683,8 @@ impl Deferred {
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.skipped_heap_pass = false;
+        self.heap_pass_mark = 0;
+        self.heap_pass_taken = false;
         self.upload_mark = None;
         self.framegen_camera = Default::default();
         // The list's submissions finished: its frame generation snapshots
@@ -12949,7 +12958,17 @@ impl Host {
         if let Some(first) = runs.first()
             && heap_order::on()
         {
-            heap_order::take_into(first, runs.iter().any(|r| r.deferred().skipped_heap_pass));
+            // (A list submitted again with no reset and no recording since
+            // waits for every pass open, as before: its mark is of a pass
+            // its first submission waited for.)
+            let (skipped, mark) = runs.iter().fold((false, Some(0)), |(s, m), r| {
+                let mut d = r.deferred();
+                let skipped = d.skipped_heap_pass;
+                let again = std::mem::replace(&mut d.heap_pass_taken, skipped);
+                let mark = if again { None } else { m.map(|m| m.max(d.heap_pass_mark)) };
+                (s || d.skipped_heap_pass, mark)
+            });
+            heap_order::take_into(first, skipped, mark.unwrap_or(0));
         }
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
@@ -16589,7 +16608,12 @@ impl HostList {
     /// The list read the heap's buffers by index without doing the frame's
     /// heap buffer pass itself (`heap_order`).
     pub(crate) fn skipped_heap_pass(&self) {
-        self.deferred().skipped_heap_pass = true;
+        // (After the frame's pass was marked begun: its pass is among those
+        // opened by now, `heap_order::mark`.)
+        let mark = heap_order::mark();
+        let mut deferred = self.deferred();
+        deferred.skipped_heap_pass = true;
+        deferred.heap_pass_mark = deferred.heap_pass_mark.max(mark);
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
