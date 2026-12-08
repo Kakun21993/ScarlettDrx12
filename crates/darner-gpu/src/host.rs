@@ -1021,6 +1021,8 @@ fn wait_asked(asked: u64) {
 /// Lists sent to `queue` after this wait on the card for what
 /// [`resident_soon`] asked for.
 pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
+    // Behind every copy the copy-queue relay was sent so far (`DARNER_PORTED_CORE_UPLOAD=1`).
+    ported_core_upload::behind_copies(queue);
     let asked = ASKED.load(Ordering::Acquire);
     if asked == 0 {
         return;
@@ -9843,8 +9845,8 @@ pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
 mod heapfeed;
-/// The fed graphics heap's copies ahead of a submission (`DARNER_PORTED_CORE_CONST`).
-mod fed_send;
+/// The copy-queue relay (`DARNER_PORTED_CORE_UPLOAD=1`, from the port source).
+pub(crate) mod ported_core_upload;
 /// The mip handles' copies ahead of a submission (`crate::mips`, from the port source).
 mod mipsend;
 pub(crate) mod watch_pipe;
@@ -12341,6 +12343,7 @@ impl Host {
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
+            ported_core_upload::behind_copies(&self.queue);
             let _cq = crate::host::compute_queue::to_queue(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
             drop(_cq);
@@ -12588,8 +12591,6 @@ impl Host {
         // What the CPU wrote in the twinned graphics heap, up before the
         // lists run (`crate::heap_twin`, `DARNER_HEAP_TWIN`; nothing without).
         crate::heap_twin::sync(h.twin_needed);
-        // The fed graphics heap's copies, ahead of the lists (`DARNER_PORTED_CORE_CONST`).
-        fed_send::send(self, h.number);
         // The slots its steps on the card fill, after the records.
         if let Some(slots) = h.slots.take() {
             stage.next("sending: the slots steps on the card fill");
@@ -13139,15 +13140,15 @@ impl Host {
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
-        // The fed graphics heap's copies queued so far are this submission's
-        // (`DARNER_PORTED_CORE_CONST`; nothing without).
-        crate::ported_core_const::taken(this_submission);
         // The mip handles' textures (`crate::mips`, with the mip streaming
         // replacements placed): their copies ahead of this submission's
         // lists, then the slots that show them made again.
         if crate::mips::installed() {
             self.texture_send(this_submission);
         }
+        // The copy-queue relay (`DARNER_PORTED_CORE_UPLOAD=1`): the bytes taken at the
+        // title's events so far go up ahead of this submission's lists.
+        ported_core_upload::ahead(self, this_submission, runs);
         let started = std::time::Instant::now();
         if crate::bench::on() {
             let before = started.saturating_duration_since(called).as_micros() as u64;
@@ -13582,8 +13583,6 @@ impl Host {
         // What the CPU wrote in the twinned graphics heap, up before the
         // lists run (`crate::heap_twin`, `DARNER_HEAP_TWIN`; nothing without).
         crate::heap_twin::sync(crate::heap_twin::needed(runs));
-        // The fed graphics heap's copies, ahead of the lists (`DARNER_PORTED_CORE_CONST`).
-        fed_send::send(self, this_submission);
         // The slots its steps on the card fill, if they were left for the
         // sender and the submission was kept here after all ([`split2`]):
         // after the records, as the sender writes them.
@@ -20737,6 +20736,7 @@ impl Meter {
         crate::indirect::merge::line(frames);
         upq::line(frames);
         heapfeed::line(frames);
+        ported_core_upload::line(frames);
         crate::shadow::exact_line(frames);
         crate::shadow::class_line(frames);
         crate::descriptor::sync_line(frames);

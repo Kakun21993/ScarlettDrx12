@@ -125,13 +125,12 @@ pub fn on() -> bool {
 
 /// Merge note: the port source sends the queued copies on a copy queue of its own
 /// ahead of each host submission (`Host::copy_send`, `Host::behind_copies`,
-/// The port source's `send`). That two-queue relay was not ported to Darner, so
-/// without `DARNER_PORTED_CORE_CONST=1` the heap is never fed: [`on`] is
-/// false, [`feeding`] refuses and the heap's title buffers keep Darner's host
-/// copies. With it the copies taken at each title submission go up ahead of
-/// its lists (`crate::ported_core_const`, `crate::host`'s `fed_send`).
+/// The port source's `send`). That relay is here only with
+/// `DARNER_PORTED_CORE_UPLOAD=1` (`crate::host::ported_core_upload`); without
+/// it the heap is never fed: [`on`] is false, [`feeding`] refuses and the
+/// heap's title buffers keep Darner's host copies.
 fn sent() -> bool {
-    crate::ported_core_const::on()
+    crate::host::ported_core_upload::on()
 }
 
 /// A title buffer `[start, start + len)` of the graphics heap is asked for
@@ -141,7 +140,7 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
         return false;
     }
     if !sent() {
-        refused(start, len, "the copies' sends ahead of submissions are off (DARNER_PORTED_CORE_CONST=1 turns them on)");
+        refused(start, len, "the copies' sends ahead of submissions (the port source's copy-queue relay) are off (DARNER_PORTED_CORE_UPLOAD=1 turns them on)");
         return false;
     }
     if made() {
@@ -1649,5 +1648,5 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 }
 
 // Merge note: the port source's `send` (every queued copy to the copy queue ahead of a
-// submission, `Host::copy_send`) is `crate::host`'s `fed_send::send`, which takes them
-// from [`take_for_send`] by way of `crate::ported_core_const` ([`sent`]).
+// submission, `Host::copy_send`) is `crate::host::ported_core_upload::ahead`, which
+// takes the copies with [`take_for_send`] (`DARNER_PORTED_CORE_UPLOAD=1`, [`sent`]).

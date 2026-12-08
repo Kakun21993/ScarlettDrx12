@@ -1172,14 +1172,6 @@ pub fn run(
     if execute && ported_hooks_wanted() {
         ported_title_hooks(&image, &hash, original.as_deref(), console)?;
     }
-    // `DARNER_PORTED_CORE_CONST=1` (off by default) without the port source's whole start: only the
-    // two of its hooks the fed graphics heap needs, the title's statements of what it wrote there
-    // and its constant uploads on 256 bytes (`darner_gpu::ported_core_const`).
-    #[cfg(windows)]
-    if execute && !ported_hooks_wanted() && darner_hle::ported_core_const::on() {
-        crate::hooks::constant_uploads(&hash, image.base());
-        crate::heap_events::heap_events(&hash, image.base());
-    }
     drop(original);
     // The port source's map mouse and vehicle hooks: each placed only when the port source's mouse and keyboard
     // (`DARNER_PORTED_INPUT=1`) or its own settings ask for it, so nothing by default.
