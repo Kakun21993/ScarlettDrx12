@@ -572,7 +572,13 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
+        // Told to the handle states after the making, not inside it: the
+        // submitting thread waits for the making while it holds their lock
+        // (`mips_send` under `drain_states`), and the making taking that lock
+        // stopped both for good.
+        let mut made_here = false;
+        let texture = self
+            .made
             .get_or_init(|| {
                 let _zone = darner_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
@@ -605,13 +611,17 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
-                // (With the mip streaming replacements: no state kept for the
-                // pointer of a texture let go is this one's.)
-                crate::resource::handle_texture_made(&texture);
+                made_here = true;
                 Some((texture, bytes))
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, _)| texture);
+        if made_here && let Some(texture) = texture {
+            // (With the mip streaming replacements: no state kept for the
+            // pointer of a texture let go is this one's.)
+            crate::resource::handle_texture_made(texture);
+        }
+        texture
     }
 
     /// The texture if it was made.
