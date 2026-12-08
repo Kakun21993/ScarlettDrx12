@@ -111,6 +111,21 @@ pub(crate) fn other_threads() -> Vec<u32> {
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
     let ids = other_threads();
+    // Also into `stacks.log` in `DARNER_DATA_DIR`: runs started by scripts
+    // often drop stderr, and then a stall's stacks were lost.
+    let mut file = std::env::var_os("DARNER_DATA_DIR").and_then(|dir| {
+        std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stacks.log")).ok()
+    });
+    macro_rules! eprintln {
+        ($($t:tt)*) => {{
+            let line = format!($($t)*);
+            std::eprintln!("{line}");
+            if let Some(f) = file.as_mut() {
+                use std::io::Write;
+                let _ = writeln!(f, "{line}");
+            }
+        }};
+    }
     eprintln!("Darner: stacks of {} threads", ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
