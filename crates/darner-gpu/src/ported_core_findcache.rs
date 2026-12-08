@@ -40,19 +40,39 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Whether `DARNER_PORTED_CORE_FINDCACHE=1` (read once).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_PORTED_CORE_FINDCACHE").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!(
-                "title buffers' copies found by answers each thread keeps, held once per list, open uses noted per list \
-                 (DARNER_PORTED_CORE_FINDCACHE)"
-            );
+/// The switch, read once: 0 off; 1 the lists' parts (copies held once,
+/// open uses per list) and the window check; 2 (`kept` or `2`) those and
+/// the kept answers.
+fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let v = std::env::var("DARNER_PORTED_CORE_FINDCACHE").unwrap_or_default();
+        let mode = match v.trim() {
+            "1" => 1,
+            "2" | "kept" => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!(
+                "title buffers' copies held once per list, open uses noted per list; no kept answers                  (DARNER_PORTED_CORE_FINDCACHE=1; =kept adds them)"
+            ),
+            2 => tracing::info!(
+                "title buffers' copies found by answers each thread keeps, held once per list, open uses noted per list                  (DARNER_PORTED_CORE_FINDCACHE=kept)"
+            ),
+            _ => {}
         }
-        on
+        mode
     })
+}
+
+/// Whether `DARNER_PORTED_CORE_FINDCACHE` is on (`1` or `kept`).
+pub(crate) fn on() -> bool {
+    mode() != 0
+}
+
+/// Whether the kept answers are on (`DARNER_PORTED_CORE_FINDCACHE=kept`).
+pub(crate) fn kept_on() -> bool {
+    mode() == 2
 }
 
 /// What decides whether a kept answer still stands beside the table's
@@ -243,19 +263,33 @@ pub(crate) fn span(
 thread_local! {
     /// This thread's kept answers ([`Answers`]).
     static KEPT: RefCell<Answers<Arc<crate::shadow::Shadow>, crate::bufobj::Object>> = RefCell::new(Answers::default());
+    /// Answers [`keep`] let go, under the table's read lock: their copies
+    /// are dropped at the thread's next [`kept`], with no lock of ours held
+    /// (a copy's drop may be the last, and does work of its own).
+    static LATER: RefCell<Gone<Arc<crate::shadow::Shadow>, crate::bufobj::Object>> = const { RefCell::new(Vec::new()) };
+    /// This thread's counts not yet added to [`COUNTS`].
+    static MINE: std::cell::Cell<[u64; COUNTED]> = const { std::cell::Cell::new([0; COUNTED]) };
 }
 
 /// The copy one of the calling thread's kept answers gives for `[address,
 /// end)` while the table's count is `opened` (`crate::shadow::changes`).
+/// Called with no lock of the table held.
 pub(crate) fn kept(address: u64, end: u64, opened: u64) -> Option<Rc<Arc<crate::shadow::Shadow>>> {
-    let mut gone = Vec::new();
+    let mut gone = LATER.with_borrow_mut(std::mem::take);
+    let had = gone.len();
     let copy = KEPT.with_borrow_mut(|k| k.ask(address, end, opened, &mut gone));
+    let let_go = (gone.len() - had) as u64;
     drop(gone);
+    count(if copy.is_some() { HITS } else { MISSES }, 1);
+    if let_go > 0 {
+        count(LET_GO, let_go);
+    }
     copy
 }
 
 /// The calling thread keeps an answer the table gave under its read lock
-/// at count `opened` ([`Answers::keep`]).
+/// at count `opened` ([`Answers::keep`]). What it lets go is dropped later
+/// ([`LATER`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn keep(
     opened: u64,
@@ -266,9 +300,82 @@ pub(crate) fn keep(
     copy: &Arc<crate::shadow::Shadow>,
     object: Option<&Arc<crate::bufobj::Object>>,
 ) {
-    let mut gone = Vec::new();
-    KEPT.with_borrow_mut(|k| k.keep(opened, address, end, span, holder_end, copy, object, &mut gone));
-    drop(gone);
+    LATER.with_borrow_mut(|gone| {
+        let had = gone.len();
+        KEPT.with_borrow_mut(|k| k.keep(opened, address, end, span, holder_end, copy, object, gone));
+        let let_go = (gone.len() - had) as u64;
+        if let_go > 0 {
+            count(LET_GO, let_go);
+        }
+    });
+    count(KEPT_N, 1);
+}
+
+/// Counts of the per-frame line ([`count`]).
+const HITS: usize = 0;
+const MISSES: usize = 1;
+const KEPT_N: usize = 2;
+const LET_GO: usize = 3;
+const HOLDS: usize = 4;
+const HOLDS_FIRST: usize = 5;
+const OPEN_NOTES: usize = 6;
+const COUNTED: usize = 7;
+
+/// Since the last line: [`HITS`] .. [`OPEN_NOTES`].
+static COUNTS: [std::sync::atomic::AtomicU64; COUNTED] = [const { std::sync::atomic::AtomicU64::new(0) }; COUNTED];
+
+/// The table's count (`crate::shadow::changes`), the frame and the time
+/// (ms) at the last line.
+static LAST_LINE: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+
+/// Adds `n` to the calling thread's count `what`; every 1024 counts of the
+/// thread they go to [`COUNTS`] (no shared line written per ask), and once
+/// a second one thread says the line.
+fn count(what: usize, n: u64) {
+    let mut mine = MINE.get();
+    mine[what] += n;
+    if mine.iter().sum::<u64>() < 1024 {
+        MINE.set(mine);
+        return;
+    }
+    MINE.set([0; COUNTED]);
+    for (c, n) in COUNTS.iter().zip(mine) {
+        if n > 0 {
+            c.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+    say();
+}
+
+/// The per-frame line, at most once a second.
+fn say() {
+    let now = crate::host::now_ms();
+    let Ok(mut last) = LAST_LINE.try_lock() else { return };
+    if now < last.2 + 1000 {
+        return;
+    }
+    let changes = crate::shadow::changes();
+    let frame = crate::frame::current();
+    let (changes_then, frame_then, then) = *last;
+    *last = (changes, frame, now);
+    drop(last);
+    let n: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    if then == 0 {
+        return;
+    }
+    let frames = frame.saturating_sub(frame_then).max(1) as f64;
+    let f = |k: usize| n[k] as f64 / frames;
+    tracing::info!(
+        "found copies per frame (DARNER_PORTED_CORE_FINDCACHE): kept answers {:.0} hits, {:.0} misses, {:.0} kept, {:.0} let go;          the table of title buffers changed {:.0} times; lists held a copy {:.0} times, {:.0} of them first holds;          open uses noted {:.1} (counts of the threads' last 1024 left out)",
+        f(HITS),
+        f(MISSES),
+        f(KEPT_N),
+        f(LET_GO),
+        changes.saturating_sub(changes_then) as f64 / frames,
+        f(HOLDS),
+        f(HOLDS_FIRST),
+        f(OPEN_NOTES)
+    );
 }
 
 /// Places of a list's `lately`.
@@ -288,8 +395,29 @@ pub(crate) struct ListHeld<C, O> {
     open_used: AtomicBool,
 }
 
+/// Hashes a copy's address (a key of [`Held::copies`]) with one multiply.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+        self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0 = ((n as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
 struct Held<C, O> {
-    copies: HashMap<usize, Arc<C>>,
+    copies: HashMap<usize, Arc<C>, std::hash::BuildHasherDefault<AddressHasher>>,
     open_uses: Vec<Arc<O>>,
 }
 
@@ -298,7 +426,7 @@ impl<C, O> Default for ListHeld<C, O> {
         Self {
             lately: Default::default(),
             held: Mutex::new(Held {
-                copies: HashMap::new(),
+                copies: HashMap::default(),
                 open_uses: Vec::new(),
             }),
             open_used: AtomicBool::new(false),
@@ -321,6 +449,7 @@ impl<C, O> ListHeld<C, O> {
         // (A copy is its own line of memory at least: the bits above 6.)
         let lately = &self.lately[(key >> 6) % HELD_LATELY];
         if lately.load(Ordering::Relaxed) == key {
+            count(HOLDS, 1);
             return false;
         }
         let mut held = self.held();
@@ -332,6 +461,11 @@ impl<C, O> ListHeld<C, O> {
             std::collections::hash_map::Entry::Occupied(_) => false,
         };
         lately.store(key, Ordering::Relaxed);
+        drop(held);
+        count(HOLDS, 1);
+        if first {
+            count(HOLDS_FIRST, 1);
+        }
         first
     }
 
@@ -345,6 +479,8 @@ impl<C, O> ListHeld<C, O> {
         }
         held.open_uses.push(object.clone());
         self.open_used.store(true, Ordering::Relaxed);
+        drop(held);
+        count(OPEN_NOTES, 1);
         true
     }
 
