@@ -1195,7 +1195,8 @@ pub fn run(
     // From the port source: where the host C runtime's `abort` was called from (an exit with code 3), and
     // every thread's stack when the title stops for good (the stall observer).
     darner_hle::modules::kernel::report_host_aborts();
-    #[cfg(feature = "diagnostics")]
+    // In every build: it runs only once a stall has lasted three times
+    // `DARNER_PORTED_STALL_S` (off unless that is set).
     darner_hle::modules::d3d12x::stacks_at_stall(darner_loader::dump_stacks);
     darner_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
