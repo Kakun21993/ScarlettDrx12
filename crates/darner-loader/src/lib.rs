@@ -50,7 +50,8 @@ mod profile;
 #[cfg(all(windows, any(test, feature = "diagnostics")))]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod sampler;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod stacks;
 #[cfg(windows)]
 pub mod ps5_rumble;
@@ -97,8 +98,10 @@ pub use tls::title_tls_index;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use resolve::{ImportResolver, Provenance, Resolution};
+#[cfg(windows)]
+pub use stacks::dump_stacks;
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+pub use stacks::dump_stacks_on_schedule;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 #[cfg(all(windows, feature = "diagnostics"))]
