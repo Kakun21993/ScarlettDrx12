@@ -2030,7 +2030,7 @@ mod tests {
     /// GAME RAM shows the working set first and the committed memory after it.
     #[test]
     fn game_ram_shows_the_working_set() {
-        assert_eq!(game_ram(12 << 30, 19 << 30), "12.0 GB (19.0 COMMITTED)");
+        assert_eq!(game_ram(12 << 30, 19 << 30), "12.0 GB");
         rows_fit(&[metric("panel.metric.game_ram", game_ram(99 << 30, 999 << 30), theme::TEXT)]);
     }
 

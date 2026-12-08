@@ -231,6 +231,16 @@ impl Shader {
                 {
                     t.replaced = replace::apply(&self.hash, self.stage, &mut t.host);
                 }
+                // A program that does not translate, with a `.interface` beside its replacement in
+                // `DARNER_SHADER_REPLACE`'s folder, runs that replacement (not with the ported
+                // replacements on: those take the place of `replace` as a whole, above).
+                if !self.masked
+                    && !ported_shader_replace()
+                    && done.is_err()
+                    && let Some(replacement) = replace::without_translation(self)
+                {
+                    done = Ok(replacement);
+                }
                 if let Ok(t) = &done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]

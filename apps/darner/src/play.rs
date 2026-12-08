@@ -1579,7 +1579,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     // The test build's defaults (`DARNER_TEST_PROFILE=0`: none): the switches under test, under what
     // the player saved, the environment and `--set`, so that the bare exe runs as the test runs do.
-    if std::env::var("DARNER_TEST_PROFILE").as_deref() != Ok("0") {
+    if !cfg!(test) && std::env::var("DARNER_TEST_PROFILE").as_deref() != Ok("0") {
         for (k, v) in TEST_PROFILE {
             if saved(k).is_none() && std::env::var_os(k).is_none() {
                 s.insert((*k).to_owned(), (*v).to_owned());
@@ -2014,7 +2014,6 @@ const TEST_PROFILE: &[(&str, &str)] = &[
     ("DARNER_VIEW_START_FAST", "1"),
     ("DARNER_PORTED_USE_POOL", "1"),
     ("DARNER_HW_RT_RESERVED", "1"),
-    ("DARNER_RT_FAST_DEFAULTS", "1"),
     ("DARNER_AHEAD_CLASSES", "1"),
     ("DARNER_DENORMALS", "flush"),
     ("DARNER_WC_KEEP", "1"),

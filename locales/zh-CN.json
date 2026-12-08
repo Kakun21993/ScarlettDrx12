@@ -837,7 +837,7 @@
     "panel.metric.fsr_frame_generation_version": "FSR {0} 帧生成",
     "panel.metric.game_cpu": "游戏 CPU",
     "panel.metric.game_ram": "游戏内存",
-    "panel.metric.game_ram_value": "{0} GB (已提交 {1})",
+    "panel.metric.game_ram_value": "{0} GB",
     "panel.metric.gpu_busy": "GPU 耗时",
     "panel.metric.gpu_wait": "等待 GPU",
     "panel.metric.longest_frame": "最长帧",

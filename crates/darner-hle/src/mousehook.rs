@@ -297,6 +297,7 @@ unsafe fn ported_look_returned(block: u64) {
     if dx == 0 && dy == 0 {
         return;
     }
+    note_mouse_motion();
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * gameinput::mouse::camera_look_sensitivity();
@@ -369,8 +370,70 @@ unsafe fn install_ported(base: usize, known: bool) {
     }
 }
 
-static AUTO_CENTER_DISABLED: LazyLock<AtomicBool> =
-    LazyLock::new(|| AtomicBool::new(env_auto_center_disabled()));
+/// Vehicle camera auto-center mode (`DARNER_VEHICLE_AUTO_CENTER`):
+/// - `Off` (default / unset / `"0"` / `"off"`): auto-centering always bypassed while in a vehicle.
+/// - `On` (`"1"` / `"on"`): title's native auto-centering always active.
+/// - `Auto` (`"auto"`): 1.5 s hold after mouse motion, then hands control back to the title's recentering
+///   (ported from larp v1.1.0 `vehicle.rs:96-123`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AutoCenterMode {
+    Off = 0,
+    On = 1,
+    Auto = 2,
+}
+
+impl AutoCenterMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::On,
+            2 => Self::Auto,
+            _ => Self::Off,
+        }
+    }
+
+    fn parse(value: Option<&std::ffi::OsStr>) -> Self {
+        match value.and_then(|v| v.to_str()).map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("1") || s.eq_ignore_ascii_case("on") => Self::On,
+            Some(s) if s.eq_ignore_ascii_case("auto") => Self::Auto,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// How long mouse motion holds back vehicle camera auto-centering in [`AutoCenterMode::Auto`] (1.5 s).
+const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
+
+static AUTO_CENTER_MODE: LazyLock<std::sync::atomic::AtomicU8> =
+    LazyLock::new(|| std::sync::atomic::AtomicU8::new(env_auto_center_mode() as u8));
+static LAST_MOUSE_MOVE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AUTO_CENTER_CLOCK: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+
+fn auto_center_now_us() -> u64 {
+    AUTO_CENTER_CLOCK.elapsed().as_micros() as u64 + 1
+}
+
+/// Records live mouse motion for `DARNER_VEHICLE_AUTO_CENTER=auto` (1.5 s hold).
+pub fn note_mouse_motion() {
+    if AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed)) == AutoCenterMode::Auto {
+        LAST_MOUSE_MOVE_US.store(auto_center_now_us(), Ordering::Relaxed);
+    }
+}
+
+fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
+    match mode {
+        AutoCenterMode::Off => true,
+        AutoCenterMode::On => false,
+        AutoCenterMode::Auto => {
+            last_move_us != 0 && now.saturating_sub(last_move_us) < AUTO_CENTER_IDLE_DELAY_US
+        }
+    }
+}
+
+fn should_bypass_auto_center() -> bool {
+    let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
+    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), auto_center_now_us())
+}
 
 thread_local! {
     /// Active `look_pull` calls on this thread: `(real_ret, look_block_ptr)`.
@@ -392,29 +455,47 @@ pub enum VehicleSeat {
     Passenger,
 }
 
+fn env_auto_center_mode() -> AutoCenterMode {
+    AutoCenterMode::parse(std::env::var_os("DARNER_VEHICLE_AUTO_CENTER").as_deref())
+}
+
+#[cfg(test)]
 fn env_auto_center_disabled() -> bool {
-    std::env::var_os("DARNER_VEHICLE_AUTO_CENTER").is_none_or(|v| v != "1")
+    env_auto_center_mode() == AutoCenterMode::Off
+}
+
+/// Returns the current vehicle camera auto-center mode.
+pub fn vehicle_auto_center_mode() -> AutoCenterMode {
+    AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed))
 }
 
 /// Returns `true` when vehicle camera auto-centering is bypassed (the default).
 pub fn vehicle_auto_center_disabled() -> bool {
-    AUTO_CENTER_DISABLED.load(Ordering::Relaxed)
+    vehicle_auto_center_mode() == AutoCenterMode::Off
 }
 
-/// Re-reads `DARNER_VEHICLE_AUTO_CENTER` into the fast atomic flag (called when
+/// Re-reads `DARNER_VEHICLE_AUTO_CENTER` into the fast atomic mode (called when
 /// the F1 settings menu changes live settings).
 pub fn sync_vehicle_auto_center_from_env() {
-    AUTO_CENTER_DISABLED.store(env_auto_center_disabled(), Ordering::Relaxed);
+    AUTO_CENTER_MODE.store(env_auto_center_mode() as u8, Ordering::Relaxed);
 }
 
 /// Toggles vehicle camera auto-center bypass (`F8` hotkey) and syncs the
 /// environment variable so the F1 menu stays consistent. Returns the new
 /// `disabled` state (`true` = auto-center bypassed).
 pub fn toggle_vehicle_auto_center() -> bool {
-    let prev = AUTO_CENTER_DISABLED
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(!v))
-        .unwrap_or_else(|v| v);
-    let disabled = !prev;
+    let mut cur = AUTO_CENTER_MODE.load(Ordering::SeqCst);
+    let next = loop {
+        let next_mode = match AutoCenterMode::from_u8(cur) {
+            AutoCenterMode::Off => AutoCenterMode::On,
+            AutoCenterMode::On | AutoCenterMode::Auto => AutoCenterMode::Off,
+        };
+        match AUTO_CENTER_MODE.compare_exchange(cur, next_mode as u8, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break next_mode,
+            Err(observed) => cur = observed,
+        }
+    };
+    let disabled = next == AutoCenterMode::Off;
     // SAFETY: Windows environment block is synchronized by std's lock;
     // `menu.rs` and `sync_vehicle_auto_center_from_env` follow the same contract.
     unsafe {
@@ -483,6 +564,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if dx == 0 && dy == 0 {
         return;
     }
+    note_mouse_motion();
 
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
@@ -566,7 +648,7 @@ unsafe fn apply_auto_center_hold(ac: u64, cur_h: f32, cur_p: f32) {
 unsafe extern "C" fn auto_center_before(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
-    if !vehicle_auto_center_disabled()
+    if !should_bypass_auto_center()
         || (regs.rdx & 0xff) != 0
         || vehicle_seat() == VehicleSeat::None
     {
@@ -2803,5 +2885,35 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn auto_center_auto_mode_holds_for_1500ms_and_resets_on_motion() {
+        use std::ffi::OsStr;
+
+        assert_eq!(AutoCenterMode::parse(None), AutoCenterMode::Off);
+        assert_eq!(AutoCenterMode::parse(Some(OsStr::new("0"))), AutoCenterMode::Off);
+        assert_eq!(AutoCenterMode::parse(Some(OsStr::new("off"))), AutoCenterMode::Off);
+        assert_eq!(AutoCenterMode::parse(Some(OsStr::new("1"))), AutoCenterMode::On);
+        assert_eq!(AutoCenterMode::parse(Some(OsStr::new("on"))), AutoCenterMode::On);
+        assert_eq!(AutoCenterMode::parse(Some(OsStr::new("auto"))), AutoCenterMode::Auto);
+        assert_eq!(AutoCenterMode::parse(Some(OsStr::new("AUTO"))), AutoCenterMode::Auto);
+
+        // Off always bypasses; On never bypasses.
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 10_000_000, 10_000_001));
+
+        // Auto with physical pad (no mouse movement yet, last_move_us == 0): does not bypass.
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+
+        // Mouse movement at t = 1_000_000 starts a 1.5 s hold; repeated movement restarts it.
+        let t0 = 1_000_000;
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Auto, t0, t0));
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Auto, t0, t0 + 1_499_999));
+        // Repeated motion at t0 + 1_000_000 extends hold to t0 + 2_500_000.
+        let t1 = t0 + 1_000_000;
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Auto, t1, t0 + 2_000_000));
+        // At or past expiry (1_500_000 us), control returns to title auto-centering.
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, t1, t1 + AUTO_CENTER_IDLE_DELAY_US));
     }
 }

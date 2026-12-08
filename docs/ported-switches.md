@@ -1,8 +1,8 @@
 # The port source ports in Darner
 
 The port source is a GPL-3.0-or-later fork of Darner. Its source is kept read-only in
-`reference/port-source/` (see `reference/README.md`): it is never built or run. Parts of it are already
-in Darner, each behind a `DARNER_` switch. This page lists them. Every switch here is off by
+`reference/port-source/` (see `reference/README.md`): it is never built or run. This page
+lists the parts that have landed in Darner. Every Darner switch here is off by
 default unless the table says otherwise. ROADMAP task S3 keeps this page current.
 `DARNER_PORT_PROFILE=1` turns on, in one go, the ones that match the port source's defaults:
 [port-profile.md](port-profile.md).
@@ -32,6 +32,9 @@ with the port. The branch is not public, so where the ROADMAP says nothing, the 
 | `DARNER_PORTED_WINDOW_IDLE_MS` | Idle windows of title memory (no list, no slot, 4 frames) are let go after the port source's times instead of Darner's five minutes with 12 GiB free. | `crates/*-gpu/src/shadow.rs:1594-1640` (`let_go_idle`), `crates/*-gpu/src/host.rs:702-720` (`ram_idle_ms`). Always on in the port source. | `crates/darner-gpu/src/host.rs` (`ported_window_idle_ms`, `ported_idle_for`), `crates/darner-gpu/src/shadow.rs` (`let_go_idle`, `ported_line`) | Off (unset or `0`). The port source's value: `10000` (ms); 5,000 under 4 GiB free RAM, 2,000 under 2 GiB, 2,000 for a window on the card while the card is at its target. | Not measured yet. A window let go is copied again at its next read. | Not stated (rebar not public). |
 | `DARNER_PORTED_RAM_FLOOR_MB` | No new card copy (a second side) of a title buffer or window is made while the PC has less free physical RAM than this; the copy stays one buffer in the PC's memory. | `crates/*-gpu/src/shadow.rs:289-316` (`card_for`), `crates/*-gpu/src/host.rs:722-750` (`host_ram_ok`, its `*_HOST_RAM_FLOOR_MB`, default 768). Always on in the port source. | `crates/darner-gpu/src/host.rs` (`ported_ram_floor_refuses`), `crates/darner-gpu/src/shadow.rs` (`card_for`, `window_card_for`) | Off (unset or `0`). The port source's value: `768` (MiB). | Not measured yet. The port source gates title buffers' copies only; Darner also gates windows' card sides. | Not stated (rebar not public). |
 | `DARNER_PIPELINE_RELEASE` | A graphics pipeline made ahead that no draw has asked for is let go once made; a draw that needs it later loads it from the pipeline library. | `crates/*-gpu/src/pipeline/make.rs` (`Pending::make`, lines 174-190). Always on in the port source (no switch found). | `crates/darner-gpu/src/pipeline/make.rs` (lines 493-511) | **On.** `0` turns it off (`make.rs:509-510`). | The doc comment still ends "Off by default until measured" (`make.rs:503`); the code is on (note 7). | Not stated (rebar not public). |
+| `DARNER_RELEASE_HELD` | A submission or queue wait can leave held work to the thread already releasing it. | `crates/*-gpu/src/queue.rs` and `perf_flags.rs` (`*_OPT_RELEASE_HELD`, on by default in the port source). | `crates/darner-gpu/src/queue.rs` | Off. `1` enables the try-lock path. | The queue's `behind` line handles its own work. Fences, presents and forced passes still wait (note 9). | Not stated. D2b covers a possible default change. |
+| `DARNER_SHADER_REPLACE` | Loads replacement DXIL by program hash and stage while keeping the translated shader's binding interface. | `crates/*-gpu/src/shader_replace.rs`. The port source can find a default replacement folder. | `crates/darner-gpu/src/pipeline/replace.rs`, `pipeline.rs` | Off when unset, empty, `0`, `off` or `none`. A folder path enables it. | `.views` and `.interface` companions are read; a program whose companion is invalid or that binds more than they declare uses the original translation when available (note 10). | Not stated. |
+| `DARNER_KEYBOARD_DRIVING` | In the driver's seat, the native mouse path adds a configurable handbrake key and maps Shift and Ctrl to lean. | `crates/*-hle/src/vehicle.rs` and `modules/gameinput/mouse.rs` (`*_KEYBOARD_DRIVING=1`, opt-in). | `crates/darner-hle/src/modules/mnk.rs`, `modules/mnk/vehicle.rs`, `modules/gameinput.rs` | Off. `1` enables the driver bindings. `DriverHandbrake` in `bindings.ini` defaults to Space. | The port is scoped to the native mouse path and the driver seat. | Not stated. |
 
 ## Replacement shaders made at run time (`DARNER_PORTED_SHADERS`)
 
@@ -110,9 +113,27 @@ replacement on the host GPU; neither the programs nor the replacements are in th
    inert until the replacements are installed. Every 10 s the log says the arena's MB committed
    of reserved and the handles alive and their MB (`darner stream memory` thread).
 
+9. **Held queue work.** Darner ports the try-lock and the unforced recheck in
+   [`queue.rs`](../crates/darner-gpu/src/queue.rs#L372). The port source's switch also
+   covers a bounded COM reaper. The try-lock in Darner applies to the path
+   outside the `behind` line, which wakes its own queue worker.
+10. **Replacement shader cache.** B1a keeps the original translation in the
+   shader cache. Pipeline library names already hash the final code, which
+   is why the ROADMAP marked B2 unnecessary. Binding companions (`.views`) and an
+   interface for programs the translator refuses (`.interface`) are B1b
+   ([#827](https://git.gtahub.st/TrustNo1/Darner/pulls/827)).
+
+## F1 menu
+
+[F6a (#723)](https://git.gtahub.st/TrustNo1/Darner/pulls/723) brings the
+text-fit and value-list behaviour from the port source's menu rendering
+(`crates/*-hle/src/settings/look.rs` under `reference/port-source/`).
+Darner's [F1 menu](../crates/darner-gpu/src/host/menu.rs) shortens text that
+doesn't fit and lists the possible values near the current setting.
+
 ## Where each port came from
 
-All were added in the maintainer's ports of 2026-12-05:
+The original set landed in the maintainer's ports of 2026-12-05. The later entries link their PRs.
 
 | Switch | Commit |
 |---|---|
@@ -129,8 +150,12 @@ All were added in the maintainer's ports of 2026-12-05:
 | `DARNER_COMPUTE_QUEUE` | ace6ee425 |
 | `DARNER_STREAM_BUDGET_MB`, `DARNER_STREAM_ARENA`, `DARNER_PIPELINE_RELEASE` | d17debbc4 |
 | `DARNER_PORTED_WINDOW_IDLE_MS`, `DARNER_PORTED_RAM_FLOOR_MB`; `DARNER_STREAM_ARENA=1` refused | p-win branch, 2026-12-07 |
+| `DARNER_RELEASE_HELD` | [b8cb69d70 (#740)](https://git.gtahub.st/TrustNo1/Darner/pulls/740) |
+| `DARNER_SHADER_REPLACE` | [e76f1894d (#745)](https://git.gtahub.st/TrustNo1/Darner/pulls/745) |
+| `DARNER_KEYBOARD_DRIVING` | [6bed6e7f2 (#750)](https://git.gtahub.st/TrustNo1/Darner/pulls/750) |
 
-How this list was made: `git grep -n <switch>` and `git log -S<switch>` on `Main` at 33ff92cc4,
-the matching files in `reference/port-source/` (ported), and the ROADMAP's Frozen section for the
-Rebar column. Known problems are only those written down in the code, commit messages or open
-issues and pull requests; none of these switches was run for this page.
+The initial comparison used `git grep -n <switch>` and `git log -S<switch>` at
+`33ff92cc4`, the matching files in `reference/port-source/` and the ROADMAP's Frozen section.
+S3 checked the new entries against `main` at `8f2b058` and their merge PRs.
+The notes describe behaviour documented in code, commits or review; none of these
+switches was run for this page.
