@@ -1215,7 +1215,8 @@ fn ahead_runs(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize, usize
 /// write-watched reservations (`DARNER_ASK_BY_RES=0`: the old merge, which
 /// may cross a reservation and be refused; `DARNER_AB` flips it live).
 fn ask_by_res() -> bool {
-    crate::toggled!("DARNER_ASK_BY_RES")
+    // (`DARNER_PORTED_CORE_TRACK`: the port source's runs, asked whole and by halves where refused.)
+    crate::toggled!("DARNER_ASK_BY_RES") && !ported_core_track::plain_runs()
 }
 
 /// One cached reservation span, in 64 KiB pages.
@@ -1473,7 +1474,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published_after_tell(r.0, r.1))
+        .filter(|r| r.0 < r.1 && !published_after_tell(r.0, r.1) && !ported_core_track::left_out(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         // Nor memory whose owner tells its writes, or known view/placeholder
         // memory that `GetWriteWatch` would always refuse.
@@ -1746,7 +1747,7 @@ fn once_pieces(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let owned_ranges = owned_snapshot();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|r| r.0 < r.1 && !published_after_tell(r.0, r.1))
+        .filter(|r| r.0 < r.1 && !published_after_tell(r.0, r.1) && !ported_core_track::left_out(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| !owned_in(&owned_ranges, first, last))
         .collect();
@@ -2007,7 +2008,7 @@ pub(crate) fn ask_once_delta_reask_direct(uncovered: &[(usize, usize)], reask: &
     let mut pieces: Vec<(usize, usize)> = uncovered
         .iter()
         .chain(reask.iter())
-        .filter(|&&(start, end)| start < end && !published_after_tell(start, end))
+        .filter(|&&(start, end)| start < end && !published_after_tell(start, end) && !ported_core_track::left_out(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| !ahead_contains(&existing, first, last) && !owned_in(&owned_ranges, first, last))
         .collect();
@@ -2163,7 +2164,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let owned_ranges = owned_snapshot();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|&&(start, end)| start < end && !published_after_tell(start, end))
+        .filter(|&&(start, end)| start < end && !published_after_tell(start, end) && !ported_core_track::left_out(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| {
             !ahead_contains(&ahead, first, last) && !owned_in(&owned_ranges, first, last) && !not_write_watched(first, last)
@@ -2400,7 +2401,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         return Some((j.ahead_asked, of(&j)));
     }
     // Its owner tells its writes: an asking of its own, with nothing asked.
-    owned(first, last).then(|| (next_asking(), of(&j)))
+    (owned(first, last) || ported_core_track::holds(start, end)).then(|| (next_asking(), of(&j)))
 }
 
 /// Whether [`writes`] of `[start, end)` would wait for another thread's
@@ -2420,6 +2421,15 @@ pub(crate) fn would_wait(start: usize, end: usize, guarded: bool) -> bool {
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    // (`DARNER_PORTED_CORE_TRACK`) Memory whose writes the title announces: the journal alone.
+    if let Some(told) = ported_core_track::told(start, end) {
+        return Some(told);
+    }
+    writes_asked(start, end, guarded)
+}
+
+/// [`writes`], asked of the kernel or the guards whatever the memory's class.
+fn writes_asked(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     writes_with(start, end, guarded, |j, first, last| {
         if j.sync_epochs {
             WRITTEN_EPOCHS.collect_range(first, last)
@@ -2668,7 +2678,8 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
-        let Some((_, pages)) = writes(from, to, true) else {
+        // (Not the announcements' answer: the title tells no write of descriptor records.)
+        let Some((_, pages)) = writes_asked(from, to, true) else {
             return Vec::new();
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -5888,6 +5899,10 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 // (A module of this file's: `rangelock.rs` beside it.)
 #[path = "rangelock.rs"]
 pub(crate) mod rangelock;
+
+// (A module of this file's: the port source's announced memory classes, `DARNER_PORTED_CORE_TRACK`.)
+#[path = "ported_core_track.rs"]
+pub(crate) mod ported_core_track;
 
 /// The same, by range (`DARNER_RANGE_LOCK=1`): a read waits only for a
 /// change of mapping whose pages meet its own, and a change only for reads
