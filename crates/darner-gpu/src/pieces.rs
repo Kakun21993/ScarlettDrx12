@@ -120,12 +120,15 @@ use crate::shadow::Shadow;
 
 /// Merge note: the port source sends the pieces' copies on a copy queue of its own
 /// ahead of each host submission (`Host::pieces_send`, [`take`]), with the
-/// copy queue behind the tile mappings (`Host::copies_behind_tiles`). That
-/// two-queue relay was not ported to Darner, so no piece's bytes would ever
-/// reach the card: the range is never opened ([`open`]), [`holds`] is false
-/// for every address and every buffer stays served from title memory, as in
-/// Darner.
-const SENT: bool = false;
+/// copy queue behind the tile mappings (`Host::copies_behind_tiles`). Darner
+/// has that relay only with `DARNER_PORTED_CORE_PIECES=1` (and
+/// `DARNER_PORTED_CORE_UPLOAD=1`; `crate::host::ported_core_pieces`). Without
+/// it no piece's bytes would ever reach the card: the range is never opened
+/// ([`open`]), [`holds`] is false for every address and every buffer stays
+/// served from title memory, as in Darner.
+fn sent_on() -> bool {
+    crate::host::ported_core_pieces::on()
+}
 
 /// A copy of a piece's bytes from upload memory into its buffer, waiting
 /// for a submission ([`take`]); the port source's `crate::host::CopyUp` of class
@@ -169,10 +172,10 @@ static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// The address range `[base, base + len)` was reserved for pieces (by the
 /// front end, beside the arena, before the title runs).
 pub fn open(base: usize, len: usize) {
-    if !SENT {
-        tracing::debug!(
+    if !sent_on() {
+        tracing::info!(
             base = format_args!("{base:#x}"),
-            "pieces: not opened, their copies' sends (the port source's copy-queue relay) are not in this build; streamed buffers are served from title memory"
+            "pieces: not opened, their copies' sends are off (DARNER_PORTED_CORE_PIECES=1 with DARNER_PORTED_CORE_UPLOAD=1 turns them on); streamed buffers are served from title memory"
         );
         return;
     }
@@ -180,7 +183,7 @@ pub fn open(base: usize, len: usize) {
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
-    tracing::debug!(
+    tracing::info!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
         slots,

@@ -2677,10 +2677,22 @@ mod pipeline_residency_tests {
 }
 
 /// `DARNER_PORTED_CORE_HOOKS` (off by default): only the port source's hooks that tell the renderer core what
-/// the title wrote, without the rest of the port source's start (its ray-tracing builder, pager, upscaler
+/// the title wrote, without the rest of the port source's start (its ray-tracing builder, upscaler
 /// and settings). `1` places the heap announcements, the write-combined heap's, the constant alignment and
-/// the pipeline wait; a `+`-separated list of `heap`, `wcheap`, `const`, `phases`, `copyback`, `tables`
-/// places only those.
+/// the pipeline wait; a `+`-separated list of `heap`, `wcheap`, `const`, `phases`, `copyback`, `tables`,
+/// `bufobj`, `pager`, `pieces` places only those. The last three are in no `1`:
+///
+/// - `bufobj`: the replacements of the title's buffer creation and lock (`crate::pieces::install`). They
+///   are what tells the write-combined heap a buffer's creation and a write lock's opening
+///   (`darner_gpu::wcheap` `creating`/`created`/`locked`); `wcheap` alone detours only the ends (unlock,
+///   release, ring fill), so with it alone no buffer is ever registered as a buffer object or taken. Places
+///   `wcheap` too.
+/// - `pager`: the port source's streaming allocator in the title's pager's place (`stream_pager`), the
+///   mip streaming replacements it cannot run without (`crate::mips::install`) and the streamed chunks'
+///   events (`streamed_final`). Not with `DARNER_STREAM_ARENA=1`, which replaces the same functions.
+/// - `pieces`: `bufobj` and `pager` together: a buffer the title makes over the allocator's arena is a
+///   piece of the layer's buffers (`darner_gpu::pieces`), once `DARNER_PORTED_CORE_PIECES=1` opens their
+///   range.
 #[cfg(windows)]
 fn ported_core_hooks(image: &darner_loader::LoadedImage, hash: &str) -> Result<()> {
     let Ok(v) = std::env::var("DARNER_PORTED_CORE_HOOKS") else { return Ok(()) };
@@ -2688,10 +2700,33 @@ fn ported_core_hooks(image: &darner_loader::LoadedImage, hash: &str) -> Result<(
     if v.is_empty() || v == "0" {
         return Ok(());
     }
-    let has = |part: &str| if v == "1" { part != "copyback" && part != "tables" } else { v.split('+').any(|p| p == part) };
+    const OPT_IN: [&str; 5] = ["copyback", "tables", "bufobj", "pager", "pieces"];
+    let has = |part: &str| if v == "1" { !OPT_IN.contains(&part) } else { v.split('+').any(|p| p == part) };
     tracing::info!("the port source's core hooks (DARNER_PORTED_CORE_HOOKS={v})");
+    let (bufobj, pager) = (has("bufobj") || has("pieces"), has("pager") || has("pieces"));
     if has("const") {
         crate::hooks::constant_uploads(hash, image.base());
+    }
+    // (The port source's order: the buffer replacements, the pager, the mip streaming, the streamed chunks.)
+    if pager {
+        anyhow::ensure!(
+            !darner_hle::pager::wanted(),
+            "DARNER_PORTED_CORE_HOOKS part pager (or pieces) with DARNER_STREAM_ARENA=1: both replace the title's pager"
+        );
+        // The pager is not placed unless the mip streaming replacements can be: without them the
+        // title's mip streaming reads the pool's page table the arena never builds.
+        crate::mips::check(hash, image.base()).map_err(anyhow::Error::msg)?;
+    }
+    if bufobj {
+        crate::pieces::install(hash, image.base()).map_err(anyhow::Error::msg)?;
+        tracing::info!("core hooks: the title's buffer creation and lock are replaced (bufobj): their events reach the write-combined heap");
+    }
+    if pager {
+        let stream_budget = ported_budgets_asked().0;
+        crate::hooks::stream_pager(hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+        crate::mips::install(hash, image.base()).map_err(anyhow::Error::msg)?;
+        crate::hooks::streamed_final(hash, image.base());
+        tracing::info!("core hooks: the title's streaming pager and mip streaming are replaced (pager)");
     }
     if has("phases") {
         crate::hooks::render_phases_create(hash, image.base());
@@ -2699,7 +2734,7 @@ fn ported_core_hooks(image: &darner_loader::LoadedImage, hash: &str) -> Result<(
     if has("tables") {
         crate::hooks::descriptor_tables(hash, image.base());
     }
-    if has("wcheap") {
+    if has("wcheap") || bufobj {
         crate::hooks::wcheap_final(hash, image.base());
     }
     if has("copyback") {

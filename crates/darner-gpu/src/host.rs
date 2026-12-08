@@ -9853,6 +9853,9 @@ mod heapfeed;
 pub(crate) mod ported_core_readback;
 /// The copy-queue relay (`DARNER_PORTED_CORE_UPLOAD=1`, from the port source).
 pub(crate) mod ported_core_upload;
+/// Streamed geometry's pieces on the copy queue and reserved buffers' tile mappings
+/// (`DARNER_PORTED_CORE_PIECES=1`, `DARNER_PORTED_CORE_SPARSE`, from the port source).
+pub(crate) mod ported_core_pieces;
 /// The mip handles' copies ahead of a submission (`crate::mips`, from the port source).
 mod mipsend;
 pub(crate) mod watch_pipe;
@@ -18951,6 +18954,14 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // A piece's address (`crate::pieces`, `DARNER_PORTED_CORE_PIECES=1`) is
+    // not memory: its bytes are read from the piece's system copy, as the
+    // port source's readers do each for itself. (One compare with no piece.)
+    let src = if crate::pieces::holds(src as u64, len as u64) {
+        crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8
+    } else {
+        src
+    };
     // Views the runtime keeps in its books alone (`DARNER_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.

@@ -36,10 +36,10 @@
 //! ours moves by a barrier: they promote to a copy destination on the copy
 //! queue and decay when its list has run.
 //!
-//! Not ported here: the pieces' sends and the tile mappings they wait for
-//! (the port source's `Host::pieces_send`, `Host::tiles_send`,
-//! `Host::copies_behind_tiles`); [`CopyClass::Pieces`] and [`copy_send`] are
-//! what they would use. The port source's one list for several runs (a
+//! The pieces' sends and the tile mappings they wait for (the port source's
+//! `Host::pieces_send`, `Host::tiles_send`, `Host::copies_behind_tiles`) are
+//! in `super::ported_core_pieces` (`DARNER_PORTED_CORE_PIECES=1`), on this
+//! relay ([`CopyClass::Pieces`]). The port source's one list for several runs (a
 //! global enhanced barrier between them) is left out: each run is a list
 //! and a call of its own, which is its fallback and orders the same.
 use super::*;
@@ -70,8 +70,7 @@ pub(crate) enum CopyClass {
     Object = 1,
     /// A taken buffer's bytes (`crate::wcheap`, `crate::shadow::owned_sends`).
     Taken = 2,
-    /// Pieces' bytes (`crate::pieces`; nothing sends them yet).
-    #[allow(dead_code)]
+    /// Pieces' bytes (`crate::pieces`, `super::ported_core_pieces`).
     Pieces = 3,
 }
 
@@ -427,6 +426,22 @@ pub(crate) fn behind_copies(queue: &ID3D12CommandQueue) {
     count(WAITS, 1);
 }
 
+/// The copy queue runs nothing sent to it from here on before `fence` (one
+/// signalled on another queue) has reached `value`: the tile mappings of the
+/// pieces' buffers (`super::ported_core_pieces`). Under the relay's lock, so
+/// that every signal of the copy queue's own fence made after this is behind
+/// the wait.
+pub(super) fn copy_queue_wait(host: &Host, fence: &ID3D12Fence, value: u64) {
+    let mut guard = RELAY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(relay) = guard.get_or_insert_with(|| make_relay(&host.device)).as_mut() else {
+        fail(format_args!("DARNER_PORTED_CORE_PIECES: copies for the card with no copy queue"));
+    };
+    // SAFETY: our queue and a live fence, at a value whose signal is on its queue.
+    if let Err(e) = unsafe { relay.queue.Wait(fence, value) } {
+        fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
+    }
+}
+
 /// The buffer objects lists used while a write lock on them was open, by
 /// list (its host list's address, which stays as the list is moved), until the list's submission takes them
 /// ([`take_open_uses`]). The port source keeps them in the list itself.
@@ -514,9 +529,21 @@ static DIRECT: Mutex<Option<Direct>> = Mutex::new(None);
 /// until this submission has finished (`super::retire`; an arena's piece is
 /// kept by its arena until then, `crate::staging`).
 pub(super) fn ahead(host: &Host, number: u64, runs: &[&HostList]) {
-    if !on() {
-        return;
+    if on() {
+        // The pieces' uploads (`crate::pieces`, `DARNER_PORTED_CORE_PIECES=1`):
+        // ahead of everything of this submission, as in the port source.
+        ported_core_pieces::ahead(host);
+        relay_ahead(host, number, runs);
     }
+    // Tile mappings of reserved buffers (`crate::sparse`,
+    // `DARNER_PORTED_CORE_SPARSE`): the memory of what the lists of this
+    // submission and later ones use, on the drawing queue ahead of them.
+    // (One load where no reserved buffer has work.)
+    crate::sparse::send(host);
+}
+
+/// [`ahead`]'s sends of the relay's own classes.
+fn relay_ahead(host: &Host, number: u64, runs: &[&HostList]) {
     if OPEN_USED.load(Ordering::Acquire) {
         for list in runs {
             for object in take_open_uses(list).iter().filter(|o| o.in_class()) {
@@ -663,6 +690,7 @@ pub(super) fn line(frames: f64) {
         c[READBACKS],
         c[READBACKS + 1] / 1e6,
     );
+    ported_core_pieces::line(frames);
 }
 
 #[cfg(test)]

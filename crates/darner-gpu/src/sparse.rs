@@ -182,9 +182,12 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the mappings reach the queues (the port source's `Host::tiles_send`, not in Darner): off, so
-/// [`tier`] is 0 and every buffer is made whole.
-const SENT: bool = false;
+/// Whether the mappings of `class`'s buffers reach the queues (the port source's `Host::tiles_send`;
+/// in Darner `crate::host::ported_core_pieces`, by `DARNER_PORTED_CORE_SPARSE`: `geometry` for the
+/// pieces' buffers alone, `1` for every class). Off by default: every buffer is made whole.
+fn sent(class: Class) -> bool {
+    crate::host::ported_core_pieces::sparse(class == Class::Geometry)
+}
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -214,15 +217,15 @@ fn tier(device: &ID3D12Device) -> i32 {
     };
     let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
     // Merge note: the mappings go to the queues through the port source's `Host::tiles_send` and
-    // `Host::geometry_tiles_sent`, called from the port source's `Host::submit` ([`send`]); neither was
-    // ported to Darner, so a reserved buffer would never have memory mapped: every buffer is
-    // made whole ([`SENT`]).
-    if !SENT {
+    // `Host::geometry_tiles_sent`, called from the port source's `Host::submit` ([`send`]). In Darner
+    // those are sent only with `DARNER_PORTED_CORE_SPARSE` ([`sent`]); without it a reserved buffer
+    // would never have memory mapped: every buffer is made whole.
+    if !crate::host::ported_core_pieces::sparse_any() {
         if tier >= D3D12_TILED_RESOURCES_TIER_1.0 {
             tracing::info!(
                 tier,
-                "no reserved buffers (their tile mappings' sends are not in this build): ray tracing's structure \
-                 memory, positions' pool and streamed geometry's buffers are made whole"
+                "no reserved buffers (their tile mappings' sends are off: DARNER_PORTED_CORE_SPARSE): ray tracing's \
+                 structure memory, positions' pool and streamed geometry's buffers are made whole"
             );
         }
         TIER.store(0, Ordering::Relaxed);
@@ -291,7 +294,7 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        if !sent(class) || tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
         let width = size.max(1).next_multiple_of(chunk);
@@ -535,13 +538,19 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
-    // Merge note: the port source sends these through `Host::tiles_send` (unmaps behind the compute
-    // flights, maps marked for the compute queue) and signals the pieces' fence
-    // (`Host::geometry_tiles_sent`); neither is in Darner. No reserved buffer is made there
-    // ([`SENT`]), so there is nothing to send.
-    let _ = (host, geometry);
-    debug_assert!(SENT || (unmaps.is_empty() && maps.is_empty()));
-    let _ = (&mut unmaps, &mut maps, update as fn(&ID3D12CommandQueue, &mut [Op]));
+    // (The port source's `Host::tiles_send`: mappings taken out behind what was sent before, new
+    // ones marked for the second queue; and its `Host::geometry_tiles_sent`, the pieces' fence.
+    // Darner's are in `crate::host::ported_core_pieces`. Nothing is here to send unless a
+    // reserved buffer was made, [`sent`].)
+    if !unmaps.is_empty() {
+        crate::host::ported_core_pieces::tiles_send(host, true, |queue| update(queue, &mut unmaps));
+    }
+    if !maps.is_empty() {
+        crate::host::ported_core_pieces::tiles_send(host, false, |queue| update(queue, &mut maps));
+    }
+    if geometry {
+        crate::host::ported_core_pieces::geometry_tiles_sent(host);
+    }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));

@@ -7943,8 +7943,10 @@ fn hand_out_resource(
             let _ = hosted(at as This, true);
         }
     }
+    // (the port source, `DARNER_PORTED_CORE_PIECES=1`) A buffer at a piece's address
+    // (`crate::pieces`) is no title buffer: binds there are the piece's buffer's.
     #[cfg(windows)]
-    if desc.dimension == BUFFER {
+    if desc.dimension == BUFFER && !crate::pieces::holds(resource.data() as u64, desc.width) {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         let allow_uav = (desc.flags & 0x4) != 0;
         crate::shadow::register_with_flags(at, resource.data() as u64, desc.width, allow_uav);
@@ -8779,8 +8781,17 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
         crate::mips::object_mapped(handle);
     }
     if !out.is_null() {
+        let data = resource(this).data();
+        // (the port source, `DARNER_PORTED_CORE_PIECES=1`) A buffer at a piece's
+        // address (`crate::pieces`): its system copy.
+        #[cfg(windows)]
+        let data = if resource(this).desc.dimension == BUFFER && crate::pieces::holds(data as u64, 1) {
+            crate::pieces::readable(data as u64, resource(this).desc.width, crate::pieces::Reader::Map) as *mut u8
+        } else {
+            data
+        };
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(data) };
     }
     S_OK
 }
