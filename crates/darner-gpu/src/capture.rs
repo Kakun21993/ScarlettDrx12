@@ -328,10 +328,10 @@ static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
-/// Whether `DARNER_CAPTURE_WORLD` is set.
+/// Whether `DARNER_CAPTURE_WORLD` is set and is not `0`.
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_CAPTURE_WORLD").is_some())
+    *ON.get_or_init(|| crate::switch::on("DARNER_CAPTURE_WORLD"))
 }
 
 /// The first frame that ran 500 draws or more (`DARNER_CAPTURE_WORLD`).
@@ -1709,6 +1709,8 @@ pub(crate) fn probe(
                 bottom: y + 1,
                 back: 1,
             };
+            crate::texcopy::region(crate::texcopy::Cause::Tools, &to, &from, Some(&pixel));
+            crate::barstat::work(list, crate::barstat::Work::Other);
             list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
         }
         Some(buffer)

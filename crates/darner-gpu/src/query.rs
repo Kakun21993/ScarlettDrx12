@@ -317,6 +317,7 @@ mod occlusion {
                 open.dropped = true;
                 return;
             }
+            crate::barstat::work(&list.list, crate::barstat::Work::Other);
             // SAFETY: open direct list and a validated occlusion heap index.
             unsafe { list.list.BeginQuery(&native, kind(ty), index) };
             list.keep(&native);
@@ -330,6 +331,7 @@ mod occlusion {
                 list.defer_write(slot as *mut u8, Written::InvalidateOcclusion, size_of::<Slot>());
                 return;
             };
+            crate::barstat::work(&list.list, crate::barstat::Work::Other);
             // SAFETY: the matching begin was recorded in this same list.
             unsafe { list.list.EndQuery(&open.heap, kind(open.kind), index) };
             if !complete(open.kind, ty, open.dropped) || self.used == READBACK_SLOTS {
@@ -338,6 +340,7 @@ mod occlusion {
             let Some((buffer, base)) = list.query_readback() else { return };
             let offset = self.used * size_of::<u64>();
             self.used += 1;
+            crate::barstat::work(&list.list, crate::barstat::Work::Other);
             // SAFETY: this list ended the query and owns this readback slot through completion.
             unsafe { list.list.ResolveQueryData(&open.heap, kind(ty), index, 1, buffer, offset as u64) };
             list.defer_write(slot as *mut u8, Written::PublishOcclusion { address: base + offset, kind: ty }, size_of::<Slot>());
@@ -355,6 +358,7 @@ mod occlusion {
 
         pub(crate) fn close(&mut self, list: &ID3D12GraphicsCommandList) {
             for ((_, index), open) in self.open.drain() {
+                crate::barstat::work(list, crate::barstat::Work::Other);
                 // SAFETY: balance begins before closing a split list. These
                 // partial measurements are never eligible for a resolve.
                 unsafe { list.EndQuery(&open.heap, kind(open.kind), index) };

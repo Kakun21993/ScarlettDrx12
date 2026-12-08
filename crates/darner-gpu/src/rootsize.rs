@@ -54,6 +54,9 @@
 //! views at 1 MiB once left mesh streams stale ("meshes without bodies,
 //! exploded triangles"); the sizes seen so far reach 0.58 MB.
 
+// (The binds and uses are not wired yet: `bound`, `used`, `taken_exact`.)
+#![allow(dead_code)]
+
 use std::cell::Cell;
 #[cfg(feature = "diagnostics")]
 use std::collections::{BTreeMap, HashMap};

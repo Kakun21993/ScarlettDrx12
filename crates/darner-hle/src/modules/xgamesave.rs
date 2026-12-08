@@ -1992,6 +1992,26 @@ mod tests {
         assert_eq!(state(root), Some(("three".into(), blobs)));
     }
 
+    /// A newer version of another container's name in a slot's folder is
+    /// not the slot's: it neither hides nor removes the slot's save, and the
+    /// next update goes above it (after the port source).
+    #[test]
+    fn a_newer_version_of_another_name_keeps_the_slots_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let slot = container_dir(root, "Slot");
+        assert_eq!(update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        commit(&slot, 2, "another slot", "", &[("a", Source::Data(b"wrong slot"))]).unwrap();
+
+        assert_eq!(state(root), old_state());
+        assert!(slot.join("v1").is_dir(), "a version of another name removed the slot's save");
+
+        assert_eq!(update(root, "three", &[("a", Some("third a"))]), S_OK);
+        assert!(slot.join("v3").is_dir());
+        let blobs = vec![("a".into(), "third a".into()), ("b".into(), "old b".into())];
+        assert_eq!(state(root), Some(("three".into(), blobs)));
+    }
+
     /// With no readable version at all, reads and updates fail and nothing
     /// is removed.
     #[test]

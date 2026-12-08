@@ -166,6 +166,9 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Its code is a replacement's (`DARNER_SHADER_REPLACE`, [`replace`]): it has no
+    /// conservative translation for the retry after a refusal (`host::retry_conservative`).
+    pub(crate) replaced: bool,
 }
 
 #[cfg(windows)]
@@ -226,7 +229,7 @@ impl Shader {
                 } else if !self.masked
                     && let Ok(t) = &mut done
                 {
-                    replace::apply(&self.hash, self.stage, &mut t.host);
+                    t.replaced = replace::apply(&self.hash, self.stage, &mut t.host);
                 }
                 if let Ok(t) = &done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
@@ -429,8 +432,8 @@ fn translated_of(
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
-    crate::hwrt::note_program(container, &host.ray_queries);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.table_cbvs);
+    crate::hwrt::note_program(container, host.stage, &host.ray_queries);
     let mesh_requires_link = host.stage == HwStage::Ms
         && darner_shader::emit::mesh_link_enabled()
         && darner_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
@@ -444,6 +447,7 @@ fn translated_of(
         stores_by_address: write_kind == ShaderWrites::RawAddress,
         writes: write_kind != ShaderWrites::None,
         picks: Default::default(),
+        replaced: false,
     })
 }
 
@@ -667,6 +671,10 @@ struct Pipeline {
     /// Process-local creation ID for correlating a trace across pointer reuse.
     #[cfg(windows)]
     trace_creation: u64,
+    /// Its render stage for `DARNER_GPU_SKIP` (`crate::gpuskip::Class` as a byte), from its
+    /// programs' names when the switch is on.
+    #[cfg(windows)]
+    skip_stage: u8,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -712,11 +720,57 @@ pub(crate) fn is_left_out(this: This) -> bool {
     !this.is_null() && make::is_left_out(&pipeline(this).host)
 }
 
+/// Whether the draws of title pipeline `this` may write depth or stencil
+/// ([`host::GraphicsState::may_write_depth`]); `None` without a pipeline or
+/// its graphics state.
+#[cfg(windows)]
+pub(crate) fn may_write_depth(this: This) -> Option<bool> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).host.graphics.as_deref().map(host::GraphicsState::may_write_depth)
+}
+
+/// The render stage of the title's pipeline `this` for `DARNER_GPU_SKIP` (`crate::gpuskip`); with
+/// none, the other draws or dispatches by `compute`.
+#[cfg(windows)]
+pub(crate) fn skip_stage(this: This, compute: bool) -> crate::gpuskip::Class {
+    use crate::gpuskip::Class;
+    let other = if compute { Class::OtherCompute } else { Class::OtherDraws };
+    if this.is_null() {
+        return other;
+    }
+    match Class::from_u8(pipeline(this).skip_stage) {
+        // A pipeline made while the switch was off, or of the other kind.
+        Class::OtherDraws | Class::OtherCompute => other,
+        stage => stage,
+    }
+}
+
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
+/// its shaders, by stage, hash and the title's name (`crate::indirect::direct::guard`; after
+/// the port source, 2026-12-06e).
+#[cfg(windows)]
+pub(crate) fn refused(this: This) -> Option<String> {
+    if this.is_null() || !make::refused(&pipeline(this).host) {
+        return None;
+    }
+    let named: Vec<String> = pipeline(this)
+        .shaders
+        .iter()
+        .map(|s| {
+            let name = crate::cardmeter::program_name(&s.container).unwrap_or_else(|| "?".to_owned());
+            format!("{} {} {name}", s.stage, s.hash)
+        })
+        .collect();
+    Some(named.join(", "))
 }
 
 /// The host pipeline of a title pipeline for a draw under the console's
@@ -968,6 +1022,12 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    #[cfg(windows)]
+    let skip_stage = if crate::gpuskip::on() {
+        crate::gpuskip::stage_class(shaders.iter().map(|s| (s.stage, s.container.as_slice())))
+    } else {
+        crate::gpuskip::Class::OtherDraws as u8
+    };
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -983,6 +1043,8 @@ fn hand_out(
         bound: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
         trace_creation: trace.as_ref().map_or(0, loose_trace::Created::seq),
+        #[cfg(windows)]
+        skip_stage,
     });
     // Drawn under a sample mask in an earlier run: its masked variant is started now too.
     #[cfg(windows)]
@@ -1268,7 +1330,7 @@ fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
-/// type then its data, padded to 8 bytes.
+/// type then its data, padded to 8 bytes before the next subobject.
 #[repr(C)]
 pub(crate) struct StreamDesc {
     size: usize,
@@ -1305,8 +1367,9 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
 
 /// Bytes of a subobject the reader uses, excluding its trailing alignment.
 /// Blend and sample-description subobjects are padded to 8 bytes for the next
-/// subobject, but the final subobject need not include that padding. From
-/// The port source.
+/// subobject, but the final subobject need not include that padding: the
+/// type, then `D3D12_BLEND_DESC` (328 bytes) or `DXGI_SAMPLE_DESC` (8).
+/// From the port source, commit bd86052.
 fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
     let data_size = match kind {
         // `D3D12_BLEND_DESC`: two BOOLs and eight 40-byte target blends.
@@ -1392,6 +1455,7 @@ pub(crate) extern "system" fn create_stream(
                 kind,
                 at,
                 size,
+                data_size,
                 stream = desc.size,
                 "truncated pipeline subobject; the rest is ignored"
             );
@@ -1496,6 +1560,8 @@ static FUNCTIONS: Table<24> = {
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
 
 #[cfg(windows)]
+pub(crate) mod held;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
@@ -1562,6 +1628,7 @@ pub(crate) fn cache_root() -> Option<std::path::PathBuf> {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     refused::summary(true);
+    held::at_exit();
     library::finish();
 }
 
@@ -1680,41 +1747,6 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
-}
-
-#[cfg(test)]
-mod stream_tests {
-    use super::{subobject_data_size, subobject_end};
-
-    #[test]
-    fn stream_subobject_bounds_allow_only_missing_final_padding() {
-        // Blend (336 padded, 332 read) and sample description (16 padded,
-        // 12 read) may omit their final 4-byte alignment tail.
-        assert_eq!(subobject_data_size(8, 336), 332);
-        assert_eq!(subobject_data_size(17, 16), 12);
-        assert_eq!(subobject_end(0, 336, 332, 336), Some(336));
-        assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
-        assert_eq!(subobject_end(0, 16, 12, 12), Some(12));
-
-        // Rasterizer's 48 bytes are its 4-byte type plus 44-byte data, not
-        // trailing padding; other subobjects have no optional tail either.
-        assert_eq!(subobject_data_size(10, 48), 48);
-        assert_eq!(subobject_data_size(9, 8), 8);
-        assert_eq!(subobject_end(0, 48, 48, 48), Some(48));
-        assert_eq!(subobject_end(0, 8, 8, 8), Some(8));
-        assert_eq!(subobject_end(8, 8, 8, 16), Some(16));
-
-        // Partial padding is not enough to start another subobject.
-        assert_eq!(subobject_end(0, 336, 332, 333), None);
-        assert_eq!(subobject_end(0, 336, 332, 335), None);
-        assert_eq!(subobject_end(0, 336, 332, 331), None);
-        assert_eq!(subobject_end(0, 16, 12, 13), None);
-        assert_eq!(subobject_end(0, 16, 12, 15), None);
-
-        // Checked arithmetic still rejects wrapped offsets and ends.
-        assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
-        assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
-    }
 }
 
 #[cfg(test)]
@@ -2125,6 +2157,51 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+}
+
+/// From the port source, commit bd86052.
+#[cfg(test)]
+mod stream_tests {
+    use super::{subobject_data_size, subobject_end};
+
+    #[test]
+    fn stream_subobject_bounds_allow_only_missing_final_padding() {
+        // Blend (336 padded, 332 read) and sample description (16 padded,
+        // 12 read) may omit their final 4-byte alignment tail.
+        assert_eq!(subobject_data_size(8, 336), 332);
+        assert_eq!(subobject_data_size(17, 16), 12);
+        assert_eq!(subobject_end(0, 336, 332, 336), Some(336));
+        assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
+        assert_eq!(subobject_end(0, 16, 12, 12), Some(12));
+
+        // Rasterizer's 48 bytes are its 4-byte type plus 44-byte data, not
+        // trailing padding; other subobjects have no optional tail either.
+        assert_eq!(subobject_data_size(10, 48), 48);
+        assert_eq!(subobject_data_size(9, 8), 8);
+        assert_eq!(subobject_end(0, 48, 48, 48), Some(48));
+        assert_eq!(subobject_end(0, 8, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 8, 16), Some(16));
+
+        // Partial padding is not enough to start another subobject.
+        assert_eq!(subobject_end(0, 336, 332, 333), None);
+        assert_eq!(subobject_end(0, 336, 332, 335), None);
+        assert_eq!(subobject_end(0, 336, 332, 331), None);
+        assert_eq!(subobject_end(0, 16, 12, 13), None);
+        assert_eq!(subobject_end(0, 16, 12, 15), None);
+
+        // Checked arithmetic still rejects wrapped offsets and ends.
+        assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    /// The sizes read above are those of the D3D12 types.
+    #[cfg(windows)]
+    #[test]
+    fn stream_subobject_data_sizes_match_the_types() {
+        use windows::Win32::Graphics::{Direct3D12::D3D12_BLEND_DESC, Dxgi::Common::DXGI_SAMPLE_DESC};
+        assert_eq!(subobject_data_size(8, 336), 4 + std::mem::size_of::<D3D12_BLEND_DESC>());
+        assert_eq!(subobject_data_size(17, 16), 4 + std::mem::size_of::<DXGI_SAMPLE_DESC>());
     }
 }
 

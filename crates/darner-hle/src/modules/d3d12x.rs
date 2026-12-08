@@ -136,6 +136,8 @@ static DATA_IDS: [(&str, Iid); 31] = [
 #[cfg(windows)]
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // Pads released first (ported from larp (larpcity), commit bb3ce1d).
+    super::gameinput::shutdown();
     darner_loader::log_crash(&format!("Darner: host GPU failure: {what}"));
     // The log's last lines (this failure, the removal reason, the
     // device-removed data) are still queued for the log's thread, which ends

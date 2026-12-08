@@ -408,8 +408,9 @@ pub(crate) fn record(this: This, entries: &[Entry]) {
         }
     }
     if !moves.is_empty() {
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, texture moves", moves.len(), false));
         // SAFETY: an open list; the textures are held by the list's states.
-        unsafe { crate::barstat::rb(&list.list, &moves) };
+        unsafe { crate::barstat::rb_for(crate::barstat::Cause::TitleBarrier, &list.list, &moves) };
     }
     // Mode 2 of the alias pool: activations after the moves.
     list.flush_activations();
@@ -433,14 +434,19 @@ pub(crate) fn record(this: This, entries: &[Entry]) {
             NumBarriers: host.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: host.as_ptr() },
         }];
-        // SAFETY: an open list; global barriers name no resource.
-        unsafe { list7.Barrier(&group) };
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, enhanced global", host.len(), false));
+        crate::barstat::work(&list.list, crate::barstat::Work::Other);
+        if !crate::gpuskip::skip(crate::gpuskip::Class::Barriers) {
+            // SAFETY: an open list; global barriers name no resource.
+            unsafe { list7.Barrier(&group) };
+        }
     } else {
         STATS[5].fetch_add(1, Relaxed);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<super::Barrier, D3D12_RESOURCE_BARRIER>(super::UAV_BARRIER) };
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, enhanced", 1, true));
         // SAFETY: an open list.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        unsafe { crate::barstat::rb_for(crate::barstat::Cause::TitleWait, &list.list, &[barrier]) };
     }
 }
 
@@ -475,6 +481,187 @@ fn move_texture(list: &crate::host::HostList, e: &Entry) -> Option<Option<D3D12_
         D3D12_RESOURCE_STATES(before as i32),
         D3D12_RESOURCE_STATES(after as i32),
     )))
+}
+
+/// `DARNER_GROUP_MOVES=1` (off by default): without enhanced barriers, a
+/// title barrier group stays one unordered access barrier on every
+/// resource ([`super::barrier_groups_known`]), and its texture entries for
+/// a whole texture move the texture's host copy to the state of their
+/// layout after in the same legacy `ResourceBarrier` call, through the
+/// list's state tracking ([`move_texture`], as the switch above does). The
+/// uses that follow (a draw's views, a copy) find the texture where they
+/// need it and record no transition of their own. Without it every such
+/// use moves the texture alone, one call each, after the title's wait.
+pub(crate) fn group_moves() -> bool {
+    crate::asked_for!("DARNER_GROUP_MOVES")
+}
+
+/// `D3D12_BARRIER_LAYOUT_UNDEFINED`.
+const LAYOUT_UNDEFINED: u32 = u32::MAX;
+
+/// A texture record as an entry [`moves`] may make: one whole texture,
+/// neither half of a split barrier, an ordering and an access on both
+/// sides, defined layouts on both, and a layout after with a state other
+/// than COMMON (which no use asks for: the next use would move it back).
+/// Subresource ranges and the rest are left to the uses, as before.
+fn move_entry(r: &TextureRecord) -> Option<Entry> {
+    let state = layout_state(r.layout[1])?;
+    let defined = r.layout.iter().all(|&l| l != LAYOUT_UNDEFINED);
+    let ordered = r.sync.iter().all(|&s| s != SYNC_NONE && s & SYNC_SPLIT == 0);
+    let accessed = r.access.iter().all(|&a| a != ACCESS_NO_ACCESS);
+    let take = known(r.sync, r.access)
+        && ordered
+        && accessed
+        && defined
+        && state != 0
+        && r.sub[0] == ALL_SUBRESOURCES
+        && !r.resource.is_null();
+    take.then_some(Entry {
+        kind: KIND_TEXTURE,
+        whole: 1,
+        sync: r.sync,
+        access: r.access,
+        layout: r.layout,
+        resource: r.resource,
+    })
+}
+
+/// The texture entries of the title's groups `(count, groups)` that
+/// [`moves`] makes ([`move_entry`]), in its order. Read at the title's call,
+/// while the groups are live; a written-down list keeps them for its
+/// replay ([`super::thin`]).
+///
+/// # Safety
+/// `groups` holds `count` groups of the title, live for the call.
+pub(crate) unsafe fn pack_moves(count: u32, groups: *const u8) -> Vec<Entry> {
+    let mut out = Vec::new();
+    if count == 0 || groups.is_null() || count > 256 {
+        return out;
+    }
+    // SAFETY: the caller's.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for g in groups.iter().filter(|g| g.kind == 1 && !g.records.is_null() && g.count <= 4096) {
+        for i in 0..g.count as usize {
+            // SAFETY: `count` texture barriers.
+            let r = unsafe { g.records.cast::<TextureRecord>().add(i).read_unaligned() };
+            out.extend(move_entry(&r));
+        }
+    }
+    out
+}
+
+/// Since the last frame-rate line, with [`group_moves`]: texture entries
+/// moved at the title's wait, already there (or the list's first use),
+/// left to the uses; transitions the uses still recorded after a title
+/// wait ([`use_moved`]); calls with entries.
+static MOVES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+thread_local! {
+    /// The host list (its address) whose last title barrier group this
+    /// thread passed with [`group_moves`]: a list is recorded (or replayed)
+    /// by one thread at a time, its uses after the group on that thread.
+    static AFTER_WAIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The moves of a title barrier group on `list`: of the entries written
+/// down at the call (`moves`, a written-down list's), else with
+/// [`group_moves`] of the title's groups `(count, groups)`. Empty, and
+/// nothing read, with the switch off and nothing written down.
+pub(crate) fn group_moves_for(
+    list: &crate::host::HostList,
+    count: u32,
+    groups: *const u8,
+    moves: &[Entry],
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let packed;
+    let entries = if !moves.is_empty() {
+        moves
+    } else if group_moves() {
+        // (A written-down list's replay has no groups: nothing was there.)
+        packed = if count > 0 && !groups.is_null() {
+            // SAFETY: the title's groups, for this call.
+            unsafe { pack_moves(count, groups) }
+        } else {
+            Vec::new()
+        };
+        &packed[..]
+    } else {
+        return Vec::new();
+    };
+    AFTER_WAIT.set(std::ptr::from_ref(list) as usize);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    MOVES[4].fetch_add(1, Relaxed);
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        match move_texture(list, e) {
+            Some(Some(barrier)) => {
+                out.push(barrier);
+                MOVES[0].fetch_add(1, Relaxed);
+            }
+            Some(None) => {
+                MOVES[1].fetch_add(1, Relaxed);
+            }
+            None => {
+                MOVES[2].fetch_add(1, Relaxed);
+            }
+        }
+    }
+    out
+}
+
+/// Records `moved` ([`group_moves_for`]) on `list`, after `wait` (the
+/// title's unordered access barrier on every resource) in the same call
+/// when there is one.
+pub(crate) fn record_moves(list: &crate::host::HostList, mut moved: Vec<D3D12_RESOURCE_BARRIER>, wait: Option<D3D12_RESOURCE_BARRIER>) {
+    if moved.is_empty() {
+        let Some(wait) = wait else { return };
+        crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group", 1, true));
+        // SAFETY: an open list; the barrier names no resource.
+        unsafe { crate::barstat::rb(&list.list, &[wait]) };
+        return;
+    }
+    let full = wait.is_some();
+    if let Some(wait) = wait {
+        moved.insert(0, wait);
+    }
+    crate::marks::marker_with(&list.list, || crate::marks::wait_text("barrier group, texture moves", moved.len(), full));
+    // SAFETY: an open list; the textures are held by the list's states.
+    unsafe { crate::barstat::rb(&list.list, &moved) };
+    // Mode 2 of the alias pool: activations after the moves.
+    list.flush_activations();
+}
+
+/// A use on `list` recorded a transition of its own
+/// (`super::ensure_state`): counted when a title barrier group was passed on
+/// the list before it with [`group_moves`].
+pub(crate) fn use_moved(list: &crate::host::HostList) {
+    if AFTER_WAIT.get() == std::ptr::from_ref(list) as usize {
+        MOVES[3].fetch_add(1, Relaxed);
+    }
+}
+
+/// The counts per frame on the frame-rate line, with [`group_moves`] on or
+/// anything counted (a written-down list's entries, `DARNER_AB`).
+pub(crate) fn moves_log(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let s: Vec<f64> = MOVES.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+    if !group_moves() && s.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "title barrier groups per frame (DARNER_GROUP_MOVES={}): {:.1} with whole-texture entries; entries {:.1} moved at the title's wait, \
+         {:.1} already there, {:.1} left to the uses; {:.1} transitions the uses still recorded after a title wait",
+        u8::from(group_moves()),
+        s[4],
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+    );
 }
 
 #[cfg(test)]
@@ -533,6 +720,54 @@ mod tests {
         assert_eq!((out[1].whole, out[1].sync), (0, [SYNC_ALL, 0x10]));
         // (No ordering, still a layout.)
         assert_eq!(out[2].sync, [0, 0x10]);
+    }
+
+    fn texture(sync: [u32; 2], access: [u32; 2], layout: [u32; 2], sub0: u32) -> TextureRecord {
+        TextureRecord { sync, access, layout, resource: 0x1000 as This, sub: [sub0, 1, 0, 1, 0, 1], flags: 0, _pad: 0 }
+    }
+
+    #[test]
+    fn group_moves_take_whole_textures_with_both_sides_only() {
+        let whole = |sync, access, layout| move_entry(&texture(sync, access, layout, ALL_SUBRESOURCES));
+        // Render target to shader resource, the whole texture: moved.
+        let e = whole([0x40, 0x10], [0x8, 0x80], [2, 6]).expect("a move");
+        assert_eq!((e.kind, e.whole, e.layout, e.resource), (KIND_TEXTURE, 1, [2, 6], 0x1000 as This));
+        // A mip or slice range: left to the uses.
+        assert_eq!(move_entry(&texture([0x40, 0x10], [0x8, 0x80], [2, 6], 0)), None);
+        // Either half of a split barrier.
+        assert_eq!(whole([0x40, SYNC_SPLIT], [0x8, 0x80], [2, 6]), None);
+        assert_eq!(whole([SYNC_SPLIT, 0x10], [0x8, 0x80], [2, 6]), None);
+        // A NONE side: sync, access, or an undefined layout.
+        assert_eq!(whole([SYNC_NONE, 0x10], [0x8, 0x80], [2, 6]), None);
+        assert_eq!(whole([0x40, SYNC_NONE], [0x8, 0x80], [2, 6]), None);
+        assert_eq!(whole([0x40, 0x10], [ACCESS_NO_ACCESS, 0x80], [2, 6]), None);
+        assert_eq!(whole([0x40, 0x10], [0x8, 0x80], [LAYOUT_UNDEFINED, 6]), None);
+        assert_eq!(whole([0x40, 0x10], [0x8, 0x80], [2, LAYOUT_UNDEFINED]), None);
+        // Layouts no use asks for: COMMON, the display's.
+        assert_eq!(whole([0x40, 0x10], [0x8, 0], [2, 0]), None);
+        assert_eq!(whole([0x40, 0x10], [0x8, 0x80], [2, 31]), None);
+        // Values the host does not know.
+        assert_eq!(whole([0x40, 0x10], [0x4000_0000, 0x80], [2, 6]), None);
+        // No texture named.
+        let mut r = texture([0x40, 0x10], [0x8, 0x80], [2, 6], ALL_SUBRESOURCES);
+        r.resource = std::ptr::null();
+        assert_eq!(move_entry(&r), None);
+    }
+
+    #[test]
+    fn group_moves_read_only_texture_groups_in_order() {
+        let records = [
+            texture([0x40, 0x10], [0x8, 0x80], [2, 6], ALL_SUBRESOURCES),
+            texture([0x40, 0x10], [0x8, 0x80], [2, 6], 3),
+            texture([0x80, 0x10], [0x10, 0x8], [3, 2], ALL_SUBRESOURCES),
+        ];
+        let globals: [[u32; 4]; 1] = [[0x80, 0x10, 0x10, 0x80]];
+        let groups = [group(0, 1, globals.as_ptr().cast()), group(1, 3, records.as_ptr().cast()), group(7, 1, globals.as_ptr().cast())];
+        // SAFETY: live groups.
+        let out = unsafe { pack_moves(3, groups.as_ptr().cast()) };
+        assert_eq!(out.iter().map(|e| e.layout[1]).collect::<Vec<_>>(), vec![6, 2]);
+        // SAFETY: null is read as nothing.
+        assert!(unsafe { pack_moves(1, std::ptr::null()) }.is_empty());
     }
 
     #[test]

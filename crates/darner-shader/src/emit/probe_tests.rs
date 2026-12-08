@@ -29,6 +29,8 @@ fn probe() {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Cs,
             dxil: std::fs::read(&file).expect("the file"),
             user_data: (0..4)

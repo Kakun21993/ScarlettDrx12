@@ -8,6 +8,8 @@ pub mod prompts;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;
+/// Upstream's table module for `DARNER_RECORD_THREADS` (ours: `subrender`).
+pub mod subrender_up;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +134,14 @@ pub struct StreamPager {
     pub window_a: u32,
     pub window_size: u32,
     pub window_b: u32,
+}
+
+impl KnownBuild {
+    /// The places of the title's code the layer hooks in this build
+    /// (`hooks`), if the table has the build.
+    pub fn hooks(&self) -> Option<&'static hooks::Hooks> {
+        hooks::hooks(self.blake3)
+    }
 }
 
 /// How the title asks for its graphics heap: one reservation below 4 GiB of
@@ -422,6 +432,494 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heap-event detours (`DARNER_HEAP_ANNOUNCE`) overwrite each hooked
+    /// function's entry bytes: no other change to title code may touch them,
+    /// or the detour finds other bytes and refuses (and none after it is
+    /// placed), or one undoes the other.
+    #[test]
+    fn heap_event_hooks_touch_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(e) = build.hooks().and_then(|h| h.heap_events) else { continue };
+            let hooked = [
+                &e.writeback, &e.flip, &e.enqueue_lists, &e.enqueue_batch, &e.discard_batch, &e.kick, &e.kick_async,
+                &e.end_phase_submit, &e.material_create, &e.material_set_param, &e.material_copy_param,
+                &e.material_set_texture, &e.material_rebuild_textures, &e.material_bind, &e.hit_record, &e.record_rebuild,
+                &e.drawpacket_build, &e.view_finish,
+            ];
+            let mut changed: Vec<(&str, usize, usize)> =
+                build.patches.iter().map(|p| (p.name, p.rva as usize, p.expect.len())).collect();
+            if let Some(cbv) = build.cbv_align {
+                changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name, p.rva as usize, p.expect.len())));
+                changed.extend(cbv.heap_rounds.iter().map(|d| (d.name, d.rva as usize, d.expect.len())));
+            }
+            // (A write site's instruction: at most 15 bytes.)
+            changed.extend(build.write_sites.iter().map(|&rva| ("write site", rva as usize, 15)));
+            for f in hooked {
+                for &(name, rva, len) in &changed {
+                    let apart = rva + len <= f.rva || f.rva + f.entry.len() <= rva;
+                    assert!(apart, "{}: the hook at {:#x} overlaps {name} at {rva:#x}", build.label, f.rva);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has heap-event hooks");
+    }
+
+    /// The stream pager's counting detours (`DARNER_STREAM_PAGER=count`) as
+    /// above: apart from every other code change and from one another.
+    #[test]
+    fn stream_pager_hooks_touch_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let (Some(p), Some(s)) = (hooks.stream_pager, hooks.streamed) else { continue };
+            let hooked = [
+                &p.init, &p.alloc_map, &p.free_map, &p.span_encode, &p.readback_dest, &s.place, &s.release,
+                &s.release_map, &s.vertex_copy_fills[0], &s.vertex_copy_fills[1], &s.vertex_copy_fills[2],
+            ];
+            let mut changed: Vec<(&str, usize, usize)> =
+                build.patches.iter().map(|p| (p.name, p.rva as usize, p.expect.len())).collect();
+            if let Some(cbv) = build.cbv_align {
+                changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name, p.rva as usize, p.expect.len())));
+                changed.extend(cbv.heap_rounds.iter().map(|d| (d.name, d.rva as usize, d.expect.len())));
+            }
+            changed.extend(build.write_sites.iter().map(|&rva| ("write site", rva as usize, 15)));
+            if let Some(e) = hooks.heap_events {
+                let events = [
+                    &e.writeback, &e.flip, &e.enqueue_lists, &e.enqueue_batch, &e.discard_batch, &e.kick, &e.kick_async,
+                    &e.end_phase_submit, &e.material_create, &e.material_set_param, &e.material_copy_param,
+                    &e.material_set_texture, &e.material_rebuild_textures, &e.material_bind, &e.hit_record,
+                    &e.record_rebuild, &e.drawpacket_build, &e.view_finish,
+                ];
+                changed.extend(events.iter().map(|f| ("heap event hook", f.rva, f.entry.len())));
+            }
+            for (i, f) in hooked.iter().enumerate() {
+                assert!(f.entry.len() >= 5, "{}: the hook at {:#x} is shorter than a jump", build.label, f.rva);
+                for &(name, rva, len) in &changed {
+                    let apart = rva + len <= f.rva || f.rva + f.entry.len() <= rva;
+                    assert!(apart, "{}: the hook at {:#x} overlaps {name} at {rva:#x}", build.label, f.rva);
+                }
+                for g in &hooked[i + 1..] {
+                    let apart = g.rva + g.entry.len() <= f.rva || f.rva + f.entry.len() <= g.rva;
+                    assert!(apart, "{}: the hooks at {:#x} and {:#x} overlap", build.label, f.rva, g.rva);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has stream pager hooks");
+    }
+
+    /// The range allocator's detour and patch (`apps/darner`
+    /// `range_allocator.rs`, on by default) as above: apart from the build's
+    /// own code changes and from each other.
+    #[test]
+    fn range_allocator_fix_touches_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(r) = build.hooks().and_then(|h| h.range_allocator) else { continue };
+            let mut changed: Vec<(&str, usize, usize)> =
+                build.patches.iter().map(|p| (p.name, p.rva as usize, p.expect.len())).collect();
+            if let Some(cbv) = build.cbv_align {
+                changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name, p.rva as usize, p.expect.len())));
+                changed.extend(cbv.heap_rounds.iter().map(|d| (d.name, d.rva as usize, d.expect.len())));
+            }
+            changed.extend(build.write_sites.iter().map(|&rva| ("write site", rva as usize, 15)));
+            let ours = [
+                (r.slot_ensure.rva, r.slot_ensure.entry.len()),
+                (r.is_free_node_head.rva, r.is_free_node_head.old.len()),
+            ];
+            for &(at, len) in &ours {
+                for &(name, rva, n) in &changed {
+                    assert!(rva + n <= at || at + len <= rva, "{}: the range allocator's {at:#x} overlaps {name} at {rva:#x}", build.label);
+                }
+            }
+            assert!(ours[0].0 + ours[0].1 <= ours[1].0 || ours[1].0 + ours[1].1 <= ours[0].0);
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has the range allocator's fix");
+    }
+
+    /// The audio mix's patch and the no-output mode's hook (`apps/darner`
+    /// `audio_lock.rs`, on by default), and the unlocking exit the patch
+    /// compares, as above: apart from the build's own code changes, from the
+    /// heap-event hooks and the range allocator's fix, and from each other.
+    #[test]
+    fn audio_lock_fix_touches_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let Some(a) = hooks.audio_mix_unlock else { continue };
+            let mut changed: Vec<(&str, usize, usize)> =
+                build.patches.iter().map(|p| (p.name, p.rva as usize, p.expect.len())).collect();
+            if let Some(cbv) = build.cbv_align {
+                changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name, p.rva as usize, p.expect.len())));
+                changed.extend(cbv.heap_rounds.iter().map(|d| (d.name, d.rva as usize, d.expect.len())));
+            }
+            changed.extend(build.write_sites.iter().map(|&rva| ("write site", rva as usize, 15)));
+            if let Some(e) = hooks.heap_events {
+                let events = [
+                    &e.writeback, &e.flip, &e.enqueue_lists, &e.enqueue_batch, &e.discard_batch, &e.kick, &e.kick_async,
+                    &e.end_phase_submit, &e.material_create, &e.material_set_param, &e.material_copy_param,
+                    &e.material_set_texture, &e.material_rebuild_textures, &e.material_bind, &e.hit_record,
+                    &e.record_rebuild, &e.drawpacket_build, &e.view_finish,
+                ];
+                changed.extend(events.iter().map(|f| ("heap event hook", f.rva, f.entry.len())));
+            }
+            if let Some(r) = hooks.range_allocator {
+                changed.push(("range allocator's slot ensure", r.slot_ensure.rva, r.slot_ensure.entry.len()));
+                changed.push(("range allocator's free-node check", r.is_free_node_head.rva, r.is_free_node_head.old.len()));
+            }
+            let ours = [
+                (a.rva, a.bytes.len()),
+                (a.tail, a.tail_bytes.len()),
+                (a.no_output.rva, a.no_output.entry.len()),
+            ];
+            for (i, &(at, len)) in ours.iter().enumerate() {
+                for &(name, rva, n) in &changed {
+                    assert!(rva + n <= at || at + len <= rva, "{}: the audio lock fix's {at:#x} overlaps {name} at {rva:#x}", build.label);
+                }
+                for &(other, n) in &ours[i + 1..] {
+                    assert!(other + n <= at || at + len <= other, "{}: the audio lock fix's {at:#x} and {other:#x} overlap", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has the audio lock fix");
+    }
+
+    /// The most a five-byte jump displaces (4 bytes and one 15-byte
+    /// instruction), and one instruction.
+    #[cfg(windows)]
+    const ENTRY: usize = 19;
+    #[cfg(windows)]
+    const INSN: usize = 15;
+
+    /// What `subrender` rewrites, calls after or detours, and the moved
+    /// tables' named instructions: (name, offset, bytes).
+    #[cfg(windows)]
+    fn subrender_sites(s: &subrender::Subrender) -> Vec<(String, usize, usize)> {
+        let mut ours: Vec<(String, usize, usize)> = Vec::new();
+        let mut site = |name: &str, x: &subrender::Site| ours.push((name.to_owned(), x.rva, x.old.len()));
+        site("count", &s.count);
+        site("index_store", &s.index_store);
+        site("tag_index", &s.tag_index);
+        site("async_compute", &s.async_compute);
+        site("context_slots", &s.context_slots);
+        site("async_queue.alloc", &s.async_queue.alloc);
+        site("async_queue.free", &s.async_queue.free);
+        site("particles.alloc", &s.particles.alloc);
+        site("particles.free", &s.particles.free);
+        for x in s.rank_bounds.iter().chain(&s.track_slots).chain(&s.shadow_views).chain(s.grown.iter().map(|(x, _)| x)) {
+            site("site", x);
+        }
+        ours.extend(s.particles.uses.iter().map(|&(rva, _)| ("particle offset".to_owned(), rva, 4)));
+        let calls = [&s.async_queue.construct, &s.track_made].into_iter().chain(s.built.iter().map(|b| &b.call));
+        ours.extend(calls.map(|c| (format!("call {:#x}", c.rva), c.rva, 5)));
+        let entries = s.replay.iter().map(|&(rva, _)| rva).chain([
+            s.particles.constructor,
+            s.slot_viewports.create,
+            s.slot_viewports.refresh,
+            s.reset.0,
+            s.run_phases,
+        ]);
+        ours.extend(entries.map(|rva| (format!("detour {rva:#x}"), rva, ENTRY)));
+        for t in s.tables {
+            ours.extend(t.extra.iter().map(|&rva| (format!("table {:#x} extra", t.rva), rva as usize, INSN)));
+            ours.extend(t.fields.iter().map(|&(rva, _)| (format!("table {:#x} field", t.rva), rva as usize, 4)));
+            ours.push((format!("table {:#x}", t.rva), t.rva, t.len));
+        }
+        ours
+    }
+
+    /// Every other change to title code the tables know, but `subrender`'s
+    /// and the pieces': (name, offset, bytes).
+    #[cfg(windows)]
+    fn other_code_changes(build: &KnownBuild, hooks: &hooks::Hooks) -> Vec<(String, usize, usize)> {
+        let mut changed: Vec<(String, usize, usize)> =
+            build.patches.iter().map(|p| (p.name.to_owned(), p.rva as usize, p.expect.len())).collect();
+        if let Some(cbv) = build.cbv_align {
+            changed.extend(cbv.pool.iter().chain(cbv.heap_shifts).chain([&cbv.view_block]).map(|p| (p.name.to_owned(), p.rva as usize, p.expect.len())));
+            changed.extend(cbv.heap_rounds.iter().map(|d| (d.name.to_owned(), d.rva as usize, d.expect.len())));
+        }
+        changed.extend(build.write_sites.iter().map(|&rva| ("write site".to_owned(), rva as usize, INSN)));
+        if let Some(e) = hooks.heap_events {
+            let events = [
+                &e.writeback, &e.flip, &e.enqueue_lists, &e.enqueue_batch, &e.discard_batch, &e.kick, &e.kick_async,
+                &e.end_phase_submit, &e.material_create, &e.material_set_param, &e.material_copy_param,
+                &e.material_set_texture, &e.material_rebuild_textures, &e.material_bind, &e.hit_record,
+                &e.record_rebuild, &e.drawpacket_build, &e.view_finish,
+            ];
+            changed.extend(events.iter().map(|f| ("heap event hook".to_owned(), f.rva, f.entry.len())));
+        }
+        if let (Some(p), Some(st)) = (hooks.stream_pager, hooks.streamed) {
+            let hooked = [
+                &p.init, &p.alloc_map, &p.free_map, &p.span_encode, &p.readback_dest, &st.place, &st.release,
+                &st.release_map, &st.vertex_copy_fills[0], &st.vertex_copy_fills[1], &st.vertex_copy_fills[2],
+            ];
+            changed.extend(hooked.iter().map(|f| ("stream pager hook".to_owned(), f.rva, f.entry.len())));
+        }
+        changed.extend(record_guard_places(hooks));
+        if let Some(r) = hooks.rain_height_range {
+            changed.push(("rain height range's prepare hook".to_owned(), r.prepare.rva, r.prepare.entry.len()));
+            changed.extend(r.reads.iter().map(|c| ("rain height range's build call".to_owned(), c.rva, c.bytes.len())));
+        }
+        changed.push(("key prompts' hook".to_owned(), build.key_prompts.string_assign.0 as usize, ENTRY));
+        changed.extend(darner_loader::frame_rate::SITES.iter().map(|x| ("frame rate site".to_owned(), x.at, x.len)));
+        changed.extend(darner_loader::weather::SITES.iter().map(|x| ("weather fix site".to_owned(), x.at, x.len())));
+        changed.extend(darner_loader::heap_sites::sites().iter().map(|x| (format!("heap hook site {}", x.name), x.window, x.len as usize)));
+        changed
+    }
+
+    /// The record guard's hooked entry and the places it relies on unchanged
+    /// (it calls the kill and the compaction): (name, offset, bytes).
+    #[cfg(windows)]
+    fn record_guard_places(hooks: &hooks::Hooks) -> Vec<(String, usize, usize)> {
+        let Some(r) = hooks.record_set_guard else { return Vec::new() };
+        let mut ours = vec![
+            ("record guard's pusher hook".to_owned(), r.pusher.rva, r.pusher.entry.len()),
+            ("record guard's pusher call".to_owned(), r.pusher_call.rva, r.pusher_call.bytes.len()),
+        ];
+        for (name, c) in [
+            ("pusher body", &r.pusher_body),
+            ("kill", &r.kill),
+            ("kill clear", &r.kill_clear),
+            ("kill release", &r.kill_release),
+            ("compaction", &r.compact),
+            ("grow's store", &r.grow_cap_store),
+            ("dedup's keep", &r.dedup_keep),
+        ] {
+            ours.push((format!("record guard's {name}"), c.rva, c.bytes.len()));
+        }
+        ours
+    }
+
+    /// The record guard (`apps/darner` `record_guard.rs`, on by default):
+    /// its hooked entry and every place it relies on, apart from every other
+    /// change to title code the tables know (`subrender`'s, the range
+    /// allocator's, the audio lock's and the console instructions' too), and
+    /// from one another.
+    #[cfg(windows)]
+    #[test]
+    fn record_guard_touches_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let ours = record_guard_places(hooks);
+            if ours.is_empty() {
+                continue;
+            }
+            let mut changed: Vec<(String, usize, usize)> =
+                other_code_changes(build, hooks).into_iter().filter(|(name, _, _)| !name.starts_with("record guard's")).collect();
+            if let Some(s) = hooks.subrender {
+                changed.extend(subrender_sites(s));
+            }
+            if let Some(r) = hooks.range_allocator {
+                changed.push(("range allocator's slot ensure".to_owned(), r.slot_ensure.rva, r.slot_ensure.entry.len()));
+                changed.push(("range allocator's free-node check".to_owned(), r.is_free_node_head.rva, r.is_free_node_head.old.len()));
+            }
+            if let Some(a) = hooks.audio_mix_unlock {
+                changed.push(("audio mix's return".to_owned(), a.rva, a.bytes.len()));
+                changed.push(("audio mix's no-output hook".to_owned(), a.no_output.rva, a.no_output.entry.len()));
+            }
+            changed.extend(hooks.console_places.iter().map(|p| ("console instruction".to_owned(), p.rva, p.bytes.len())));
+            for (i, (name, rva, len)) in ours.iter().enumerate() {
+                for (other, o_rva, o_len) in &changed {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+                for (other, o_rva, o_len) in &ours[i + 1..] {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has the record guard");
+    }
+
+    /// The rain height range (`apps/darner` `rain_range.rs`, on by default):
+    /// its detoured prepare and the build's two calls, apart from every other
+    /// change to title code the tables know (`subrender`'s, the range
+    /// allocator's, the audio lock's and the console instructions' too), and
+    /// from one another.
+    #[cfg(windows)]
+    #[test]
+    fn rain_range_touches_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let Some(r) = hooks.rain_height_range else { continue };
+            let mut ours = vec![("prepare hook".to_owned(), r.prepare.rva, r.prepare.entry.len())];
+            ours.extend(r.reads.iter().map(|c| (format!("build call {:#x}", c.rva), c.rva, c.bytes.len())));
+            let mut changed: Vec<(String, usize, usize)> =
+                other_code_changes(build, hooks).into_iter().filter(|(name, _, _)| !name.starts_with("rain height range's")).collect();
+            if let Some(s) = hooks.subrender {
+                changed.extend(subrender_sites(s));
+            }
+            if let Some(a) = hooks.range_allocator {
+                changed.push(("range allocator's slot ensure".to_owned(), a.slot_ensure.rva, a.slot_ensure.entry.len()));
+                changed.push(("range allocator's free-node check".to_owned(), a.is_free_node_head.rva, a.is_free_node_head.old.len()));
+            }
+            if let Some(a) = hooks.audio_mix_unlock {
+                changed.push(("audio mix's return".to_owned(), a.rva, a.bytes.len()));
+                changed.push(("audio mix's no-output hook".to_owned(), a.no_output.rva, a.no_output.entry.len()));
+            }
+            changed.extend(hooks.console_places.iter().map(|p| ("console instruction".to_owned(), p.rva, p.bytes.len())));
+            for (i, (name, rva, len)) in ours.iter().enumerate() {
+                for (other, o_rva, o_len) in &changed {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: rain height range's {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+                for (other, o_rva, o_len) in &ours[i + 1..] {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: rain height range's {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has the rain height range");
+    }
+
+    /// The weather fix (`darner_loader::weather`, `DARNER_WEATHER=classic`):
+    /// its six rewrites, apart from every other change to title code the
+    /// tables know (`subrender`'s, the range allocator's, the audio lock's and
+    /// the console instructions' too), and from one another.
+    #[cfg(windows)]
+    #[test]
+    fn weather_touches_no_other_code_change() {
+        let ours: Vec<(String, usize, usize)> =
+            darner_loader::weather::SITES.iter().map(|s| (format!("site {:#x}", s.at), s.at, s.len())).collect();
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let mut changed: Vec<(String, usize, usize)> =
+                other_code_changes(build, hooks).into_iter().filter(|(name, _, _)| !name.starts_with("weather fix")).collect();
+            if let Some(s) = hooks.subrender {
+                changed.extend(subrender_sites(s));
+            }
+            if let Some(a) = hooks.range_allocator {
+                changed.push(("range allocator's slot ensure".to_owned(), a.slot_ensure.rva, a.slot_ensure.entry.len()));
+                changed.push(("range allocator's free-node check".to_owned(), a.is_free_node_head.rva, a.is_free_node_head.old.len()));
+            }
+            if let Some(a) = hooks.audio_mix_unlock {
+                changed.push(("audio mix's return".to_owned(), a.rva, a.bytes.len()));
+                changed.push(("audio mix's no-output hook".to_owned(), a.no_output.rva, a.no_output.entry.len()));
+            }
+            changed.extend(hooks.console_places.iter().map(|p| ("console instruction".to_owned(), p.rva, p.bytes.len())));
+            for (i, (name, rva, len)) in ours.iter().enumerate() {
+                for (other, o_rva, o_len) in &changed {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: weather fix {name} overlaps {other} at {o_rva:#x}", build.label);
+                }
+                for (other, o_rva, o_len) in &ours[i + 1..] {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: weather fix {name} overlaps {other} at {o_rva:#x}", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has hooks to compare the weather fix with");
+    }
+
+    /// More recording threads (`DARNER_RECORDING_THREADS`, apps/darner
+    /// `subrender.rs`): every place it rewrites, calls after or detours, and
+    /// the moved tables' named instructions, apart from every other change to
+    /// title code the tables know, and from one another. The instructions
+    /// `move_data` finds itself are not in the table, so not checked here.
+    #[cfg(windows)]
+    #[test]
+    fn subrender_sites_touch_no_other_code_change() {
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let Some(s) = hooks.subrender else { continue };
+            let ours = subrender_sites(s);
+            let changed = other_code_changes(build, hooks);
+
+            for (i, (name, rva, len)) in ours.iter().enumerate() {
+                for (other, o_rva, o_len) in &changed {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: subrender {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+                for (other, o_rva, o_len) in &ours[i + 1..] {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: subrender {name} at {rva:#x} overlaps subrender {other} at {o_rva:#x}", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has a subrender table");
+    }
+
+    /// Streamed buffers as pieces (`DARNER_PIECES`, apps/darner `pieces.rs`):
+    /// the six replaced functions (their entries, and for the known build
+    /// their whole bodies, which no longer run: ends from the image's unwind
+    /// table, the leaf `cctx_set_root_srv` to its `ret`), the thirteen
+    /// rewritten loads and the detour of `gbuf_release`, apart from every
+    /// other change to title code the tables know (`subrender`'s too), and
+    /// from one another.
+    #[cfg(windows)]
+    #[test]
+    fn pieces_sites_touch_no_other_code_change() {
+        const BODIES: &[(&str, &[(usize, usize)])] = &[(
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+            &[
+                (0x006_DC20, 0x006_DE5E),
+                (0x512_1690, 0x512_1973),
+                (0x4F8_0240, 0x4F8_02BC),
+                (0x248_FF90, 0x248_FFCE),
+                (0x4EE_0430, 0x4EE_0564),
+                (0x06E_B570, 0x06E_B6B0),
+            ],
+        )];
+        let mut checked = 0;
+        for build in KNOWN_BUILDS {
+            let Some(hooks) = build.hooks() else { continue };
+            let Some(p) = hooks.pieces else { continue };
+            let bodies = BODIES.iter().find(|(hash, _)| hash.eq_ignore_ascii_case(build.blake3)).map_or(&[][..], |b| b.1);
+            let mut ours: Vec<(String, usize, usize)> = Vec::new();
+            let replaced = [
+                ("gbuf_create_resource", &p.create),
+                ("tex_lock", &p.lock),
+                ("gctx_set_root_srv", &p.graphics_root_view),
+                ("cctx_set_root_srv", &p.compute_root_view),
+                ("xmem_bvh_title_geometry_from_drawable_q", &p.bvh_geometry),
+                ("gbuf_uav_alias_slot_create_q", &p.uav_alias),
+            ];
+            for (name, f) in replaced {
+                assert!(f.entry.len() >= 5, "{}: {name} at {:#x} is shorter than a jump", build.label, f.rva);
+                let len = bodies.iter().find(|&&(at, _)| at == f.rva).map_or(f.entry.len(), |&(at, end)| end - at);
+                ours.push((name.to_owned(), f.rva, len));
+            }
+            for l in p.loads {
+                assert_eq!(l.old.len(), l.new.len(), "{}: the load at {:#x}", build.label, l.rva);
+                ours.push((format!("load {:#x}", l.rva), l.rva, l.old.len()));
+            }
+            if let Some(w) = hooks.wcheap {
+                ours.push(("gbuf_release".to_owned(), w.buffer_release.rva, w.buffer_release.entry.len()));
+            }
+            let mut changed = other_code_changes(build, hooks);
+            if let Some(s) = hooks.subrender {
+                changed.extend(subrender_sites(s));
+            }
+            changed.extend(darner_loader::descriptor_sites::SITES.iter().map(|x| ("descriptor site".to_owned(), x.window, x.len as usize)));
+
+            for (i, (name, rva, len)) in ours.iter().enumerate() {
+                for (other, o_rva, o_len) in &changed {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: pieces {name} at {rva:#x} overlaps {other} at {o_rva:#x}", build.label);
+                }
+                for (other, o_rva, o_len) in &ours[i + 1..] {
+                    let apart = rva + len <= *o_rva || o_rva + o_len <= *rva;
+                    assert!(apart, "{}: pieces {name} at {rva:#x} overlaps pieces {other} at {o_rva:#x}", build.label);
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no build has a pieces table");
+    }
 
     #[test]
     fn known_builds_are_well_formed() {

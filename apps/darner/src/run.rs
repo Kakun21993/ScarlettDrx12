@@ -352,6 +352,16 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     darner_hle::modules::lifecycle::wait_for_previous();
+    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
+    // normally or unwinds after startup (ported from the port source, commit
+    // bb3ce1d).
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            darner_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     let cfg = darner_core::Config::load()?;
     if let Some(dir) = cfg.prepare_page_files()? {
         darner_hle::modules::xmem::use_page_files(dir);
@@ -364,6 +374,28 @@ pub fn run(
             None => cfg.cache_subdir("cpu-mirrors")?.canonicalize()?,
         };
         darner_hle::cpu_mirror_files(folder)?;
+    }
+    // `DARNER_RAM_CENSUS=1` (off by default, a measurement): who reserves
+    // large regions, seen at ntdll's two allocation entries
+    // (`darner_gpu::ramcensus`), and the layer's heap by allocation site
+    // from here on. After the settings (which may ask for it), before
+    // Streamline, the host device and the title load.
+    #[cfg(windows)]
+    if execute && darner_hle::ramcensus::on() {
+        darner_hle::ramcensus::heap_profile_start();
+        let (hooks, refused) = darner_hle::ramcensus::alloc_hooks();
+        for h in hooks {
+            // SAFETY: an ntdll system-call stub whose first eight bytes are
+            // its two moves (checked), no relative operand among them; the
+            // hook has its signature and does only what the census needs.
+            match unsafe { darner_loader::detour::detour(h.target, &h.entry, &[], h.hook, h.original) } {
+                Ok(()) => darner_hle::ramcensus::alloc_hook_placed(),
+                Err(e) => println!("ram census     {}: not hooked ({e})", h.name),
+            }
+        }
+        for r in refused {
+            println!("ram census     not hooked: {r}");
+        }
     }
     // DLSS and frame generation (`DARNER_DLSS`, `DARNER_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
@@ -701,6 +733,30 @@ pub fn run(
         },
         None => images,
     };
+    // A smaller transient view pool (`DARNER_TRANSIENT_PAGES`, off without it):
+    // the title's view heap shrinks with it, and the page census follows.
+    let mut transient_pages = None;
+    let images = match heap_budget::transient_pages_asked() {
+        Some(pages) => match heap_budget::prepare_transient_pages(&mut prepared, pages) {
+            Ok(()) => {
+                transient_pages = Some(pages);
+                let slots = heap_budget::title_view_slots(pages);
+                println!(
+                    "memory         transient view pool {pages} pages (stock {} pages of 128 KiB found at its size's load); the title's view heap 360,448 + 4,096 x {pages} = {slots} slots (stock {})",
+                    heap_budget::STOCK_TRANSIENT_PAGES,
+                    heap_budget::title_view_slots(heap_budget::STOCK_TRANSIENT_PAGES)
+                );
+                #[cfg(windows)]
+                darner_hle::viewpages::set_title_slots(slots);
+                image_folder_with(&images, &format!("transpages{pages}"))?
+            }
+            Err(e) => {
+                println!("memory         the transient view pool was not made smaller: {e:#}");
+                images
+            }
+        },
+        None => images,
+    };
     // The port source's own pipeline folder (`DARNER_PIPELINE_CACHE_DIR`, or `pipeline_cache_dir` in the
     // title's settings file) where one is named; else Darner's (`<cache>\pipelines`).
     match ported_pipelines_dir(&cfg, exe) {
@@ -776,7 +832,9 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     darner_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    // DARNER_GDEFLATE=count: the GDeflate side stores of the game's archives, counted.
+    darner_hle::modules::dstorage::use_side_stores(title_dir);
+    let temp =cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     darner_hle::modules::files::mount_at('T', &temp);
     // The F1 menu's save sharing, and an import it staged put in place before the title runs.
     if let Some(data) = storage.parent()
@@ -862,13 +920,84 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = darner_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    // `DARNER_RECORD_THREADS=6..8` (off by default): more render recording
-    // threads than the title's five (`subrender`, ported from the port source). First of
-    // every code change: it moves tables and re-aims the instructions that
-    // address them, which a hook placed earlier would have displaced.
+    // `DARNER_HOOKS_CHECK=1` (off by default): reads the entry bytes of every hook site
+    // of the known build's table (`darner_game::hooks`, from the port source) out of the loaded
+    // image and says how many match. Writes nothing and installs nothing; it comes
+    // before every change below.
+    #[cfg(windows)]
+    if execute && std::env::var("DARNER_HOOKS_CHECK").as_deref() == Ok("1") {
+        match build.and_then(|b| b.hooks().map(|h| (b, h))) {
+            Some((build, hooks)) => {
+                let size = image.info().size_of_image as usize;
+                let base = image.base();
+                let read = |rva: usize, len: usize| {
+                    let end = rva.checked_add(len)?;
+                    if end > size {
+                        return None;
+                    }
+                    // SAFETY: inside the mapped image, which stays mapped.
+                    Some(unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }.to_vec())
+                };
+                let line = hooks.check(build.patches, read).line();
+                println!("hooks check    {line}");
+                hooks_check_note(&line);
+            }
+            None => {
+                println!("hooks check    no hook table for this build");
+                hooks_check_note("no hook table for this build");
+            }
+        }
+    }
+    // `DARNER_RECORDING_THREADS=6|7|8` (unset: from the machine, 8 from 8 work
+    // units, 6 from 6; `=title` or `=5`: the title's own) or
+    // `DARNER_TITLE_ASYNC_COMPUTE=0` (off by default): more recording threads,
+    // or the title's async compute off (`subrender`, from the port source). Before any other hook or patch of the code
+    // after loading: it aims the title's instructions at moved arrays, and a
+    // detour's copy of some would not follow.
     #[cfg(windows)]
     if execute {
-        crate::subrender::recording_threads(&hash, image.base());
+        crate::subrender::install(hash.as_str(), image.base());
+        // `DARNER_RANGE_ALLOCATOR_FIX=0` (on by default): the title's range
+        // allocator's slot ensure under its own lock and its free-node check
+        // rejecting -1 (`range_allocator`, from the base via the port source).
+        crate::range_allocator::install(hash.as_str(), image.base());
+        // `DARNER_AUDIO_LOCK_FIX=0` (on by default): the title's audio mix
+        // without an output stream gives its lock back (`audio_lock`, from
+        // the port source).
+        crate::audio_lock::install(hash.as_str(), image.base());
+        // `DARNER_RECORD_GUARD=0` (on by default): the title's record sets
+        // kept from passing their 16-bit capacity, which writes below their
+        // buffer (`record_guard`, from the port source).
+        crate::record_guard::install(hash.as_str(), image.base());
+        // `DARNER_RAIN_RANGE=0` (on by default): the height map's build reads
+        // the rain collision range copied with its view at the phase's
+        // prepare (`rain_range`, from the port source).
+        crate::rain_range::install(hash.as_str(), image.base());
+        // `DARNER_HW_RT=1` (the in-place host is the default; `=legacy` for the other): the
+        // title's ray-tracing structure memory is host buffers, the
+        // structures built in it (`bvh_memory`, from the port source).
+        crate::bvh_memory::install(hash.as_str(), image.base());
+        // Upstream's port (`DARNER_RECORD_THREADS`, off by default): nothing
+        // while ours above is asked for (and ours, unset, steps aside for
+        // this one).
+        crate::subrender_up::recording_threads(hash.as_str(), image.base());
+    }
+    // `DARNER_PIECES=1` (off by default): streamed buffers as pieces of our
+    // card buffers (`pieces`, from the port source): six functions replaced, thirteen
+    // loads rewritten. Where the port source places it: after the moved arrays above
+    // (none of its sites is theirs) and before every other hook and patch, so
+    // its compares see the build's own bytes. The stream pager's detours
+    // below tell it the releases.
+    #[cfg(windows)]
+    if execute && darner_hle::pieces::on() {
+        match build.and_then(|b| b.hooks()) {
+            Some(hooks) => {
+                if let Err(e) = crate::pieces::install_with_title_pager(hooks, image.base()) {
+                    darner_hle::heap_announce::say(true, format_args!("DARNER_PIECES=1: {e}; nothing is placed"));
+                }
+            }
+            None => darner_hle::heap_announce::say(true, format_args!("DARNER_PIECES=1: no hook table for this build; nothing is placed")),
+        }
     }
     // Prompts follow the settings: keyboard keys when CONTROLS is KEYBOARD or
     // MOUSE AND KEYBOARD is on, PlayStation buttons when CONTROLS is DUALSENSE
@@ -884,6 +1013,80 @@ pub fn run(
         println!(
             "prompts        gamepad pictures: CONTROLS is not KEYBOARD or DUALSENSE, MOUSE AND KEYBOARD is off, DARNER_PROMPTS is not playstation and no PlayStation pad is connected (or DARNER_PROMPTS is xbox)"
         );
+    }
+    // `DARNER_VIEW_FINISH_GUARD=0` (on by default): the view-finish job's
+    // endless probe of the frame's instance map kept from turning for ever
+    // (`heap_events::view_finish_guard`, from the port source).
+    // Before the heap-event detours, which then leave its detour in place.
+    #[cfg(windows)]
+    if execute {
+        match build.and_then(|b| b.hooks()) {
+            Some(hooks) => crate::heap_events::view_finish_guard(hooks, image.base()),
+            None => darner_hle::heap_announce::say(true, format_args!("hook: no hook table for this build (view finish guard); nothing is placed")),
+        }
+    }
+    // `DARNER_TRANSIENT_CENSUS=1` (off by default, logging only): the census of
+    // the title's transient pool reads the pool's globals (no hook is placed;
+    // the heap events below, when asked for, also tell it the pages enqueued).
+    #[cfg(windows)]
+    if execute && darner_hle::transient_census::on() {
+        match build.and_then(|b| b.hooks()).and_then(|h| h.heap_events) {
+            Some(events) => {
+                let (tp, base) = (&events.transient, image.base());
+                darner_hle::transient_census::globals(base + tp.pool_base, base + tp.pool_size, base + tp.page_count, base + tp.page_size);
+                println!("transient pool census on (DARNER_TRANSIENT_CENSUS=1): a line every 5 s");
+            }
+            None => println!("transient pool census: no hook table for this build (DARNER_TRANSIENT_CENSUS)"),
+        }
+    }
+    // `DARNER_TABLE_BUFFERS=census` (off by default, logging only): the census
+    // of the title's table buffer entries tells tables in the transient pool
+    // by the same globals (given once; a second giving is ignored).
+    #[cfg(windows)]
+    if execute && darner_hle::table_buffers::census() {
+        if let Some(events) = build.and_then(|b| b.hooks()).and_then(|h| h.heap_events) {
+            let (tp, base) = (&events.transient, image.base());
+            darner_hle::transient_census::globals(base + tp.pool_base, base + tp.pool_size, base + tp.page_count, base + tp.page_size);
+        }
+        println!("table buffers census on (DARNER_TABLE_BUFFERS=census): a line every 5 s");
+    }
+    // `DARNER_TRANSIENT_PAGES` (off by default): whether the title made the
+    // pool it was patched for, told once `transient_pool_init` has run.
+    #[cfg(windows)]
+    if execute && let Some(pages) = transient_pages {
+        match build.and_then(|b| b.hooks()).and_then(|h| h.heap_events) {
+            Some(events) => {
+                let tp = events.transient;
+                heap_budget::check_transient_pages(image.base() + tp.page_count, image.base() + tp.page_size, pages);
+            }
+            None => println!("transient pool: no hook table for this build; the page count is not checked"),
+        }
+    }
+    // `DARNER_HEAP_ANNOUNCE=check|replace` with `DARNER_HEAP_TWIN=1` (both off by
+    // default): the detours that hear the title's statements of graphics heap
+    // writes (`heap_events`, from the port source), placed before the title runs.
+    // Without the switches nothing is placed.
+    #[cfg(windows)]
+    if execute && darner_hle::heap_announce::asked() {
+        match build.and_then(|b| b.hooks()) {
+            Some(hooks) => crate::heap_events::heap_announce_events(hooks, image.base()),
+            None => darner_hle::heap_announce::say(true, format_args!("DARNER_HEAP_ANNOUNCE: no hook table for this build; nothing is placed")),
+        }
+    }
+    // `DARNER_STREAM_PAGER=count` or `DARNER_STREAMED_FINAL=1` (both off by
+    // default): detours on the title's streaming pager (`stream_pager`, from
+    // the port source's hook tables) that count its calls or tell `streamed`; with
+    // `DARNER_PIECES=1` they also tell the pieces.
+    #[cfg(windows)]
+    if execute
+        && (std::env::var("DARNER_STREAM_PAGER").as_deref() == Ok("count")
+            || darner_hle::streamed::on()
+            || crate::pieces::told())
+    {
+        match build.and_then(|b| b.hooks()) {
+            Some(hooks) => crate::stream_pager::stream_pager(hooks, image.base()),
+            None => darner_hle::heap_announce::say(true, format_args!("DARNER_STREAM_PAGER, DARNER_STREAMED_FINAL: no hook table for this build; nothing is placed")),
+        }
     }
     // The known build's graphics heap, for `DARNER_HEAP_TWIN=1` (experimental,
     // off by default): with the switch off, or for another build, nothing
@@ -1058,6 +1261,29 @@ pub fn run(
             }
         }
     }
+    // DARNER_WEATHER=classic (off unless set): the weather walks every
+    // weather type instead of the stuck cycle (`darner_loader::weather`, from
+    // the port source after ZiZc3's VI-Patch).
+    #[cfg(windows)]
+    if execute {
+        use darner_hle::heap_announce as log;
+        use darner_loader::vi_patch::Patched;
+        match darner_loader::weather::asked() {
+            Ok(false) => {}
+            Err(other) => log::say(true, format_args!("hook: DARNER_WEATHER={other} is not known (off, classic): weather left as the title has it")),
+            Ok(true) => {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped, and nothing of it has run yet.
+                match unsafe { darner_loader::weather::apply_classic(image.base(), size) } {
+                    Patched::Done => log::info(format_args!(
+                        "hook: weather walks every weather type, not the stuck cycle; seasons and story chapters not followed (DARNER_WEATHER=classic, after ZiZc3's VI-Patch)"
+                    )),
+                    Patched::Differs => log::say(true, format_args!("hook: DARNER_WEATHER=classic left out: the title's bytes are not the ones expected (another build?)")),
+                    Patched::Failed(why) => log::say(true, format_args!("hook: DARNER_WEATHER=classic left out: {why}")),
+                }
+            }
+        }
+    }
     // Descriptor heap hooks (DARNER_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
     // slots, so a round of the heaps' records reads those slots and no others
@@ -1212,6 +1438,21 @@ pub fn run(
         eprintln!("Darner: DARNER_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
     }
     quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
+    // The console-only instructions at the places the build's table names, replaced as their
+    // first fault would replace them (`DARNER_PATCH_AT_LOAD=0`: not one byte changes here);
+    // every place that still faults is logged once. After every hook and patch above, so
+    // their compares saw the build's own bytes. No thread of the title can be running: none
+    // is made before `spawn_main` below, and nothing above calls into the title's code (its
+    // DLLs' entries and TLS callbacks run in `spawn_main` too).
+    #[cfg(windows)]
+    {
+        let places = build.and_then(|b| b.hooks()).map_or(&[][..], |h| h.console_places);
+        // SAFETY: the title's image is mapped and stays mapped, and no thread runs its code
+        // yet (above).
+        unsafe {
+            darner_loader::replace_known(places, image.base(), image.info().size_of_image as usize)
+        };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -1245,7 +1486,7 @@ pub fn run(
     };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe {
-        Arc::new(image).spawn_main(dlls, darner_hle::modules::placement::title_thread)?
+        Arc::new(image).spawn_main(dlls, darner_hle::modules::placement::title_main_thread)?
     };
     let code = main
         .join()
@@ -3160,4 +3401,14 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
         .collect()
+}
+
+/// `DARNER_HOOKS_CHECK`'s line, also kept in `%LOCALAPPDATA%\darner\logs\hooks-check.txt`
+/// (a run started without a console loses its standard output).
+#[cfg(windows)]
+fn hooks_check_note(line: &str) {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        let path = std::path::Path::new(&dir).join("darner").join("logs").join("hooks-check.txt");
+        let _ = std::fs::write(path, format!("hooks check    {line}\n"));
+    }
 }

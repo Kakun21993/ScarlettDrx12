@@ -50,7 +50,8 @@ mod haptics;
 // Any other HID pad (no-name USB pads and the like), after the same fork (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
-// From the port source: its mouse and keyboard (`DARNER_PORTED_INPUT=1`), short key taps,
+// From the port source: its mouse and keyboard (`DARNER_PORTED_INPUT=1`), short key taps (on the stand-in pad
+// alone with `DARNER_KEY_TAPS=1`),
 // scripted pad input (`DARNER_INPUT_SCRIPT`), SDL3 pads (`DARNER_PORTED_SDL=1`)
 // and the input counts (`DARNER_PORTED_INPUT_STATS=1`).
 pub mod mouse;
@@ -91,6 +92,7 @@ mod stadia;
 #[cfg(any(windows, test))]
 mod menu_pad;
 
+
 /// Whether a PlayStation pad is connected now (DualSense, DualSense Edge or
 /// DualShock 4, on USB or Bluetooth), for the runner's prompt choice
 /// (unless `DARNER_PROMPTS` names a family). False with `DARNER_DUALSENSE=0`.
@@ -105,14 +107,44 @@ pub fn playstation_pad_present() -> bool {
     }
 }
 
-/// Stops the motors of the PlayStation pads read over HID, before the
-/// process ends (XInput pads stop by themselves when it does).
-pub(crate) fn stop_rumble() {
+/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on the
+/// PlayStation pads read over HID (XInput pads stop by themselves when the
+/// process ends), and stops USB PadHaptics streaming. Safe to call from any
+/// exit path (`lifecycle::end`, `kernel::exit`, crashes); the pad readers'
+/// release reports are waited for (at most 250 ms). From the port source.
+pub fn shutdown() {
     #[cfg(windows)]
-    if playstation::stop_rumble() {
-        // Their readers send it with their next report.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    {
+        haptics::stop();
+        playstation::stop_rumble();
     }
+}
+
+/// Releases the pads on Ctrl+C or when the console closes (from the port
+/// source).
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            shutdown();
+        }
+        0 // FALSE: continue to default handler after pads are released.
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
 }
 
 /// Stops rumble and releases DualSense adaptive trigger resistance on all open
@@ -1209,8 +1241,11 @@ fn rumble_motors(index: usize) -> u32 {
     if index > FALLBACK {
         return 0;
     }
+    // Also when no PlayStation pad is connected yet, unless adaptive triggers
+    // are disabled: a pad that connects late gets the trigger rumble too
+    // (from the port source).
     #[cfg(any(windows, test))]
-    if playstation::enabled() {
+    if playstation::hooks_enabled() {
         return 0xF;
     }
     0x3
@@ -1360,7 +1395,9 @@ struct State {
     /// The port source's routing (`DARNER_PORTED_INPUT=1`): the keys and mouse drove the
     /// pads at the last poll ([`maps_keys`]).
     mapped: bool,
-    /// The port source's routing: per pad device, key taps kept for one read.
+    /// Key and mouse-button taps kept until the title reads them ([`taps`]), per pad
+    /// device: every one with the port source's routing, the keys' stand-in pad
+    /// (`FALLBACK`) alone with `DARNER_KEY_TAPS=1`.
     taps: [taps::Taps; FALLBACK + 1],
 }
 
@@ -1677,6 +1714,8 @@ impl State {
         self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
+        // A tap shorter than a title frame stays pressed until the title reads it (`taps`).
+        let base_fallback = self.taps[FALLBACK].poll(base_fallback, taps::on() && !routing.menu_open && !routing.scripted, now);
         if routing.one_pad {
             let pad = pads
                 .into_iter()
@@ -2056,11 +2095,14 @@ extern "system" fn current_reading(
     if ported_stats() {
         counted(&state, hub.index(device), found, true);
     }
-    // The port source's routing: a pad's read takes the key taps it shows ([`taps`]).
-    let seen = found.filter(|_| ported_input()).and_then(|r| match r.value {
-        Value::Pad(p) => Some((hub.index(r.device)?, p)),
-        _ => None,
-    });
+    // A pad's read takes the key taps it shows ([`taps`]): every pad's with the
+    // port source's routing, the keys' stand-in pad's with `DARNER_KEY_TAPS=1`.
+    let seen = found
+        .filter(|r| ported_input() || taps::on() && hub.index(r.device) == Some(FALLBACK))
+        .and_then(|r| match r.value {
+            Value::Pad(p) => Some((hub.index(r.device)?, p)),
+            _ => None,
+        });
     let result = hand(out, found);
     if result == S_OK
         && let Some((slot, pad)) = seen
@@ -2707,6 +2749,8 @@ pub(crate) fn module() -> HleModule {
     playstation::install_hook();
     #[cfg(windows)]
     haptics::install();
+    #[cfg(windows)]
+    install_console_ctrl_handler();
     HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
@@ -4675,7 +4719,8 @@ mod host {
                 super::native_mouse_enabled(),
                 super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
                 focused.is_some(),
-                in_menu,
+                // The F2 and F3 panels free the pointer as a game menu does.
+                in_menu || darner_gpu::panels_open(),
             );
             if super::CAPTURED.load(Ordering::Relaxed) != (want && super::native_mouse_enabled()) {
                 // Why the capture changes (#189: released at random until a click, no reason logged).
@@ -4978,12 +5023,17 @@ mod host {
         if focused() {
             // Left/right modifier keys only, as devices report them; no
             // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                // SAFETY: plain queries.
-                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                .collect();
-            down.extend(held);
+            // (Pushed straight onto `down`: only the scripted keys, which come
+            // first, can repeat a key found here, as each one is found once.)
+            for vk in 0x08..=0xFE_u8 {
+                if !(0x10..=0x12).contains(&vk)
+                    && !down[..scripted_keys].contains(&vk)
+                    // SAFETY: a plain query.
+                    && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+                {
+                    down.push(vk);
+                }
+            }
         }
         down.into_iter()
             .enumerate()

@@ -257,8 +257,8 @@ pub(super) fn line(frames: f64) {
     tracing::info!(
         "{}",
         memory_line(
-            &crate::pieces::memory(),
-            &crate::sparse::held(crate::sparse::Class::Geometry),
+            &crate::pieces::memory_figures(),
+            &crate::sparse::held_now(crate::sparse::Class::Geometry),
             crate::sparse::held_all(),
             &heaps,
             tiles,

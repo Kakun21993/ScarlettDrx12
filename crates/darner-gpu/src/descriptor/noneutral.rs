@@ -407,6 +407,22 @@ static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new
 /// shows the neutral texture; `read`: a table slot the draw declares.
 pub(crate) fn count(site: Site, class: Class, way: Way, index: Option<u32>, read: bool) {
     START.get_or_init(std::time::Instant::now);
+    // (`DARNER_STREAM_STAGES`: a draw read a stand-in, by what it showed.)
+    if read && crate::stagetimes::on() {
+        use crate::stagetimes::standwait as s;
+        let shown = match (class, way) {
+            (Class::Texture, Way::Neutral) => Some(s::SHOWN_NEUTRAL),
+            (Class::Texture, Way::Tiny) => Some(s::SHOWN_TINY),
+            (Class::Texture, Way::Zero) => Some(s::SHOWN_ZERO),
+            (Class::Texture, Way::Null) => Some(s::SHOWN_NULL),
+            (Class::Texture, _) => None,
+            (_, Way::Neutral | Way::Tiny | Way::Zero | Way::Null) => Some(s::SHOWN_NOT_TEXTURE),
+            _ => None,
+        };
+        if let Some(shown) = shown {
+            s::drew(shown);
+        }
+    }
     let s = site as usize;
     let c = &COUNTS;
     if class != Class::Texture {
@@ -1892,7 +1908,7 @@ mod tests {
         }
         for dimension in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(8), Some(9)] {
             check(format!("null unordered view dimension {dimension:?}"), &mut dev, &|d, at| {
-                let desc = super::super::host::null_uav_desc(dimension);
+                let desc = super::super::host::null_uav_desc(dimension, None);
                 // SAFETY: a slot of a live heap; a null resource with a desc.
                 unsafe { d.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at) };
             });

@@ -921,6 +921,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         ray_queries: Default::default(),
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

@@ -139,6 +139,8 @@ fn lowered_counted(
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -415,6 +417,8 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -953,6 +957,8 @@ fn lowered_with_wave(
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1922,6 +1928,8 @@ fn run_wave32_lds_on_hardware(
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: low.dxil,
         user_data: low.user_data,
@@ -2859,6 +2867,8 @@ fn threads_past_a_dispatch_x_count_do_nothing() {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,
@@ -3053,6 +3063,8 @@ fn cndmask_saved_exec_respects_dispatch_x_partial_active() {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -4021,6 +4033,8 @@ fn lower_uav_order_case(
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
     };
     (wave_size, shader)
 }

@@ -2,6 +2,10 @@
 //! function is, what its first instructions are (the signature a detour
 //! checks before it writes, and what it moves), and what the function
 //! means to us. Offsets are for one exact executable.
+//!
+//! Ported from the port source (GPL-3.0-or-later); adapted: [`Hooks::check`]
+//! and [`Hooks::signatures`] are new. The build is the same executable as
+//! Darner's (`crate::KNOWN_BUILDS`, same BLAKE3).
 
 /// A title function to detour.
 #[derive(Debug, Clone, Copy)]
@@ -947,7 +951,8 @@ pub struct ViewItems {
     /// groups (a power of two); its u32 count of entries follows, its
     /// groups' address at `map + 8`. A group is `map_group` bytes: 16
     /// control bytes (the hash's low 7 bits, 0x80 empty), then 16 slots of
-    /// 8 bytes whose u32 key comes first.
+    /// 8 bytes whose u32 key comes first. (`apps/darner` `heap_events.rs`
+    /// `without_unheld`; ported from the port source, GPL-3.0-or-later.)
     pub map: usize,
     pub map_group: usize,
     /// Where an entry holds the object whose key the job asks for (the
@@ -1109,8 +1114,53 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// The title's 16-bit range allocator, whose two defects are the base's
+/// issue #395: the slot ensure reads a slot's two sizes outside the
+/// allocator's lock and only then runs helpers that each lock around
+/// themselves, so two workers can both pass the size test on one slot and
+/// overwrite a live node (the lists take a cycle: a walker spins, or a link
+/// becomes -1); and `is_free_node` accepts -1 as an index, which the merge
+/// then scales by the node's 20 bytes into a write far outside the array.
+/// Both fixes are ported from the base (its PR #466, by vMohammad24,
+/// GPL-3.0-or-later), as the port source carries them: same sites, same
+/// mechanism, with the detour built by `darner_loader::detour`
+/// (`apps/darner` `range_allocator.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size, slot) -> usize` (`.pdata` `0xBC0380..0xBC0442`,
+    /// one caller at `+0x82CD41`): reads slot A's and slot B's sizes, then
+    /// frees and allocates on whichever is short, and ends in a tail call
+    /// that reads the slot again. Wrapped whole so the read, the four helper
+    /// calls and the tail call are one step under the allocator's lock.
+    pub slot_ensure: Function,
+    /// Offset in the image of the allocator's recursive critical section:
+    /// the lock object, its lock entry (which counts its owner's
+    /// re-entries) and its unlock entry. The helpers the slot ensure calls
+    /// take the same object, so the wrapper's lock nests. The two entries
+    /// are the ones the stream pager's lock uses (`StreamPager::lock_fn`,
+    /// `unlock_fn`), on another object.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check, `je` -> `jbe`: the two list heads are
+    /// the array's last two nodes (`capacity-2`, `capacity-1`), so "from the
+    /// lower head up" is exactly the out-of-range half, -1 included, and
+    /// every legal node index means what it did.
+    pub is_free_node_head: Load,
+    /// Offsets in the image of the allocator's globals: the node array's
+    /// capacity (u32), the free-range watermark (u16) and the two reserved
+    /// list heads (u16), which the allocator's init sets to the capacity's
+    /// last two nodes. Logged once at the first slot ensure, to see on the
+    /// running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
 /// The audio mixer's lock leak, and the title's mode without an audio
-/// output (`apps/darner` `hooks.rs` `audio_mix_unlock`).
+/// output (`apps/darner` `audio_lock.rs`; also `hooks.rs` `audio_mix_unlock`).
+/// Ported from the port source (GPL-3.0-or-later, `AudioMixUnlock`).
 ///
 /// `aud_mix_output_streams_q(manager, params)` (title+0x526_7720) takes
 /// the stream manager's lock (`manager+0`, a recursive lock of the title's)
@@ -1172,6 +1222,61 @@ impl AudioMixUnlock {
         code[2..].copy_from_slice(&rel.to_le_bytes());
         Some(code)
     }
+}
+
+/// A place in the title's code a hook relies on without changing it, with
+/// its bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct Code {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// The title's record sets, whose 16-bit capacity overflows (`apps/darner`
+/// `record_guard.rs`). Ported from the port source (GPL-3.0-or-later,
+/// its `recguard.rs` `CHECKS`): same sites.
+///
+/// A set is 0x30 bytes; its records lie at the top of its buffer, the
+/// newest first, each with its size and type in its bytes +0xE and +0xF
+/// (type 0 is a dead record). The set grows with a capacity computed in 32
+/// bits but stored in 16 ([`Self::grow_cap_store`]), so a set whose records
+/// pass 0xFFE0 bytes gets a capacity of a few bytes and the next pushes write
+/// about 64 KiB below its buffer. Type-0x1A records are never dropped by the
+/// compaction's dedup ([`Self::dedup_keep`]), so a set of them holds every
+/// one pushed since its last clear.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSetGuard {
+    /// The type-0x1A pusher `(set, a2, a3, a4) -> record` (rcx the set),
+    /// whose entry is hooked: `push r14, rsi, rdi, rbx; sub rsp, 28h`.
+    pub pusher: Function,
+    /// The rest of its start: `mov r14, r9; mov rbx, r8; mov r8b, 1Ah; mov
+    /// r9b, 20h; mov rsi, rcx; call` (the generic push).
+    pub pusher_body: Code,
+    /// Its only call site (`call` the pusher).
+    pub pusher_call: CallSite,
+    /// The title's record kill `(record)`: marks it dead (type 0), or
+    /// releases it when its flag 0x1000 says so; its start in two pieces,
+    /// then the release branch's `mov rsi, rcx; call`.
+    pub kill: Code,
+    pub kill_clear: Code,
+    pub kill_release: Code,
+    /// The title's compaction `(set)`: drops the dead records and moves the
+    /// live ones together; its prologue.
+    pub compact: Code,
+    /// The grow's `mov [r14+8], rbx; mov [r14+28h], di`: the 16-bit store
+    /// of the new capacity (the bug).
+    pub grow_cap_store: Code,
+    /// The dedup's `cmp bl, 1Ah; je` (keep): type-0x1A records stay.
+    pub dedup_keep: Code,
+    /// In the set: the buffer (pointer), the record count, the bytes used
+    /// and the capacity (u16 each).
+    pub base_at: usize,
+    pub count_at: usize,
+    pub used_at: usize,
+    pub cap_at: usize,
+    /// In a record: its size and its type (u8 each).
+    pub record_size_at: usize,
+    pub record_type_at: usize,
 }
 
 /// The hooks of one build.
@@ -1255,7 +1360,13 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    pub range_allocator: Option<RangeAllocator>,
+    /// The audio mix's early return without an output stream sent to the
+    /// exit that unlocks (`apps/darner` `audio_lock.rs`).
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    /// The record sets' 16-bit capacity overflow, kept from happening
+    /// (`apps/darner` `record_guard.rs`).
+    pub record_set_guard: Option<RecordSetGuard>,
     pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -1270,11 +1381,45 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// The console-only instructions (AMD's, which fault on an Intel CPU)
+    /// at places confirmed by faults at run time: replaced before any
+    /// thread of the title runs (`darner_loader::replace_known`). Only
+    /// places seen faulting, never ones found by a byte pattern (which can
+    /// lie inside another instruction or in data); a run logs every place
+    /// still faulting as "console instruction not in the table".
+    pub console_places: &'static [darner_loader::ConsolePlace],
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
+    console_places: {
+        use darner_loader::{ConsoleKind::*, ConsolePlace as P};
+        &[
+            // insertq xmm9, xmm7, 8, 0 / xmm11, xmm12, 16, 16 / xmm0, xmm1, 16, 16.
+            P { rva: 0x27_C8F2, kind: Insertq, bytes: &[0xF2, 0x44, 0x0F, 0x78, 0xCF, 0x08, 0x00] },
+            P { rva: 0x7F_1AC9, kind: Insertq, bytes: &[0xF2, 0x45, 0x0F, 0x78, 0xDC, 0x10, 0x10] },
+            P { rva: 0x2E_7FF1, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10] },
+            // More `insertq`, as the first run with the table logged them ("not in the table").
+            P { rva: 0x27_E9F1, kind: Insertq, bytes: &[0xF2, 0x44, 0x0F, 0x78, 0xC7, 0x18, 0x00] },
+            P { rva: 0x7F_1B29, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xE3, 0x10, 0x10] },
+            P { rva: 0x7F_1B38, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xEB, 0x10, 0x10] },
+            P { rva: 0x7F_1B44, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xF3, 0x10, 0x10] },
+            P { rva: 0x269_DCB2, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xE5, 0x10, 0x30] },
+            P { rva: 0x508_4782, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC0, 0x08, 0x18] },
+            P { rva: 0x55B_1811, kind: Insertq, bytes: &[0xF2, 0x0F, 0x78, 0xC9, 0x08, 0x18] },
+            // The five `clzero` loops of one function (`clzero; add rax, 40h; cmp rax, <end>; jb`).
+            P { rva: 0x4E8_AA70, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xD0, 0x72, 0xF4] },
+            P { rva: 0x4E8_AA90, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xD0, 0x72, 0xF4] },
+            P { rva: 0x4E8_AAB0, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xC8, 0x72, 0xF4] },
+            P { rva: 0x4E8_AAD0, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xC0, 0x72, 0xF4] },
+            P { rva: 0x4E8_AAF0, kind: ClzeroLoop, bytes: &[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4] },
+            // The wait loop's pair, each with the `mov rdx, [rdi]` after it (room for a jump
+            // to a `umonitor` / timed `umwait` stub).
+            P { rva: 0x4FB_0BD7, kind: MonitorxMov, bytes: &[0x0F, 0x01, 0xFA, 0x48, 0x8B, 0x17] },
+            P { rva: 0x4FB_0C00, kind: MwaitxMov, bytes: &[0x0F, 0x01, 0xFB, 0x48, 0x8B, 0x17] },
+        ]
+    },
     pieces: Some(Pieces {
         create: Function {
             rva: 0x006_DC20,
@@ -1941,6 +2086,27 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+    range_allocator: Some(RangeAllocator {
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [head], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
+    }),
     audio_mix_unlock: Some(AudioMixUnlock {
         // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
         rva: 0x526_7747,
@@ -1954,6 +2120,44 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
+    record_set_guard: Some(RecordSetGuard {
+        // push r14, rsi, rdi, rbx; sub rsp, 28h.
+        pusher: Function { rva: 0x4E4_E010, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        pusher_body: Code {
+            rva: 0x4E4_E019,
+            bytes: &[
+                0x4D, 0x89, 0xCE, 0x4C, 0x89, 0xC3, 0x41, 0xB0, 0x1A, 0x41, 0xB1, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x63, 0x4D, 0xF5, 0xFF,
+            ],
+        },
+        pusher_call: CallSite { rva: 0x4E4_DF49, bytes: [0xE8, 0xC2, 0x00, 0x00, 0x00] },
+        // push rsi; sub rsp, 20h; movzx eax, word [rcx+0Ch]; test eax, 1000h;
+        // jne (release); and eax, 0EFFFh.
+        kill: Code {
+            rva: 0x4E4_E790,
+            bytes: &[
+                0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0x41, 0x0C, 0xA9, 0x00, 0x10, 0x00, 0x00, 0x75, 0x1A, 0x25, 0xFF, 0xEF, 0x00, 0x00,
+            ],
+        },
+        // mov dword [rcx+8], 0; mov byte [rcx+0Fh], 0; mov [rcx+0Ch], ax.
+        kill_clear: Code {
+            rva: 0x4E4_E7A5,
+            bytes: &[0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0xC6, 0x41, 0x0F, 0x00, 0x66, 0x89, 0x41, 0x0C],
+        },
+        kill_release: Code { rva: 0x4E4_E7BA, bytes: &[0x48, 0x89, 0xCE, 0xE8, 0xDE, 0x34, 0xF8, 0xFF] },
+        // push rbp, r15, r14, r13, r12, rsi, rdi, rbx; sub rsp, 18h.
+        compact: Code {
+            rva: 0x529_6600,
+            bytes: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x18],
+        },
+        grow_cap_store: Code { rva: 0x4DA_2EAC, bytes: &[0x49, 0x89, 0x5E, 0x08, 0x66, 0x41, 0x89, 0x7E, 0x28] },
+        dedup_keep: Code { rva: 0x4E4_E59E, bytes: &[0x80, 0xFB, 0x1A, 0x74, 0xB8] },
+        base_at: 8,
+        count_at: 0x24,
+        used_at: 0x26,
+        cap_at: 0x28,
+        record_size_at: 0xE,
+        record_type_at: 0xF,
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
@@ -1997,17 +2201,415 @@ pub struct FirstPerson {
     pub view_mode_at: usize,
 }
 
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+/// A place in the image and the bytes the hook tables were written for
+/// there (a function's entry, a call, an instruction to rewrite).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    /// Where it is in the table, e.g. `heap_events.flip`.
+    pub name: String,
+    pub rva: usize,
+    pub bytes: Vec<u8>,
+}
+
+/// What [`Hooks::check`] found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub total: usize,
+    pub matching: usize,
+    /// The names of those that do not match.
+    pub mismatched: Vec<String>,
+}
+
+impl Check {
+    /// The one line `DARNER_HOOKS_CHECK` logs.
+    pub fn line(&self) -> String {
+        let mut line = format!("{} hooks, {} matching", self.total, self.matching);
+        if !self.mismatched.is_empty() {
+            line.push_str(&format!(", not matching: {}", self.mismatched.join(", ")));
+        }
+        line
+    }
+}
+
+/// Collects the signatures of a build's tables.
+struct Collect(Vec<Signature>);
+
+impl Collect {
+    fn at(&mut self, name: &str, rva: usize, bytes: &[u8]) {
+        self.0.push(Signature { name: name.to_owned(), rva, bytes: bytes.to_vec() });
+    }
+
+    fn function(&mut self, name: &str, f: &Function) {
+        self.at(name, f.rva, f.entry);
+    }
+
+    fn functions(&mut self, name: &str, fs: &[Function]) {
+        for (i, f) in fs.iter().enumerate() {
+            self.function(&format!("{name}[{i}]"), f);
+        }
+    }
+
+    fn call(&mut self, name: &str, c: &CallSite) {
+        self.at(name, c.rva, &c.bytes);
+    }
+
+    fn site(&mut self, name: &str, s: &crate::subrender::Site) {
+        self.at(name, s.rva, s.old);
+    }
+}
+
+impl Hooks {
+    /// Every place of the table whose bytes in the image are known, with
+    /// them: function entries, calls, rewritten instructions, the
+    /// alignments and the constants the tables name by value.
+    pub fn signatures(&self) -> Vec<Signature> {
+        let mut c = Collect(Vec::new());
+        if let Some(p) = &self.pieces {
+            c.function("pieces.create", &p.create);
+            c.function("pieces.lock", &p.lock);
+            c.function("pieces.graphics_root_view", &p.graphics_root_view);
+            c.function("pieces.compute_root_view", &p.compute_root_view);
+            c.function("pieces.bvh_geometry", &p.bvh_geometry);
+            c.function("pieces.uav_alias", &p.uav_alias);
+            for (i, l) in p.loads.iter().enumerate() {
+                c.at(&format!("pieces.loads[{i}]"), l.rva, l.old);
+            }
+        }
+        if let Some(s) = &self.streamed {
+            c.function("streamed.place", &s.place);
+            c.function("streamed.release", &s.release);
+            c.function("streamed.release_map", &s.release_map);
+            c.functions("streamed.vertex_copy_fills", &s.vertex_copy_fills);
+        }
+        if let Some(s) = &self.stream_pager {
+            c.function("stream_pager.init", &s.init);
+            c.function("stream_pager.alloc_map", &s.alloc_map);
+            c.function("stream_pager.free_map", &s.free_map);
+            c.function("stream_pager.span_encode", &s.span_encode);
+            c.function("stream_pager.readback_dest", &s.readback_dest);
+        }
+        if let Some(r) = &self.render_phases {
+            c.function("render_phases.invoke", &r.invoke);
+        }
+        for (name, f) in [
+            ("render_phases_create", &self.render_phases_create),
+            ("ingame_tick", &self.ingame_tick),
+            ("post_frame_token", &self.post_frame_token),
+            ("bvh_alloc", &self.bvh_alloc),
+            ("bvh_free", &self.bvh_free),
+            ("view_pool_free", &self.view_pool_free),
+            ("stream_band", &self.stream_band),
+        ] {
+            if let Some(f) = f {
+                c.function(name, f);
+            }
+        }
+        if let Some(g) = &self.global_tables {
+            c.functions("global_tables.binds", &g.binds);
+        }
+        if let Some(d) = &self.descriptor_tables {
+            c.functions("descriptor_tables.fills", &d.fills);
+        }
+        if let Some(w) = &self.wcheap {
+            c.function("wcheap.ring_lock", &w.ring_lock);
+            c.function("wcheap.unlock", &w.unlock);
+            c.function("wcheap.release", &w.release);
+            c.function("wcheap.ring_fill", &w.ring_fill);
+            c.functions("wcheap.taken_rings", &w.taken_rings);
+            c.functions("wcheap.object_rings", &w.object_rings);
+            c.function("wcheap.buffer_release", &w.buffer_release);
+        }
+        if let Some(u) = &self.upscaler_mode {
+            c.function("upscaler_mode.pick", &u.pick);
+            c.function("upscaler_mode.render_size", &u.render_size);
+            c.function("upscaler_mode.reset_sizes", &u.reset_sizes);
+        }
+        if let Some(k) = &self.capacities {
+            for (i, (rva, size)) in k.wc_heap.iter().enumerate() {
+                c.at(&format!("capacities.wc_heap[{i}]"), *rva, &size.to_le_bytes());
+            }
+            c.function("capacities.wc_heap_alloc", &k.wc_heap_alloc);
+            c.function("capacities.wc_heap_free", &k.wc_heap_free);
+            for (i, (rva, opcode, count)) in k.alias_pages.iter().enumerate() {
+                let mut bytes = vec![*opcode];
+                bytes.extend(count.to_le_bytes());
+                c.at(&format!("capacities.alias_pages[{i}]"), *rva, &bytes);
+            }
+            for (i, (rva, bytes)) in k.alias_page_table_uses.iter().enumerate() {
+                c.at(&format!("capacities.alias_page_table_uses[{i}]"), *rva, bytes);
+            }
+        }
+        if let Some(s) = &self.settings {
+            c.function("settings.apply", &s.apply);
+            c.function("settings.update", &s.update);
+            c.function("settings.needs_update", &s.needs_update);
+        }
+        if let Some(b) = &self.copy_back {
+            c.function("copy_back.view_init", &b.view_init);
+            c.function("copy_back.views_setup", &b.views_setup);
+            c.function("copy_back.target_create", &b.target_create);
+            c.function("copy_back.targets_a_clear", &b.targets_a_clear);
+            c.function("copy_back.copy_from_texture", &b.copy_from_texture);
+            c.function("copy_back.free_copy_dest", &b.free_copy_dest);
+            c.function("copy_back.query_item_create", &b.query_item_create);
+            c.call("copy_back.query_read", &b.query_read);
+            c.function("copy_back.region_sample", &b.region_sample);
+            c.function("copy_back.set_b_sample", &b.set_b_sample);
+            c.function("copy_back.set_a_sample", &b.set_a_sample);
+        }
+        if let Some(m) = &self.mip_counts {
+            c.function("mip_counts.add_entry", &m.add_entry);
+            c.function("mip_counts.eligible", &m.eligible);
+            c.function("mip_counts.lower_caps", &m.lower_caps);
+            c.function("mip_counts.expire", &m.expire);
+            c.function("mip_counts.release", &m.release);
+            c.function("mip_counts.record_init", &m.record_init);
+            c.function("mip_counts.set_band", &m.set_band);
+        }
+        if let Some(v) = &self.video_planes {
+            c.function("video_planes.writeback", &v.writeback);
+        }
+        if let Some(h) = &self.heap_events {
+            for (name, f) in [
+                ("writeback", &h.writeback),
+                ("flip", &h.flip),
+                ("enqueue_lists", &h.enqueue_lists),
+                ("enqueue_batch", &h.enqueue_batch),
+                ("discard_batch", &h.discard_batch),
+                ("kick", &h.kick),
+                ("kick_async", &h.kick_async),
+                ("end_phase_submit", &h.end_phase_submit),
+                ("material_create", &h.material_create),
+                ("material_set_param", &h.material_set_param),
+                ("material_copy_param", &h.material_copy_param),
+                ("material_set_texture", &h.material_set_texture),
+                ("material_rebuild_textures", &h.material_rebuild_textures),
+                ("material_bind", &h.material_bind),
+                ("hit_record", &h.hit_record),
+                ("record_rebuild", &h.record_rebuild),
+                ("drawpacket_build", &h.drawpacket_build),
+                ("view_finish", &h.view_finish),
+            ] {
+                c.function(&format!("heap_events.{name}"), f);
+            }
+        }
+        if let Some(r) = &self.rain_height_range {
+            c.function("rain_height_range.prepare", &r.prepare);
+            for (i, read) in r.reads.iter().enumerate() {
+                c.call(&format!("rain_height_range.reads[{i}]"), read);
+            }
+        }
+        if let Some(s) = &self.speech {
+            c.function("speech.line_play", &s.line_play);
+            c.function("speech.prepare_sound", &s.prepare_sound);
+            c.function("speech.prepare_with_dsp", &s.prepare_with_dsp);
+        }
+        if let Some(r) = &self.range_allocator {
+            c.function("range_allocator.slot_ensure", &r.slot_ensure);
+            c.at("range_allocator.is_free_node_head", r.is_free_node_head.rva, r.is_free_node_head.old);
+        }
+        if let Some(r) = &self.record_set_guard {
+            c.function("record_set_guard.pusher", &r.pusher);
+            c.call("record_set_guard.pusher_call", &r.pusher_call);
+            for (name, code) in [
+                ("pusher_body", &r.pusher_body),
+                ("kill", &r.kill),
+                ("kill_clear", &r.kill_clear),
+                ("kill_release", &r.kill_release),
+                ("compact", &r.compact),
+                ("grow_cap_store", &r.grow_cap_store),
+                ("dedup_keep", &r.dedup_keep),
+            ] {
+                c.at(&format!("record_set_guard.{name}"), code.rva, code.bytes);
+            }
+        }
+        if let Some(s) = self.subrender {
+            c.site("subrender.count", &s.count);
+            c.site("subrender.index_store", &s.index_store);
+            c.site("subrender.tag_index", &s.tag_index);
+            for (i, site) in s.rank_bounds.iter().enumerate() {
+                c.site(&format!("subrender.rank_bounds[{i}]"), site);
+            }
+            c.site("subrender.async_compute", &s.async_compute);
+            c.site("subrender.async_queue.alloc", &s.async_queue.alloc);
+            c.site("subrender.async_queue.free", &s.async_queue.free);
+            c.call("subrender.async_queue.construct", &s.async_queue.construct);
+            c.site("subrender.context_slots", &s.context_slots);
+            for (i, site) in s.track_slots.iter().enumerate() {
+                c.site(&format!("subrender.track_slots[{i}]"), site);
+            }
+            for (i, site) in s.shadow_views.iter().enumerate() {
+                c.site(&format!("subrender.shadow_views[{i}]"), site);
+            }
+            c.call("subrender.track_made", &s.track_made);
+            for (i, built) in s.built.iter().enumerate() {
+                c.call(&format!("subrender.built[{i}]"), &built.call);
+            }
+            for (i, (site, _)) in s.grown.iter().enumerate() {
+                c.site(&format!("subrender.grown[{i}]"), site);
+            }
+            c.site("subrender.particles.alloc", &s.particles.alloc);
+            c.site("subrender.particles.free", &s.particles.free);
+        }
+        // `mov r8d, 10h`: the pool alignment of each constant-buffer upload
+        // (`DARNER_CBV_ALIGN` makes it 100h, after this has been read).
+        for (i, rva) in self.constant_alignments.iter().enumerate() {
+            c.at(&format!("constant_alignments[{i}]"), *rva, &[0x41, 0xB8, 0x10, 0x00, 0x00, 0x00]);
+        }
+        for (i, p) in self.console_places.iter().enumerate() {
+            c.at(&format!("console_places[{i}]"), p.rva, p.bytes);
+        }
+        c.0
+    }
+
+    /// Compares each signature with the image: `read(rva, len)` gives the
+    /// bytes there (`None`: not readable). `patches` are changes already
+    /// made to the image (the build's own patches, `crate::CodePatch`): a
+    /// place they cover matches with their bytes as well. Reads, writes
+    /// nothing.
+    pub fn check(&self, patches: &[crate::CodePatch], read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> Check {
+        let all = self.signatures();
+        let mut check = Check { total: all.len(), ..Check::default() };
+        for sig in &all {
+            let Some(found) = read(sig.rva, sig.bytes.len()) else {
+                check.mismatched.push(format!("{} (unreadable)", sig.name));
+                continue;
+            };
+            let mut patched = sig.bytes.clone();
+            for p in patches {
+                let (start, end) = (p.rva as usize, p.rva as usize + p.write.len());
+                let (lo, hi) = (start.max(sig.rva), end.min(sig.rva + patched.len()));
+                if lo < hi {
+                    patched[lo - sig.rva..hi - sig.rva].copy_from_slice(&p.write[lo - start..hi - start]);
+                }
+            }
+            if found == sig.bytes || found == patched {
+                check.matching += 1;
+            } else {
+                check.mismatched.push(sig.name.clone());
+            }
+        }
+        check
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const BUILD_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[test]
+    fn the_table_is_for_the_build_darner_knows() {
+        let build = crate::identify(BUILD_HASH).expect("a known build");
+        assert!(std::ptr::eq(build.hooks().unwrap(), hooks(BUILD_HASH).unwrap()));
+        assert_eq!(build.blake3, hooks(BUILD_HASH).unwrap().blake3);
+        assert!(hooks("00").is_none());
+    }
+
+    /// An image with every signature written where it says (the places
+    /// must not overlap with different bytes).
+    fn image(sigs: &[Signature]) -> Vec<u8> {
+        let end = sigs.iter().map(|s| s.rva + s.bytes.len()).max().unwrap();
+        let mut image = vec![0u8; end];
+        for s in sigs {
+            image[s.rva..s.rva + s.bytes.len()].copy_from_slice(&s.bytes);
+        }
+        image
+    }
+
+    fn read_from(image: &[u8]) -> impl Fn(usize, usize) -> Option<Vec<u8>> + '_ {
+        move |rva, len| image.get(rva..rva.checked_add(len)?).map(<[u8]>::to_vec)
+    }
+
+    #[test]
+    fn signatures_are_well_formed_and_do_not_disagree_where_they_overlap() {
+        let hooks = hooks(BUILD_HASH).unwrap();
+        let sigs = hooks.signatures();
+        assert!(sigs.len() > 100, "{}", sigs.len());
+        for s in &sigs {
+            assert!(!s.bytes.is_empty() && s.bytes.len() <= 32, "{} has {} bytes", s.name, s.bytes.len());
+        }
+        let mut sorted: Vec<&Signature> = sigs.iter().collect();
+        sorted.sort_by_key(|s| s.rva);
+        for pair in sorted.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let a_end = a.rva + a.bytes.len();
+            if b.rva < a_end {
+                let n = (a_end - b.rva).min(b.bytes.len());
+                assert_eq!(a.bytes[b.rva - a.rva..][..n], b.bytes[..n], "{} and {} overlap", a.name, b.name);
+            }
+        }
+        let image = image(&sigs);
+        let check = hooks.check(&[], read_from(&image));
+        assert_eq!(check, Check { total: sigs.len(), matching: sigs.len(), mismatched: vec![] });
+    }
+
+    #[test]
+    fn a_changed_or_unreadable_place_is_named() {
+        let hooks = hooks(BUILD_HASH).unwrap();
+        let sigs = hooks.signatures();
+        let mut image = image(&sigs);
+        let flip = sigs.iter().find(|s| s.name == "heap_events.flip").unwrap();
+        image[flip.rva] ^= 0xFF;
+        let cut = sigs.iter().map(|s| s.rva).max().unwrap();
+        image.truncate(cut);
+        let check = hooks.check(&[], read_from(&image));
+        assert!(check.mismatched.contains(&"heap_events.flip".to_owned()));
+        assert!(check.mismatched.iter().any(|m| m.ends_with("(unreadable)")));
+        assert_eq!(check.total, sigs.len());
+        assert_eq!(check.matching + check.mismatched.len(), sigs.len());
+        assert!(check.line().contains("heap_events.flip"), "{}", check.line());
+    }
+
+    #[test]
+    fn a_place_darner_patches_matches_with_its_patched_bytes() {
+        let build = crate::identify(BUILD_HASH).unwrap();
+        let hooks = build.hooks().unwrap();
+        let sigs = hooks.signatures();
+        let mut image = image(&sigs);
+        // Darner's own change to the upscaler pick (`mov eax, 6; ret`).
+        let patch = &build.patches[0];
+        image[patch.rva as usize..][..patch.write.len()].copy_from_slice(patch.write);
+        assert!(hooks.check(&[], read_from(&image)).mismatched.contains(&"upscaler_mode.pick".to_owned()));
+        let check = hooks.check(build.patches, read_from(&image));
+        assert!(check.mismatched.is_empty(), "{:?}", check.mismatched);
+    }
+
+    #[test]
+    fn the_constant_buffer_alignments_are_darners_pool_places() {
+        let build = crate::identify(BUILD_HASH).unwrap();
+        let hooks = build.hooks().unwrap();
+        let mut ours: Vec<usize> = build.cbv_align.unwrap().pool.iter().map(|p| p.rva as usize).collect();
+        let mut theirs = hooks.constant_alignments.to_vec();
+        ours.sort_unstable();
+        theirs.sort_unstable();
+        assert_eq!(ours, theirs);
+    }
+
+    #[test]
+    fn the_table_fills_are_the_places_of_the_descriptor_sites() {
+        let fills = hooks(BUILD_HASH).unwrap().descriptor_tables.unwrap().fills;
+        // `darner_loader::descriptor_sites` hooks stores inside the same two
+        // functions: +0x4d9efd0 (graphics) and +0x4eec8e0 (compute), each
+        // with three loops that follow.
+        assert_eq!([fills[0].rva, fills[1].rva], [0x4D9_EFD0, 0x4EE_C8E0]);
+        #[cfg(windows)]
+        for (i, site) in darner_loader::descriptor_sites::SITES.iter().enumerate() {
+            let function = fills[i / 3].rva;
+            assert!((function..function + 0x400).contains(&site.window), "site {i} at {:#x}", site.window);
+        }
+    }
+
     /// The early return's `je` is retargeted from the plain epilogue to the
-    /// unlocking exit, and nothing else about the instruction changes.
+    /// unlocking exit, and nothing else about the instruction changes (from
+    /// the port source's test of the same name).
     #[test]
     fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
         for h in HOOKS {
@@ -2021,9 +2623,37 @@ mod tests {
             let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
             assert_eq!(next + rel, p.tail as i64);
         }
-        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
-            .and_then(|h| h.audio_mix_unlock)
-            .expect("the build's entry");
+        let p = hooks(BUILD_HASH).and_then(|h| h.audio_mix_unlock).expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// The record guard's places hang together: the one call site calls the
+    /// hooked pusher, the pusher's body follows its entry, the kill's two
+    /// pieces are one run of bytes, and its `jne` leads to the release.
+    #[test]
+    fn the_record_guard_places_hang_together() {
+        let r = hooks(BUILD_HASH).and_then(|h| h.record_set_guard).expect("the build's entry");
+        let rel = i32::from_le_bytes(r.pusher_call.bytes[1..].try_into().unwrap()) as i64;
+        assert_eq!(r.pusher_call.bytes[0], 0xE8);
+        assert_eq!((r.pusher_call.rva + 5) as i64 + rel, r.pusher.rva as i64);
+        assert_eq!(r.pusher_body.rva, r.pusher.rva + r.pusher.entry.len());
+        assert_eq!(r.kill_clear.rva, r.kill.rva + r.kill.bytes.len());
+        // `jne short` at kill+0xE.
+        assert_eq!(r.kill.bytes[0xE], 0x75);
+        assert_eq!(r.kill.rva + 0x10 + r.kill.bytes[0xF] as usize, r.kill_release.rva);
+        assert!(r.pusher.rip_relative.is_empty() && (5..=19).contains(&r.pusher.entry.len()));
+    }
+
+    /// The unlocking exit's last instruction is a `jmp rel32` to the title's
+    /// unlock, the one the range allocator's fix calls.
+    #[test]
+    fn the_audio_mix_exit_jumps_to_the_unlock() {
+        let h = hooks(BUILD_HASH).unwrap();
+        let p = h.audio_mix_unlock.unwrap();
+        let jump = p.tail_bytes.len() - 5;
+        assert_eq!(p.tail_bytes[jump], 0xE9);
+        let rel = i32::from_le_bytes(p.tail_bytes[jump + 1..].try_into().unwrap()) as i64;
+        let target = (p.tail + p.tail_bytes.len()) as i64 + rel;
+        assert_eq!(target, h.range_allocator.unwrap().unlock as i64);
     }
 }

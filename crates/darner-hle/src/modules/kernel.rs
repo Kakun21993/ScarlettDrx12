@@ -377,7 +377,12 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
+    #[cfg(windows)]
+    darner_gpu::touch_audit::report("exit");
     tracing::warn!(code, from = %host::callers(), "title exits");
+    // Pads released on every exit path (ported from larp (larpcity), commit
+    // bb3ce1d).
+    super::gameinput::shutdown();
     host::exit(code)
 }
 
@@ -387,7 +392,10 @@ pub extern "C" fn exit(code: i32) -> ! {
 /// nothing and only our notices can. The CRT's atexit functions do not run,
 /// as Windows does not run them for `ExitProcess`.
 pub extern "system" fn ExitProcess(code: u32) -> ! {
+    #[cfg(windows)]
+    darner_gpu::touch_audit::report("exit");
     tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
+    super::gameinput::shutdown();
     #[cfg(windows)]
     darner_loader::exit_notices();
     host::exit_process(code)
@@ -396,6 +404,7 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title aborts");
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -403,6 +412,7 @@ pub extern "C" fn abort() -> ! {
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title calls terminate");
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -472,6 +482,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
+        super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
 }
@@ -1050,6 +1061,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         );
     }
     drop(asked);
+    #[cfg(windows)]
+    super::placement::log_priority(thread, priority, given);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
 }
@@ -1068,13 +1081,13 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// title's 0-7 are the eight fast cores there; where all cores are alike the
 /// order is the host's own and nothing changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TitleAffinity {
+pub(crate) enum TitleAffinity {
     Fast,
     Free,
     Keep,
 }
 
-fn title_affinity() -> TitleAffinity {
+pub(crate) fn title_affinity() -> TitleAffinity {
     static MODE: std::sync::OnceLock<TitleAffinity> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         match std::env::var("DARNER_TITLE_AFFINITY")
@@ -1306,6 +1319,10 @@ pub extern "system" fn SetThreadGroupAffinity(
     use windows_sys::Win32::System::Threading::{
         GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
     };
+    super::placement::log_group_affinity(thread, affinity);
+    // `DARNER_TITLE_CORES=workers`: a worker on a core of its own (CPU sets);
+    // its mask is then dealt with as below.
+    super::placement::place_worker(thread, affinity);
     // `DARNER_CORES` set: its placement instead of `DARNER_TITLE_AFFINITY`.
     if let Some(done) = super::placement::set_thread_group_affinity(thread, affinity, previous) {
         return done;

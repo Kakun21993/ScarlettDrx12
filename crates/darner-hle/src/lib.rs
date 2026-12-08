@@ -82,6 +82,10 @@ pub use darner_gpu::rig;
 // The F1 menu's rows, presets and settings file, for a launcher
 // (`darner_gpu::settings`): re-exported inside `settings` (the port source's module of
 // that name), so `darner_hle::settings::{read, write, saved, ...}` still work.
+/// What holds the process's RAM (`DARNER_RAM_CENSUS=1`): the launcher places
+/// its allocation hook.
+#[cfg(windows)]
+pub use darner_gpu::ramcensus;
 pub use darner_gpu::save_share;
 /// The logs for a report in one zip (`darner zip-logs`).
 pub use darner_gpu::log_zip;
@@ -94,6 +98,38 @@ pub use darner_gpu::reserve_upload_space;
 /// default; `xmem` and `darner-gpu`'s `heap_twin`).
 #[cfg(windows)]
 pub use darner_gpu::heap_twin_layout;
+/// The title's announcements of graphics heap writes (`DARNER_HEAP_ANNOUNCE`; `apps/darner`'s
+/// `heap_events` detours tell it).
+#[cfg(windows)]
+pub use darner_gpu::heap_announce;
+/// The census of the title's transient pool (`DARNER_TRANSIENT_CENSUS`; `apps/darner`
+/// gives the pool's globals, and its `heap_events` detours the pages enqueued).
+#[cfg(windows)]
+pub use darner_gpu::transient_census;
+/// The census of the buffer entries of the title's tables (`DARNER_TABLE_BUFFERS=census`;
+/// `apps/darner` gives it the transient pool's globals).
+#[cfg(windows)]
+pub use darner_gpu::table_buffers;
+/// The view heap page census (`DARNER_REF_STATS`; `apps/darner` tells it the
+/// title's heap size when `DARNER_TRANSIENT_PAGES` shrinks it).
+#[cfg(windows)]
+pub use darner_gpu::viewpages;
+/// The title's ray-tracing structure memory as host buffers
+/// (`DARNER_HW_RT_HOST=inplace`, off unless set;`apps/darner`'s `bvh_memory` detours tell it).
+#[cfg(windows)]
+pub use darner_gpu::hwrt::larp as rt_host;
+/// Streamed chunks' final ranges (`DARNER_STREAMED_FINAL`; `apps/darner`'s
+/// `stream_pager` detours tell it).
+#[cfg(windows)]
+pub use darner_gpu::streamed;
+/// Write-once stream windows, counted (`DARNER_STREAM_WINDOWS=count`;
+/// `apps/darner`'s `stream_pager` detours tell it).
+#[cfg(windows)]
+pub use darner_gpu::streamwin;
+/// Streamed buffers as pieces (`DARNER_PIECES`) and the root views' sizes;
+/// `apps/darner`'s `pieces` replacements tell them.
+#[cfg(windows)]
+pub use darner_gpu::{pieces, rootsize};
 /// `DARNER_CBV_ALIGN`'s level (0 without `DARNER_HEAP_TWIN=1`).
 #[cfg(windows)]
 pub use darner_gpu::cbv_align_level;
@@ -104,6 +140,9 @@ pub use darner_gpu::replay;
 pub use darner_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use darner_gpu::heap_hooks;
+/// The title's recording threads by the machine's rule (`apps/darner`'s `subrender`).
+#[cfg(windows)]
+pub use darner_gpu::recording_threads_rule;
 
 // Ported from the port source: its re-exports of darner-gpu modules.
 pub use darner_gpu::bvh;
@@ -129,9 +168,6 @@ pub use darner_gpu::texevents;
 pub use darner_gpu::slotfree;
 #[cfg(feature = "diagnostics")]
 pub use darner_gpu::tableslots;
-pub use darner_gpu::rootsize;
-pub use darner_gpu::pieces;
-pub use darner_gpu::streamed;
 pub use darner_gpu::wcheap;
 /// The port source's darner-gpu versions of the modules Darner keeps here
 /// (`crate::pager`, `crate::tablefill`, `crate::wcdemand`).

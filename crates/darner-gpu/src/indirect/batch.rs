@@ -47,6 +47,10 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#if FITS
+// DARNER_CLAMP_FITS: the whole group fitted, `fits` was not written.
+groupshared uint group_all_fit;
+#endif
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -67,6 +71,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+#if FITS
+        group_all_fit = 0;
+#endif
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
@@ -118,11 +125,32 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
+#if FITS
+        // DARNER_CLAMP_FITS (larpcity 81f6c0e), as in `super::SOURCE`.
+        uint total = 0;
+        uint largest = 0;
+        for (uint i = 0; i < n; i++) {
+            uint c = costs[i];
+            if (c > BUDGET - total) {
+                total = BUDGET + 1u;
+                break;
+            }
+            total += c;
+            largest = max(largest, c);
+        }
+        bool all_fit = false;
+#endif
         uint before;
         budget.InterlockedOr(0, 0, before);
         [allow_uav_condition]
         while (before < BUDGET) {
             uint next = before;
+#if FITS
+            all_fit = total <= BUDGET - before;
+            if (all_fit) {
+                next = before + total;
+            } else
+#endif
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
                 if (c > 0 && next < BUDGET) {
@@ -138,6 +166,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint at = before;
         uint refused = 0;
         uint biggest = 0;
+#if FITS
+        if (all_fit && before < BUDGET) {
+            group_all_fit = 1u;
+            biggest = largest;
+        } else
+#endif
         for (uint k = 0; k < n; k++) {
             uint c = costs[k];
             uint fit = 1;
@@ -168,7 +202,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
+#if FITS
+    if (group_all_fit == 0u && fits[gi] == 0u) {
+#else
     if (fits[gi] == 0) {
+#endif
         record[0] = 0;
         record[1] = 0;
         if (kind > 1) {
@@ -322,6 +360,7 @@ pub(super) fn record(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
+    let _m = crate::marks::event(l, "clamp pass (batched)");
     let mut uavs: [&ID3D12Resource; SOURCES + 1] = [budget_buf; SOURCES + 1];
     let n = source_bufs.len().min(SOURCES);
     uavs[..n].copy_from_slice(&source_bufs[..n]);
@@ -336,7 +375,10 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        crate::barstat::rb(l, &first[..first_len]);
+        if first_len == 0 {
+            crate::barstat::clamp_ahead(l);
+        }
+        crate::barstat::rb_for(crate::barstat::Cause::ClampBefore, l, &first[..first_len]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -345,11 +387,16 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget_gpu);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        crate::barstat::work(l, crate::barstat::Work::Other);
+        // `DARNER_GPU_SKIP`: the commands that read it are left out with it
+        // (`crate::gpuskip::skip_guarded`).
+        if !crate::gpuskip::skip(crate::gpuskip::Class::Clamps) {
+            l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        }
         // `dst`'s transition makes the clamped records visible to
         // `ExecuteIndirect`; `budget_buf` is ordered by the next clamp's
         // scoped UAV barrier or `card_budget_out`'s copy transition.
-        crate::barstat::rb(l, &[after]);
+        crate::barstat::rb_for(crate::barstat::Cause::ClampAfter, l, &[after]);
     }
 }
 

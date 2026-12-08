@@ -5,6 +5,14 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+#[cfg(test)]
+thread_local! {
+    /// `(sampler, nonuniform)` of each view-heap handle made on this thread
+    /// ([`Shader::heap_handle`]), for tests. (Ported from larp (larpcity),
+    /// commit 0d2f75b.)
+    pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -29,6 +37,48 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// Table buffers (the host's `DARNER_TABLE_BUFFERS=shader`, off by default; told by
+/// [`set_table_buffers`]): a buffer shader view a program reads through a descriptor table at
+/// an entry it names in its code is resolved from the host's card tables of the title's views
+/// (`darner-gpu`'s `table_buffers::rows`, `docs/table-buffers.md`) and read through the view
+/// of the piece of memory that holds its bytes, when the tables say they can; else through the
+/// host's view at the table's slot, as without the setting. Off, no translation changes.
+static TABLE_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: the null slot [`table_buffers_null`] gives (the setting on).
+    pub(crate) static TABLE_BUFFERS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`TABLE_BUFFERS`]: set by the host before its first translation.
+pub fn set_table_buffers(on: bool) {
+    TABLE_BUFFERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TABLE_BUFFERS`].
+pub fn table_buffers() -> bool {
+    TABLE_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Host view slots the table buffers take just below the null slot: 48 pool views, 64 piece
+/// views, the heap twin, the entry rows, the shape rows (`darner-gpu`'s
+/// `table_buffers::rows::FIXED`, layout `"tbr2"`).
+pub const TABLE_BUFFER_SLOTS: u32 = 115;
+
+/// With [`table_buffers`] and a view heap limit that leaves room for its slots: the null slot
+/// `N` they are counted from (pool view `v` at `N - 115 + v`, piece view `s` at `N - 67 + s`,
+/// the twin at `N - 3`, the entry rows at `N - 2`, the shape rows at `N - 1`). `None`: no
+/// translation reads them.
+pub(crate) fn table_buffers_null() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(null) = TABLE_BUFFERS_HERE.get() {
+        return Some(null);
+    }
+    let null = view_heap_limit();
+    (table_buffers() && null > TABLE_BUFFER_SLOTS).then_some(null)
+}
+
 /// Root SRV of guest buffer addresses by resource-heap slot. The first
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.
@@ -95,6 +145,17 @@ pub const VIEW_START_FAR: u32 = 1 << 31;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: [`VIEW_SIGNED`] without [`VIEW_INTEGER`]
+/// (no buffer view has it), the word of a view heap slot that shows a host
+/// ray-tracing structure (`darner_gpu`'s `HostHeap::refresh_tlas`), and of
+/// no other slot: every other making of the slot writes its own word. A
+/// program that picks a structure from the view heap traces only a slot
+/// with it and takes any other as a miss: another descriptor read as a
+/// structure is undefined, and on AMD RDNA 2 the walk took its bytes as a
+/// node address and removed the device at the world's first frames. Only
+/// with [`view_start_remainder`] (where every making writes the word).
+/// (Ported from larp (larpcity), commit d6fd4bf, its `SHIFT_STRUCTURE`.)
+pub const VIEW_STRUCTURE: u32 = VIEW_SIGNED;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
@@ -246,6 +307,20 @@ pub const SLOT_PAIR_MISSES: u8 = 250;
 pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
+/// With `DARNER_HW_RT_POSITIONS=1` (`rayquery.rs`): the root UAV
+/// `u<SLOT_HIT_POOL>` in [`ROOT_CBV_SPACE`], read only, is the host's pool of
+/// hit-triangle positions (`darner-gpu`'s `hwrt::larp`), and the root UAV
+/// `u<SLOT_HIT_ARRAYS + k>` the instance array of the top level bound at
+/// `t<SLOT_TLAS_BASE + k>`: one dword an instance, the pool offset of the
+/// copy of the bottom level it names (`u32::MAX`: none). At such an offset:
+/// dword 0 the geometry count G, dwords 1..=G each geometry's first triangle,
+/// dword G + 1 the triangles in all; triangle `n` at byte `4 * (G + 2) + 36 *
+/// n`, three float3 positions, the geometry's transform applied. The user-data
+/// dword [`USER_HIT_POSITIONS`] gives the pool's size. (The layout is
+/// CNF-Larp's, `larp-gpu`'s `rt`, GPL-3.0.)
+pub const SLOT_HIT_POOL: u8 = 254;
+/// See [`SLOT_HIT_POOL`]: the first of twelve root UAVs, beside the structures'.
+pub const SLOT_HIT_ARRAYS: u8 = SLOT_TLAS_BASE;
 
 /// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
 pub const PAIR_MISS_ENTRIES: u32 = 256;
@@ -304,6 +379,17 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host computes with [`table_buffers`]: for
+/// the descriptor table of root parameter `slot`, the title address of its first record over
+/// 32 (records are 32 bytes; the title's graphics heap lies below 4 GiB), or `u32::MAX` when
+/// not known. Unknown, the program reads every view of the table through the host's slots,
+/// as without the setting.
+pub const USER_TABLE_INDEX: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host computes: the bytes
+/// of the pool of hit-triangle positions bound at [`SLOT_HIT_POOL`] and the
+/// instance arrays beside it, 0 when they are not bound (no pool): the
+/// program then reads neither and keeps its made-up triangle.
+pub const USER_HIT_POSITIONS: u32 = 0x10A;
 
 // Codes from the port source's port start at 0x110: in the port source they were 0x104 (group
 // base, Darner's USER_ROOT_ADDRESS), 0x105..=0x108 (`sites::USER_RTAS`,
@@ -477,6 +563,38 @@ pub fn constants_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DARNER_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// With [`table_cbv_root`]: the first root SRV `t<n>` in [`ROOT_CBV_SPACE`] of a constant
+/// buffer the shader reads through a descriptor table, read as raw bytes from where the host
+/// binds it as a root view (`t192..=t229`: below the ray-tracing structures' range, above any
+/// title root parameter). The host keeps its own register numbers apart from the title's slots.
+pub const SLOT_TABLE_CBV_BASE: u8 = 192;
+/// Last register of [`SLOT_TABLE_CBV_BASE`]'s range.
+pub const SLOT_TABLE_CBV_MAX: u8 = 229;
+/// Constant buffers of one stage bound as root views at most (two dwords each of the root
+/// signature's 64); the others are read through their tables as before.
+pub const TABLE_CBV_STAGE_MAX: usize = 6;
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`table_cbv_root`].
+    pub(crate) static TABLE_CBV_ROOT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DARNER_TABLE_CBV_ROOT=1` (off by default): a constant buffer a shader reads through a
+/// descriptor table, at a dword of the table the code names, only by scalar loads at offsets
+/// the code names, is read from a root SRV ([`SLOT_TABLE_CBV_BASE`]) the host binds at every
+/// draw, instead of through the table: such a table no longer needs slots of its own for its
+/// constant buffers. A root SRV starts on any 4 bytes, so the title's 16-byte constants are
+/// bound where they lie. Part of the translation: the shader cache keys on the switch.
+pub fn table_cbv_root() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_CBV_ROOT_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_TABLE_CBV_ROOT").is_some_and(|v| v == "1"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
@@ -694,6 +812,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -1036,7 +1156,9 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
-        let p = [self.m.i32(props0), self.m.i32(props1)];
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
+        let p =[self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
             block,
@@ -1105,6 +1227,8 @@ impl Shader {
             self.has_heap_uav = true;
         }
         self.nonuniform_handles += u32::from(nonuniform);
+        #[cfg(test)]
+        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -1545,7 +1669,12 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        // (Left out in the retry after a host refusal where the host's waves are all of
+        // that size: `super::translate_conservative`, after CNF-Larp.)
+        let pinned = self
+            .wave_size
+            .filter(|&n| !(super::lower::unpinned_on() && super::lower::pin_droppable(n)));
+        if let Some(n) = pinned {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1579,6 +1708,12 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`DARNER_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // to one join, as DXC writes them; before the latches are made one.
+        // Ported from the port source, 2026-12-06e.)
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
@@ -1651,7 +1786,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: pinned,
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);
@@ -1798,4 +1933,30 @@ mod tests {
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    /// (Ported from larp (larpcity), commit 4e4e005.)
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }

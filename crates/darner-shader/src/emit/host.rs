@@ -931,6 +931,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
     s.m.terminate(b, Term::Ret);
     HostShader {
         ray_queries: Default::default(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: if pixel {
             crate::native::HwStage::Ps
         } else {
@@ -2053,6 +2055,8 @@ mod tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
         };
         let ps = stub_ps();
         let vs = stub_vs(&ps).expect("stub_vs");

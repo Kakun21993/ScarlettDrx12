@@ -135,9 +135,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),
-    // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (the base, from its PR #13; its launcher sets 8 and 1)
-    ("DARNER_TEXSPK_PASS_MS", "8"),
+    // A frame's texture passes within a budget together; helpers woken at each submission's start
+    // (the base, from its PR #13; its launcher sets 8 and 1). Since 2026-12-07 the
+    // budget is `auto`: it follows the frame's slack between 8 and 16 ms, the flat cap
+    // (DARNER_TEXSPK_AUTO_FLAT) on. Route at 2560x1440: frame mean 2.2 ms lower, frames over
+    // 40 ms 12 per 1000 against 31 under the doubled and tripled cap. `=8` restores the old one.
+    ("DARNER_TEXSPK_PASS_MS", "auto"),
     ("DARNER_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (the base: cutscene worst second 74.8 -> 63.8 ms)
     ("DARNER_HELPER_PRIORITY", "1"),
@@ -186,9 +189,20 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("DARNER_EARLY_DEPTH", "1"),
-    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
-    // Left out: the face-relocation compute and the heat-haze pass
-    ("DARNER_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // Nothing left out. The triangle clip's heap defragmentation (02384a60fda6f2d0,
+    // `vfx_triangleClip:CS_DefragHeap_ComputeRelocations`, which earlier notes call face
+    // relocation) was left out for its cost, 11.85 ms of the card a frame (2026-11-26) in the form
+    // whose host waves met by spinning; it is folded now (two console waves of a group of 128 as
+    // two host waves), which the CPU model finds exact (darner-shader `folded_tests`), at a cost
+    // not measured yet. The heat-haze and in-scattering pass (731a39171b568298) runs again too:
+    // it was left out for smeared blocks on character outlines (2026-11-26), whose cause was the
+    // glass's depth and motion written behind characters without the early depth test
+    // (DARNER_EARLY_DEPTH, on above since 2026-11-27); its own code needs no wave of 64 (three
+    // first-lane reads of values the same in every lane, no LDS).
+    // 2026-12-07: the heat-haze pass is left out again by default: route passes with it running
+    // showed flickering shadows here and there (the user; with it left out, and with all three
+    // restored passes left out, none; with only the defragmentation left out, still there).
+    ("DARNER_LEAVE_OUT", "731a39171b568298"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
     // Memory-stack patches: texture slots left unused are given back, old command allocators
@@ -1108,18 +1122,20 @@ const PRESETS: [&str; 7] = ["custom", "ultra", "low", "medium", "high", "veryhig
 /// (`DARNER_HW_RT=1`; the two never run together, crate `darner-gpu`, hwrt.rs). Not saved,
 /// those two lines of an older file stand.
 const RT: &str = "DARNER_MENU_RT";
-/// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the water light, the light,
-/// reflection and fog estimates, repainted textures, the gray shadow lift.
+/// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the light, reflection and fog
+/// estimates, repainted textures, the gray shadow lift ([`ULTRA_SET`]: the water light too).
 const ULTRA_OFF: &[&str] = &[
     "DARNER_BVH_BUILDER",
     "DARNER_HW_RT",
-    "DARNER_WATER_LIGHT",
     "DARNER_AMBIENT",
     "DARNER_AMBIENT_SPECULAR",
     "DARNER_AMBIENT_AIR",
     "DARNER_PAINTED_EVERY",
     "DARNER_SHADOW_LIFT",
 ];
+/// ... the switches it turns off that run when unset: the water light (crate `darner-gpu`,
+/// pipeline/make.rs) ...
+const ULTRA_SET: &[(&str, &str)] = &[("DARNER_WATER_LIGHT", "0")];
 /// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
 /// memory arenas, which go to the PC's memory past that) ...
 /// Under Wine, the default `DARNER_VRAM_BUDGET_MB`: the card's memory less 3 GB, never under 2048
@@ -1135,7 +1151,8 @@ fn wine_vram_default(on_wine: bool, card_mb: Option<u64>, set: Option<&str>) -> 
 }
 
 const ULTRA_MEMORY: &[(&str, &str)] = &[("DARNER_VRAM_BUDGET_MB", "6144"), ("DARNER_MEMORY_CARD_MB", "1536")];
-/// ... and the passes it leaves out: face relocation and heat haze (as the default does).
+/// ... and the passes it leaves out: the triangle heap's defragmentation and the heat haze
+/// (both run by default).
 const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
 
 /// The saved choices a safe start leaves out ([`safe_start`]).
@@ -1242,6 +1259,19 @@ fn players_own(key: &str) -> bool {
         "DARNER_NO_SCREEN_OVERLAY",
         "DARNER_NO_LENS_FLARE",
         "DARNER_NO_DOF",
+        "DARNER_WEATHER",
+        // (The player's rows of F1 for switches that had none: display, sound, controls, light.)
+        "DARNER_PACE",
+        "DARNER_KEEP_AWAKE",
+        "DARNER_PAUSE_IDLE_SECS",
+        "DARNER_DARK_TITLE",
+        "DARNER_DSP_GAIN",
+        "DARNER_DS_TRIGGERS",
+        "DARNER_DS_TRIGGER_STRENGTH",
+        "DARNER_DS_HAPTICS",
+        "DARNER_HID_PADS",
+        "DARNER_AMBIENT_CHROMA_SCRUB",
+        "DARNER_MIRROR_AMBIENT",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
 }
@@ -1571,6 +1601,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         // Over the rows and `--set`: every pass that costs and can go, goes.
         for k in ULTRA_OFF {
             s.remove(*k);
+        }
+        for (k, v) in ULTRA_SET {
+            s.insert((*k).to_owned(), (*v).to_owned());
         }
         s.insert("DARNER_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
         // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
@@ -1946,11 +1979,17 @@ fn amd_loss_guard(guard: Option<&str>, upload_heaps: impl FnOnce() -> bool) -> V
 }
 
 /// Whether the game's card has GPU upload heaps, asked by a process of our own (`darner
-/// hardware-rt`, as [`card_has_hardware_rt`]). `false` when it cannot tell.
+/// hardware-rt`, as [`card_has_hardware_rt`]). `false` when it cannot tell. `gpu_upload` is
+/// `DARNER_GPU_UPLOAD` from the settings (`0`: taken away for testing), passed on so that the
+/// question is answered as the game's host will answer it.
 #[cfg(windows)]
-fn card_has_upload_heaps() -> bool {
+fn card_has_upload_heaps(gpu_upload: Option<&str>) -> bool {
     let Ok(program) = std::env::current_exe() else { return false };
-    std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    if let Some(v) = gpu_upload {
+        command.env("DARNER_GPU_UPLOAD", v);
+    }
+    command
         .arg("hardware-rt")
         .env_remove("DARNER_LOG_FILE")
         .stdin(std::process::Stdio::null())
@@ -1960,7 +1999,7 @@ fn card_has_upload_heaps() -> bool {
 }
 
 #[cfg(not(windows))]
-fn card_has_upload_heaps() -> bool {
+fn card_has_upload_heaps(_gpu_upload: Option<&str>) -> bool {
     false
 }
 
@@ -2793,7 +2832,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && darner_hle::streamline::adapter_name().is_some_and(|c| amd_card(&c))
     {
         let guard = s.get("DARNER_AMD_LOSS_GUARD").cloned().or_else(|| std::env::var("DARNER_AMD_LOSS_GUARD").ok());
-        for (k, v) in amd_loss_guard(guard.as_deref(), card_has_upload_heaps) {
+        // (`DARNER_GPU_UPLOAD=0`, for testing: the guard sees the card as the game will.)
+        let gpu_upload = s.get("DARNER_GPU_UPLOAD").cloned().or_else(|| std::env::var("DARNER_GPU_UPLOAD").ok());
+        for (k, v) in amd_loss_guard(guard.as_deref(), || card_has_upload_heaps(gpu_upload.as_deref())) {
             s.insert(k.to_owned(), v.to_owned());
             println!("{}", tr_format("play.amd_loss_guard", &[&k, &v]));
         }
@@ -3811,6 +3852,7 @@ DARNER_MENU_ULTRA=1
             assert!(!s.contains_key(*k), "{k} still set");
         }
         assert_eq!(get("DARNER_LEAVE_OUT"), Some(ULTRA_LEAVE_OUT));
+        assert_eq!(get("DARNER_WATER_LIGHT"), Some("0"));
         assert_eq!((get("DARNER_VRAM_BUDGET_MB"), get("DARNER_MEMORY_CARD_MB")), (Some("6144"), Some("1536")));
         assert_eq!(get("DARNER_MENU_ULTRA"), Some("1"));
         // Off, the rows count again.
@@ -3942,7 +3984,10 @@ DARNER_MENU_ULTRA=1
         assert_eq!(get("DARNER_PORTED_INPUT"), Some("0"));
         assert_eq!(get("DARNER_WINDOWS_BAR_MB"), Some("0"));
         // Built-in defaults the profile does not touch stay.
-        assert_eq!(get("DARNER_LEAVE_OUT"), Some("02384a60fda6f2d0,731a39171b568298"));
+        // (the built-in value itself, whatever it is: `SETTINGS`)
+        let built_in = SETTINGS.iter().find(|(k, _)| *k == "DARNER_LEAVE_OUT").map(|&(_, v)| v);
+        assert!(built_in.is_some());
+        assert_eq!(get("DARNER_LEAVE_OUT"), built_in);
         // Off: nothing of it.
         let (s, _) = settings(&options(), &[], None);
         assert!(!s.contains_key("DARNER_PORTED_SHADERS") && !s.contains_key("DARNER_PORT_PROFILE"));

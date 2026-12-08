@@ -155,6 +155,9 @@ struct Times {
 /// the card's copies up to date (sync), of ours that compare (check), and of
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// With `DARNER_ASYNC_QUEUE=plan`: the title's lists sent on its compute
+/// queues ([`mark_compute`]), microseconds and lists, since the last line.
+static COMPUTE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// What [`line`] took from [`TOTALS`] (`crate::host::take`): with it, run
 /// totals for the benchmark record ([`totals`]).
 static TAKEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -208,6 +211,9 @@ struct Meter {
     /// title's Present count then (read under the lock, so it grows along
     /// the queue).
     pending: std::collections::VecDeque<(u32, Kind, std::time::Instant, u64)>,
+    /// Pairs of lists sent on the title's compute queues ([`mark_compute`]),
+    /// until they are read.
+    compute: std::collections::HashSet<u32>,
     /// What the list of a pair mostly is ([`end_named`]), by place, until
     /// the pair is read.
     names: std::collections::HashMap<u32, String>,
@@ -248,14 +254,27 @@ unsafe impl Send for Meter {}
 
 static METER: Mutex<Option<Option<Meter>>> = Mutex::new(None);
 
-/// Whether lists are timed.
+/// Whether lists are timed: on in every build (two timestamps and a resolve a
+/// list), unless `DARNER_CARD_METER=0`. With `DARNER_AB` naming it, on and off
+/// by phase: its cost shows in the other figures, its own figure is missing
+/// in the phases without it; what reads `on` once (`times`, `pipelines`)
+/// keeps what it read first.
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("DARNER_CARD_METER") {
-        Some(v) => v != "0",
-        // On in every build: two timestamps and a resolve a list.
-        None => true,
-    })
+    crate::toggled!("DARNER_CARD_METER")
+}
+
+/// Whether [`collect`] reads pairs while lists are not timed: when
+/// `DARNER_AB` turns the meter on and off, so that a phase's pairs are read
+/// in the next one.
+fn read_when_off() -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        crate::ab::bit("DARNER_CARD_METER").is_some()
+    }
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+    {
+        false
+    }
 }
 
 fn make() -> Option<Meter> {
@@ -313,6 +332,7 @@ fn make() -> Option<Meter> {
             frequency,
             next: 0,
             pending: Default::default(),
+            compute: Default::default(),
             names: Default::default(),
             by_name: Default::default(),
             by_pipeline: Default::default(),
@@ -381,6 +401,14 @@ pub(crate) fn line(frames: f64) {
         ms(check_us),
         checks as f64 / frames
     );
+    let (compute_us, compute) = (COMPUTE[0].swap(0, Relaxed), COMPUTE[1].swap(0, Relaxed));
+    if compute != 0 {
+        tracing::info!(
+            "the card's time per frame in the title's lists sent on its compute queues (DARNER_ASYNC_QUEUE): {:.2} ms in {:.1} lists",
+            ms(compute_us),
+            compute as f64 / frames
+        );
+    }
 }
 
 /// A list of `kind` begins here: the first timestamp of a pair.
@@ -402,6 +430,8 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     let pair = m.next;
     m.next = (m.next + 1) % pairs();
     m.pending.push_back((pair, kind, std::time::Instant::now(), crate::queue::presented()));
+    let _m = crate::marks::event(list, "card meter: begin");
+    crate::barstat::work(list, crate::barstat::Work::Other);
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
     Span(pair)
@@ -417,11 +447,23 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
     let Some(Some(m)) = meter.as_ref() else {
         return;
     };
+    let _m = crate::marks::event(list, "card meter: end");
+    crate::barstat::work(list, crate::barstat::Work::Other);
     // SAFETY: an open list, our heap and our read-back buffer, the pair's
     // own sixteen bytes of it.
     unsafe {
         list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1);
         list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2, 2, &m.back, u64::from(span.0) * 16);
+    }
+}
+
+/// The lists of these pairs were sent on a compute queue of the title's.
+pub(crate) fn mark_compute(pairs: impl Iterator<Item = u32>) {
+    if !on() {
+        return;
+    }
+    if let Some(Some(m)) = METER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.compute.extend(pairs.filter(|&p| p != u32::MAX));
     }
 }
 
@@ -468,7 +510,7 @@ fn pipeline_selection() -> &'static PipelineSelection {
     })
 }
 
-fn pipeline_shaders(pipeline: &str) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn pipeline_shaders(pipeline: &str) -> impl Iterator<Item = (&str, &str)> {
     pipeline.trim_matches(['[', ']']).split(", ").filter_map(|part| {
         let (stage, hash) = part.split_once(' ')?;
         Some((stage, hash.trim_end_matches("-mask")))
@@ -502,6 +544,7 @@ pub(crate) fn begin_named(list: &ID3D12GraphicsCommandList, name: &str) -> Span 
                 && let Some(stats) = m.stats.as_ref()
                 && unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT
             {
+                crate::barstat::work(list, crate::barstat::Work::Other);
                 // SAFETY: an open list and our heap; spans of a list do not
                 // overlap (the one before ended where this one begins).
                 unsafe { list.BeginQuery(&stats.0, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, span.0) };
@@ -525,6 +568,7 @@ pub(crate) fn end_pipeline(list: &ID3D12GraphicsCommandList, span: Span, cmds: u
         if m.stats_open.remove(&span.0)
             && let Some(stats) = m.stats.as_ref()
         {
+            crate::barstat::work(list, crate::barstat::Work::Other);
             // SAFETY: the query this list began ([`begin_named`]); the
             // span's own 88 bytes of our read-back buffer.
             unsafe {
@@ -572,9 +616,9 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static PROGRAMS: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
 
 /// The title's own name of the program in a shader container: the text
-/// before `_<8 hex digits>_Wrapped`, if it holds one (shown in this
-/// report only, read from the title at run time).
-fn program_name(bytes: &[u8]) -> Option<String> {
+/// before `_<8 hex digits>_Wrapped`, if it holds one (read from the
+/// title at run time, for reports and switches that name a program).
+pub(crate) fn program_name(bytes: &[u8]) -> Option<String> {
     const END: &[u8] = b"_Wrapped";
     let at = bytes.windows(END.len()).position(|w| w == END)?;
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -810,7 +854,7 @@ fn micros(begin: u64, end: u64, frequency: u64) -> u64 {
 /// The pairs recorded long enough ago are read and added to the totals the
 /// frame-rate line prints ([`line`]). Called once a frame.
 pub(crate) fn collect() {
-    if !on() {
+    if !on() && !read_when_off() {
         return;
     }
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
@@ -822,7 +866,14 @@ pub(crate) fn collect() {
     let mut spans: Vec<(u64, u64)> = Vec::new();
     // The windows' report, once the meter's lock is let go.
     let mut hot = None;
-    while let Some(&(pair, kind, at, _)) = m.pending.front() {
+    // `DARNER_AB`: the title's lists read, by the Present count they were
+    // recorded at (`crate::ab::card_read`), once the lock is let go.
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    let mut by_phase: Option<Vec<(u64, u64)>> = crate::ab::active().then(Vec::new);
+    // `DARNER_GPU_SKIP`: the lists read, by the Present count they were recorded at
+    // (`crate::gpuskip::card_read`), once the lock is let go.
+    let mut by_step: Option<Vec<(u64, u64, bool)>> = crate::gpuskip::wants_card().then(Vec::new);
+    while let Some(&(pair, kind, at, recorded)) = m.pending.front() {
         if now.duration_since(at) < AFTER {
             break;
         }
@@ -845,6 +896,11 @@ pub(crate) fn collect() {
         if timing && !matches!(kind, Kind::Pipeline) && us > 0 {
             spans.push((begin, end));
         }
+        if let Some(by_step) = by_step.as_mut()
+            && matches!(kind, Kind::Sync | Kind::Check | Kind::Lists)
+        {
+            by_step.push((recorded, us, matches!(kind, Kind::Lists)));
+        }
         match kind {
             Kind::Sync => {
                 TOTALS[0].fetch_add(us, Relaxed);
@@ -860,8 +916,16 @@ pub(crate) fn collect() {
                 e.1 += 1;
             }
             Kind::Lists => {
+                if m.compute.remove(&pair) {
+                    COMPUTE[0].fetch_add(us, Relaxed);
+                    COMPUTE[1].fetch_add(1, Relaxed);
+                }
                 TOTALS[4].fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
+                #[cfg(any(feature = "diagnostics", feature = "ab"))]
+                if let Some(by_phase) = by_phase.as_mut() {
+                    by_phase.push((recorded, us));
+                }
                 if let Some(class) = m.classes.remove(&pair) {
                     let e = &mut m.times.pass[usize::from(class).min(4)];
                     e.0 += us;
@@ -889,6 +953,9 @@ pub(crate) fn collect() {
                     _ => None,
                 };
                 if let Some(name) = m.names.remove(&pair) {
+                    // `DARNER_HW_RT_CENSUS`: to the programs with walk loops
+                    // the pipeline carries (its lock is taken under ours).
+                    crate::hwrt::census::card_time(&name, us);
                     if let Some((ps, prims)) = counts {
                         let e = m.pixels_by_pipeline.entry(name.clone()).or_insert((0, 0));
                         e.0 += ps;
@@ -945,6 +1012,13 @@ pub(crate) fn collect() {
         }
     }
     drop(meter);
+    if let Some(by_step) = by_step {
+        crate::gpuskip::card_read(&by_step);
+    }
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(by_phase) = by_phase {
+        crate::ab::card_read(&by_phase);
+    }
     if let Some(frames) = hot {
         crate::shadow::hot_windows_report(frames);
     }

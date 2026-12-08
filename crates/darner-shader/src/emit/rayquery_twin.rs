@@ -20,6 +20,7 @@ use super::{
     Bin, Callback, CallbackKind, CommitDecision, FinalizedCandidate, Fields, InstanceMask, Inst, IrIndex, LiveOutKind,
     Lower, Parts, PreboundLane, Query, Site, Stop, Term, TlasSource, TMin, V, Val, Why, pred, rq_op,
 };
+use super::super::super::WalkRefusal;
 use crate::gfx10::{Encoding, Instruction, Operand};
 use crate::ir::{EXEC, Program, Reg, Value};
 
@@ -388,7 +389,7 @@ pub(super) fn settle(
     callbacks: &[Option<CallbackKind>],
     active: &mut [bool],
     finals: &mut [Option<FinalizedCandidate>],
-    reasons: &mut [Option<String>],
+    reasons: &mut [Option<(WalkRefusal, String)>],
 ) -> bool {
     let mut dropped = false;
     let reg_of = || {
@@ -416,10 +417,12 @@ pub(super) fn settle(
             _ => {
                 let (alive, gone) = if on(ia) { (ia, ib) } else { (ib, ia) };
                 let alive = alive.expect("active");
-                let why = gone.and_then(|g| reasons[g].clone()).unwrap_or_else(|| "not a walk the lift knows".to_owned());
+                let (code, why) = gone
+                    .and_then(|g| reasons[g].clone())
+                    .unwrap_or_else(|| (WalkRefusal::Unpaired, "not a walk the lift knows".to_owned()));
                 active[alive] = false;
                 finals[alive] = None;
-                reasons[alive] = Some(format!("twin: the other half is not lifted ({why})"));
+                reasons[alive] = Some((code, format!("twin: the other half is not lifted ({why})")));
                 dropped = true;
                 continue;
             }
@@ -437,12 +440,25 @@ pub(super) fn settle(
             for i in [ia, ib] {
                 active[i] = false;
                 finals[i] = None;
-                reasons[i] = Some(why.to_owned());
+                reasons[i] = Some((WalkRefusal::Callback, why.to_owned()));
             }
             dropped = true;
             continue;
         }
         let (Some(fa), Some(fb)) = (&finals[ia], &finals[ib]) else { continue };
+        // (`DARNER_HW_RT_CAP=1` pass counters are counted by the one-query lift only)
+        let counted = |f: &FinalizedCandidate| {
+            f.live_outs.iter().any(|&(_, k, _)| matches!(k, LiveOutKind::PassCount(_) | LiveOutKind::PassFlag(..)))
+        };
+        if counted(fa) || counted(fb) {
+            for i in [ia, ib] {
+                active[i] = false;
+                finals[i] = None;
+                reasons[i] = Some((WalkRefusal::LiveOut, "twin: a pass counter leaves the walk".to_owned()));
+            }
+            dropped = true;
+            continue;
+        }
         let regs = regs.get_or_insert_with(reg_of);
         let owner = |v: Value| match regs.get(&v) {
             Some(&r) if others_reg(r, t.n, Half::B) => Some(Half::A),
@@ -489,7 +505,7 @@ pub(super) fn settle(
             for i in [ia, ib] {
                 active[i] = false;
                 finals[i] = None;
-                reasons[i] = Some(format!("twin: both halves bind the shared value {v:?}"));
+                reasons[i] = Some((WalkRefusal::LiveOut, format!("twin: both halves bind the shared value {v:?}")));
             }
             dropped = true;
             continue;
@@ -617,6 +633,7 @@ impl Lower<'_> {
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
                 LiveOutKind::Accumulator(ai) => acc_inits[ai],
                 LiveOutKind::CommittedRayT => tmax_i32,
+                LiveOutKind::EntryValue(hp) => self.i32_of(hp).map_err(fail)?,
                 _ => init_phi.and_then(|hp| self.i32_of(hp).ok()).unwrap_or(zero),
             });
         }
@@ -775,6 +792,9 @@ impl Lower<'_> {
             return Err(fail("twin: the halves' callbacks are not the same blocks"));
         }
         let (blocks, merge_block) = (blocks.clone(), *merge_block);
+        if qs.iter().any(|q| q.live_outs.iter().any(|&(_, k, _)| matches!(k, LiveOutKind::PassCount(_) | LiveOutKind::PassFlag(..)))) {
+            return Err(fail("twin: a pass counter leaves the walk"));
+        }
 
         // 1. The header's phis from the loop's entry (as `emit_ray_query_at`).
         if qs[0].entry_preds.len() != 1 {
@@ -1040,7 +1060,7 @@ impl Lower<'_> {
             }
             let zero = self.s.m.i32(0);
             let mut outs = Vec::with_capacity(q.live_outs.len());
-            for &(_, kind, _) in &q.live_outs {
+            for (li, &(_, kind, _)) in q.live_outs.iter().enumerate() {
                 let v = match kind {
                     LiveOutKind::CommittedRayT => *t_cached.get_or_insert_with(|| {
                         let f = self.s.ray_query_state_f32(run, rq, rq_op::COMMITTED_RAY_T);
@@ -1069,6 +1089,9 @@ impl Lower<'_> {
                     }
                     LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
                     LiveOutKind::Accumulator(idx) => acc_outs[idx],
+                    // (the register's value at the loop's entry, `twin_side`)
+                    LiveOutKind::EntryValue(_) => sides[k].live_inits[li],
+                    LiveOutKind::PassCount(_) | LiveOutKind::PassFlag(..) => unreachable!("refused above"),
                 };
                 outs.push(v);
             }

@@ -24,8 +24,12 @@ use darner_shader::{HwStage, RootType};
 /// fingerprint (`build.rs`), so a change to `encode` or `decode` that old
 /// entries do not read back right must raise it.
 /// 2: the port source's records (half views, half accesses, LDS meetings, constant
-/// reads, slot views) after the indexed views, before the ray queries.
-pub(crate) const FORMAT: u32 = 2;
+/// reads, slot views) after the indexed views, before the ray queries; and,
+/// apart from that, the ray queries' record holding every traversal loop's refusal.
+/// 3: the record of table reads (`DARNER_TABLE_BUFFERS=shader`) after the rest.
+/// 4: both of the above in one layout (the port source's records, then the ray
+/// queries', the tables' constant buffers' and the table reads').
+pub(crate) const FORMAT: u32 = 4;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -115,7 +119,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 63] = [
+const KEYED: [&str; 70] = [
     "DARNER_QUAD_HELPERS",
     "DARNER_EXACT64",
     "DARNER_HWRT_MIN_T",
@@ -179,6 +183,19 @@ const KEYED: [&str; 63] = [
     "DARNER_MOVREL_WATERFALL",
     "DARNER_LICM_CBUF",
     "DARNER_MESH_COUNTS",
+    "DARNER_FAR_EARLY_OUTS",
+    // (hit-triangle vertices read from the host's pool of positions)
+    "DARNER_HW_RT_POSITIONS",
+    // (integer textures loaded as integers, `lower/int_image.rs`)
+    "DARNER_INT_IMAGE_LOAD",
+    // (the classifiers' typed accesses unsigned, `lower/uint_view.rs`)
+    "DARNER_UINT_CLASSIFIERS",
+    // (AMD lowering, ported from the port source: by value here; their default follows the card's
+    // maker, which `host_settings` carries)
+    "DARNER_LOOP_EXIT",
+    "DARNER_JOIN_EDGES",
+    // (a folded program whose walks are refused in the wave-wide branches instead)
+    "DARNER_HW_RT_FORM",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -232,6 +249,15 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"DARNER_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // And hit-triangle positions read from the pool when they are on by
+        // default (`DARNER_HW_RT_POSITIONS` unset with the in-place host side,
+        // `darner_shader::emit::hw_rt_positions`): only then, so that the
+        // keys of runs that set the switch (in [`KEYED`] by its value) or run
+        // the legacy side are what they were.
+        if std::env::var_os("DARNER_HW_RT_POSITIONS").is_none() && darner_shader::emit::hw_rt_positions() {
+            bytes.extend_from_slice(b"DARNER_HW_RT_POSITIONS on by default");
+            bytes.push(0);
+        }
         // And the NaN scrub (`DARNER_NAN_SCRUB=1`), only while it is on, as above.
         if std::env::var_os("DARNER_NAN_SCRUB").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"DARNER_NAN_SCRUB=1");
@@ -243,6 +269,13 @@ fn build() -> [u8; 32] {
         if darner_shader::emit::sampled_marks_on() {
             bytes.extend_from_slice(b"DARNER_SAMPLED_MARKS=1");
             bytes.push(0);
+        }
+        // And table buffers (`DARNER_TABLE_BUFFERS=shader` and its roll-out values, one
+        // translation for all): only while on, as above. A translation made without them
+        // must never be served with them on: the bind then makes no host view for the
+        // entries it takes such a shader to resolve.
+        if crate::table_buffers::rows::shader() {
+            bytes.extend_from_slice(b"DARNER_TABLE_BUFFERS=shader\0");
         }
         // (Programs with loop limits of their own are keyed apart, `host_shader`.)
         let named = darner_shader::emit::program_loop_limits();
@@ -263,6 +296,11 @@ fn build() -> [u8; 32] {
         if darner_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"DARNER_PORT_CBV=1");
         }
+        // Tables' constant buffers read as root SRVs (`DARNER_TABLE_CBV_ROOT=1`):
+        // only when on, as above.
+        if darner_shader::emit::table_cbv_root() {
+            bytes.extend_from_slice(b"DARNER_TABLE_CBV_ROOT=1\0");
+        }
         // Hardware ray tracing (`DARNER_HW_RT=1`): traversal loops lifted to
         // `RayQuery`. Only when on, as above.
         if darner_shader::emit::hw_rt() {
@@ -271,6 +309,11 @@ fn build() -> [u8; 32] {
             // set, so the lifted translations keep their key.
             if !darner_shader::emit::hw_rt_lift() {
                 bytes.extend_from_slice(b"DARNER_HW_RT_LIFT=0\0");
+            }
+            // `DARNER_HW_RT_CAP=1`: lifted queries carry the walk's pass cap.
+            // Only when on, so the translations without it keep their key.
+            if darner_shader::emit::hw_rt_cap() {
+                bytes.extend_from_slice(b"DARNER_HW_RT_CAP=1\0");
             }
         }
         // (ported) The switches the translator crate lists itself
@@ -415,7 +458,15 @@ pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<Host
 /// apart from its plain one.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
-    shader_variant_as(container, None, true)
+    shader_variant_as(container, None, true, false)
+}
+
+/// The conservative translation (`darner_shader::emit::translate_conservative`), for the
+/// retry after the host refused a compute program's pipeline (`pipeline::host`): an entry of
+/// its own ([`conservative_key`]), as in the port source, 2026-12-06e (`host_shader_conservative`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_conservative(container: &[u8]) -> Result<HostShader, String> {
+    shader_variant_as(container, None, false, true)
 }
 
 /// (ported) The quad mask variant of a pixel program's translation
@@ -423,11 +474,29 @@ pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String>
 /// is one: an entry of its own, beside the program's translation.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    shader_variant_with(container, None, false, true)
+    shader_variant_with(container, None, false, true, false)
 }
 
 fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
-    shader_variant_as(container, link, false)
+    shader_variant_as(container, link, false, false)
+}
+
+/// The key of the conservative translation: apart from the plain one, which stays as it was,
+/// and with whether the host's waves are all of one size, which decides what it leaves out
+/// (`darner_shader::emit::pin_droppable`; the port source has those two bits in every key, here they
+/// are in this variant's alone, so no other shader's key changes).
+fn conservative_key(key: [u8; 32], conservative: bool) -> [u8; 32] {
+    if !conservative {
+        return key;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&key);
+    hasher.update(b"conservative: no wave-size pin");
+    hasher.update(&[
+        u8::from(darner_shader::emit::pin_droppable(32)),
+        u8::from(darner_shader::emit::pin_droppable(64)),
+    ]);
+    *hasher.finalize().as_bytes()
 }
 
 fn variant_masked(link: Option<&MeshLink<'_>>, masked: bool) -> bool {
@@ -503,16 +572,23 @@ fn postfx_key(key: [u8; 32], strips: darner_shader::emit::Strips) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
-    shader_variant_with(container, link, masked, false)
+fn shader_variant_as(
+    container: &[u8],
+    link: Option<MeshLink<'_>>,
+    masked: bool,
+    conservative: bool,
+) -> Result<HostShader, String> {
+    shader_variant_with(container, link, masked, false, conservative)
 }
 
-/// `quad`: the port source's quad mask variant (`host_shader_quad_masked`), keyed apart.
+/// `quad`: the port source's quad mask variant (`host_shader_quad_masked`), keyed apart;
+/// `conservative`: the retry's conservative translation ([`conservative_key`]).
 fn shader_variant_with(
     container: &[u8],
     link: Option<MeshLink<'_>>,
     masked: bool,
     quad: bool,
+    conservative: bool,
 ) -> Result<HostShader, String> {
     let masked = variant_masked(link.as_ref(), masked);
     use darner_shader::emit;
@@ -531,7 +607,8 @@ fn shader_variant_with(
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
         emit::with_program(&hash[..16], || {
-            let out = emit::with_postfx_strips(strips, || if masked { emit::with_pixel_mask(run) } else { run() });
+            let variant = || if masked { emit::with_pixel_mask(run) } else { run() };
+            let out = emit::with_postfx_strips(strips, || if conservative { emit::conservatively(variant) } else { variant() });
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
             #[cfg(feature = "diagnostics")]
@@ -562,6 +639,7 @@ fn shader_variant_with(
             key = *hasher.finalize().as_bytes();
         }
     }
+    let key = conservative_key(key, conservative);
     let shader = match CACHE.get() {
         // A program with a loop limit of its own (`DARNER_SHADER_LOOP_LIMIT_OF`) has its own
         // key, the variant's with the limit; every other program keeps the one it had.
@@ -707,16 +785,41 @@ fn encoded_len(s: &HostShader) -> usize {
         + 8 * s.half_views.len()
         + 16 * s.constant_reads.len()
         + 8 * s.slot_views.len()
-        + ray_queries_len(&s.ray_queries)
+        + ray_queries_len(s)
+        + table_cbvs_len(s)
+        + table_reads_len(s)
 }
 
 /// With `DARNER_HW_RT=1`: the ray queries' record after the rest, none for
-/// a program without any (so the entries of every other one are as before).
-fn ray_queries_len(q: &darner_shader::emit::RayQueries) -> usize {
-    if *q == darner_shader::emit::RayQueries::default() {
+/// a program without any (so the entries of every other one are as before),
+/// unless the record of tables' constant buffers follows.
+fn ray_queries_len(s: &HostShader) -> usize {
+    let q = &s.ray_queries;
+    if *q == darner_shader::emit::RayQueries::default() && table_cbvs_len(s) == 0 {
         return 0;
     }
-    16 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len)
+    20 + 12 * q.tlas_srvs.len() + q.why.as_ref().map_or(0, String::len) + 4 * q.loops.len()
+}
+
+/// With `DARNER_TABLE_CBV_ROOT=1`: the record of tables' constant buffers read
+/// as root SRVs after the ray queries', none for a program without any
+/// (unless the record of table reads follows).
+fn table_cbvs_len(s: &HostShader) -> usize {
+    if s.table_cbvs.is_empty() && s.table_reads.is_empty() {
+        return 0;
+    }
+    4 + 16 * s.table_cbvs.len()
+}
+
+/// With `DARNER_TABLE_BUFFERS=shader`: the record of how the program reads
+/// its tables' entries after the constant buffers', none for a program
+/// without any. Per table: its slot and whether an entry is computed, the
+/// entries resolved only, the entries read through host views.
+fn table_reads_len(s: &HostShader) -> usize {
+    if s.table_reads.is_empty() {
+        return 0;
+    }
+    4 + s.table_reads.iter().map(|t| 12 + 4 * (t.resolved.len() + t.host.len())).sum::<usize>()
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -798,7 +901,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, entry);
     }
     let q = &s.ray_queries;
-    if ray_queries_len(q) > 0 {
+    if ray_queries_len(s) > 0 {
         word(&mut out, q.tlas_srvs.len() as u32);
         for &(tlas, table, dword) in &q.tlas_srvs {
             word(&mut out, u32::from(tlas));
@@ -810,6 +913,32 @@ fn encode(s: &HostShader) -> Vec<u8> {
         let why = q.why.as_deref().unwrap_or("");
         word(&mut out, why.len() as u32);
         out.extend(why.as_bytes());
+        // The loops kept, then those only counted; a word a loop: bit 0 the
+        // pair form, bits 8-15 the refusal's number (0: lifted).
+        word(&mut out, q.loops.len() as u32 | u32::from(q.loops_more) << 16);
+        for l in &q.loops {
+            word(&mut out, u32::from(l.bvh32) | u32::from(l.refused.map_or(0, |r| r as u8)) << 8);
+        }
+    }
+    if table_cbvs_len(s) > 0 {
+        word(&mut out, s.table_cbvs.len() as u32);
+        for c in &s.table_cbvs {
+            for v in [u32::from(c.register), u32::from(c.slot), c.dword, c.reach] {
+                word(&mut out, v);
+            }
+        }
+    }
+    if table_reads_len(s) > 0 {
+        word(&mut out, s.table_reads.len() as u32);
+        for t in &s.table_reads {
+            word(&mut out, u32::from(t.slot) | u32::from(t.computed) << 8);
+            for list in [&t.resolved, &t.host] {
+                word(&mut out, list.len() as u32);
+                for &k in list {
+                    word(&mut out, k);
+                }
+            }
+        }
     }
     out
 }
@@ -919,6 +1048,52 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         if !why.is_empty() {
             ray_queries.why = Some(String::from_utf8(why).ok()?);
         }
+        let loops = r.word()?;
+        let kept = (loops & 0xffff) as usize;
+        if kept > darner_shader::emit::WALK_LOOPS_KEPT {
+            return None;
+        }
+        ray_queries.loops_more = (loops >> 16) as u16;
+        for _ in 0..kept {
+            let w = r.word()?;
+            let refused = match (w >> 8) as u8 {
+                0 => None,
+                n => Some(darner_shader::emit::WalkRefusal::from_u8(n)?),
+            };
+            ray_queries.loops.push(darner_shader::emit::WalkLoop { bvh32: w & 1 != 0, refused });
+        }
+    }
+    let mut table_cbvs = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.count(16)?;
+        for _ in 0..n {
+            table_cbvs.push(darner_shader::emit::TableCbv {
+                register: u8::try_from(r.word()?).ok()?,
+                slot: u8::try_from(r.word()?).ok()?,
+                dword: r.word()?,
+                reach: r.word()?,
+            });
+        }
+    }
+    let mut table_reads = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.count(12)?;
+        for _ in 0..n {
+            let head = r.word()?;
+            let (slot, computed) = (u8::try_from(head & 0xff).ok()?, head >> 8 == 1);
+            if head >> 9 != 0 {
+                return None;
+            }
+            let mut lists = [Vec::new(), Vec::new()];
+            for list in &mut lists {
+                let n = r.count(4)?;
+                for _ in 0..n {
+                    list.push(r.word()?);
+                }
+            }
+            let [resolved, host] = lists;
+            table_reads.push(darner_shader::emit::TableReads { slot, resolved, host, computed });
+        }
     }
     r.0.is_empty().then_some(HostShader {
         stage,
@@ -936,6 +1111,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        table_cbvs,
+        table_reads,
     })
 }
 
@@ -951,6 +1128,8 @@ mod tests {
             lds_meetings: [1, 0],
             constant_reads: vec![(2, 0, 16, 0)],
             slot_views: vec![(5, 7)],
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {
@@ -979,6 +1158,27 @@ mod tests {
         }
     }
 
+    /// `DARNER_TABLE_BUFFERS=shader`: what a program reads of its tables comes
+    /// back (after the other records, which it makes present); none, as before.
+    #[test]
+    fn a_program_with_table_reads_comes_back_with_them() {
+        use darner_shader::emit::TableReads;
+        let mut s = shader();
+        s.table_reads = vec![
+            TableReads { slot: 1, resolved: vec![0, 3], host: vec![1], computed: false },
+            TableReads { slot: 4, resolved: Vec::new(), host: Vec::new(), computed: true },
+        ];
+        let bytes = encode(&s);
+        assert_eq!(bytes.len(), encoded_len(&s));
+        let back = decode(&bytes).expect("decodes");
+        assert_eq!(back.table_reads, s.table_reads);
+        assert_eq!(back.table_cbvs, s.table_cbvs);
+        assert_eq!(back.ray_queries, s.ray_queries);
+        let plain = shader();
+        assert!(decode(&encode(&plain)).expect("decodes").table_reads.is_empty());
+        assert_eq!(encode(&plain).len(), encoded_len(&plain));
+    }
+
     #[test]
     fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
         let plain = shader();
@@ -989,6 +1189,16 @@ mod tests {
             found: [3, 1],
             lifted: [2, 0],
             why: Some("bvh32: orphan inner/unpaired bvh32".to_owned()),
+            loops: {
+                use darner_shader::emit::{WalkLoop, WalkRefusal};
+                vec![
+                    WalkLoop { bvh32: false, refused: None },
+                    WalkLoop { bvh32: false, refused: Some(WalkRefusal::LiveOut) },
+                    WalkLoop { bvh32: false, refused: None },
+                    WalkLoop { bvh32: true, refused: Some(WalkRefusal::Unpaired) },
+                ]
+            },
+            loops_more: 2,
         };
         let bytes = encode(&lifted);
         assert_eq!(bytes.len(), encoded_len(&lifted));
@@ -996,6 +1206,23 @@ mod tests {
         assert_eq!(back.ray_queries, lifted.ray_queries);
         assert_eq!(decode(&encode(&plain)).expect("decoded").ray_queries, Default::default());
         assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
+    }
+
+    #[test]
+    fn tables_constant_buffers_as_root_views_come_back_with_or_without_ray_queries() {
+        let cbv = darner_shader::emit::TableCbv { register: darner_shader::emit::SLOT_TABLE_CBV_BASE, slot: 1, dword: 8, reach: 48 };
+        let mut alone = shader();
+        alone.table_cbvs = vec![cbv];
+        let bytes = encode(&alone);
+        assert_eq!(bytes.len(), encoded_len(&alone));
+        assert_eq!(decode(&bytes), Some(alone.clone()));
+        assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
+        let mut both = alone;
+        both.ray_queries.found = [1, 0];
+        both.ray_queries.tlas_srvs = vec![(darner_shader::emit::SLOT_TLAS_BASE, 2, 0)];
+        let bytes = encode(&both);
+        assert_eq!(bytes.len(), encoded_len(&both));
+        assert_eq!(decode(&bytes), Some(both));
     }
 
     #[test]
@@ -1018,6 +1245,15 @@ mod tests {
         }
         assert_eq!(outputs, [1, 0, 2, 0, 1]);
         assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
+
+    /// The retry's conservative translation has an entry of its own; the plain key is as it was.
+    #[test]
+    fn conservative_translations_are_keyed_apart() {
+        let base = [9u8; 32];
+        assert_eq!(conservative_key(base, false), base);
+        assert_ne!(conservative_key(base, true), base);
+        assert_ne!(conservative_key(base, true), variant_key(base, None, true));
     }
 
     #[test]
@@ -1312,7 +1548,8 @@ mod tests {
     #[test]
     fn every_switch_of_the_translator_is_in_the_key() {
         // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
-        // `DARNER_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
+        // `DARNER_BVH_BUILDER` too), and `host_settings` (`host_rdna`; and
+        // `DARNER_HW_RT_HOST` beside `DARNER_HW_RT`: `hw_rt_triangles_only`).
         const ELSEWHERE: &[&str] = &[
             "DARNER_SHADER_LOOP_LIMIT",
             "DARNER_GROUP_SYNC",
@@ -1323,6 +1560,8 @@ mod tests {
             "DARNER_RDNA_FLOAT",
             // #404: keyed only when on, beside DARNER_BVH_NO_HIT.
             "DARNER_PORT_CBV",
+            // Keyed only when on, as DARNER_SAMPLED_MARKS (`build`).
+            "DARNER_TABLE_CBV_ROOT",
             // Keyed only when set, as above (program_loop_limit: the named programs' own key).
             "DARNER_SHADER_LOOP_LIMIT_OF",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).
@@ -1331,6 +1570,10 @@ mod tests {
             "DARNER_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "DARNER_HW_RT_LIFT",
+            // Keyed only when 1 and hardware ray tracing is on (the pass cap).
+            "DARNER_HW_RT_CAP",
+            // In `host_settings` (triangles only, with DARNER_HW_RT=1).
+            "DARNER_HW_RT_HOST",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
@@ -1339,6 +1582,7 @@ mod tests {
             "DARNER_WAVE_WHY",
             "DARNER_HW_RT_WHY",
             "DARNER_KNOWN_SHADERS",
+            "DARNER_KNOWN_SHADERS_ONLY",
             "DARNER_FOLD_DUMP",
             "DARNER_DESC_WHY",
             "DARNER_EMIT_DUMP",
@@ -1474,6 +1718,23 @@ cache-key-of-child={}", blake3::Hash::from_bytes(build()));
         assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
         assert_ne!(miss, neither);
         assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+    }
+
+    /// `DARNER_HW_RT_CAP=1` changes the lifted queries: keyed with hardware
+    /// ray tracing on, and only when 1.
+    #[test]
+    fn the_pass_cap_changes_the_shader_cache_key_with_hardware_ray_tracing() {
+        const ME: &str = "the_pass_cap_changes_the_shader_cache_key_with_hardware_ray_tracing";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let clear = ["DARNER_HW_RT", "DARNER_HW_RT_CAP", "DARNER_HW_RT_LIFT"];
+        let rt = key_with(ME, &clear, &[("DARNER_HW_RT", "1")]);
+        let capped = key_with(ME, &clear, &[("DARNER_HW_RT", "1"), ("DARNER_HW_RT_CAP", "1")]);
+        assert_ne!(rt, capped);
+        assert_eq!(rt, key_with(ME, &clear, &[("DARNER_HW_RT", "1"), ("DARNER_HW_RT_CAP", "0")]));
+        assert_eq!(key_with(ME, &clear, &[]), key_with(ME, &clear, &[("DARNER_HW_RT_CAP", "1")]));
     }
 }
 

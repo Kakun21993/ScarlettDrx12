@@ -1799,6 +1799,7 @@ pub(crate) unsafe fn record_activation(
     // moved to the state the discard needs and back.
     unsafe {
         crate::barstat::rb(list, &first);
+        crate::barstat::work(list, crate::barstat::Work::Other);
         list.DiscardResource(texture, None);
         if discard != state {
             crate::barstat::rb(list, &[crate::host::transition(texture, host_state(discard), host_state(state))]);

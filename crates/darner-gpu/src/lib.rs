@@ -24,10 +24,14 @@ mod alias_rt;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod backing;
 #[cfg(windows)]
+mod barq;
+#[cfg(windows)]
 mod barstat;
 mod ambient;
 mod bench;
 pub use bench::flush_frame_csv_on_exit;
+#[cfg(windows)]
+mod makestall;
 #[cfg(windows)]
 mod mirror;
 // Public and in every Windows build (ported): `darner-hle` calls `capture::key()` (F7).
@@ -68,12 +72,19 @@ mod copystat {
 /// mimalloc instead of the Windows heap: our threads make and free many
 /// small blocks a frame (lists, steps, tables). Diagnostics builds count
 /// every block over it (`copystat`'s `Counting`). After a contributor's build (GPL-3.0),
-/// which measured it with fat LTO; mimalloc is MIT.
-#[cfg(not(all(windows, feature = "diagnostics")))]
+/// which measured it with fat LTO; mimalloc is MIT. On Windows through
+/// `ramcensus::Heap`, which forwards to it and keeps a sampled profile of
+/// live blocks by allocation site once the census starts it.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: ramcensus::Heap = ramcensus::Heap;
+#[cfg(not(windows))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
+#[cfg(all(windows, test))]
+mod memprobe_rebar;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -99,7 +110,9 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
-mod poolheap;
+/// The title's alias pool, whose buffers' host copies the card owns (`DARNER_POOL_OWNED=1`);
+/// `xmem` tells it of the pool's reservation.
+pub mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -135,7 +148,7 @@ mod constcheck;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
 mod perf_flags;
-mod finals;
+pub mod finals;
 pub mod cardzones;
 // cut (merge, gB): `mod fillclose` (file kept) needs the port source's `host::StepFrom`
 // copy steps, not ported.
@@ -178,6 +191,8 @@ pub mod dxgi;
 mod external;
 #[cfg(windows)]
 mod fileback;
+#[cfg(windows)]
+pub mod streamwin;
 /// Configure optional file-backed CPU mirrors before the GPU is initialised.
 /// The caller must validate this absolute folder with `ensure_outside_repo`.
 /// Only submission-owned two-sided copies use it; no file is imported by D3D12.
@@ -191,6 +206,8 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod gpudetile;
+#[cfg(windows)]
+mod gpuskip;
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
@@ -320,6 +337,18 @@ pub mod ported_core_const;
 mod ported_core_owned_reads;
 #[cfg(windows)]
 mod heap_twin;
+/// For testing: no card memory the CPU maps (`DARNER_GPU_UPLOAD=0`), or a budget for it
+/// (`DARNER_GPU_UPLOAD_MB`).
+#[cfg(windows)]
+mod barcap;
+/// The title's announcements of graphics heap writes (`DARNER_HEAP_ANNOUNCE`), for the
+/// heap's twin; told by `apps/darner`'s detours.
+#[cfg(windows)]
+pub mod heap_announce;
+/// The title's large write-combined pool as card memory the CPU maps (`DARNER_REBAR_POOLS=1`);
+/// `xmem` asks it for the pool.
+#[cfg(windows)]
+pub mod rebar_pool;
 #[cfg(windows)]
 mod marks;
 
@@ -371,10 +400,16 @@ mod program_text;
 mod picked;
 #[cfg(windows)]
 mod pool;
+/// A census of the title's memory pools (`DARNER_POOL_CENSUS=1`); `xmem` feeds it.
+#[cfg(windows)]
+pub mod poolcensus;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
 pub mod procmem;
+/// What holds the process's RAM, by owner (`DARNER_RAM_CENSUS=1`).
+#[cfg(windows)]
+pub mod ramcensus;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
@@ -418,6 +453,12 @@ mod pairmiss;
 #[cfg(windows)]
 pub mod stream_retire;
 #[cfg(windows)]
+pub mod stream_texture_trim;
+/// Which stage makes streamed textures arrive late (`DARNER_STREAM_STAGES=1`).
+pub mod stagetimes;
+#[cfg(windows)]
+pub mod touch_audit;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
@@ -452,10 +493,16 @@ pub use texdiscard::{
 };
 #[cfg(windows)]
 mod pagebuf;
+pub mod page_backing;
+#[cfg(windows)]
+pub(crate) mod pagenotes;
+#[cfg(windows)]
 #[cfg(windows)]
 mod hotpages;
 #[cfg(windows)]
 mod winreads;
+#[cfg(windows)]
+mod winused;
 pub mod signature;
 #[cfg(windows)]
 pub mod start_notice;
@@ -464,6 +511,12 @@ pub mod streamline;
 /// Descriptor tables the title says it filled (`DARNER_TABLEFILL=1`).
 #[cfg(windows)]
 pub mod tablefill;
+/// A census of the title's transient pool (`DARNER_TRANSIENT_CENSUS=1`, logging only).
+#[cfg(windows)]
+pub mod transient_census;
+/// A census of the buffer entries of the title's tables (`DARNER_TABLE_BUFFERS=census`, logging only).
+#[cfg(windows)]
+pub mod table_buffers;
 /// The PC's card, memory and monitor, and the F1 settings picked from them.
 #[cfg(windows)]
 pub mod rig;
@@ -477,8 +530,13 @@ pub mod upscale_fallback;
 pub mod sharpen;
 mod stall;
 mod switch;
+/// Per-thread counts added up once per translated list (`crate::list::thin`).
+mod tally;
 #[cfg(windows)]
 mod texheap;
+/// Pages of the title's view heap tables and picks touch (`DARNER_REF_STATS=1`).
+#[cfg(windows)]
+pub mod viewpages;
 mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build). Public (hidden) so that
 // `toggled!` and `asked_for!`, which reach `$crate::ab`, work in the crates that use darner-gpu.
@@ -518,6 +576,12 @@ mod askfast;
 mod askline;
 #[cfg(windows)]
 mod texback;
+/// Texture copies we record, counted by site and cause (`DARNER_TEXCOPY_STATS=1`).
+#[cfg(windows)]
+mod texcopy;
+/// Depth twin copies by direction and cause (`DARNER_TWIN_TRACE=1`).
+#[cfg(windows)]
+mod twintrace;
 #[cfg(windows)]
 mod readwatch;
 #[cfg(windows)]
@@ -530,6 +594,8 @@ pub use host::on_failure;
 pub use host::{alt_enter, on_every_report, on_report, set_borderless};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
+/// The F3 stats panel or the F2 advisor is shown: the window shows the pointer meanwhile.
+pub use host::panels_open;
 /// Host HDR display luminance `[min, max, max_full_frame]` in nits when `DARNER_HDR=1`.
 #[cfg(windows)]
 pub use host::hdr_display_info;
@@ -566,6 +632,8 @@ pub fn frame_phase() -> u32 {
 #[cfg(windows)]
 pub fn place_process() {
     cores::place_process();
+    // (`DARNER_PROCESS_CORES`: before the title's threads start.)
+    cores::machine::place_process_cores();
 }
 
 /// Has `start` run by each of our threads that does a frame's work as it
@@ -573,6 +641,31 @@ pub fn place_process() {
 #[cfg(windows)]
 pub fn on_frame_thread(start: fn()) {
     cores::on_frame_thread(start);
+}
+
+#[cfg(windows)]
+pub use cores::machine::TitleWorker;
+
+/// The title's recording threads by the machine's rule (8 from 8 work units, 6 from 6, else
+/// `None`: the title's own), and the work units; `None` where the machine is not known.
+#[cfg(windows)]
+pub fn recording_threads_rule() -> Option<(Option<usize>, usize)> {
+    cores::machine::usable().map(|u| (u.recording(), u.units()))
+}
+
+/// `DARNER_TITLE_CORES=workers`: reads the efficiency cores the game's worker threads are
+/// given one each and says so in one line (`mask`: the console processors a worker asks
+/// for, as text); whether any worker will be placed.
+#[cfg(windows)]
+pub fn title_workers_start(mask: &str) -> bool {
+    cores::machine::title_workers_start(mask)
+}
+
+/// `DARNER_TITLE_CORES=workers`: the game's thread `thread` (id `tid`), which asked for the
+/// worker mask, alone on the next free worker core (CPU sets only).
+#[cfg(windows)]
+pub fn place_title_worker(thread: *mut std::ffi::c_void, tid: u32) -> TitleWorker {
+    cores::machine::place_title_worker(thread, tid)
 }
 
 /// For a thread of another crate below the frame's in priority (DirectStorage's): on the

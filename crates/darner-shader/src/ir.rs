@@ -799,39 +799,28 @@ pub(crate) fn thread_edges(
 /// wave has a lane left, and a wave that has none loads and stores nothing
 /// behind it and leaves every loop at its next test ([`ways`]). A branch
 /// whose region that cannot be done for is not left out ([`unfit`]).
+/// With `DARNER_FAR_EARLY_OUTS=1`, a program too long for the branch to reach
+/// its end has the other form of the same early-out left out too:
+/// `s_cbranch_execnz` over a far jump to that end ([`early_out_continuation`]).
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
-    let which = (0..p.blocks.len())
-        .filter(|&b| {
-            matches!(p.blocks[b].exit, Exit::Branch { taken, .. } if ends(taken))
-                && p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
-        })
-        .collect();
+    let far = far_early_outs();
+    let which = (0..p.blocks.len()).filter_map(|b| early_out_continuation(p, b, far).map(|next| (b, next))).collect();
     strip(p, which)
 }
 
-/// `p` with the branches closing the blocks of `which` (all `s_cbranch_execz`) left out:
-/// each block goes on to what followed the branch, and keeps the instruction as the mark
-/// of where a wave would have left ([`left`]). Branches that turn out [`unfit`] are put
-/// back, until none is. `None` if no branch is left out.
-fn strip(p: &Program, mut which: Vec<usize>) -> Option<Program> {
+/// `p` with the branches closing the blocks of `which` left out ([`leave_out`]): each
+/// `(block, next)` goes on to `next`, and an `s_cbranch_execz` stays as the mark of where a
+/// wave would have left ([`left`]). Branches that turn out [`unfit`] are put back, until
+/// none is. `None` if no branch is left out.
+fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
     loop {
         if which.is_empty() {
             return None;
         }
         let mut blocks = p.blocks.clone();
-        for &b in &which {
-            if let Exit::Branch { not_taken, .. } = blocks[b].exit {
-                blocks[b].exit = Exit::Jump(not_taken);
-                // (without the repair the instruction goes, as it always did)
-                if !gone_on() {
-                    blocks[b].insts.pop();
-                }
-            }
+        for &(b, next) in &which {
+            leave_out(p, &mut blocks, b, next);
         }
         for block in &mut blocks {
             block.phis.clear();
@@ -848,7 +837,7 @@ fn strip(p: &Program, mut which: Vec<usize>) -> Option<Program> {
         }
         let mark = |b: usize| p.blocks[b].insts.last().map(|i| i.machine.offset);
         let before = which.len();
-        which.retain(|&b| mark(b).is_none_or(|m| !bad.contains(&m)));
+        which.retain(|&(b, _)| mark(b).is_none_or(|m| !bad.contains(&m)));
         if which.len() == before {
             return None;
         }
@@ -1105,6 +1094,86 @@ fn unfit(p: &Program) -> Vec<usize> {
     bad
 }
 
+/// `DARNER_FAR_EARLY_OUTS=1` (off by default): [`without_early_outs`] and
+/// [`without_skips`] also leave out an early-out written as `s_cbranch_execnz`
+/// over a far jump to the program's end. Ported from the port source (2026-12-06e,
+/// commit 077f9da there, Bruno Magalhães), where the tiled cascade shadow
+/// programs have it: kept, their 32-lane forms are not code every lane runs.
+pub(crate) fn far_early_outs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    FAR_EARLY_OUTS
+        .get()
+        .unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DARNER_FAR_EARLY_OUTS").is_ok_and(|v| v.trim() == "1")))
+}
+
+thread_local! {
+    /// A test's setting of [`far_early_outs`] ([`with_far_early_outs`]).
+    static FAR_EARLY_OUTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`far_early_outs`] at `on` on this thread.
+#[cfg(test)]
+pub(crate) fn with_far_early_outs<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = FAR_EARLY_OUTS.with(|c| c.replace(Some(on)));
+    let out = f();
+    FAR_EARLY_OUTS.with(|c| c.set(was));
+    out
+}
+
+/// Whether block `b` only ends the program.
+fn ends_program(p: &Program, b: usize) -> bool {
+    p.blocks[b].exit == Exit::End
+        && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+}
+
+/// Whether block `b` is the far jump of a console branch whose target is too far for the
+/// branch's 16-bit offset (`s_getpc_b64`, an address added to it, `s_setpc_b64`) to a block
+/// that only ends the program. Code that does any work on the way stays what it is.
+fn far_jump_to_end(p: &Program, b: usize) -> bool {
+    let block = &p.blocks[b];
+    matches!(block.exit, Exit::Jump(target) if ends_program(p, target))
+        && block
+            .insts
+            .iter()
+            .all(|i| matches!(i.name(), "s_getpc_b64" | "s_add_u32" | "s_addc_u32" | "s_setpc_b64"))
+}
+
+/// Where the lanes that stay go when block `b` ends in an early-out: `s_cbranch_execz` to a
+/// block that only ends the program, or (`far`, [`far_early_outs`]) `s_cbranch_execnz` whose
+/// other way is a far jump to such a block. The branch is then left out and the code goes on
+/// there.
+fn early_out_continuation(p: &Program, b: usize, far: bool) -> Option<usize> {
+    let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+        return None;
+    };
+    match p.blocks[b].insts.last()?.name() {
+        "s_cbranch_execz" if ends_program(p, taken) => Some(not_taken),
+        "s_cbranch_execnz" if far && far_jump_to_end(p, not_taken) => Some(taken),
+        _ => None,
+    }
+}
+
+/// Leaves out the branch that closes block `b` of `p` in `blocks`: the block goes on to
+/// `next`. Under [`gone_on`] an `s_cbranch_execz` stays as the last instruction of the block,
+/// the mark of where a wave would have left ([`left`]); otherwise (and always for an
+/// `s_cbranch_execnz`) the instruction goes, as it always did. The far jump of an
+/// `s_cbranch_execnz` early-out that no one reaches now is emptied, for its values are the
+/// program's before.
+fn leave_out(p: &Program, blocks: &mut [Block], b: usize, next: usize) {
+    let mark = gone_on() && p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz");
+    if !mark {
+        blocks[b].insts.pop();
+    }
+    blocks[b].exit = Exit::Jump(next);
+    if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
+        && next == taken
+        && p.blocks[not_taken].preds == [b]
+    {
+        blocks[not_taken].insts.clear();
+        blocks[not_taken].exit = Exit::End;
+    }
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -1128,10 +1197,7 @@ fn unfit(p: &Program) -> Vec<usize> {
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
+    let far = far_early_outs();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
     let mut copy: std::collections::HashMap<Value, Value> = Default::default();
@@ -1487,12 +1553,15 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         Some(inside)
     };
     let which = (0..n)
-        .filter(|&b| {
+        .filter_map(|b| {
             let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
-                return false;
+                return None;
             };
-            p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
-                && (ends(taken) || skipped(b, taken, not_taken).is_some())
+            let skip = || {
+                p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+                    && skipped(b, taken, not_taken).is_some()
+            };
+            early_out_continuation(p, b, far).or_else(|| skip().then_some(not_taken)).map(|next| (b, next))
         })
         .collect();
     strip(p, which)
@@ -3020,6 +3089,200 @@ mod tests {
             );
             let input_regs: Vec<Reg> = p.inputs.iter().map(|&(r, _)| r).collect();
             assert_eq!(input_regs, [Reg::S(4)], "wave64={wave64}");
+        }
+    }
+
+    // The tiled cascade shadow programs' cases (the port source 2026-12-06e, commit 077f9da there,
+    // Bruno Magalhães), as small programs of GFX10 words.
+
+    fn branches_named(p: &Program, name: &str) -> usize {
+        p.blocks.iter().filter(|b| b.insts.last().is_some_and(|i| i.name() == name)).count()
+    }
+
+    /// A program that leaves early when no lane is below s0, as the console's compiler does
+    /// when the end of the program is too far for a branch: `s_cbranch_execnz` over a far jump
+    /// to the end. `extra` are words that go into the far jump's block before it, and
+    /// `work_at_end` puts an instruction between the jump's target and the end of the
+    /// program. After it a store that every lane that is still running makes.
+    fn far_early_out(extra: &[u32], work_at_end: bool) -> Program {
+        let rest = [
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 1 << 8 | 2, // buffer_store_dword v1, v2, s[8:11], 0 offen
+        ];
+        let jump = [
+            0xBE8E_1F00, // s_getpc_b64 s[14:15]
+            0x800E_FF0E,
+            4 * (4 + rest.len() as u32), // s_add_u32 s14, s14, the way to the end
+            0x820F_800F,                 // s_addc_u32 s15, s15, 0
+            0xBE80_200E,                 // s_setpc_b64 s[14:15]
+        ];
+        let mut words = vec![
+            0x7D88_0000,                                     // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A,                                     // s_and_saveexec_b64 s[12:13], vcc
+            0xBF89_0000 | (extra.len() + jump.len()) as u32, // s_cbranch_execnz over the jump
+        ];
+        words.extend_from_slice(extra);
+        words.extend_from_slice(&jump);
+        words.extend_from_slice(&rest);
+        if work_at_end {
+            words.push(0x7E06_0281); // v_mov_b32 v3, 1
+        }
+        words.push(S_ENDPGM);
+        build_words(&words, true)
+    }
+
+    #[test]
+    fn a_far_early_out_is_left_out_by_both_stripped_forms_when_asked() {
+        let p = far_early_out(&[], false);
+        assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1);
+        let forms = |on| {
+            with_far_early_outs(on, || {
+                [
+                    ("early-outs", without_early_outs(&p)),
+                    ("skips", without_skips(&p, false)),
+                    ("deep", without_skips(&p, true)),
+                ]
+            })
+        };
+        for (name, form) in forms(false) {
+            assert!(form.is_none(), "without {name}, switch off: the far early-out stays");
+        }
+        for (name, form) in forms(true) {
+            let form = form.unwrap_or_else(|| panic!("without {name}: the far early-out stays"));
+            assert_eq!(branches_named(&form, "s_cbranch_execnz"), 0, "without {name}");
+        }
+    }
+
+    #[test]
+    fn what_follows_a_left_out_far_early_out_is_the_code_every_lane_runs() {
+        let p = far_early_out(&[], false);
+        let form = with_far_early_outs(true, || without_early_outs(&p)).expect("left out");
+        let store = |b: &Block| b.insts.iter().any(|i| i.name() == "buffer_store_dword");
+        let b = form.blocks.iter().position(store).expect("the store");
+        assert!(form.blocks[b].preds.len() == 1, "reached by one way only");
+        let before = form.blocks[b].preds[0];
+        assert_eq!(form.blocks[before].exit, Exit::Jump(b));
+    }
+
+    #[test]
+    fn a_far_jump_that_does_work_is_not_an_early_out() {
+        for (name, p) in [
+            ("work in the jump", far_early_out(&[0xBE94_0385], false)), // s_mov_b32 s20, 5
+            ("work at the target", far_early_out(&[], true)),
+        ] {
+            assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1, "{name}");
+            with_far_early_outs(true, || {
+                assert!(without_early_outs(&p).is_none(), "{name}");
+                assert!(without_skips(&p, false).is_none(), "{name}");
+                assert!(without_skips(&p, true).is_none(), "{name}");
+            });
+        }
+    }
+
+    /// `v_writelane_b32 vN, sX, K`.
+    fn writelane(n: u32, x: u32, lane: u32) -> Vec<u32> {
+        vec![0xD761_0000 | n, (128 + lane) << 9 | x]
+    }
+
+    /// `v_readlane_b32 sX, vN, K`.
+    fn readlane(x: u32, n: u32, lane: u32) -> Vec<u32> {
+        vec![0xD760_0000 | x, (128 + lane) << 9 | (256 + n)]
+    }
+
+    fn parked_on(words: &[Vec<u32>], wave64: bool) -> Program {
+        let mut words = words.concat();
+        words.push(S_ENDPGM);
+        build_words(&words, wave64)
+    }
+
+    fn instructions<'a>(p: &'a Program, name: &str) -> Vec<&'a Inst> {
+        p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == name).collect()
+    }
+
+    fn regs<T>(of: &[(Reg, T)]) -> Vec<Reg> {
+        of.iter().map(|r| r.0).collect()
+    }
+
+    /// The port source's `site_pairs` case, which `unspill`'s lives of a lane cover.
+    #[test]
+    fn a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair() {
+        // s[20:21] goes into lanes 4 and 5 of v10 and comes back into s[22:23]; later lane 4
+        // holds s30 for a while: no lane of the two is the pair's alone
+        let p = parked_on(
+            &[
+                writelane(10, 20, 4),
+                writelane(10, 21, 5),
+                vec![0x7E04_0281], // v_mov_b32 v2, 1
+                readlane(22, 10, 4),
+                readlane(23, 10, 5),
+                writelane(10, 30, 4),
+                readlane(31, 10, 4),
+            ],
+            true,
+        );
+        let wide = instructions(&p, "s_mov_b64");
+        let [save, restore] = wide[..] else {
+            panic!("one pair save and one pair restore: {} moves", wide.len())
+        };
+        assert_eq!(regs(&save.reads), [Reg::S(20), Reg::S(21)]);
+        assert_eq!(regs(&restore.writes), [Reg::S(22), Reg::S(23)]);
+        assert_eq!(regs(&restore.reads), regs(&save.writes));
+        // the single scalar comes back from where it was saved
+        let narrow = instructions(&p, "s_mov_b32");
+        let lone_save = narrow.iter().find(|i| regs(&i.reads) == [Reg::S(30)]).expect("the save of s30");
+        let lone_restore = narrow.iter().find(|i| regs(&i.writes) == [Reg::S(31)]).expect("the restore into s31");
+        assert_eq!(regs(&lone_restore.reads), regs(&lone_save.writes));
+    }
+
+    #[test]
+    fn a_pair_parked_for_a_wave32_program_stays_two_scalars() {
+        let p = parked_on(
+            &[
+                writelane(10, 20, 4),
+                writelane(10, 21, 5),
+                vec![0x7E04_0281], // v_mov_b32 v2, 1
+                readlane(22, 10, 4),
+                readlane(23, 10, 5),
+                writelane(10, 30, 4),
+                readlane(31, 10, 4),
+            ],
+            false,
+        );
+        assert!(instructions(&p, "s_mov_b64").is_empty());
+        assert_eq!(instructions(&p, "s_mov_b32").len(), 6);
+    }
+
+    #[test]
+    fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
+        let cases = [
+            (
+                "a lone restore of the lane",
+                vec![
+                    writelane(10, 20, 4),
+                    writelane(10, 21, 5),
+                    readlane(22, 10, 4),
+                    readlane(23, 10, 5),
+                    readlane(24, 10, 4),
+                ],
+            ),
+            (
+                "another save of the lane on one path to the restore",
+                vec![
+                    writelane(10, 20, 4),
+                    writelane(10, 21, 5),
+                    vec![0xBF06_8001, 0xBF85_0002], // s_cmp_eq_u32 s1, 0 and s_cbranch_scc1 over the save
+                    writelane(10, 30, 4),
+                    readlane(22, 10, 4),
+                    readlane(23, 10, 5),
+                ],
+            ),
+        ];
+        for (name, words) in cases {
+            let p = parked_on(&words, true);
+            assert!(instructions(&p, "s_mov_b64").is_empty(), "{name}");
+            assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
         }
     }
 }

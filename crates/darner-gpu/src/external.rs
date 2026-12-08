@@ -33,7 +33,7 @@ pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
     if !aliased && crate::texture::title_written(texture) {
         crate::texture::upload_from(list, resource, 0);
     }
-    list.twin_use(resource, false, false);
+    list.twin_use(resource, false, false, crate::twintrace::Trigger::External);
     Some(())
 }
 
@@ -47,5 +47,5 @@ pub(crate) fn output_written(resource: This) {
 /// settles it, before a library lets go of resources the GPU may still use.
 pub(crate) fn finish_submitted() {
     crate::queue::before_sync();
-    crate::host::settle_for_fence();
+    crate::host::settle_for_fence(crate::host::Settler::External);
 }

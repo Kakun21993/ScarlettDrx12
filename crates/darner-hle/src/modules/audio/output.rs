@@ -6,7 +6,9 @@
 //! `E_NOTFOUND`, and the title's own audio code then keeps a lock it never
 //! lets go: the story's loading screen waits forever, and on the first screen
 //! the title stops on its own check after about 15 seconds (issue #305). Any
-//! playback device, even a virtual one, avoids that particular failure.
+//! playback device, even a virtual one, avoids that particular failure, and
+//! so does the audio lock fix (`apps/darner` `audio_lock.rs`, on unless
+//! `DARNER_AUDIO_LOCK_FIX=0`), with which the title runs on without sound.
 //! An endpoint can also exist while Windows cannot create the title's
 //! spatial audio stream (#256). The start checks both before the title runs.
 
@@ -28,13 +30,33 @@ use windows::core::{HRESULT, Owned};
 /// `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)`: no device for that role.
 const E_NOTFOUND: HRESULT = HRESULT(0x8007_0490_u32 as i32);
 
-/// What the start says when there is no playback device: a few lines of at
+/// What the start says when there is no playback device and the title's
+/// audio lock is left as it is (`DARNER_AUDIO_LOCK_FIX=0`): a few lines of at
 /// most 52 characters, in what the picture's font draws.
 pub const NO_OUTPUT_NOTICE: [&str; 3] = [
     "NO AUDIO OUTPUT: THE GAME FREEZES WHEN LOADING",
     "TURN ON A PLAYBACK DEVICE (EVEN A VIRTUAL ONE)",
     "IN WINDOWS SOUND SETTINGS, THEN START AGAIN",
 ];
+
+/// As [`NO_OUTPUT_NOTICE`], with the audio lock fix on (the default,
+/// `apps/darner` `audio_lock.rs`): the title's mix gives its lock back
+/// without an output, so the title runs on without sound.
+pub const NO_OUTPUT_NOTICE_FIXED: [&str; 3] = [
+    "NO AUDIO OUTPUT: THE GAME RUNS WITHOUT SOUND",
+    "TURN ON A PLAYBACK DEVICE (EVEN A VIRTUAL ONE)",
+    "IN WINDOWS SOUND SETTINGS, THEN START AGAIN",
+];
+
+/// The notice for a missing playback device, by `DARNER_AUDIO_LOCK_FIX`
+/// (on unless it is `0`, as `apps/darner` `audio_lock.rs` reads it).
+pub fn no_output_notice() -> [&'static str; 3] {
+    if std::env::var("DARNER_AUDIO_LOCK_FIX").is_ok_and(|v| v.trim() == "0") {
+        NO_OUTPUT_NOTICE
+    } else {
+        NO_OUTPUT_NOTICE_FIXED
+    }
+}
 
 /// `Some(true)` if Windows has a default playback device, `Some(false)` if
 /// it has none, `None` if it could not be asked.
@@ -65,7 +87,7 @@ pub fn startup_notice() -> Vec<String> {
 
 fn notice(output: Option<Output>) -> Vec<String> {
     match output {
-        Some(Output::Missing) => NO_OUTPUT_NOTICE.map(String::from).into(),
+        Some(Output::Missing) => no_output_notice().map(String::from).into(),
         Some(Output::Present(Err((stage, hr)))) => {
             tracing::warn!(stage, hresult = format_args!("{:#010x}", hr.0 as u32),
                 "Windows spatial audio preflight failed on the default playback device");
@@ -220,7 +242,7 @@ mod tests {
     fn missing_healthy_and_unavailable_keep_their_existing_notices() {
         use windows::core::Error;
         let absent = |hr| check_endpoint(Err::<(), _>(Error::from_hresult(hr)), |_| panic!("no endpoint to probe"));
-        assert_eq!(notice(absent(E_NOTFOUND)), NO_OUTPUT_NOTICE);
+        assert_eq!(notice(absent(E_NOTFOUND)), no_output_notice());
         assert!(notice(absent(REGDB_E_CLASSNOTREG)).is_empty());
         assert!(notice(check_endpoint(Ok(()), |_| Ok(()))).is_empty());
         assert!(notice(None).is_empty());
@@ -229,6 +251,7 @@ mod tests {
     #[test]
     fn notice_fits_the_picture() {
         let mut lines = notice(Some(Output::Missing));
+        lines.extend(NO_OUTPUT_NOTICE.into_iter().chain(NO_OUTPUT_NOTICE_FIXED).map(String::from));
         for stage in [CLIENT, FORMATS, FORMAT, EVENT, STREAM] {
             for code in [REGDB_E_CLASSNOTREG, HRESULT(-1)] {
                 lines.extend(notice(Some(Output::Present(Err((stage, code))))));

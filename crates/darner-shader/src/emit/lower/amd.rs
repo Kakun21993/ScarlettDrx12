@@ -30,12 +30,17 @@ impl Lower<'_> {
         let index = self.heap_index(site, first, false)?;
         let h = self.source_heap_handle(src, index, false, true, props, None);
         self.s.nonuniform_handles -= 1;
+        #[cfg(test)]
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().pop());
         Ok(h)
     }
 
     pub(super) fn size_heap_handle(&mut self, index: V, props: (u32, u32), twin: bool) -> V {
         let h = self.s.heap_handle_at(self.cur, index, false, true, props, twin);
         self.s.nonuniform_handles -= 1;
+        // (Not a descriptor's handle for the tests' record: non-uniform by design.)
+        #[cfg(test)]
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().pop());
         h
     }
 }

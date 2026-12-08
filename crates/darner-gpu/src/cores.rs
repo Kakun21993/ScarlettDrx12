@@ -3,6 +3,8 @@
 //! (`DARNER_CACHE_CORES`). `cpu_sets` and `keep_on_fast_cores` come from a contributor's fork
 //! (GPL-3.0-or-later, as this).
 
+pub(crate) mod machine;
+
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster), its logical processor and its physical core index.
 fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
@@ -151,6 +153,16 @@ static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Default CPU sets actually given to the process (for tests).
 static PROCESS_SETS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+/// Whether `machine::place_process_cores` reserved performance cores for the list threads
+/// (`DARNER_PROCESS_CORES=reserve`): [`PROCESS_SETS`] are then all but theirs.
+static LISTS_RESERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The sets our threads kept on the fast cores are limited to: the process's where a core was
+/// kept for the submitting thread alone or cores were reserved for the list threads.
+fn kept_to_process_sets() -> Option<&'static Vec<u32>> {
+    use std::sync::atomic::Ordering::Acquire;
+    (SUBMIT_ALONE.load(Acquire) || LISTS_RESERVED.load(Acquire)).then(|| PROCESS_SETS.get()).flatten()
+}
 
 /// The whole process, the title's threads too, on the part with the larger cache ([`halves`]),
 /// with `DARNER_CACHE_CORES=1` (off by default), unless the process was started with an
@@ -236,19 +248,23 @@ pub(crate) fn place_process() {
 /// `DARNER_WAIT_SPIN=500`; not shown to help yet.
 fn carve_submit_core_alone() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
-    if submit_core_mode() == SubmitCore::Off || std::env::var_os("DARNER_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1") {
+    if submit_core_mode() == SubmitCore::Off || std::env::var_os("DARNER_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1" && v != "2") {
         return;
     }
     let sets = cpu_sets();
     let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
-    // Two kinds of cores: the submitting thread is kept on the fast ones already.
-    if !fast_of(&classes).is_empty() {
+    // With two kinds of cores the submitting thread is kept on the fast ones
+    // already, beside everything else there: one of those is kept for it with
+    // `DARNER_SUBMIT_CORE_ALONE=2`.
+    let fast = fast_of(&classes);
+    if !fast.is_empty() && std::env::var_os("DARNER_SUBMIT_CORE_ALONE").is_none_or(|v| v != "2") {
         return;
     }
-    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
+    let of = |id: u32| fast.is_empty() || fast.contains(&id);
+    let mut cores: Vec<u8> = sets.iter().filter(|s| of(s.0)).map(|s| s.3).collect();
     cores.sort_unstable();
     cores.dedup();
-    if cores.len() < 6 || sets.len() < cores.len() * 2 {
+    if cores.len() < 6 || sets.iter().filter(|s| of(s.0)).count() < cores.len() * 2 {
         tracing::info!(cores = cores.len(), logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
         return;
     }
@@ -369,6 +385,11 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
         let mut fast = fast_from(&cpu_sets(), from);
         if let Some((_, rest)) = placed() {
             fast.retain(|id| rest.contains(id));
+        }
+        if LISTS_RESERVED.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(others) = PROCESS_SETS.get()
+        {
+            fast.retain(|id| others.contains(id));
         }
         tracing::info!(fast = fast.len(), from, "long pipelines are kept on the fast cores");
         fast
@@ -535,7 +556,12 @@ fn select_fast_cores(what: &str, from: u32) {
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
         let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
-        (fast_of(&classes), sets.len())
+        // (Less the core kept for the submitting thread alone, or those reserved for the list threads.)
+        let mut fast = fast_of(&classes);
+        if let Some(others) = kept_to_process_sets() {
+            fast.retain(|id| others.contains(id));
+        }
+        (fast, sets.len())
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {

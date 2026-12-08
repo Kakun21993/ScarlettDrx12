@@ -104,6 +104,8 @@ pub(crate) struct Pending {
     /// by a worker from [`Queue::siblings`].
     sibling: AtomicBool,
     was_sibling: AtomicBool,
+    /// Made ahead and let go before a draw asked for it ([`release_ahead`]).
+    was_released: AtomicBool,
 }
 
 /// A compute program whose container holds `text` ([`crate::program_text`]).
@@ -279,49 +281,75 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        std::env::var("DARNER_LEAVE_OUT")
-            .unwrap_or_default()
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
+        let value = std::env::var("DARNER_LEAVE_OUT").ok();
+        let (hashes, invalid) = parse_leave_out(value.as_deref());
+        if !invalid.is_empty() {
+            tracing::warn!(invalid = ?invalid, valid = hashes.len(), "DARNER_LEAVE_OUT: entries that are not shader hashes are ignored");
+        }
+        hashes
     })
 }
 
-/// The light in the water's volume, in tiles (the water's tiled light and its local-lights
-/// form, the title, 1.0.2.1): programs of one 64-lane wave a group, which a
+/// `DARNER_LEAVE_OUT`'s hashes (an `0x` in front allowed, any case, each
+/// once) and the entries that are not one (the port source, eb85fe3: a hash pasted
+/// with its `0x` was dropped without a word).
+fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut hashes = Vec::new();
+    let mut invalid = Vec::new();
+    for raw in value.unwrap_or_default().split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let hash = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")).unwrap_or(token).to_ascii_lowercase();
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !hashes.contains(&hash) {
+                hashes.push(hash);
+            }
+        } else {
+            invalid.push(token.to_owned());
+        }
+    }
+    (hashes, invalid)
+}
+
+/// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
+/// and `_Tiled_LocalLights`, the title, 1.0.2.1): programs of one 64-lane wave a group, which a
 /// host of 32-lane waves gets in the wave-wide form only (`darner_shader::emit`, 4 and 7
 /// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
 /// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
 /// a contributor's fork README of 2026-11-27 names the same two programs and form). Left
-/// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739);
-/// `DARNER_WATER_LIGHT=1` (or WATER LIGHT in the F1 menu) runs them again.
+/// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739).
+///
+/// That form is no longer theirs: both are folded first (`darner_shader::emit`'s
+/// `FOLDED_FIRST_BY_DEFAULT`), two console lanes to a host lane, one host wave to a console
+/// wave, which the CPU model finds word for word the console's (`oracle64`'s
+/// `left_out_programs_fold_exactly`). So they run by default now; `DARNER_WATER_LIGHT=0`
+/// (OFF in the F1 menu, and ULTRA PERFORMANCE) leaves them out as
+/// before. Their card time folded was not measured yet.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    !*ASKED.get_or_init(|| std::env::var_os("DARNER_WATER_LIGHT").is_some_and(|v| v == "1"))
+    *ASKED.get_or_init(|| std::env::var_os("DARNER_WATER_LIGHT").is_some_and(|v| v == "0"))
         && darner_shader::emit::host_settings()[0] == 32
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
-/// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Left out on AMD GPUs
-/// with `DARNER_PORTED_AMD_GLASS_SKIP=1` (the port source does it by default; Darner keeps
-/// the shader unless asked), kept even then with `DARNER_AMD_GLASS_PREPASS=1`.
-/// From the port source.
+/// The breakable glass's alpha prepass pixel shader, which crashes AMD's
+/// `amdxc64` shader compiler (RX 9060 XT / 9070 XT, RDNA 3/4). Left out on
+/// AMD cards only, unless `DARNER_AMD_GLASS_PREPASS=1` (from the port source,
+/// commit dfb445b). `DARNER_PORTED_AMD_GLASS_SKIP=1`, which asked for this
+/// before it was the default, still leaves it out.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| {
-        std::env::var_os("DARNER_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")
-            || !std::env::var_os("DARNER_PORTED_AMD_GLASS_SKIP").is_some_and(|v| v == "1")
-    }) {
+    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
         return false;
     }
-    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("DARNER_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
     // Not cached before the host device is made.
@@ -337,11 +365,11 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in DARNER_LEAVE_OUT, left out");
     }
-    if water_light_left_out(shaders) {
-        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; DARNER_WATER_LIGHT=1 runs it), left out");
-    }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (DARNER_AMD_GLASS_PREPASS=1 keeps it), left out");
+    }
+    if water_light_left_out(shaders) {
+        return Some("the water's tiled light on a host of 32-lane waves, left out (DARNER_WATER_LIGHT=0)");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -468,6 +496,7 @@ impl Pending {
             family,
             sibling: AtomicBool::new(false),
             was_sibling: AtomicBool::new(false),
+            was_released: AtomicBool::new(false),
         }
     }
 
@@ -502,9 +531,10 @@ impl Pending {
             } else if self.made.get().is_none() {
                 let mut driver_oom = false;
                 crate::memguard::take_deferred();
+                let began = Instant::now();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
+                let (mut built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
                     Ok(pipeline) => {
                         let guarded = crate::memguard::take_deferred();
                         if driver_oom && pipeline.is_none() {
@@ -518,15 +548,23 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if built.is_some() && self.releases_unasked() {
+                if let Some(made) = built.take_if(|_| self.releases_unasked()) {
                     // Made ahead and no draw asked for it: it is in the pipeline library
                     // now, and the first draw that asks makes it again from there
                     // ([`release_ahead`]). The queue lets it be asked for again.
-                    drop(built);
+                    // Whether the object is freed is counted (`super::held`).
+                    let HostPipeline { pso, .. } = made;
+                    super::held::let_go(pso);
                     RELEASED.fetch_add(1, Ordering::Relaxed);
+                    self.was_released.store(true, Ordering::Relaxed);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-                } else if !settle(&self.made, built, deferred) && self.made.get().is_none() {
-                    self.defer(driver_oom);
+                } else {
+                    let kept = built.is_some();
+                    if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                        self.defer(driver_oom);
+                    } else if kept && self.was_released.swap(false, Ordering::Relaxed) {
+                        super::held::made_again(began.elapsed().as_millis() as u64);
+                    }
                 }
             }
         }
@@ -606,6 +644,10 @@ fn release_ahead_from(v: Option<&str>) -> bool {
 
 /// Graphics pipelines made ahead and let go ([`release_ahead`]) since the start.
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn released() -> u64 {
+    RELEASED.load(Ordering::Relaxed)
+}
 
 fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
     if deferred && built.is_none() {
@@ -944,6 +986,12 @@ pub(crate) fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
+}
+
+/// Whether the host refused `p` for good (or a shader of it does not translate): it was made
+/// and has no host pipeline. (After the port source, 2026-12-06e.)
+pub(crate) fn refused(p: &Pending) -> bool {
+    matches!(p.made.get(), Some(None))
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -4021,5 +4069,27 @@ mod tests {
         assert_ne!(sibling.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "queued ahead");
         assert!(sibling.sibling.load(Ordering::Relaxed));
         assert_eq!(other.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "another family");
+    }
+}
+
+/// From the port source, eb85fe3.
+#[cfg(test)]
+mod leave_out_tests {
+    use super::parse_leave_out;
+
+    #[test]
+    fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
+        let (hashes, invalid) = parse_leave_out(Some(" 0xC10E7D95D8266D2A, 0X43FC2AF1F70920F1, c10e7d95d8266d2a, "));
+        assert_eq!(hashes, ["c10e7d95d8266d2a", "43fc2af1f70920f1"]);
+        assert!(invalid.is_empty());
+    }
+
+    #[test]
+    fn reports_non_hash_tokens_and_ignores_empty_entries() {
+        let (hashes, invalid) = parse_leave_out(Some(" , all,not-a-hash,0x,1234, "));
+        assert!(hashes.is_empty());
+        assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
+        assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
+        assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
     }
 }

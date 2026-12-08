@@ -173,16 +173,16 @@ $settings = @{
     # Descriptor heaps' records
     DARNER_HEAP_SYNC_FIRST = '1'; DARNER_SYNC_IN_PLACE = '1'; DARNER_SPANS_QUICK = '1'; DARNER_SYNC_FINE = '1'
     DARNER_HEAP_SYNC_AT_SUBMIT = '1'
-    # A frame's texture passes within 8 ms together; helpers woken at each submission's start (the base,
-    # from its PR #13); the layer's threads a frame waits for above normal priority (the base). As `darner play`.
-    DARNER_TEXSPK_PASS_MS = '8'; DARNER_PASSES_HOT = '1'; DARNER_HELPER_PRIORITY = '1'
+    # A frame's texture passes within a budget from the frame's slack (8-16 ms, `auto`); helpers woken at each submission's
+    # start (the base, from its PR #13); the layer's threads a frame waits for above normal priority (the base).
+    # As `darner play`.
+    DARNER_TEXSPK_PASS_MS = 'auto'; DARNER_PASSES_HOT = '1'; DARNER_HELPER_PRIORITY = '1'
     # Light without the title's ray tracing: an estimate of indirect light and of reflections
     DARNER_AMBIENT = '0.8'
     # Pixel programs keep the console's early depth test
     DARNER_EARLY_DEPTH = '1'
-    # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。
-    # Left out: the face-relocation compute and the heat-haze pass
-    DARNER_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+    # The heat-haze pass is left out (flickering shadows, 2026-12-07); the heap defragmentation runs (play.rs)
+    DARNER_LEAVE_OUT = '731a39171b568298'
     # Pipelines the title makes are written down, so `darner warm` can make them ahead
     DARNER_PIPELINE_BOOK = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.

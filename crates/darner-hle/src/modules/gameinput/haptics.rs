@@ -67,10 +67,47 @@ const DEFAULT_GAIN_DB: f32 = 8.0;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+// The mixer hook in standby until a PlayStation pad connects, the trimmed
+// switch and the stop on exit are ported from larp (larpcity), commit bb3ce1d.
+static HOOKED: AtomicBool = AtomicBool::new(false);
+static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HapticsSetting {
+    Off,
+    Auto,
+    ForceOn,
+}
+
+fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
+    let Some(val) = raw.map(str::trim) else {
+        return HapticsSetting::Auto;
+    };
+    if val.is_empty() {
+        return HapticsSetting::Auto;
+    }
+    if val == "0"
+        || val.eq_ignore_ascii_case("off")
+        || val.eq_ignore_ascii_case("false")
+        || val.eq_ignore_ascii_case("no")
+    {
+        return HapticsSetting::Off;
+    }
+    if val == "1"
+        || val.eq_ignore_ascii_case("on")
+        || val.eq_ignore_ascii_case("true")
+        || val.eq_ignore_ascii_case("yes")
+    {
+        return HapticsSetting::ForceOn;
+    }
+    HapticsSetting::Auto
+}
 
 /// Stereo frames from the mixer to the player.
 struct Ring {
@@ -189,15 +226,18 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    let base = IMAGE.load(Ordering::Relaxed);
-    // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
-    unsafe {
-        if pad_haptics_group(base) == Some(group) {
-            take(group);
+    if ACTIVE.load(Ordering::Relaxed) {
+        let base = IMAGE.load(Ordering::Relaxed);
+        // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
+        unsafe {
+            if pad_haptics_group(base) == Some(group) {
+                take(group);
+            }
         }
-        let original = TRAMPOLINE.load(Ordering::Relaxed);
-        std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group)
     }
+    let original = TRAMPOLINE.load(Ordering::Relaxed);
+    // SAFETY: our trampoline executes the displaced prologue and jumps back.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
 }
 
 /// Copies the group's frame into the ring.
@@ -237,9 +277,63 @@ unsafe fn take(group: usize) {
     }
 }
 
-/// Puts the hook in front of the mixer's output step and starts the player,
-/// when enabled (on by default when a PlayStation controller is detected;
-/// `DARNER_DS_HAPTICS=0` disables it).
+/// Starts the WASAPI player thread and enables ring capture once (at startup
+/// when a PlayStation pad is present or `DARNER_DS_HAPTICS=1`, or later when a
+/// PlayStation pad connects after launch).
+#[cfg(windows)]
+fn start_player() {
+    if STOPPING.load(Ordering::Acquire) || PLAYER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    *lock() = Some(Ring::new(RING));
+    ACTIVE.store(true, Ordering::Release);
+    if let Err(e) = std::thread::Builder::new()
+        .name("darner-haptics".into())
+        .spawn(player::run)
+    {
+        ACTIVE.store(false, Ordering::Release);
+        PLAYER_STARTED.store(false, Ordering::Release);
+        tracing::warn!(error = %e, "haptics: the player thread did not start");
+        return;
+    }
+    tracing::info!(
+        gain_db = format_args!(
+            "{:.1}",
+            20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
+        ),
+        log = LOG.load(Ordering::Relaxed),
+        "haptics: the PadHaptics submix goes to the DualSense's actuators (DARNER_DS_HAPTICS, DARNER_HAPTICS_GAIN_DB, DARNER_HAPTICS_LOG)"
+    );
+}
+
+/// Stops ring capture and signals the WASAPI player thread to stop on exit.
+/// Safe and idempotent when called repeatedly or when haptics was never
+/// started (ported from larp (larpcity), commit b563284).
+#[cfg(windows)]
+pub(super) fn stop() {
+    STOPPING.store(true, Ordering::Release);
+    ACTIVE.store(false, Ordering::Release);
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+    // The player waits between looks for the controller; it ends at once.
+    wake_player();
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn player_started_for_test() -> bool {
+    PLAYER_STARTED.load(Ordering::Acquire)
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn reset_for_test() {
+    STOPPING.store(false, Ordering::Release);
+    ACTIVE.store(false, Ordering::Release);
+}
+
+/// Puts the hook in front of the mixer's output step and starts the player
+/// when enabled (on by default when a PlayStation controller is detected or
+/// connects later; `DARNER_DS_HAPTICS=0` disables it).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
@@ -248,16 +342,19 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
-    let enabled = match std::env::var("DARNER_DS_HAPTICS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => super::playstation::present(),
-    };
-    if !enabled {
-        return;
+    let setting = parse_haptics_setting(std::env::var("DARNER_DS_HAPTICS").ok().as_deref());
+    match setting {
+        HapticsSetting::Off => {
+            tracing::debug!("haptics: disabled by DARNER_DS_HAPTICS=0");
+            return;
+        }
+        HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
+            tracing::debug!("haptics: skipped because DARNER_DUALSENSE=0");
+            return;
+        }
+        HapticsSetting::Auto | HapticsSetting::ForceOn => {}
     }
-    let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
-    LOG.store(on("DARNER_HAPTICS_LOG"), Ordering::Relaxed);
+    LOG.store(super::playstation::env_flag("DARNER_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
         return;
     }
@@ -298,7 +395,6 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
-    *lock() = Some(Ring::new(RING));
     GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
@@ -322,27 +418,70 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
-    if let Err(e) = std::thread::Builder::new()
-        .name("darner-haptics".into())
-        .spawn(player::run)
-    {
-        tracing::warn!(error = %e, "haptics: the player thread did not start");
-        return;
+    HOOKED.store(true, Ordering::Release);
+    if setting == HapticsSetting::ForceOn || super::playstation::present() {
+        start_player();
+    } else {
+        tracing::info!(
+            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; DARNER_DS_HAPTICS=0 disables)"
+        );
     }
-    tracing::info!(
-        gain_db = format_args!(
-            "{:.1}",
-            20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
-        ),
-        log = LOG.load(Ordering::Relaxed),
-        "haptics: the PadHaptics submix goes to the DualSense's actuators (DARNER_DS_HAPTICS, DARNER_HAPTICS_GAIN_DB, DARNER_HAPTICS_LOG)"
-    );
+}
+
+// The wake on a pad's connection, the endpoint scan that skips a failing
+// endpoint and the null mix format checks are ported from larp (larpcity),
+// commit c2549c2.
+
+/// Counts wakes of the player's wait between looks for the controller.
+#[cfg(windows)]
+static WAKE_SEQ: Mutex<u64> = Mutex::new(0);
+#[cfg(windows)]
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(windows)]
+fn wake_seq() -> u64 {
+    *WAKE_SEQ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ends the player's wait between looks for the controller at once.
+#[cfg(windows)]
+fn wake_player() {
+    let mut seq = WAKE_SEQ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *seq = seq.wrapping_add(1);
+    WAKE.notify_all();
+}
+
+/// Waits `timeout`, or until a wake after the count `since_seq`.
+#[cfg(windows)]
+fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
+    let guard = WAKE_SEQ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = WAKE.wait_timeout_while(guard, timeout, |seq| {
+        *seq == since_seq && !STOPPING.load(Ordering::Acquire)
+    });
+}
+
+/// Called by [`super::playstation`] when a PlayStation pad connects: starts
+/// the player for a pad that was asleep or unplugged at startup (bb3ce1d), and
+/// has a running player look for the controller's endpoint at once instead of
+/// waiting out its 3-second retry sleep (a re-plugged pad resumes at once).
+#[cfg(windows)]
+pub(super) fn on_playstation_connected() {
+    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+        start_player();
+        wake_player();
+    }
 }
 
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, interleave, lock};
+    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -380,14 +519,17 @@ mod player {
             return;
         }
         let mut announced = false;
-        loop {
+        while !STOPPING.load(Ordering::Acquire) {
+            let before_probe = super::wake_seq();
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
                 Ok(Some((device, name))) => {
                     announced = false;
                     // SAFETY: as above.
                     if let Err(e) = unsafe { play(&device, &name) } {
-                        tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+                        if !STOPPING.load(Ordering::Acquire) {
+                            tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+                        }
                     }
                 }
                 Ok(None) if !announced => {
@@ -402,13 +544,42 @@ mod player {
             if let Some(ring) = lock().as_mut() {
                 ring.clear();
             }
-            std::thread::sleep(Duration::from_secs(3));
+            if STOPPING.load(Ordering::Acquire) {
+                break;
+            }
+            super::wait_for_retry(before_probe, Duration::from_secs(3));
         }
     }
 
     /// Whether an endpoint name is the controller's.
     pub(super) fn is_dualsense(name: &str) -> bool {
         name.contains("DualSense") || name.contains("Wireless Controller")
+    }
+
+    /// Picks the first matching DualSense candidate whose probed channel count
+    /// is 4, skipping non-DualSense endpoints and any candidate whose probe
+    /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
+    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    where
+        I: IntoIterator<Item = (D, String)>,
+        F: FnMut(&D, &str) -> Result<u16, E>,
+        E: std::fmt::Display,
+    {
+        for (device, name) in candidates {
+            if !is_dualsense(&name) {
+                continue;
+            }
+            match probe_channels(&device, &name) {
+                Ok(4) => return Some((device, name)),
+                Ok(channels) => {
+                    tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
+                }
+                Err(error) => {
+                    tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
+                }
+            }
+        }
+        None
     }
 
     /// The controller's endpoint: a render endpoint by its name, with 4 channels.
@@ -419,8 +590,12 @@ mod player {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-            for i in 0..list.GetCount()? {
-                let device = list.Item(i)?;
+            let count = list.GetCount()?;
+            let mut candidates = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let Ok(device) = list.Item(i) else {
+                    continue;
+                };
                 let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
                     continue;
                 };
@@ -434,18 +609,18 @@ mod player {
                     String::new()
                 };
                 let _ = PropVariantClear(&mut value);
-                if !is_dualsense(&name) {
-                    continue;
-                }
+                candidates.push((device, name));
+            }
+            Ok(select_endpoint(candidates, |device, _| {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
+                if format.is_null() {
+                    return Ok(0);
+                }
                 let channels = (*format).nChannels;
                 CoTaskMemFree(Some(format as *const _));
-                if channels == 4 {
-                    return Ok(Some((device, name)));
-                }
-            }
-            Ok(None)
+                Ok::<u16, windows::core::Error>(channels)
+            }))
         }
     }
 
@@ -455,6 +630,10 @@ mod player {
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
+            if format.is_null() {
+                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
+                return Ok(());
+            }
             let f = *format;
             let float = f.wFormatTag == FLOAT_TAG
                 || (f.wFormatTag == EXTENSIBLE_TAG && f.cbSize >= 22 && {
@@ -502,8 +681,11 @@ mod player {
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
-            loop {
+            while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
+                if STOPPING.load(Ordering::Acquire) {
+                    break;
+                }
                 let padding = client.GetCurrentPadding()?;
                 if padding >= target {
                     continue;
@@ -559,6 +741,8 @@ mod player {
                     starved = 0;
                 }
             }
+            let _ = client.Stop();
+            Ok(())
         }
     }
 }
@@ -622,5 +806,73 @@ mod tests {
         ));
         assert!(player::is_dualsense("Speakers (Wireless Controller)"));
         assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
+    }
+
+    // Ported from larp (larpcity), commit c2549c2.
+    #[cfg(windows)]
+    #[test]
+    fn endpoint_selection_skips_failing_and_stereo_endpoints_to_reach_usb_4ch() {
+        let candidates = vec![
+            (0u32, "Speakers (Realtek(R) Audio)".to_owned()),
+            (1u32, "Speakers (Wireless Controller)".to_owned()),
+            (2u32, "Headset (Wireless Controller)".to_owned()),
+            (3u32, "Speakers (DualSense Wireless Controller)".to_owned()),
+        ];
+        let picked = player::select_endpoint(candidates, |&id, _| match id {
+            1 => Err("AUDCLNT_E_DEVICE_INVALIDATED"),
+            2 => Ok(2),
+            3 => Ok(4),
+            other => panic!("non-DualSense endpoint {other} should not be probed"),
+        });
+        assert_eq!(
+            picked,
+            Some((3u32, "Speakers (DualSense Wireless Controller)".to_owned()))
+        );
+
+        // When every matching candidate fails or is non-4-channel, returns None cleanly.
+        let none = player::select_endpoint(
+            vec![
+                (10u32, "Speakers (Wireless Controller)".to_owned()),
+                (11u32, "Headset (DualSense Wireless Controller)".to_owned()),
+            ],
+            |&id, _| if id == 10 { Err("unavailable") } else { Ok(2) },
+        );
+        assert_eq!(none, None);
+    }
+
+    // Ported from larp (larpcity), commit c2549c2.
+    #[cfg(windows)]
+    #[test]
+    fn wake_player_interrupts_reconnect_wait_promptly() {
+        use std::time::{Duration, Instant};
+
+        let seq = wake_seq();
+        let waker = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            wake_player();
+        });
+        let started = Instant::now();
+        wait_for_retry(seq, Duration::from_secs(3));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "retry wait should wake promptly on a reconnect"
+        );
+        waker.join().unwrap();
+    }
+
+    // Ported from larp (larpcity), commit bb3ce1d.
+    #[test]
+    fn haptics_env_parser_trims_whitespace() {
+        assert_eq!(parse_haptics_setting(None), HapticsSetting::Auto);
+        assert_eq!(parse_haptics_setting(Some("")), HapticsSetting::Auto);
+        assert_eq!(parse_haptics_setting(Some("   ")), HapticsSetting::Auto);
+        assert_eq!(parse_haptics_setting(Some("0")), HapticsSetting::Off);
+        // Windows cmd `set DARNER_DS_HAPTICS=0 && ...` leaves a trailing space.
+        assert_eq!(parse_haptics_setting(Some("0 ")), HapticsSetting::Off);
+        assert_eq!(parse_haptics_setting(Some(" off ")), HapticsSetting::Off);
+        assert_eq!(parse_haptics_setting(Some("FALSE")), HapticsSetting::Off);
+        assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
+        assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
+        assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
     }
 }

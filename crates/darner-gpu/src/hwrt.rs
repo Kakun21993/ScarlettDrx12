@@ -48,6 +48,8 @@ mod ported_core_rt;
 // (the port source's structure memory: in place, compacted; `DARNER_PORTED_CORE_RTMEM=1`)
 #[path = "ported_core_rtmem.rs"]
 mod ported_core_rtmem;
+pub(crate) mod census;
+pub mod larp;
 
 /// `DARNER_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The title's `XboxBvhBuilder` calls (`darner-hle`'s `xboxbvh` module, in
@@ -180,6 +182,17 @@ pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
 pub(crate) fn supported(device: &ID3D12Device) -> bool {
     raytracing_tier(device).0 >= D3D12_RAYTRACING_TIER_1_1.0
         && device.cast::<ID3D12Device5>().is_ok()
+}
+
+/// [`supported`] on the host card, for the F1 menu's HARDWARE choice; asked once. `None`
+/// before the host device exists: the choice stays offered.
+pub(crate) fn card_supported() -> Option<bool> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return Some(on);
+    }
+    let host = crate::host::host_made()?;
+    Some(*ON.get_or_init(|| supported(&host.device)))
 }
 
 /// Whether hardware RT is both requested and active on the host GPU.
@@ -1273,13 +1286,28 @@ static LEDGER: Ledger = Ledger {
 struct BlasMemory {
     bytes: u64,
     evicted: std::sync::atomic::AtomicBool,
+    /// Replaced by its compacted copy: counted awaiting release
+    /// (`COMPACT[6]`) until it goes.
+    replaced: std::sync::atomic::AtomicBool,
     ledger: &'static Ledger,
 }
 
 impl BlasMemory {
     fn new(bytes: u64, ledger: &'static Ledger) -> Self {
         ledger.alive.fetch_add(bytes, Ordering::Relaxed);
-        BlasMemory { bytes, evicted: std::sync::atomic::AtomicBool::new(false), ledger }
+        BlasMemory {
+            bytes,
+            evicted: std::sync::atomic::AtomicBool::new(false),
+            replaced: std::sync::atomic::AtomicBool::new(false),
+            ledger,
+        }
+    }
+
+    /// Replaced by its compacted copy.
+    fn replace(&self) {
+        if !self.replaced.swap(true, Ordering::Relaxed) {
+            COMPACT[6].fetch_add(self.bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1289,6 +1317,9 @@ impl Drop for BlasMemory {
         self.ledger.freed.fetch_add(self.bytes, Ordering::Relaxed);
         if self.evicted.load(Ordering::Relaxed) {
             self.ledger.freed_evicted.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+        if self.replaced.load(Ordering::Relaxed) {
+            COMPACT[6].fetch_sub(self.bytes, Ordering::Relaxed);
         }
     }
 }
@@ -1766,6 +1797,190 @@ struct BlasQueue {
 /// BLAS not built yet at the last line (the card's count).
 static BUDGET: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+// ---------------------------------------------------------------------------
+// BLAS compaction (DARNER_HW_RT_COMPACT)
+// ---------------------------------------------------------------------------
+
+// A BLAS takes the prebuild's largest size; once built, the card can say how
+// small it can be, and a copy in the compacting mode makes it that small.
+// Smaller structures fill the BLAS budget later, so fewer are evicted and
+// built again. Which structures: those built without ALLOW_UPDATE (no refit
+// reads or writes them: a refit needs ALLOW_UPDATE on its source and its
+// destination, `flush_blas_waves`), each into a buffer of its own that is
+// never built again in place (so the size read back is that of the only tree
+// it ever held), and only where the compacted size frees at least one 64 KiB
+// unit ([`worth_compacting`]). The size is read back once the list that
+// built it has run its last time ([`CompactSizes`]); the copy is recorded in
+// a later list within a per-frame budget ([`CompactQueue`]); the console
+// addresses that named the large one name the small one in the lookup table
+// when that list is recorded, and in what top levels are given (`show`) when
+// it is submitted. The large one goes as any replaced structure: past the
+// fences of the lists and top levels that may still name it.
+
+/// `DARNER_HW_RT_COMPACT=1` (off by default): bottom levels compacted after
+/// their build.
+fn compact_on() -> bool {
+    let on = crate::asked_for!("DARNER_HW_RT_COMPACT");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if on {
+        SAID.call_once(|| {
+            tracing::info!(
+                "hardware RT: BLASes built without ALLOW_UPDATE are compacted after their build (DARNER_HW_RT_COMPACT=1; \
+                 per frame {COMPACTS_PER_FRAME} copies / {} MB)",
+                COMPACT_BYTES_PER_FRAME >> 20
+            )
+        });
+    }
+    on
+}
+
+/// Compactions recorded per frame, at most (at least one is always given).
+const COMPACTS_PER_FRAME: u32 = 256;
+/// Bytes of the structures they read per frame, at most.
+const COMPACT_BYTES_PER_FRAME: u64 = 64 << 20;
+
+/// Whether a BLAS built with `base_flags` may be compacted: not refittable.
+fn compactable(base_flags: i32) -> bool {
+    const UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
+    base_flags & UPDATE == 0
+}
+
+/// Whether a structure of `size` bytes is worth copying into one of
+/// `compacted`: a size the card gave (not 0, not larger), and at least one
+/// 64 KiB unit freed (both placed and committed buffers take whole units).
+fn worth_compacting(size: u64, compacted: u64) -> bool {
+    compacted != 0 && compacted <= size && compacted.div_ceil(BLAS_HEAP_UNIT) < size.div_ceil(BLAS_HEAP_UNIT)
+}
+
+/// A built BLAS whose compacted size has come back.
+struct CompactReady<T> {
+    /// The console address it was built for.
+    key: u64,
+    item: T,
+    size: u64,
+    compacted: u64,
+    /// Counted once as deferred.
+    deferred: bool,
+}
+
+/// The BLASes waiting for their compaction, in the order their sizes came
+/// back, and the frame's budget.
+struct CompactQueue<T> {
+    ready: std::collections::VecDeque<CompactReady<T>>,
+    frame: u64,
+    count: u32,
+    bytes: u64,
+}
+
+impl<T> CompactQueue<T> {
+    const fn new() -> Self {
+        CompactQueue { ready: std::collections::VecDeque::new(), frame: u64::MAX, count: 0, bytes: 0 }
+    }
+
+    /// Those the budget of `frame` still admits (`most` copies, `most_bytes`
+    /// of their sources; one alone may pass it), oldest first; none passes
+    /// one older. How many were deferred for the first time.
+    fn take(&mut self, frame: u64, most: u32, most_bytes: u64) -> (Vec<CompactReady<T>>, u64) {
+        if frame != self.frame {
+            self.frame = frame;
+            self.count = 0;
+            self.bytes = 0;
+        }
+        let mut out = Vec::new();
+        while let Some(r) = self.ready.front() {
+            let fits = self.count == 0 || (self.count < most && self.bytes.saturating_add(r.size) <= most_bytes);
+            if !fits {
+                break;
+            }
+            self.count += 1;
+            self.bytes = self.bytes.saturating_add(r.size);
+            out.extend(self.ready.pop_front());
+        }
+        let mut deferred = 0;
+        for r in self.ready.iter_mut().filter(|r| !r.deferred) {
+            r.deferred = true;
+            deferred += 1;
+        }
+        (out, deferred)
+    }
+}
+
+/// `keys` of `map` that still name `old` now name `new`: those swapped.
+fn swap_in<T>(map: &mut HashMap<u64, Arc<T>>, keys: &[u64], old: &Arc<T>, new: &Arc<T>) -> Vec<u64> {
+    let mut swapped = Vec::new();
+    for &key in keys {
+        if let Some(entry) = map.get_mut(&key)
+            && Arc::ptr_eq(entry, old)
+            && !swapped.contains(&key)
+        {
+            *entry = new.clone();
+            swapped.push(key);
+        }
+    }
+    swapped
+}
+
+/// Compaction since the start: 0 BLASes compacted, 1 their bytes before,
+/// 2 after, 3 deferred by the per-frame budget, 4 sizes read back, 5 not
+/// compacted (too little to gain, or gone or built again meanwhile), 6 bytes
+/// of the large ones replaced and not freed yet (now).
+static COMPACT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The compacted sizes of one wave's BLASes, written by the card into
+/// `readback`; held by the list ([`HostList::hold`]) and read when it is
+/// reset after its last execution.
+struct CompactSizes {
+    readback: Option<ID3D12Resource>,
+    bucket: u64,
+    /// Each BLAS: its console address, its entry, its size.
+    items: Vec<(u64, std::sync::Weak<HostAs>, u64)>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for CompactSizes {}
+
+impl Drop for CompactSizes {
+    fn drop(&mut self) {
+        let Some(mgr) = manager() else { return };
+        let Some(rb) = self.readback.take() else { return };
+        let n = self.items.len();
+        let mut ready = Vec::new();
+        let mut ptr = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: n * 8 };
+        // SAFETY: a readback buffer of at least `n` u64 words, the list that
+        // copied into it reset after its last execution.
+        if unsafe { rb.Map(0, Some(&range), Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
+            // SAFETY: mapped above, `n` words.
+            let sizes = unsafe { std::slice::from_raw_parts(ptr.cast::<u64>(), n) };
+            for ((key, weak, size), &compacted) in self.items.drain(..).zip(sizes) {
+                // Built once into its own buffer: its list was submitted,
+                // so the size is that of its tree. A list never submitted
+                // left the readback as it was.
+                let built = weak.upgrade().is_some_and(|e| e.built.load(Ordering::Acquire));
+                if !built {
+                    COMPACT[5].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                COMPACT[4].fetch_add(1, Ordering::Relaxed);
+                if worth_compacting(size, compacted) {
+                    ready.push(CompactReady { key, item: weak, size, compacted, deferred: false });
+                } else {
+                    COMPACT[5].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // SAFETY: mapped above; nothing written.
+            unsafe { rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+        }
+        if !ready.is_empty() {
+            mgr.compact.lock().unwrap_or_else(|e| e.into_inner()).ready.extend(ready);
+        }
+        if let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb) {
+            retire_resource(over);
+        }
+    }
+}
+
 /// The remap table ([`REMAP_HLSL`]) of `cap` (a power of two) slots: `live`
 /// (console BLAS, host BLAS) by linear probing, those in `waiting` with host
 /// address 0 (the shader masks their instances: a brief miss, never a stale
@@ -2055,6 +2270,8 @@ struct ReadyBlas<'a> {
     source_gpu_va: u64,
     scratch_off: u64,
     postbuild: &'a [(u64, u32)],
+    /// Its compacted size is asked for ([`compact_on`], [`compactable`]).
+    compact: bool,
 }
 
 impl HostAs {
@@ -2092,6 +2309,9 @@ struct HostAs {
     /// (`DARNER_PORTED_CORE_RTMEM=1`) Where the card writes the compacted size of the build last
     /// recorded into it, when that build may be compacted ([`ported_core_rtmem`]); `None` else.
     compact: Mutex<Option<ported_core_rtmem::SizeSlot>>,
+    /// A BLAS: the console addresses `execute_copy` aliased to it, with
+    /// [`compact_on`]: those its compacted copy replaces it at too.
+    aliases: Mutex<Vec<u64>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2347,6 +2567,9 @@ struct HwRtManager {
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
     /// The BLAS budget in bytes and the frame it was looked at.
     blas_budget: Mutex<(u64, u64)>,
+    /// BLASes whose compacted size came back, waiting for their copy
+    /// ([`compact_on`]). Taken from before `as_map`, never held with it.
+    compact: Mutex<CompactQueue<std::sync::Weak<HostAs>>>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -2383,22 +2606,25 @@ fn lift_class(q: &darner_shader::emit::RayQueries) -> Option<usize> {
 
 /// A compute program's translation is there (`crate::pipeline`): one line
 /// for one with traversal loops, how many of them run on the card's ray
-/// tracing hardware and why the first that does not.
-pub(crate) fn note_program(container: &[u8], q: &darner_shader::emit::RayQueries) {
+/// tracing hardware, each refusal's reason with its count, and why the first
+/// that does not.
+pub(crate) fn note_program(container: &[u8], stage: darner_shader::HwStage, q: &darner_shader::emit::RayQueries) {
     if !requested() {
         return;
     }
     let Some(class) = lift_class(q) else { return };
+    census::program(container, stage, q);
     PROGRAMS[class].fetch_add(1, Ordering::Relaxed);
     tracing::info!(
         program = format_args!("{:08x}", darner_shader::emit::program_key(container)),
-        "ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), fell back: {}",
+        "ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), refused: {}, fell back: {}",
         q.lifted(),
         q.found(),
         q.lifted[0],
         q.found[0],
         q.lifted[1],
         q.found[1],
+        census::refusals(q, usize::MAX),
         q.why.as_deref().unwrap_or("none")
     );
 }
@@ -2410,9 +2636,38 @@ pub(crate) fn note_dispatch(q: &darner_shader::emit::RayQueries) {
     }
 }
 
+/// The counts the census's totals line is made of ([`census::Totals`]).
+fn census_totals() -> census::Totals {
+    let s = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let waiting = manager().map_or(0, |mgr| mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len());
+    census::Totals {
+        counts: [
+            s(0),
+            s(1),
+            s(2),
+            BUDGET[0].load(Ordering::Relaxed),
+            LRU[0].load(Ordering::Relaxed),
+            LRU[2].load(Ordering::Relaxed),
+            s(7),
+            COMPACT[0].load(Ordering::Relaxed),
+            COMPACT[1].load(Ordering::Relaxed),
+            COMPACT[2].load(Ordering::Relaxed),
+            COMPACT[3].load(Ordering::Relaxed),
+        ],
+        waiting,
+        bytes: s(14),
+        compacting: compact_on(),
+        awaiting: COMPACT[6].load(Ordering::Relaxed),
+    }
+}
+
 /// The lines of the log every five seconds, over `frames` frames.
 pub(crate) fn report_line(frames: f64) {
     if !requested() {
+        if census::on() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("DARNER_HW_RT_CENSUS=1 without DARNER_HW_RT=1: no census"));
+        }
         return;
     }
     let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -2421,6 +2676,16 @@ pub(crate) fn report_line(frames: f64) {
         "ray queries: lifted shaders {whole}, partly {partly}, fell back {none} (software); per frame \
          {dw:.1} dispatches all lifted, {dp:.1} partly, {dn:.1} none"
     );
+    if larp::on() {
+        if census::on() {
+            census::period(frames, larp::census_totals());
+        }
+        larp::report_line();
+        return;
+    }
+    if census::on() {
+        census::period(frames, census_totals());
+    }
     let Some(mgr) = manager() else {
         tracing::info!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
@@ -3449,6 +3714,7 @@ impl HwRtManager {
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
             blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
+            compact: Mutex::new(CompactQueue::new()),
         })
     }
 
@@ -3533,6 +3799,7 @@ impl HwRtManager {
             built: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             copied: std::sync::atomic::AtomicBool::new(false),
             compact: Mutex::new(None),
+            aliases: Mutex::new(Vec::new()),
         }))
     }
 
@@ -3839,6 +4106,7 @@ impl HwRtManager {
             built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             copied: std::sync::atomic::AtomicBool::new(false),
             compact: Mutex::new(None),
+            aliases: Mutex::new(Vec::new()),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -4136,7 +4404,7 @@ impl HwRtManager {
         }
         // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
         // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        unsafe { crate::barstat::rb(&list4,&[uav_barrier]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
         if ported_core_rtmem::on() {
             self.compacted_sizes(list, list4, wave);
@@ -4150,6 +4418,11 @@ impl HwRtManager {
                 b.store(true, Ordering::Release);
             }
         });
+        let compact: Vec<(u64, &Arc<HostAs>)> =
+            wave.iter().filter(|r| r.compact).map(|r| (r.dest_va, &r.dest_as)).collect();
+        if !compact.is_empty() {
+            self.ask_compacted_sizes(list, list4, &compact);
+        }
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
@@ -4174,6 +4447,159 @@ impl HwRtManager {
         if fallbacks > 0 {
             STATS[10].fetch_add(fallbacks, Ordering::Relaxed);
         }
+    }
+
+    /// The compacted sizes of `items` (console address, BLAS built in this
+    /// list before its last UAV barrier), read back once the list has run
+    /// its last time ([`CompactSizes`]).
+    fn ask_compacted_sizes(&self, list: &HostList, list4: &ID3D12GraphicsCommandList4, items: &[(u64, &Arc<HostAs>)]) {
+        let bytes = items.len() as u64 * 8;
+        let Some((sizes, sizes_va)) = self.lease(list, bytes) else { return };
+        let Some((readback, bucket)) = self.readback(bytes) else { return };
+        let vas: Vec<u64> = items.iter().map(|(_, a)| a.gpu_va).collect();
+        let desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            DestBuffer: sizes_va,
+            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+        };
+        // SAFETY: open list; the structures built behind the wave's UAV
+        // barrier, the lease (unordered access) and the readback kept on it.
+        unsafe {
+            list4.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, &vas);
+            crate::barstat::rb(&list4,&[crate::host::transition(
+                &sizes,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list4.CopyBufferRegion(&readback, 0, &sizes, 0, bytes);
+            crate::barstat::rb(&list4,&[crate::host::transition(
+                &sizes,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        list.keep(&readback);
+        list.hold(Box::new(CompactSizes {
+            readback: Some(readback),
+            bucket,
+            items: items.iter().map(|&(key, a)| (key, Arc::downgrade(a), a.size)).collect(),
+        }));
+    }
+
+    /// The compactions the frame's budget admits ([`CompactQueue`]),
+    /// recorded in `list`: each a compacting copy into a buffer of the size
+    /// the card gave. The console addresses that still name the large one
+    /// name the small one in `as_map` from now, and in what top levels are
+    /// given from `list`'s submission on (`show`); top levels given the
+    /// large one before hold it until they are built again ([`BlasRefs`]).
+    fn compact_work(&self, list: &HostList) {
+        let (taken, deferred) = {
+            let mut q = self.compact.lock().unwrap_or_else(|e| e.into_inner());
+            if q.ready.is_empty() {
+                return;
+            }
+            q.take(crate::frame::current(), COMPACTS_PER_FRAME, COMPACT_BYTES_PER_FRAME)
+        };
+        COMPACT[3].fetch_add(deferred, Ordering::Relaxed);
+        if taken.is_empty() {
+            return;
+        }
+        let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+            return;
+        };
+        let mut shown = Vec::new();
+        let mut built = Vec::new();
+        for r in taken {
+            let skip = || {
+                COMPACT[5].fetch_add(1, Ordering::Relaxed);
+            };
+            let Some(old) = r.item.upgrade() else {
+                skip();
+                continue;
+            };
+            let mut keys = vec![r.key];
+            keys.extend(old.aliases.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
+            // Built again, evicted or freed meanwhile: named nowhere.
+            let named = {
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                keys.iter().any(|k| map.get(k).is_some_and(|e| Arc::ptr_eq(e, &old)))
+            };
+            if !named {
+                skip();
+                continue;
+            }
+            let size = r.compacted.max(256).next_multiple_of(256);
+            let Ok(buffer) = create_blas_buffer(&self.device, size, false) else {
+                skip();
+                continue;
+            };
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+            name(&buffer, || format!("hwrt compacted Blas for console {:#x}", r.key));
+            // SAFETY: live resource.
+            let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+            STATS[14].fetch_add(size, Ordering::Relaxed);
+            let new = Arc::new(HostAs {
+                kind: AsKind::Blas,
+                buffer,
+                gpu_va,
+                size,
+                allow_update: false,
+                base_flags: old.base_flags,
+                update_scratch: 0,
+                geom_keys: old.geom_keys.clone(),
+                num_descs: old.num_descs,
+                refs: Mutex::new(None),
+                memory: Some(Arc::new(BlasMemory::new(size, &LEDGER))),
+                built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                copied: std::sync::atomic::AtomicBool::new(false),
+                // (A compacted copy is not compacted again.)
+                compact: Mutex::new(None),
+                aliases: Mutex::new(Vec::new()),
+            });
+            let swapped = {
+                let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
+                swap_in(&mut map, &keys, &old, &new)
+            };
+            if swapped.is_empty() {
+                skip();
+                continue;
+            }
+            list.keep(&old.buffer);
+            list.keep(&new.buffer);
+            // SAFETY: open list; the source built with ALLOW_COMPACTION in a
+            // list that has run, the destination of at least the size the
+            // card gave, both kept on the list.
+            unsafe {
+                list4.CopyRaytracingAccelerationStructure(
+                    new.gpu_va,
+                    old.gpu_va,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                );
+            }
+            if let Some(m) = &old.memory {
+                m.replace();
+            }
+            COMPACT[0].fetch_add(1, Ordering::Relaxed);
+            COMPACT[1].fetch_add(old.size, Ordering::Relaxed);
+            COMPACT[2].fetch_add(size, Ordering::Relaxed);
+            built.push(new.built.clone());
+            shown.extend(swapped.into_iter().map(|k| (k, new.shown())));
+        }
+        if built.is_empty() {
+            return;
+        }
+        // The copies complete before anything after them in the list (a
+        // top level built from them) reads them.
+        // SAFETY: open list.
+        unsafe {
+            crate::barstat::rb(&list4,&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        }
+        self.as_map_version.fetch_add(1, Ordering::Release);
+        self.show(list, shown);
+        list.at_submit(move || {
+            for b in &built {
+                b.store(true, Ordering::Release);
+            }
+        });
     }
 
     fn flush_blas_batch(
@@ -4204,7 +4630,7 @@ impl HwRtManager {
             .collect();
         if !to_read.is_empty() {
             // SAFETY: open list, pieces the list holds.
-            unsafe { list4.ResourceBarrier(&to_read) };
+            unsafe { crate::barstat::rb(&list4,&to_read) };
         }
         self.flush_blas_waves(list, list4, stage, prepared);
         let to_uav: Vec<D3D12_RESOURCE_BARRIER> = touched
@@ -4219,7 +4645,7 @@ impl HwRtManager {
             .collect();
         if !to_uav.is_empty() {
             // SAFETY: as above.
-            unsafe { list4.ResourceBarrier(&to_uav) };
+            unsafe { crate::barstat::rb(&list4,&to_uav) };
         }
     }
 
@@ -4256,7 +4682,7 @@ impl HwRtManager {
         // Ensure prior skinning/compute writes to VBs/IBs and prior BLAS builds
         // are visible to this batch.
         // SAFETY: open list.
-        unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        unsafe { crate::barstat::rb(&list4,&[uav_barrier]) };
 
         const ALLOW_UPDATE: i32 =
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
@@ -4293,6 +4719,8 @@ impl HwRtManager {
             if pb.was_update_req {
                 cur_base_flags |= ALLOW_UPDATE;
             }
+            // Never one that may be refitted, as source or destination ([`compactable`]).
+            let compact = compact_on() && blas_builds_on() && compactable(cur_base_flags);
 
             // Attempt a spec-compliant DXR 1.1 BLAS PERFORM_UPDATE refit when
             // source exists with ALLOW_UPDATE, identical base flags, and exact
@@ -4377,6 +4805,11 @@ impl HwRtManager {
                         true,
                     )
                 } else {
+                    // To be compacted (`DARNER_HW_RT_COMPACT`): built to allow it, into a
+                    // buffer of its own, never one built before in place.
+                    if compact {
+                        cur_base_flags |= ALLOW_COMPACT;
+                    }
                     let build_flags =
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(cur_base_flags);
                     let allow_update = (cur_base_flags & ALLOW_UPDATE) != 0;
@@ -4410,7 +4843,7 @@ impl HwRtManager {
                         update_scratch,
                         geom_keys,
                         host_geoms.len() as u32,
-                        false,
+                        compact,
                     ) else {
                         continue;
                     };
@@ -4448,6 +4881,7 @@ impl HwRtManager {
                 source_gpu_va,
                 scratch_off,
                 postbuild: pb.postbuild,
+                compact: compact && !is_refit,
             });
         }
         self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
@@ -4565,6 +4999,9 @@ impl HwRtManager {
         if moved {
             // The remap table masks those waiting, names those built.
             self.as_map_version.fetch_add(1, Ordering::Release);
+        }
+        if compact_on() {
+            self.compact_work(list);
         }
         if go.is_empty() {
             return;
@@ -5235,7 +5672,7 @@ impl HwRtManager {
                 };
                 // SAFETY: open list, live buffers kept on list, the title's binding is set again after it (`bound`).
                 unsafe {
-                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                    crate::barstat::rb(&list4,std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
@@ -5245,7 +5682,7 @@ impl HwRtManager {
                     list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(5, used_va);
                     list4.Dispatch(n.div_ceil(64), 1, 1);
-                    list4.ResourceBarrier(&[
+                    crate::barstat::rb(&list4,&[
                         inst_to_read,
                         crate::host::transition(
                             &used_buf,
@@ -5254,7 +5691,7 @@ impl HwRtManager {
                         ),
                     ]);
                     list4.CopyBufferRegion(&readback, 0, &used_buf, 0, u64::from(cap) * 4);
-                    list4.ResourceBarrier(&[crate::host::transition(
+                    crate::barstat::rb(&list4,&[crate::host::transition(
                         &used_buf,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -5321,9 +5758,9 @@ impl HwRtManager {
                             ),
                         },
                     };
-                    list4.ResourceBarrier(&[uav_barrier, inst_to_uav]);
+                    crate::barstat::rb(&list4,&[uav_barrier, inst_to_uav]);
                 } else {
-                    list4.ResourceBarrier(&[uav_barrier]);
+                    crate::barstat::rb(&list4,&[uav_barrier]);
                 }
             }
             self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
@@ -5375,9 +5812,9 @@ impl HwRtManager {
                         };
                         // SAFETY: open list, buffers kept on list.
                         unsafe {
-                            list4.ResourceBarrier(&[to_src]);
+                            crate::barstat::rb(&list4,&[to_src]);
                             list4.CopyBufferRegion(rb, 0, &pool.stats, 0, 32);
-                            list4.ResourceBarrier(&[to_uav]);
+                            crate::barstat::rb(&list4,&[to_uav]);
                         }
                         (matched, missed, miss_va)
                     } else {
@@ -5459,7 +5896,7 @@ impl HwRtManager {
                     // copies here as below (common state, promoted).
                     unsafe {
                         list4.WriteBufferImmediate(2, words.as_ptr(), None);
-                        list4.ResourceBarrier(&[copy_dest_to_common(&sh.buffer)]);
+                        crate::barstat::rb(&list4,&[copy_dest_to_common(&sh.buffer)]);
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::dxr::note_answer("hardware", if info_type == 0 { "compacted" } else { "current" }, None, [size, 0, 0]);
@@ -5505,9 +5942,9 @@ impl HwRtManager {
             // SAFETY: open list, live buffers kept on list.
             unsafe {
                 list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
-                list4.ResourceBarrier(&[to_src]);
+                crate::barstat::rb(&list4,&[to_src]);
                 list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, bytes);
-                list4.ResourceBarrier(&[to_uav, copy_dest_to_common(&sh.buffer)]);
+                crate::barstat::rb(&list4,&[to_uav, copy_dest_to_common(&sh.buffer)]);
             }
         }
     }
@@ -5533,6 +5970,13 @@ impl HwRtManager {
                 // at `src` allocates a fresh buffer without mutating `dest`!
                 if is_blas {
                     self.show_copy(list, dest, src);
+                    if compact_on() {
+                        // Its compacted copy replaces it there too.
+                        let mut aliases = existing.aliases.lock().unwrap_or_else(|e| e.into_inner());
+                        if !aliases.contains(&dest) {
+                            aliases.push(dest);
+                        }
+                    }
                 }
                 map.insert(dest, existing);
                 STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -5548,6 +5992,10 @@ impl HwRtManager {
 }
 
 fn manager() -> Option<&'static HwRtManager> {
+    // (Not the earlier side in place of the ported one: [`larp::refused`].)
+    if larp::refused() {
+        return None;
+    }
     static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
         let host = host()?;
@@ -5572,10 +6020,23 @@ fn manager() -> Option<&'static HwRtManager> {
 /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`.
 pub fn prebuild_info(
     inputs: *const XboxBuildInputs,
-    _stream_desc: *const u8,
+    stream_desc: *const u8,
     out: *mut XboxPrebuildInfo,
 ) {
     if out.is_null() {
+        return;
+    }
+    // `DARNER_HW_RT_HOST=inplace`: the host's sizes of the inputs, scratch too.
+    if larp::on()
+        && let Some([result, scratch, update]) = larp::prebuild(inputs as u64, stream_desc as u64)
+    {
+        let answer = XboxPrebuildInfo {
+            result_data_max_size: result,
+            scratch_data_size: scratch,
+            update_scratch_data_size: update,
+        };
+        // SAFETY: checked non-null out pointer.
+        unsafe { out.write_unaligned(answer) };
         return;
     }
     // SAFETY: checked non-null out pointer.
@@ -5755,6 +6216,10 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
     if list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
+    if larp::on() {
+        larp::built(list, num_descs, descs.cast());
+        return;
+    }
     let mut builds = Vec::with_capacity(num_descs as usize);
     for i in 0..num_descs as usize {
         // SAFETY: title passed `num_descs` descriptors.
@@ -5836,6 +6301,10 @@ pub fn rehydrate_batched2(
     if num_descs == 0 {
         return S_OK;
     }
+    if larp::on() {
+        larp::rehydrated(list, num_descs, descs.cast());
+        return S_OK;
+    }
     if !rehydrate_on() {
         // Never built: the TLAS masks their instances (a BLAS not in the map).
         STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
@@ -5867,6 +6336,10 @@ pub fn rehydrate_batched2(
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure`.
 pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
     if list.is_null() || dest_va == 0 || src_va == 0 {
+        return;
+    }
+    if larp::on() {
+        larp::copied(list, dest_va, src_va, mode);
         return;
     }
     crate::list::record_hwrt(
@@ -5946,6 +6419,9 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
+    if larp::on() {
+        return larp::bind(list, console_tlas_va);
+    }
     let Some(mgr) = manager() else { return 0 };
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
@@ -5962,8 +6438,36 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     mgr.empty_tlas.gpu_va
 }
 
+/// [`tlas_gpu_va`], and the card address of that top level's instance array
+/// in the pool of hit-triangle positions, for a program that reads them
+/// (`DARNER_HW_RT_POSITIONS=1`, `darner_shader::emit::SLOT_HIT_ARRAYS`):
+/// `None` without the pool ([`larp::bind_with_array`]).
+pub(crate) fn tlas_with_array(list: &HostList, console_tlas_va: u64) -> (u64, Option<u64>) {
+    if larp::on()
+        && let Some((gpu, array)) = larp::bind_with_array(list, console_tlas_va)
+    {
+        return (gpu, Some(array));
+    }
+    (tlas_gpu_va(list, console_tlas_va), None)
+}
+
+/// The bytes of the pool of hit-triangle positions [`tlas_with_array`] gives
+/// arrays in (`darner_shader::emit::USER_HIT_POSITIONS`), 0 without it.
+pub(crate) fn hit_positions_bytes() -> u32 {
+    if larp::on() { larp::pool_size() } else { 0 }
+}
+
+/// The pool of hit-triangle positions' card address
+/// (`darner_shader::emit::SLOT_HIT_POOL`), `None` without it.
+pub(crate) fn hit_positions_pool() -> Option<u64> {
+    larp::on().then(larp::pool).flatten()
+}
+
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
+    if larp::on() {
+        return larp::view(console_tlas_va);
+    }
     let mgr = manager()?;
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
@@ -6026,6 +6530,8 @@ pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
     if spans.is_empty() {
         return;
     }
+    // `DARNER_HW_RT_HOST=inplace`: the prebuilt structures named there end.
+    larp::released(&spans.iter().map(|&(lo, hi)| (lo, hi - lo)).collect::<Vec<_>>());
     let Some(mgr) = manager() else { return };
     if crate::pagemap::on() {
         for &(lo, hi) in &spans {
@@ -6110,6 +6616,72 @@ mod tests {
         for kind in [1, 0x10, 7] {
             assert_eq!(postbuild_answer(kind, 0x1234), PostbuildAnswer::Skip);
         }
+    }
+
+    /// `DARNER_HW_RT_COMPACT`: only structures no refit reads or writes are
+    /// compacted, and only where a 64 KiB unit is freed by a size the card
+    /// could have given.
+    #[test]
+    fn only_structures_never_refitted_and_a_unit_smaller_are_compacted() {
+        use super::{compactable, worth_compacting};
+        use windows::Win32::Graphics::Direct3D12::*;
+        let f = |flags: &[D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS]| flags.iter().fold(0, |a, b| a | b.0);
+        assert!(compactable(f(&[D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE])));
+        assert!(compactable(f(&[D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION])));
+        assert!(!compactable(f(&[D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE])));
+        assert!(!compactable(f(&[
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+        ])));
+        const K: u64 = 64 << 10;
+        assert!(worth_compacting(4 * K, 3 * K));
+        assert!(worth_compacting(4 * K, K / 2));
+        assert!(!worth_compacting(4 * K, 3 * K + 1), "the same four units");
+        assert!(!worth_compacting(K, 256), "one unit either way");
+        assert!(!worth_compacting(4 * K, 0), "no size read");
+        assert!(!worth_compacting(4 * K, 5 * K), "larger than the structure");
+    }
+
+    /// Compactions go oldest first within the frame's count and bytes, at
+    /// least one a frame whatever its size; each deferred is counted once.
+    #[test]
+    fn compactions_keep_their_order_and_budget() {
+        use super::{CompactQueue, CompactReady};
+        let mut q: CompactQueue<u32> = CompactQueue::new();
+        for (key, size) in [(1, 60), (2, 30), (3, 500), (4, 10), (5, 10)] {
+            q.ready.push_back(CompactReady { key, item: key as u32, size, compacted: size / 2, deferred: false });
+        }
+        let keys = |v: Vec<CompactReady<u32>>| v.into_iter().map(|r| r.key).collect::<Vec<_>>();
+        let (taken, deferred) = q.take(1, 3, 100);
+        assert_eq!((keys(taken), deferred), (vec![1, 2], 3), "3 would pass the bytes; 4 never passes it");
+        let (taken, deferred) = q.take(1, 3, 100);
+        assert_eq!((keys(taken), deferred), (vec![], 0), "the frame's budget is spent; none counted twice");
+        let (taken, deferred) = q.take(2, 3, 100);
+        assert_eq!((keys(taken), deferred), (vec![3], 0), "alone in its frame, whatever its size");
+        let (taken, _) = q.take(3, 1, 100);
+        assert_eq!(keys(taken), vec![4]);
+        let (taken, _) = q.take(4, 3, 100);
+        assert_eq!(keys(taken), vec![5]);
+        assert!(q.ready.is_empty());
+    }
+
+    /// The swap: only the addresses that still name the large structure
+    /// name the compacted one; one built again (or freed) meanwhile keeps
+    /// what it names.
+    #[test]
+    fn the_compacted_structure_replaces_the_large_one_only_where_it_is_still_named() {
+        use super::swap_in;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        let (old, rebuilt, new) = (Arc::new(1u32), Arc::new(2u32), Arc::new(3u32));
+        let mut map = HashMap::from([(0x10, old.clone()), (0x20, old.clone()), (0x30, rebuilt.clone())]);
+        let swapped = swap_in(&mut map, &[0x10, 0x20, 0x30, 0x40, 0x10], &old, &new);
+        assert_eq!(swapped, vec![0x10, 0x20]);
+        assert!(Arc::ptr_eq(&map[&0x10], &new) && Arc::ptr_eq(&map[&0x20], &new));
+        assert!(Arc::ptr_eq(&map[&0x30], &rebuilt));
+        assert!(!map.contains_key(&0x40));
+        assert_eq!(Arc::strong_count(&old), 1, "the map holds the large one no more");
+        assert!(swap_in(&mut map, &[0x10], &old, &new).is_empty(), "swapped once");
     }
 
     /// The ranges a page-mapping copy unmapped, joined once: what is

@@ -278,6 +278,12 @@ pub(crate) struct ResourceDesc {
 
 #[cfg(windows)]
 impl ResourceDesc {
+    /// For logs (`crate::stagetimes::standwait`): dimension, width, height,
+    /// depth or array size, levels, format.
+    pub(crate) fn shape(&self) -> (u32, u64, u32, u16, u16, u32) {
+        (self.dimension, self.width, self.height, self.depth_or_array_size, self.mip_levels, self.format)
+    }
+
     /// The texture of this one's levels from `base` on.
     fn levels_from(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
@@ -633,10 +639,13 @@ impl Drop for Twin {
 
 /// Colour twins alive, depth textures with unordered access left without
 /// one, and the copies recorded into depth textures and into twins since
-/// the last frame-rate line.
+/// the last frame-rate line; then the marks left out since that line:
+/// depth targets bound only to test (`DARNER_TWIN_TEST_ONLY`), unordered
+/// views of twins named by pipelines that never store
+/// (`DARNER_TWIN_READ_UAV`).
 #[cfg(windows)]
-pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Depth planes drawn from their twins by the pass since the last
 /// frame-rate line; and since the start, how often a depth plane's twin
@@ -1090,10 +1099,10 @@ pub(crate) fn casting_support() -> (bool, bool) {
 pub(crate) fn alias_share() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("DARNER_ALIAS_SHARE").unwrap_or_default();
-        let on = match asked.as_str() {
-            "force" => true,
-            "1" => {
+        let asked = std::env::var("DARNER_ALIAS_SHARE").ok();
+        let on = match share_asked(asked.as_deref()) {
+            ShareAsked::Force => true,
+            ShareAsked::WhereAllowed => {
                 let build = windows_build();
                 let held = !on_wine() && build.is_some_and(|b| b < SHARE_FROM_BUILD);
                 if held {
@@ -1110,10 +1119,32 @@ pub(crate) fn alias_share() -> bool {
                 }
                 !held && !unmapped
             }
-            _ => false,
+            ShareAsked::Off => false,
         };
         on && casting_support().1
     })
+}
+
+/// What `DARNER_ALIAS_SHARE` asks for.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShareAsked {
+    /// Any value but `1` and `force`.
+    Off,
+    /// Unset (the default) or `1`: on where the Windows build and the card's memory allow.
+    WhereAllowed,
+    /// `force`: on whatever the machine.
+    Force,
+}
+
+/// `DARNER_ALIAS_SHARE` as text (`None`: unset).
+#[cfg(windows)]
+fn share_asked(v: Option<&str>) -> ShareAsked {
+    match v.unwrap_or("1") {
+        "force" => ShareAsked::Force,
+        "1" => ShareAsked::WhereAllowed,
+        _ => ShareAsked::Off,
+    }
 }
 
 /// The first Windows build [`alias_share`] runs on (24H2).
@@ -2075,6 +2106,11 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// The title level its views start at, the levels before it lacking
+    /// bytes at the read the last submitted upload put in it; 0: the
+    /// view's own (`DARNER_FILLED_LEVELS`, `crate::texture::filled_on`).
+    /// Shared with its staging buffers.
+    pub(crate) filled_from: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -6886,7 +6922,7 @@ pub(crate) fn census(chunk: Option<usize>) -> [u64; 10] {
 /// an 8 GB card) while every texture made or freed waited for it. In
 /// chunks the counts are of textures alive at slightly different times,
 /// which is good enough for a memory line.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn walk_textures(chunk: Option<usize>, mut each: impl FnMut(usize, &Resource)) {
     use std::ops::Bound::{Excluded, Unbounded};
     let Some(chunk) = chunk.map(|c| c.max(1)) else {
@@ -6918,6 +6954,22 @@ fn walk_textures(chunk: Option<usize>, mut each: impl FnMut(usize, &Resource)) {
         }
         std::thread::yield_now();
     }
+}
+
+/// For the pool census (`crate::poolcensus`): the title memory (start and
+/// bytes of its console layout) of every title texture that has a host copy
+/// now, walked in chunks of 4,096 textures.
+#[cfg(windows)]
+pub(crate) fn host_copied_ranges(mut each: impl FnMut(u64, u64)) {
+    walk_textures(Some(4096), |_, r| {
+        if r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return;
+        }
+        let Some(bytes) = texture_layout(&r.desc).and_then(|t| layout_footprint(&r.desc, &t)).map(|f| f.size) else {
+            return;
+        };
+        each(r.data() as u64, bytes);
+    });
 }
 
 /// Host textures alive (the title's and the twins) and the bytes the host
@@ -6991,6 +7043,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            filled_from: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
@@ -7029,6 +7082,7 @@ impl HostTexture {
             serial,
             grown: Default::default(),
             holds: Default::default(),
+            filled_from: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: Some(footprint),
@@ -7057,6 +7111,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            filled_from: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
@@ -7382,6 +7437,10 @@ fn host_texture_as(
     reserved: bool,
     alias: Option<(usize, u64)>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<(crate::alias_rt::AliasFootprint, crate::alias_rt::OverflowLease)>)> {
+    let _timed = crate::makestall::begin(
+        crate::makestall::Kind::TexHostCopy,
+        desc.width.saturating_mul(u64::from(desc.height)).saturating_mul(u64::from(desc.depth_or_array_size)),
+    );
     try_host_texture(desc, state, clear, reserved, alias)
         .inspect_err(|err| {
             if let TextureAllocError::D3d(e) = err {
@@ -10533,7 +10592,7 @@ mod tests {
         // A list in which a shader writes the twin: closing it copies the
         // twin into the stencil plane.
         let list = host.new_list().unwrap();
-        assert!(list.twin_use(depth, true, true));
+        assert!(list.twin_use(depth, true, true, crate::twintrace::Trigger::UnorderedView));
         list.twins_written();
         list.close();
         host.execute(&[&list]);
@@ -10779,7 +10838,7 @@ mod tests {
         // A list in which a shader writes the twins: closing it draws the
         // depth plane's twin into the plane.
         let list = host.new_list().unwrap();
-        assert!(list.twin_use(depth, true, true));
+        assert!(list.twin_use(depth, true, true, crate::twintrace::Trigger::UnorderedView));
         list.twins_written();
         list.close();
         host.execute(&[&list]);
@@ -12322,11 +12381,14 @@ mod alias_share_tests {
     }
 
     #[test]
-    fn the_switch_is_off_unless_set_to_one() {
-        // (Read once for the process: only the default can be checked here.)
-        if std::env::var_os("DARNER_ALIAS_SHARE").is_none() {
-            assert!(!alias_share());
-        }
+    fn the_switch_is_on_where_allowed_unless_set_otherwise() {
+        // (Whether the machine allows it is read once for the process from Windows and the
+        // card: only what the text asks for is checked here.)
+        assert_eq!(share_asked(None), ShareAsked::WhereAllowed);
+        assert_eq!(share_asked(Some("1")), ShareAsked::WhereAllowed);
+        assert_eq!(share_asked(Some("force")), ShareAsked::Force);
+        assert_eq!(share_asked(Some("0")), ShareAsked::Off);
+        assert_eq!(share_asked(Some("")), ShareAsked::Off);
     }
 
     #[test]

@@ -2,23 +2,46 @@
 //! one, replaced whole at their boundary, the title's lines in the title's
 //! order, with a piece of the layer's buffers where the title had the
 //! buffer's memory (`darner_gpu::pieces`, whose comment says what a piece
-//! is, when it is made, filled and released).
+//! is, when it is made, filled and released). Placed two ways, both off by
+//! default (and then nothing here is placed):
+//! - [`install`] (the port source's title hooks, `crate::hooks`, with
+//!   `DARNER_PORTED_HOOKS` / `DARNER_PORTED_CORE_HOOKS` part `bufobj`): as the
+//!   port source places them, the write-combined heap's events told inside
+//!   ([`wcheap_hooked`]); the range is reserved with the arena
+//!   (`crate::hooks` `pager_init`); addresses stored as given.
+//! - [`install_with_title_pager`] (`DARNER_PIECES=1`), adapted to the title's
+//!   own pager, whose two windows are apart (the port source publishes one
+//!   arena as both):
+//! - The window move the title does (window A to B) is kept where the port
+//!   source's replacements could leave it out: a buffer with no piece gets the GPU
+//!   address the title gave it, and the root view setters still move an
+//!   address in window A to B. Piece addresses lie in neither window.
+//! - A buffer's memory "in the arena" is memory in window A (an address in
+//!   window B is taken at its window-A address); that test is
+//!   `darner_gpu::pieces::make`'s.
+//! - The piece range is reserved at the pager's init (by `stream_pager`'s
+//!   detour, [`reserve`]), above the title's window, not by its allocator.
+//! - The releases are told by `stream_pager`'s detours of the title's
+//!   pager; a buffer object's end by the detour of `gbuf_release` here
+//!   (the port source: in its write-combined heap hooks).
+//! - The write-combined heap's events of a creation and of a lock are told
+//!   only where [`wcheap_hooked`] says its hooks are placed.
 //!
 //! On the console a buffer's memory is the GPU's too, and the title gives
 //! the GPU a buffer's memory address moved from its CPU window to its GPU
-//! window. Here a buffer whose memory lies in the streaming arena is read
-//! by the card in a piece, at the piece's address:
+//! window. Here a buffer whose memory lies in window A is read by the card
+//! in a piece, at the piece's address:
 //! - `gbuf_create_resource` (the one writer of +0x18 and +0x38 for created
-//!   and placed buffers): +0x38 is the piece's address for memory in the
-//!   arena, the memory's own otherwise; given a piece's address as the
-//!   memory (the compute graph's constants, below), +0x18 is the piece's
-//!   system copy. The resource object, a constant-view record (bind & 4)
-//!   and every view the title's callers make are made from +0x38. The
-//!   write-combined heap's events of a creation (`darner_gpu::wcheap`)
-//!   are told inside, as its detour told them.
-//! - `gctx_set_root_srv`, `cctx_set_root_srv`: the address stored as given
-//!   (no window move), and passed on with its size
-//!   (`darner_gpu::rootsize`).
+//!   and placed buffers): +0x38 is the piece's address for memory in window
+//!   A, the memory moved to window B otherwise; given a piece's address as
+//!   the memory (the compute graph's constants, below), +0x18 is the
+//!   piece's system copy. The resource object, a constant-view record
+//!   (bind & 4) and every view the title's callers make are made from +0x38.
+//!   The write-combined heap's events of a creation (`darner_gpu::wcheap`)
+//!   are told inside, as its detour told them (with [`wcheap_hooked`]).
+//! - `gctx_set_root_srv`, `cctx_set_root_srv`: the address stored (with the
+//!   title's pager moved from window A to B as the title does; a piece's
+//!   stays), and passed on with its size (`darner_gpu::rootsize`).
 //! - The thirteen loads of +0x18 that feed the two setters read +0x38
 //!   (`darner_game::hooks::Load`): each is followed by a compare with the
 //!   context's stored address through the same register, and the size the
@@ -30,16 +53,19 @@
 //! - `tex_lock`: a buffer with no resource object is pointed at +0x18 (with
 //!   the offset the title adds), not at +0x38 moved back. Its texture and
 //!   format-44 paths keep the title's window tests; the write-combined
-//!   heap's event of a lock that succeeded is told inside.
+//!   heap's event of a lock that succeeded is told inside (with
+//!   [`wcheap_hooked`]).
 //!
-//! The table's entries are compared first, and any that differs stops the
-//! run before anything is written: half of these would bind a piece's
-//! address where the title reads memory, or memory where a piece is.
+//! The table's entries are compared first, and any that differs stops
+//! before anything is written: half of these would bind a piece's address
+//! where the title reads memory, or memory where a piece is.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use darner_game::hooks::{Function, Pieces};
+use darner_game::hooks::{Function, Hooks, Pieces};
+use darner_hle::heap_announce as log;
+use darner_hle::pieces as cards;
 
 /// The table of the build and where the image is.
 struct At {
@@ -52,6 +78,14 @@ static AT: OnceLock<At> = OnceLock::new();
 fn at() -> &'static At {
     AT.get().expect("set before the replacements are placed")
 }
+
+/// `gbuf_release` as it was.
+static BUFFER_RELEASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the replacements are placed for the title's own pager
+/// ([`install_with_title_pager`]): the pager's init may then reserve the
+/// piece range ([`reserve`]), and addresses are moved between its windows.
+static PLACED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the write-combined heap's events of a lock and of a creation
 /// are told (`crate::hooks::wcheap_final` placed the detours they go with).
@@ -99,16 +133,28 @@ impl At {
         let (a, size, b) = self.windows();
         if x >= b && x < b.wrapping_add(size) { x - b + a } else { x }
     }
-    /// `x` moved from window A to window B where it lies in A: the GPU
-    /// address the title gives memory of its pager's CPU window. The same
-    /// address where the two windows are one (the layer's allocator in the
-    /// pager's place publishes its arena as both) or are not set yet; with
-    /// the title's own pager (the replacements placed without the
-    /// allocator, `DARNER_PORTED_CORE_HOOKS` part `bufobj`) it is the
-    /// address the title's own code gave the buffer.
+    /// `x` moved from window A to window B where it lies in A, as the title's
+    /// `gbuf_create_resource` and root view setters move it: the GPU address
+    /// the title gives memory of its pager's CPU window. The same address
+    /// where the two windows are one (the layer's allocator in the pager's
+    /// place publishes its arena as both) or are not set yet; with the
+    /// title's own pager (the replacements placed without the allocator,
+    /// `DARNER_PORTED_CORE_HOOKS` part `bufobj`) it is the address the
+    /// title's own code gave the buffer.
     fn a_to_b(&self, x: u64) -> u64 {
         let (a, size, b) = self.windows();
         if x >= a && x < a.wrapping_add(size) { x - a + b } else { x }
+    }
+    /// A root view's address as stored: moved from window A to B with the
+    /// title's own pager ([`install_with_title_pager`]); as given otherwise
+    /// ([`install`], the port source's way).
+    fn root_address(&self, x: u64) -> u64 {
+        if PLACED.load(Ordering::Relaxed) { self.a_to_b(x) } else { x }
+    }
+    /// The memory a piece is made over: its window-A address with the
+    /// title's own pager; as given otherwise.
+    fn piece_memory(&self, x: u64) -> u64 {
+        if PLACED.load(Ordering::Relaxed) { self.b_to_a(x) } else { x }
     }
     /// `rdev_check_hresult_fatal_q(hr)`.
     fn check(&self, hr: i32) {
@@ -154,7 +200,7 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
 }
 
 /// The title's `gbuf_create_resource`, with the GPU address taken from
-/// where it is (a piece's for memory in the arena).
+/// where it is (a piece's for memory in window A).
 ///
 /// # Safety
 /// `buf` is a live buffer object; `init` null or its initial data.
@@ -195,12 +241,13 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         } else {
             get::<u64>(init + 0x10)
         };
-        // Where the GPU reads the bytes, and where the CPU has them.
+        // Where the GPU reads the bytes, and where the CPU has them; a piece
+        // is made over the memory's window-A address (with the title's pager).
         let mut piece = None;
-        let (gpu, system) = if darner_hle::pieces::holds(memory, 1) {
-            (memory, darner_hle::pieces::system(memory).unwrap_or(memory))
+        let (gpu, system) = if cards::holds(memory, 1) {
+            (memory, cards::system(memory).unwrap_or(memory))
         } else {
-            piece = darner_hle::pieces::make(buf, get::<usize>(buf), memory as usize, size as usize, bind);
+            piece = cards::make(buf, get::<usize>(buf), a.piece_memory(memory) as usize, size as usize, bind);
             (piece.unwrap_or_else(|| a.a_to_b(memory)), memory)
         };
         // SAFETY: the title's test, one argument.
@@ -222,7 +269,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
                     free(u64::from(mem_flags & 3), memory);
                 }
                 if let Some(piece) = piece {
-                    darner_hle::pieces::unmade(piece);
+                    cards::unmade(piece);
                 }
                 return false;
             }
@@ -256,8 +303,10 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
 }
 
 /// In place of `gctx_set_root_srv(context, address, size) -> size`: the
-/// context's transient page reference let go, then the address stored as
-/// given and its size (a dword), the view marked dirty.
+/// context's transient page reference let go, then the address stored
+/// (moved from window A to B, as the title does, with the title's own
+/// pager; as given otherwise) and its size (a dword),
+/// the view marked dirty.
 extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -> u64 {
     let a = at();
     let p = &a.p;
@@ -271,6 +320,7 @@ extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -
                 std::mem::transmute(a.f(p.calls.transient_page_release));
             release(context, page);
         }
+        let address = a.root_address(address);
         let size = u64::from(size as u32);
         put::<u64>(context + p.graphics_address_at, address);
         put::<u64>(context + p.graphics_size_at, size);
@@ -282,9 +332,11 @@ extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -
 
 /// In place of `cctx_set_root_srv(context, address, size) -> size`.
 extern "system" fn compute_root_view(context: usize, address: u64, size: u64) -> u64 {
-    let p = &at().p;
+    let a = at();
+    let p = &a.p;
     // SAFETY: the title's recording context, alive for this call.
     unsafe {
+        let address = a.root_address(address);
         let size = u64::from(size as u32);
         put::<u64>(context + p.compute_address_at, address);
         put::<u64>(context + p.compute_size_at, size);
@@ -352,7 +404,7 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
         let buffer = get::<usize>(source + 0x10);
         let mut init = [0u8; 0x28];
         if buffer != 0 {
-            let memory = darner_hle::pieces::alias_source(buffer, u64::from(size)).unwrap_or(get::<u64>(buffer + 0x18));
+            let memory = cards::alias_source(buffer, u64::from(size)).unwrap_or(get::<u64>(buffer + 0x18));
             init[0x10..0x18].copy_from_slice(&memory.to_le_bytes());
             init[0x18..0x20].copy_from_slice(&u64::from(size).to_le_bytes());
         } else {
@@ -495,14 +547,125 @@ unsafe fn lock_resource(lock: usize) -> bool {
     }
 }
 
+/// In place of `gbuf_release(buffer)`: a buffer over streamed memory ended,
+/// its piece with it (this is where the title ends a buffer object's
+/// resource, from every class's destructor and for an object it makes
+/// again); then the function runs.
+extern "system" fn buffer_released(buffer: usize) -> u64 {
+    // SAFETY: the function as it was, one argument; `rax` passed back.
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(BUFFER_RELEASE.load(Ordering::Acquire)) };
+    // SAFETY: the buffer the title passed, alive for this call: its memory
+    // at +0x18.
+    let memory = unsafe { get::<u64>(buffer + 0x18) };
+    cards::ended(buffer, at().b_to_a(memory) as usize);
+    original(buffer)
+}
+
+/// The window-A address of `x` (an address in window B moved there), for
+/// what the pager's detours tell; `x` itself before the replacements are
+/// placed.
+pub fn in_window_a(x: usize) -> usize {
+    AT.get().map_or(x, |a| a.b_to_a(x as u64) as usize)
+}
+
+/// Whether pieces are told the pager's releases and fills.
+pub fn told() -> bool {
+    PLACED.load(Ordering::Acquire)
+}
+
+/// The piece range, at the pager's init (`stream_pager`'s detour, after
+/// the title's function set its windows of `size` bytes): reserved, never
+/// backed, `size` bytes above the title's window (from 2^37, where the
+/// runtime puts nothing of the title's, to 2^40, under the title's address
+/// bits), by the system, which keeps it apart from every other
+/// reservation. Once; nothing before the replacements are placed.
+pub fn reserve(size: usize) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
+        PAGE_NOACCESS, VirtualAlloc2,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if !told() || size == 0 || DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: (1usize << 37) as *mut _,
+        HighestEndingAddress: ((1usize << 40) - 1) as *mut _,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: address space only, of our choosing in the range above; the
+    // parameter points at `requirements`, which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), size, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS, &mut parameter, 1)
+    };
+    if at.is_null() {
+        cards::not_reserved(size);
+        log::say(true, format_args!("pieces: no range of {size:#x} bytes above the title's window; no buffer gets a piece"));
+        return;
+    }
+    cards::open(at as usize, size);
+    log::info(format_args!("pieces: their addresses are {:#x}..{:#x} (reserved, never backed)", at as usize, at as usize + size));
+}
+
 /// Replaces the functions and rewrites the loads of the table for the build
 /// in the image at `base`, all or none: an entry that differs, or no table,
 /// stops the run. Reserves nothing (the range is reserved with the arena,
-/// `crate::hooks` `pager_init`). Call before the title runs.
+/// `crate::hooks` `pager_init`). Call before the title runs. The port
+/// source's way (`crate::hooks`); for the title's own pager,
+/// [`install_with_title_pager`].
 pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     let Some(p) = darner_game::hooks::hooks(blake3_hex).and_then(|h| h.pieces) else {
         return Err("no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound".into());
     };
+    let replacements = place(p, base)?;
+    tracing::debug!("pieces: {} replaced, {} loads read +0x38", replacements.join(", "), p.loads.len());
+    Ok(())
+}
+
+/// Replaces the functions and rewrites the loads of the build's table in
+/// the image at `base`, all or none: an entry that differs, or no table,
+/// places nothing and says so; then detours `gbuf_release` (without it a
+/// piece ends only when its object is made again or its memory is
+/// released). The piece range is reserved at the pager's init
+/// ([`reserve`]). Call before the title runs, with `DARNER_PIECES=1`.
+pub fn install_with_title_pager(hooks: &'static Hooks, base: usize) -> Result<(), String> {
+    let Some(p) = hooks.pieces else {
+        return Err("no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound".into());
+    };
+    let replacements = place(p, base)?;
+    PLACED.store(true, Ordering::Release);
+    let ends = match hooks.wcheap.map(|w| w.buffer_release) {
+        // SAFETY: as above.
+        Some(f) => match unsafe {
+            darner_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, buffer_released as *const () as usize, &BUFFER_RELEASE)
+        } {
+            Ok(()) => true,
+            Err(e) => {
+                log::say(true, format_args!("hook: gbuf_release at title+{:#x} not placed: {e}; no piece ends with its buffer object (pieces)", f.rva));
+                false
+            }
+        },
+        None => false,
+    };
+    log::info(format_args!(
+        "pieces (DARNER_PIECES=1): {} replaced, {} loads read +0x38, gbuf_release {}; the piece range is reserved at \
+         the pager's init, above the title's window",
+        replacements.join(", "),
+        p.loads.len(),
+        if ends { "detoured" } else { "not detoured" }
+    ));
+    Ok(())
+}
+
+/// The replacements and rewritten loads of `p` in the image at `base`, all
+/// or none (an entry that differs places nothing): the names replaced.
+fn place(p: Pieces, base: usize) -> Result<[&'static str; 6], String> {
     let replacements: [(&str, &Function, usize); 6] = [
         ("gbuf_create_resource", &p.create, create as *const () as usize),
         ("tex_lock", &p.lock, lock as *const () as usize),
@@ -520,20 +683,20 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         return Err(format!("the load at title+{:#x} is not the code the table names (pieces)", l.rva));
     }
     let _ = AT.set(At { p, base });
-    darner_hle::pieces::classes(base + p.globals.placed_vtable, base + p.globals.vertex_vtable);
+    cards::classes(base + p.globals.placed_vtable, base + p.globals.vertex_vtable);
     for l in p.loads {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, the bytes compared above, the same length; no title code
         // runs yet.
-        if let Err(e) = unsafe { darner_loader::patch(base + l.rva, l.old, l.new) } {
+        if let Err(e) = unsafe { darner_loader::detour::patch(base + l.rva, l.old, l.new) } {
             panic!("the load at title+{:#x} not rewritten after it was compared: {e}", l.rva);
         }
     }
-    tracing::debug!("hook: {} loads of a buffer's memory as a root view's address read +0x38 (pieces)", p.loads.len());
+    log::say(false, format_args!("hook: {} loads of a buffer's memory as a root view's address read +0x38 (pieces)", p.loads.len()));
     for (name, f, hook) in replacements {
         // SAFETY: as above, the entries compared above.
-        match unsafe { darner_loader::replace(base + f.rva, f.entry, hook) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (pieces)", f.rva),
+        match unsafe { darner_loader::detour::replace(base + f.rva, f.entry, hook) } {
+            Ok(()) => log::say(false, format_args!("hook: {name} at title+{:#x} replaced (pieces)", f.rva)),
             Err(e) => panic!(
                 "{name} at title+{:#x} not replaced after its entry was compared: {e}; the pieces would be half placed",
                 f.rva
@@ -541,5 +704,5 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
     darner_hle::rootsize::hooked();
-    Ok(())
+    Ok(replacements.map(|(name, ..)| name))
 }

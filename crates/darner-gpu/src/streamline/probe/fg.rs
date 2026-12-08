@@ -82,7 +82,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
     let mut frame = 0u64;
     let mut failed = Vec::new();
     for (name, output, mode, recreate) in phases {
-        crate::host::settle_for_fence();
+        crate::host::settle_for_fence(crate::host::Settler::Other);
         if recreate {
             resizing();
             host.drop_presenter();
@@ -168,7 +168,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
             host.present_planes(&fixture.base, SHADER_READ, None, frame, false).ok_or("present/resize failed")?;
             }
             let presented = Instant::now();
-            crate::host::settle_for_fence();
+            crate::host::settle_for_fence(crate::host::Settler::Other);
             let settled = Instant::now();
             // The production present path already calls GetState; a second call would drain counts.
             let now_shown=FG_SHOWN_ALL.load(Relaxed);
@@ -233,7 +233,7 @@ fn run(size: [u32; 2], frames: u32, lifecycle: bool, focus_wait: std::time::Dura
         resizing();
         *lock(&SUBMITTED)=None;
         lock(&HUD_SUBMITTED).clear();
-        crate::host::settle_for_fence();
+        crate::host::settle_for_fence(crate::host::Settler::Other);
     }
     if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
 }

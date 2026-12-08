@@ -103,7 +103,7 @@ Port-source paths are under `reference/port-source/`, with `*` for its crate pre
 | `OPT_LIST_REUSE`, `OPT_RELEASE_HELD` on | `perf_flags.rs:45-58` | `DARNER_OPT_LIST_REUSE`, `DARNER_OPT_RELEASE_HELD` | on | none | matched |
 | `OPT_COPY_BATCH`, `OPT_VIEW_MIRROR`, `FAST_HEAP_TABLES` on | `perf_flags.rs:27-43` | flags exist, nothing reads them | n/a | none | not ported |
 | Spare list states | `list.rs:294` | `DARNER_PORTED_SPARE_STATES` | off | `1` | profile |
-| 64-bit wait values | `list.rs:2400` | `DARNER_PORTED_WAIT_MASK` | off | `1` | profile |
+| 64-bit wait values | `list.rs:2400` | `DARNER_PORTED_WAIT_MASK` | on unless `0` | `1` | matched (the profile's `1` changes nothing) |
 | Value-watch thread | `queue.rs:145` | `DARNER_PORTED_VALUE_WATCH` | off | `1` | profile |
 | Query path | `query.rs:192` | `DARNER_PORTED_QUERIES` | off | `1` | profile; turns Darner's `DARNER_QUERIES` measurements off |
 | Stored runs | `shadow.rs:674` | `DARNER_PORTED_STORE_RUNS` | off | `1` | profile |
@@ -112,8 +112,9 @@ Port-source paths are under `reference/port-source/`, with `*` for its crate pre
 | Indirect records read directly | `indirect.rs:565` | `DARNER_INDIRECT_DIRECT` | off; play uses the clamp path (`DARNER_INDIRECT_WINDOW=1`, `DARNER_INDIRECT_BATCH=2`) | `1` | profile |
 | Wide dispatches split | `indirect.rs:406`, shader `lower.rs:3639` | `DARNER_PORTED_SPLIT` | off | `1` | profile |
 | Descriptor table fills hooked | `apps/*/src/run.rs:233` | `DARNER_TABLEFILL` (needs `DARNER_TABLE_SAME`, which play sets) | off | `1` | profile |
-| 8 recording threads | `apps/*/src/subrender.rs:622` | `DARNER_RECORD_THREADS` | 5 (the title's) | `8` | profile; turns off the title's async compute |
-| View rules (A8 family, clamped elements, first-mip views, in-texture, null channels, padded extent, sampler pad, typed stores, typeless float) | `crates/*-gpu/src/descriptor/host.rs`, `resource.rs` | `DARNER_PORTED_A8_FAMILY`, `_CLAMP_ELEMENTS`, `_FIRST_MIP_VIEWS`, `_IN_TEXTURE`, `_NULL_CHANNELS`, `_PADDED_EXTENT`, `_SAMPLER_PAD`, `_TYPED_STORES`, `_TYPELESS_FLOAT` | off | each `1` | profile |
+| 8 recording threads | `apps/*/src/subrender.rs:622` (Darner: `apps/darner/src/subrender_up.rs`) | `DARNER_RECORD_THREADS` | 5 (the title's) | `8` | profile; turns off the title's async compute |
+| View rules (A8 family, clamped elements, first-mip views, in-texture, padded extent, sampler pad, typed stores, typeless float) | `crates/*-gpu/src/descriptor/host.rs`, `resource.rs` | `DARNER_PORTED_A8_FAMILY`, `_CLAMP_ELEMENTS`, `_FIRST_MIP_VIEWS`, `_IN_TEXTURE`, `_PADDED_EXTENT`, `_SAMPLER_PAD`, `_TYPED_STORES`, `_TYPELESS_FLOAT` | off | each `1` | profile |
+| View rule: null channels | `crates/*-gpu/src/descriptor/host.rs` | `DARNER_PORTED_NULL_CHANNELS` | on unless `0` | `1` | matched (the profile's `1` changes nothing) |
 | Byte-offset buffer views | `byteviews.rs:73` | `DARNER_BYTE_VIEWS` (module has no callers) | n/a | none | not ported |
 
 ### Pipelines and shaders
@@ -134,7 +135,7 @@ Port-source paths are under `reference/port-source/`, with `*` for its crate pre
 | Replacement shader folder | `shader_replace.rs:243` | `DARNER_PORTED_SHADER_REPLACE` | off | none | n/a: needs the decompiled files; `DARNER_PORTED_SHADERS` stands in for it |
 | Translator rules: ANISO_LINEAR_MIP, BOUND_OFFSETS, BY_HASH, CORNER_BITS, COUNTED_LOOPS, FIXED, FLAT_GROUP, HALF_VIEWS, LIVE_EDGES, LIVE_QUADS, LOCAL_AS_IS, MASK_HIGH, MEET_FREE, PSV_INTERP, REORDERED_BOOLS, SINGLE_LATCHES, SITES, STALL_GUARD, UNREAD_DESCRIPTORS (and SPLIT above) | `crates/*-shader` | `DARNER_PORTED_<rule>` | off | each `1` | profile (shader cache key) |
 | Slot tables and view shifts | `lower.rs:9464`, `9700` | `DARNER_PORTED_SLOT_TABLES`, `DARNER_PORTED_VIEW_SHIFTS` | off | none | not ported: Darner's draw path never binds `t<SLOT_TABLES>` / `t<SLOT_SHIFTS>` |
-| Nothing left out (AMD glass pre-pass only on AMD) | `make.rs:1726` | `DARNER_LEAVE_OUT`; `DARNER_PORTED_AMD_GLASS_SKIP` | play leaves out `02384a60fda6f2d0,731a39171b568298` | AMD skip `1`; `DARNER_LEAVE_OUT` kept | conflict: play's left-out face and heat-haze passes are kept (`--set DARNER_LEAVE_OUT=` for none) |
+| Nothing left out (AMD glass pre-pass only on AMD) | `make.rs:1726` | `DARNER_LEAVE_OUT`; `DARNER_PORTED_AMD_GLASS_SKIP` | play leaves out `731a39171b568298` (the heat-haze pass) | AMD skip `1`; `DARNER_LEAVE_OUT` kept | conflict: play's left-out heat-haze pass is kept (`--set DARNER_LEAVE_OUT=` for none) |
 | NVIDIA shadow replace `auto` | `shader_replace.rs:705` | `DARNER_NVIDIA_SHADOW_REPLACE` | auto | none | matched (only applies with the folder) |
 
 ### Frame, picture and pacing
@@ -159,9 +160,10 @@ Port-source paths are under `reference/port-source/`, with `*` for its crate pre
 | Its console-instruction emulator | `crates/*-loader/src/crash.rs:354` | `DARNER_PORTED_CONSOLE_INSN` | Darner's | `1` | profile (Darner's `DARNER_PATCH_*` emulator patches then do not apply) |
 | TLS atexit a no-op | `kernel.rs:449` | `DARNER_PORTED_TLS_ATEXIT` | off | `1` | profile |
 | IME detached | `lifecycle.rs:253` | `DARNER_PORTED_IME_DETACH` | off | `1` | profile |
-| Threads on the better cores, largest L3 (`fast`) | `placement.rs:225-258` | `DARNER_PORTED_CORES_DEFAULT`, `DARNER_PORTED_CORES_ONE_L3` | play: `DARNER_TITLE_AFFINITY=free` | both `1` | conflict: the profile's `fast` replaces `TITLE_AFFINITY=free` (play notes `fast` measured 4.7 ms a frame slower on an i9-13900K) |
+| Threads on the better cores, largest L3 (`fast`) | `placement.rs:225-258` | `DARNER_PORTED_CORES_DEFAULT`, `DARNER_PORTED_CORES_ONE_L3` | play: `DARNER_TITLE_AFFINITY=free`; the largest-L3 mask is always used (`DARNER_PORTED_CORES_ONE_L3` does nothing now) | both `1` | conflict: the profile's `fast` replaces `TITLE_AFFINITY=free` (play notes `fast` measured 4.7 ms a frame slower on an i9-13900K) |
 | Title watchdog left running, fed while pipelines wait | `apps/*/src/run.rs:54-57`, `774-791` | `DARNER_TITLE_WATCHDOG`, `DARNER_PORTED_WATCHDOG_FEED` | Darner tells it to quit; no feed | `1`, `1` | conflict: the profile leaves it running (a stall of 30 s ends the run, as in the port source) |
-| XMA decode schedule, DSP convolution | `audio.rs:658`, `dsp.rs:384` | `DARNER_PORTED_XMA_SCHEDULE`, `DARNER_PORTED_DSP_CONVOLVE` | off | `1`, `1` | profile |
+| XMA decode schedule | `audio.rs:658` | `DARNER_PORTED_XMA_SCHEDULE` (does nothing now) | always on | `1` | matched (the schedule is always used) |
+| DSP convolution | `dsp.rs:384` | `DARNER_PORTED_DSP_CONVOLVE` | off | `1` | profile |
 | Audio mix-unlock hook | `apps/*/src/run.rs:223` | `DARNER_PORTED_HOOKS` | off | none | not ported without the hooks |
 | Mouse and keyboard: its routing, controls.ini, `auto` | `gameinput/mouse.rs:36-56` | `DARNER_PORTED_INPUT` (`DARNER_PORTED_CONTROLS` unset = auto) | Darner's | `1` | profile (replaces Darner's mouse and keyboard handling) |
 | Direct mouse camera | `mousehook.rs` | `DARNER_MOUSE_CAMERA` (with ported input) | direct | none | matched through `DARNER_PORTED_INPUT` |

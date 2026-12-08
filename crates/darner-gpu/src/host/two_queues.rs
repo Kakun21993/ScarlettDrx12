@@ -306,7 +306,6 @@ pub(crate) fn title() -> Option<(u32, u64)> {
 }
 
 /// The list type of the title queue whose submission this thread sends.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn title_kind() -> Option<u32> {
     TITLE.get().map(|t| t.0)
 }

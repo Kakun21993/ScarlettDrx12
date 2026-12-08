@@ -57,6 +57,32 @@ pub(crate) fn mode() -> u8 {
     })
 }
 
+/// Set once a dispatch of a compute program the host refused was dropped ([`guard`]).
+static GUARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A dispatch of a compute program the host refused (`shaders`, as named) was dropped:
+/// what it would have written (indirect arguments and counts among them) holds another
+/// frame's values or whatever the memory held, and the title's later indirect executions
+/// read it as made. From now on no execution is direct: every record is clamped before the
+/// GPU reads it (`crate::draw` takes [`mode`] as 0), so a record nothing wrote cannot run the
+/// card until the display driver resets. With the switch off (the default) every record is
+/// clamped already. Ported from CNF-Larp 2026-12-06e (`indirect.rs`, `guard`).
+pub(crate) fn guard(shaders: &str) {
+    if !GUARDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::error!(
+            shaders,
+            direct = mode(),
+            "indirect execution: a dispatch of a program the host refused was dropped; every indirect \
+             execution's records are clamped from now on (DARNER_INDIRECT_DIRECT no longer applies)"
+        );
+    }
+}
+
+/// Whether [`guard`] has been called.
+pub(crate) fn guarded() -> bool {
+    GUARDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`mode`] from the switch's value.
 fn parse(value: Option<&str>) -> u8 {
     match value.map(str::trim) {

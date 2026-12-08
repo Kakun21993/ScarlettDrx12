@@ -29,8 +29,20 @@
 //! Architecture Programmer's Manual (APM) vol. 3 (24594 rev. 3.39) and
 //! vol. 4 (26568 rev. 3.27), Intel SDM vol. 2 (325383-093), each cited where
 //! used; the decoding is in `console_insn_decode.rs`.
+//!
+//! The places a known build's hook tables name (`darner_game::hooks`, `console_places`) are
+//! rewritten before any thread of the title runs ([`replace_known`], `DARNER_PATCH_AT_LOAD`,
+//! on unless 0), with the code their first fault would get; every other place that still
+//! faults in the title's code is logged once with its offset and bytes, so that the table can
+//! be completed ([`note_place`]).
+//!
+//! Nothing is rewritten that this CPU runs ([`replaces`], one gate for both paths): on an AMD
+//! CPU with SSE4a, CLZERO and MONITORX the title's own instructions are the best
+//! implementation and never fault. The table's 6-byte wait places become `umonitor` and a
+//! timed `umwait` where the CPU has WAITPKG ([`wait_form`], `DARNER_WAIT_INSN`); `pause`
+//! burnt a core while one of the title's threads waited.
 
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
@@ -49,6 +61,7 @@ mod decode;
 #[path = "console_insn_ported.rs"]
 mod ported;
 
+use crate::{ConsoleKind, ConsolePlace};
 use decode::{ConsoleOnly, decode, extrq, insertq};
 
 /// Bytes of a block [`near`] gives: Windows' allocation granularity, so one
@@ -135,7 +148,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         return NOT_OURS;
     }
     count(at, what);
-    if rewrites(what) && rewrite(at, what, len) {
+    note_place(at, what, &code[..len.min(n)]);
+    // The same gate as at load (a CPU that runs the instruction never faults on it here).
+    let gated = kind_of(what).is_some_and(|kind| replaces(kind, Cpu::this()));
+    if gated && rewrites(what) && rewrite(at, what, len) {
         return CONTINUE;
     }
     // SAFETY: by the caller.
@@ -420,6 +436,16 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
     // A loop's `clzero; add rax, 0x40` only (7 bytes): its `cmp` and `jb` stay where they are,
     // so code that enters the loop at its condition still finds them.
     let len = if matches!(what, ConsoleOnly::ClzeroLoop { .. }) { 7 } else { len };
+    // SDM vol. 2B, PAUSE: F3 90. The third byte a nop (90).
+    let in_place = matches!(what, ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx).then_some(&[0xf3, 0x90, 0x90][..]);
+    replace(at, len, in_place, |to| stub(what, to, at + len))
+}
+
+/// Rewrites the `len` bytes at `at`: to `in_place` (of `len` bytes), or else to a jump to the
+/// code `body` makes for the address it is given in our block (code that ends in its own jump
+/// back), the rest of the `len` bytes `nop`s. True once the place runs the new code (or
+/// another thread rewrote it first).
+fn replace(at: usize, len: usize, in_place: Option<&[u8]>, body: impl FnOnce(usize) -> Option<Vec<u8>>) -> bool {
     struct Rewriting;
     impl Drop for Rewriting {
         fn drop(&mut self) {
@@ -428,20 +454,23 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
     }
     REWRITING.set(true);
     let _rewriting = Rewriting;
-    let in_place = matches!(what, ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx);
     // A new block is looked for without the lock, which every fault takes: the search can
     // take thousands of tries. A block not needed after all is left unused.
     // (Its own statement: a guard in a statement lives to the statement's end.)
-    let needs_block = !in_place && patched().full_for(at);
+    let needs_block = in_place.is_none() && patched().full_for(at);
     let fresh = needs_block.then(|| near(at)).flatten();
     let mut p = patched();
     if p.has(at) {
         return true;
     }
-    let new = match what {
-        // SDM vol. 2B, PAUSE: F3 90. The third byte a nop (90).
-        ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => vec![0xf3, 0x90, 0x90],
-        _ => {
+    let new = match in_place {
+        Some(new) => {
+            if new.len() != len {
+                return false;
+            }
+            new.to_vec()
+        }
+        None => {
             if p.full_for(at) {
                 let Some(block) = fresh else {
                     return false;
@@ -449,9 +478,12 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
                 (p.block, p.used) = (block, 0);
             }
             let to = p.block + p.used;
-            let (Some(body), Some(entry)) = (stub(what, to, at + len), jump(at, to)) else {
+            let (Some(body), Some(entry)) = (body(to), jump(at, to)) else {
                 return false;
             };
+            if body.len() > MAX_STUB || len < entry.len() {
+                return false;
+            }
             // SAFETY: our own block, unused from `to` on: nothing runs it yet.
             unsafe {
                 std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
@@ -463,7 +495,8 @@ fn rewrite(at: usize, what: ConsoleOnly, len: usize) -> bool {
             new
         }
     };
-    // SAFETY: `at` holds the `len` bytes of `what`, which were just decoded there.
+    // SAFETY: `at` holds `len` bytes of the title's instructions, just decoded there (from a
+    // fault) or compared with a build's table (at load).
     unsafe { put(&mut p.sites, at, &new) }
 }
 
@@ -602,6 +635,374 @@ fn extrq_stub(dst: u8, len: u8, idx: u8) -> Option<Vec<u8>> {
     Some(c)
 }
 
+/// What this CPU has of the console's instructions, and of Intel's user-mode waits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Cpu {
+    /// SSE4a (`extrq`, `insertq`): CPUID 0x80000001 ECX bit 6.
+    sse4a: bool,
+    /// CLZERO: CPUID 0x80000008 EBX bit 0.
+    clzero: bool,
+    /// MONITORX (`monitorx`, `mwaitx`): CPUID 0x80000001 ECX bit 29.
+    monitorx: bool,
+    /// WAITPKG (`umonitor`, `umwait`, `tpause`): CPUID 7.0 ECX bit 5.
+    waitpkg: bool,
+}
+
+impl Cpu {
+    fn this() -> Cpu {
+        use std::arch::x86_64::{__cpuid, __cpuid_count};
+        static CPU: OnceLock<Cpu> = OnceLock::new();
+        *CPU.get_or_init(|| {
+            let ext = __cpuid(0x8000_0000).eax;
+            let e1 = if ext >= 0x8000_0001 { __cpuid(0x8000_0001).ecx } else { 0 };
+            let e8 = if ext >= 0x8000_0008 { __cpuid(0x8000_0008).ebx } else { 0 };
+            Cpu {
+                sse4a: e1 & (1 << 6) != 0,
+                clzero: e8 & 1 != 0,
+                monitorx: e1 & (1 << 29) != 0,
+                waitpkg: __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ecx & (1 << 5) != 0,
+            }
+        })
+    }
+}
+
+/// Whether a place of `kind` is rewritten on `cpu`: only where the CPU lacks the instruction
+/// (where it has it, the title's code never faults there and stays exactly as it is). The one
+/// gate of [`replace_known`] and of the first fault, so that the two never disagree.
+fn replaces(kind: ConsoleKind, cpu: Cpu) -> bool {
+    match kind {
+        ConsoleKind::Insertq | ConsoleKind::Extrq => !cpu.sse4a,
+        ConsoleKind::ClzeroLoop => !cpu.clzero,
+        ConsoleKind::Monitorx | ConsoleKind::Mwaitx | ConsoleKind::MonitorxMov | ConsoleKind::MwaitxMov => !cpu.monitorx,
+    }
+}
+
+/// What the wait pair of the table's 6-byte places becomes on a CPU without MONITORX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitForm {
+    /// `umonitor rax` and a `umwait` until the `mwaitx`'s timeout, in stubs
+    /// ([`umonitor_stub`], [`umwait_stub`]).
+    Umwait,
+    /// `pause` and a no-op in place, as the first fault's rewrite.
+    Pause,
+}
+
+/// The [`WaitForm`] for `cpu` and `DARNER_WAIT_INSN` (`asked`: unset, `auto` or `umwait`:
+/// `umwait` where the CPU has WAITPKG; `pause`: the form before), and why.
+fn wait_form(cpu: Cpu, asked: Option<&str>) -> (WaitForm, &'static str) {
+    match asked.map(str::trim) {
+        Some("pause") => (WaitForm::Pause, "DARNER_WAIT_INSN=pause"),
+        _ if cpu.waitpkg => (WaitForm::Umwait, "this CPU has WAITPKG"),
+        _ => (WaitForm::Pause, "this CPU lacks WAITPKG"),
+    }
+}
+
+/// `mov rdx, [rdi]`: what follows each wait of the title's pair (the 6-byte kinds).
+const MOV_RDX_RDI: [u8; 3] = [0x48, 0x8b, 0x17];
+/// `mov ecx, 2; xor eax, eax`: what comes before the title's `mwaitx` (timer on, timeout in
+/// EBX), which [`umwait_stub`] relies on.
+const TIMED_MWAITX: [u8; 7] = [0xb9, 0x02, 0x00, 0x00, 0x00, 0x31, 0xc0];
+
+/// `umonitor rax` and the relocated `mov rdx, [rdi]` as code at `stub`, then a jump back past
+/// the 6 bytes at `at`. Registers and flags as `monitorx` leaves them (unchanged).
+fn umonitor_stub(at: usize, stub: usize) -> Option<Vec<u8>> {
+    let mut code = vec![0xf3, 0x0f, 0xae, 0xf0]; // umonitor rax
+    code.extend(MOV_RDX_RDI);
+    code.extend(jump(stub + code.len(), at + 6)?);
+    Some(code)
+}
+
+/// A `umwait` until EBX TSC ticks from now (the deadline of the `mwaitx` at `at`, timer on)
+/// and the relocated `mov rdx, [rdi]` as code at `stub`, then a jump back past the 6 bytes at
+/// `at`. Every register and the flags come out as `mwaitx` leaves them (unchanged): RAX, RCX,
+/// RDX and the flags are kept on the stack meanwhile (Windows has no red zone; no call).
+fn umwait_stub(at: usize, stub: usize) -> Option<Vec<u8>> {
+    let mut code = vec![
+        0x9c, // pushfq
+        0x50, // push rax
+        0x51, // push rcx
+        0x52, // push rdx
+        0x0f, 0x31, // rdtsc
+        0x48, 0xc1, 0xe2, 0x20, // shl rdx, 32
+        0x48, 0x09, 0xd0, // or rax, rdx
+        0x89, 0xd9, // mov ecx, ebx (zero-extended)
+        0x48, 0x01, 0xc8, // add rax, rcx
+        0x48, 0x89, 0xc2, // mov rdx, rax
+        0x48, 0xc1, 0xea, 0x20, // shr rdx, 32 (the deadline in edx:eax)
+        0x31, 0xc9, // xor ecx, ecx (C0.2)
+        0xf2, 0x0f, 0xae, 0xf1, // umwait ecx
+        0x5a, // pop rdx
+        0x59, // pop rcx
+        0x58, // pop rax
+        0x9d, // popfq
+    ];
+    code.extend(MOV_RDX_RDI);
+    code.extend(jump(stub + code.len(), at + 6)?);
+    Some(code)
+}
+
+/// Whether the places of the build's table are rewritten once the image is mapped and before
+/// any thread of the title runs ([`replace_known`]), each as its first fault would rewrite it.
+/// Then no thread can be inside one while it changes, which is why `insertq` is rewritten here
+/// although `DARNER_PATCH_SSE4A` stays off for the first-fault path: at standstill the
+/// title's `insertq` faulted about 3,300 times a second. On by default;
+/// `DARNER_PATCH_AT_LOAD=0` changes not one byte at load (the first-fault path is the same
+/// either way).
+fn patches_at_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PATCH_AT_LOAD").is_none_or(|v| v.to_string_lossy().trim() != "0"))
+}
+
+/// The title's image (base, size), from [`replace_known`]: a fault inside it is logged by its
+/// offset ([`note_place`]).
+static TITLE: OnceLock<(usize, usize)> = OnceLock::new();
+
+/// Places in the title's code already logged by [`note_place`] (a set of addresses, open
+/// addressing with relaxed atomics), and the lines written.
+static PLACES_SEEN: [AtomicUsize; 512] = [const { AtomicUsize::new(0) }; 512];
+static PLACES_LOGGED: AtomicUsize = AtomicUsize::new(0);
+const MOST_PLACES_LOGGED: usize = 256;
+
+fn kind_name(what: ConsoleOnly) -> &'static str {
+    match what {
+        ConsoleOnly::Clwb => "clwb",
+        ConsoleOnly::Clzero => "clzero",
+        ConsoleOnly::ClzeroLoop { .. } => "clzero loop",
+        ConsoleOnly::Rdpru => "rdpru",
+        ConsoleOnly::Monitorx => "monitorx",
+        ConsoleOnly::Mwaitx => "mwaitx",
+        ConsoleOnly::Rdpid(_) => "rdpid",
+        ConsoleOnly::Extrq { .. } => "extrq",
+        ConsoleOnly::Insertq { .. } => "insertq",
+        ConsoleOnly::Ud2 => "ud2",
+    }
+}
+
+/// The table's kind of `what`, for the forms [`replace_known`] rewrites.
+fn kind_of(what: ConsoleOnly) -> Option<ConsoleKind> {
+    match what {
+        ConsoleOnly::Insertq { reg: false, .. } => Some(ConsoleKind::Insertq),
+        ConsoleOnly::Extrq { src: None, .. } => Some(ConsoleKind::Extrq),
+        ConsoleOnly::Monitorx => Some(ConsoleKind::Monitorx),
+        ConsoleOnly::Mwaitx => Some(ConsoleKind::Mwaitx),
+        ConsoleOnly::ClzeroLoop { .. } => Some(ConsoleKind::ClzeroLoop),
+        _ => None,
+    }
+}
+
+/// The instruction a table place of `kind` holds, if `bytes` are that kind's form: the
+/// instruction alone, or for the 6-byte wait kinds the wait and [`MOV_RDX_RDI`].
+fn place_insn(kind: ConsoleKind, bytes: &[u8]) -> Option<ConsoleOnly> {
+    let (insn, want) = match kind {
+        ConsoleKind::MonitorxMov | ConsoleKind::MwaitxMov => {
+            if bytes.len() != 6 || bytes[3..] != MOV_RDX_RDI {
+                return None;
+            }
+            (&bytes[..3], if kind == ConsoleKind::MonitorxMov { ConsoleKind::Monitorx } else { ConsoleKind::Mwaitx })
+        }
+        _ => (bytes, kind),
+    };
+    let (what, n) = decode(insn)?;
+    (n == insn.len() && kind_of(what) == Some(want)).then_some(what)
+}
+
+/// The slot of [`Replaced::replaced`] counting `kind`.
+fn slot(kind: ConsoleKind) -> usize {
+    match kind {
+        ConsoleKind::Insertq => 0,
+        ConsoleKind::Extrq => 1,
+        ConsoleKind::Monitorx | ConsoleKind::MonitorxMov => 2,
+        ConsoleKind::Mwaitx | ConsoleKind::MwaitxMov => 3,
+        ConsoleKind::ClzeroLoop => 4,
+    }
+}
+
+/// Logs the first fault at `at` in the title's code (`code` its instruction's bytes): one
+/// line per place, at most [`MOST_PLACES_LOGGED`] a run, never one per execution. Places
+/// outside the image, and every fault before [`replace_known`] gave the image, are not.
+fn note_place(at: usize, what: ConsoleOnly, code: &[u8]) {
+    let Some(&(base, size)) = TITLE.get() else { return };
+    if !(base..base + size).contains(&at) || PLACES_LOGGED.load(Ordering::Relaxed) >= MOST_PLACES_LOGGED {
+        return;
+    }
+    let mut i = (at ^ at >> 9) % PLACES_SEEN.len();
+    let mut new = false;
+    for _ in 0..PLACES_SEEN.len() {
+        match PLACES_SEEN[i].compare_exchange(0, at, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                new = true;
+                break;
+            }
+            Err(there) if there == at => return,
+            Err(_) => i = (i + 1) % PLACES_SEEN.len(),
+        }
+    }
+    // (not new: the set is full, which the cap on lines keeps from happening)
+    if new && PLACES_LOGGED.fetch_add(1, Ordering::Relaxed) < MOST_PLACES_LOGGED {
+        let bytes: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+        tracing::info!("console instruction not in the table: {} at title+{:#x} bytes {}", kind_name(what), at - base, bytes.join(" "));
+    }
+}
+
+/// One line: what this CPU has of the console's instructions ([`Cpu`]), which decides what is
+/// rewritten ([`replaces`]), and of user-mode waits ([`wait_form`]).
+fn cpu_line(cpu: Cpu) {
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    tracing::info!(
+        "this CPU: waitpkg {}, monitorx {}, sse4a {}, clzero {}",
+        yes(cpu.waitpkg),
+        yes(cpu.monitorx),
+        yes(cpu.sse4a),
+        yes(cpu.clzero)
+    );
+}
+
+/// One line: what the title's wait pair gets, and why.
+fn wait_line(cpu: Cpu, (form, why): (WaitForm, &str), done: Option<&Replaced>) {
+    if cpu.monitorx {
+        tracing::info!("console wait pair: left as it is, this CPU has MONITORX");
+    } else if !switches().waits {
+        tracing::info!("console wait pair: emulated at every fault (DARNER_PATCH_WAITS=0)");
+    } else if let Some(done) = done {
+        match form {
+            WaitForm::Umwait => tracing::info!(
+                "console wait pair: umonitor and a timed umwait ({why}) at {} places, pause and a no-op at {}",
+                done.umwait,
+                done.replaced[2] + done.replaced[3] - done.umwait
+            ),
+            WaitForm::Pause => tracing::info!("console wait pair: pause and a no-op ({why})"),
+        }
+    } else {
+        tracing::info!("console wait pair: pause and a no-op at the first fault (DARNER_PATCH_AT_LOAD=0)");
+    }
+}
+
+/// What [`replace_known`] did with a build's table.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Replaced {
+    /// Places rewritten, by kind: `insertq`, `extrq`, `monitorx`, `mwaitx`, `clzero` loop (the
+    /// 6-byte wait kinds with their 3-byte ones).
+    pub replaced: [usize; 5],
+    /// Of the wait places rewritten, those given `umonitor` / a timed `umwait` (the rest got
+    /// `pause` and a no-op).
+    pub umwait: usize,
+    /// Places whose bytes in the image (or whose kind) were not the table's: nothing written.
+    pub mismatched: usize,
+    /// Places that matched but were left as they are: their kind's switch is off
+    /// (`DARNER_PATCH_WAITS=0`, `DARNER_PATCH_CLZERO=0`), or the rewrite does not fit (a field
+    /// past bit 63, first two bytes across a cache line, or no block in reach).
+    pub kept: usize,
+    /// Places that matched and were left as they are because this CPU runs them ([`replaces`]).
+    pub native: usize,
+}
+
+/// Rewrites the console-only instructions at the `places` of the title's image (`base`, `size`
+/// bytes), unless `DARNER_PATCH_AT_LOAD=0` ([`patches_at_load`]): each one whose bytes there
+/// are the table's gets the code its first fault would get ([`rewrite`], listed in
+/// [`Patches`] the same way), and nothing is written at one whose bytes differ, nor at one this
+/// CPU runs ([`replaces`]). The 6-byte wait places get `umonitor` / a timed `umwait` where the
+/// CPU has WAITPKG ([`wait_form`], `DARNER_WAIT_INSN`), else the first fault's `pause` form.
+/// Also gives this module the image, so that places still faulting are logged
+/// ([`note_place`]), and logs [`cpu_line`]. Info lines say what was done and what the wait
+/// pair got.
+///
+/// # Safety
+/// `base..base + size` is the title's mapped image, which stays mapped, and no thread runs
+/// its code yet.
+pub unsafe fn replace_known(places: &[ConsolePlace], base: usize, size: usize) -> Replaced {
+    let _ = TITLE.set((base, size));
+    let cpu = Cpu::this();
+    cpu_line(cpu);
+    let asked = std::env::var("DARNER_WAIT_INSN").ok();
+    let form = wait_form(cpu, asked.as_deref());
+    if !patches_at_load() {
+        tracing::info!(
+            "console instructions at known places: none rewritten at load (DARNER_PATCH_AT_LOAD=0), {} in the table",
+            places.len()
+        );
+        wait_line(cpu, form, None);
+        return Replaced::default();
+    }
+    // SAFETY: as this function's contract.
+    let done = unsafe { replace_places(places, base, size, cpu, form.0) };
+    let [insertq, extrq, monitorx, mwaitx, loops] = done.replaced;
+    tracing::info!(
+        "console instructions rewritten at load: insertq {insertq}, extrq {extrq}, monitorx {monitorx}, mwaitx {mwaitx}, clzero loop {loops}; \
+         not matching {}, matching but kept {}, left as they are, this CPU runs them: {} (of {} in the table)",
+        done.mismatched,
+        done.kept,
+        done.native,
+        places.len()
+    );
+    wait_line(cpu, form, Some(&done));
+    done
+}
+
+/// Whether `len` bytes at `at` are committed and readable.
+fn readable(at: usize, len: usize) -> bool {
+    len > 0 && committed(at) && committed(at + len - 1)
+}
+
+/// [`replace_known`]'s work, without its switch, image and lines, for `cpu` and the wait pair
+/// in `waits`.
+///
+/// # Safety
+/// As [`replace_known`]; `waits` is [`WaitForm::Pause`] unless the CPU has WAITPKG.
+unsafe fn replace_places(places: &[ConsolePlace], base: usize, size: usize, cpu: Cpu, waits: WaitForm) -> Replaced {
+    let mut done = Replaced::default();
+    let on = switches();
+    for place in places {
+        let len = place.bytes.len();
+        let at = base.wrapping_add(place.rva);
+        let inside = len > 0 && place.rva.checked_add(len).is_some_and(|end| end <= size);
+        // SAFETY: `len` bytes inside the mapped image, found readable first.
+        let matches = inside && readable(at, len) && unsafe { std::slice::from_raw_parts(at as *const u8, len) } == place.bytes;
+        let (true, Some(what)) = (matches, place_insn(place.kind, place.bytes)) else {
+            done.mismatched += 1;
+            continue;
+        };
+        if !replaces(place.kind, cpu) {
+            done.native += 1;
+            continue;
+        }
+        // Each: the title's code, which stays mapped and which no thread runs yet; each
+        // rewrite is the first fault's (the `umwait` form: what the wait does).
+        let mut umwait = false;
+        let replaced = match place.kind {
+            ConsoleKind::Insertq | ConsoleKind::Extrq => rewrite(at, what, len),
+            ConsoleKind::Monitorx | ConsoleKind::Mwaitx => len == 3 && on.waits && rewrite(at, what, 3),
+            ConsoleKind::MonitorxMov | ConsoleKind::MwaitxMov if on.waits => {
+                // The `umwait` stub takes the timeout from EBX: only after the title's
+                // `mov ecx, 2; xor eax, eax` (timer on).
+                // SAFETY: the 7 bytes before the place, inside the image, found readable first.
+                let timed = what == ConsoleOnly::Monitorx
+                    || (place.rva >= 7
+                        && readable(at - 7, 7)
+                        && unsafe { std::slice::from_raw_parts((at - 7) as *const u8, 7) } == TIMED_MWAITX);
+                if waits == WaitForm::Umwait && !timed {
+                    tracing::warn!("mwaitx at image+{:#x}: not after `mov ecx, 2; xor eax, eax`, given pause and a no-op", place.rva);
+                }
+                umwait = waits == WaitForm::Umwait
+                    && timed
+                    && replace(at, 6, None, |to| match what {
+                        ConsoleOnly::Monitorx => umonitor_stub(at, to),
+                        _ => umwait_stub(at, to),
+                    });
+                umwait || rewrite(at, what, 3)
+            }
+            ConsoleKind::MonitorxMov | ConsoleKind::MwaitxMov => false,
+            ConsoleKind::ClzeroLoop => len == 12 && on.clzero && rewrite(at, what, len),
+        };
+        done.umwait += usize::from(umwait);
+        if replaced {
+            done.replaced[slot(place.kind)] += 1;
+        } else {
+            done.kept += 1;
+        }
+    }
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +1010,11 @@ mod tests {
     fn context() -> CONTEXT {
         // SAFETY: a plain-data struct, all zeroes valid.
         unsafe { std::mem::zeroed() }
+    }
+
+    /// Whether the first fault rewrites `kind` on the CPU the tests run on ([`replaces`]).
+    fn here(kind: ConsoleKind) -> bool {
+        replaces(kind, Cpu::this())
     }
 
     /// Fresh code memory of ours, near this test code.
@@ -879,6 +1285,9 @@ mod tests {
 
     #[test]
     fn waits_become_pause_and_a_thread_at_a_rewritten_place_goes_back() {
+        if !here(ConsoleKind::Mwaitx) {
+            return; // this CPU runs it: never rewritten at a fault
+        }
         let at = place(&[0x0f, 0x01, 0xfb]);
         let mut ctx = context();
         ctx.Rip = at as u64;
@@ -913,6 +1322,9 @@ mod tests {
     /// not sent back to run forever.
     #[test]
     fn a_rewritten_place_that_changed_is_read_afresh() {
+        if !here(ConsoleKind::Monitorx) {
+            return; // this CPU runs it: never rewritten at a fault
+        }
         let at = place(&[0x0f, 0x01, 0xfa]);
         let mut ctx = context();
         ctx.Rip = at as u64;
@@ -956,5 +1368,326 @@ mod tests {
         // SAFETY: our block.
         assert!(!unsafe { put(&mut sites, at, &[0xf3, 0x90, 0x90]) });
         assert!(sites.is_empty());
+    }
+
+    /// Forgets what was rewritten at `offsets` from `page`.
+    fn forget(page: usize, offsets: &[usize]) {
+        patched().sites.retain(|s| !offsets.iter().any(|&o| s.0 == page + o));
+    }
+
+    /// The places of a table rewritten before anything runs them ([`replace_places`]): an
+    /// `insertq` (without and with REX, as the title's) and `monitorx; mwaitx; ret` run without
+    /// a fault, the `insertq` giving what the emulation of the same bytes gives, and each
+    /// place is listed as the first fault would leave it. A place whose bytes or kind differ
+    /// from the table's is left as it is.
+    #[test]
+    fn known_places_are_replaced_before_they_run() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        /// `movdqu xmm(reg), [base]` (`op` 6f) or `movdqu [base], xmm(reg)` (7f), base a
+        /// register below r8, or r8 with `disp8`.
+        fn movdqu(op: u8, reg: u8, base: u8, disp8: Option<u8>) -> Vec<u8> {
+            let rex = 0x40 | (reg >> 3 & 1) << 2 | (base >> 3 & 1);
+            let mut code = vec![0xf3];
+            if rex != 0x40 {
+                code.push(rex);
+            }
+            code.extend([0x0f, op, (disp8.is_some() as u8) << 6 | (reg & 7) << 3 | (base & 7)]);
+            code.extend(disp8);
+            code
+        }
+        let waits = switches().waits;
+        let (a, b) = ([0x0123_4567_89ab_cdefu64, 0x1111_2222_3333_4444], [0xfedc_ba98_7654_3210u64, 0x5555_6666_7777_8888]);
+        // (instruction, destination, source): the forms of two of the title's places.
+        let cases: [(&'static [u8], u8, u8); 2] =
+            [(&[0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10], 0, 1), (&[0xf2, 0x44, 0x0f, 0x78, 0xcf, 0x08, 0x00], 9, 7)];
+        for (insn, dst, src) in cases {
+            // SAFETY: memory of our own, written and run inside it; xmm7 and xmm9, which the
+            // caller keeps, are saved at r8 and put back.
+            unsafe {
+                let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                assert_ne!(page, 0);
+                // fn(destination at rcx, source at rdx, room for two at r8): the instruction at
+                // 32, the waits at 64.
+                let mut code = movdqu(0x7f, 7, 8, None);
+                code.extend(movdqu(0x7f, 9, 8, Some(16)));
+                code.extend(movdqu(0x6f, dst, 1, None));
+                code.extend(movdqu(0x6f, src, 2, None));
+                code.resize(32, 0x90);
+                code.extend(insn);
+                code.extend(movdqu(0x7f, dst, 1, None));
+                code.extend(movdqu(0x7f, src, 2, None));
+                code.extend(movdqu(0x6f, 7, 8, None));
+                code.extend(movdqu(0x6f, 9, 8, Some(16)));
+                code.resize(64, 0x90);
+                code.extend([0x0f, 0x01, 0xfa, 0x0f, 0x01, 0xfb, 0xc3]);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+                // What the emulation gives for the same bytes, elsewhere in the page.
+                let elsewhere = page + 0x800;
+                std::ptr::copy_nonoverlapping(insn.as_ptr(), elsewhere as *mut u8, insn.len());
+                let mut ctx = context();
+                ctx.Rip = elsewhere as u64;
+                {
+                    let x = xmm(&mut ctx);
+                    (x[dst as usize].Low, x[dst as usize].High) = (a[0], a[1] as i64);
+                    (x[src as usize].Low, x[src as usize].High) = (b[0], b[1] as i64);
+                }
+                assert_eq!(emulate(&mut ctx), CONTINUE);
+                let x = xmm(&mut ctx);
+                let want = [[x[dst as usize].Low, x[dst as usize].High as u64], [x[src as usize].Low, x[src as usize].High as u64]];
+                // (the high half of the destination kept, as the emulation and the rewrite do)
+                assert_eq!(want, [[insertq(a[0], b[0], insn[insn.len() - 2], insn[insn.len() - 1]), a[1]], b]);
+
+                let table = [
+                    ConsolePlace { rva: 32, kind: ConsoleKind::Insertq, bytes: insn },
+                    ConsolePlace { rva: 64, kind: ConsoleKind::Monitorx, bytes: &[0x0f, 0x01, 0xfa] },
+                    ConsolePlace { rva: 67, kind: ConsoleKind::Mwaitx, bytes: &[0x0f, 0x01, 0xfb] },
+                ];
+                // (a CPU that lacks them all: what an Intel CPU without WAITPKG gets)
+                let done = replace_places(&table, page, 4096, Cpu::default(), WaitForm::Pause);
+                let n = usize::from(waits);
+                assert_eq!(done, Replaced { replaced: [1, 0, n, n, 0], kept: 2 - 2 * n, ..Replaced::default() });
+                assert_eq!(*((page + 32) as *const u8), 0xe9, "a jump");
+                if waits {
+                    assert_eq!(std::slice::from_raw_parts((page + 64) as *const u8, 6), [0xf3, 0x90, 0x90, 0xf3, 0x90, 0x90]);
+                }
+                assert!(patched().has(page + 32), "the first fault's record");
+                assert_eq!(patched().has(page + 64), waits);
+                if waits {
+                    // No fault: nothing here handles one, and the test would end.
+                    let (mut x, mut y, mut saved) = (a, b, [[0u64; 2]; 2]);
+                    let run: extern "system" fn(*mut [u64; 2], *mut [u64; 2], *mut [[u64; 2]; 2]) = std::mem::transmute(page);
+                    run(&mut x, &mut y, &mut saved);
+                    assert_eq!([x, y], want, "{insn:02x?}");
+                }
+                // (and the emulation's, under DARNER_PATCH_SSE4A=1)
+                forget(page, &[32, 64, 67, 0x800]);
+                VirtualFree(page as *mut _, 0, MEM_RELEASE);
+            }
+        }
+
+        // Bytes that are not the table's, a kind that is not the bytes', a place past the
+        // image: nothing written, nothing listed.
+        // SAFETY: memory of our own.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let code = [0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10, 0x0f, 0x01, 0xfa, 0xc3];
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (page + 16) as *mut u8, code.len());
+            let table = [
+                ConsolePlace { rva: 16, kind: ConsoleKind::Insertq, bytes: &[0xf2, 0x0f, 0x78, 0xc1, 0x08, 0x10] },
+                ConsolePlace { rva: 22, kind: ConsoleKind::Mwaitx, bytes: &[0x0f, 0x01, 0xfa] },
+                ConsolePlace { rva: 4094, kind: ConsoleKind::Monitorx, bytes: &[0x0f, 0x01, 0xfa] },
+            ];
+            // (other tests leave records at addresses of pages they freed, which this page may
+            // have now: the records here are compared before and after)
+            let records = || {
+                let p = patched();
+                [16, 22].map(|at| p.sites.iter().find(|s| s.0 == page + at).map(|s| s.1.clone()))
+            };
+            let before = records();
+            let done = replace_places(&table, page, 4096, Cpu::default(), WaitForm::Pause);
+            assert_eq!(done, Replaced { mismatched: 3, ..Replaced::default() });
+            assert_eq!(std::slice::from_raw_parts((page + 16) as *const u8, code.len()), code);
+            assert_eq!(records(), before);
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// The table's 6-byte wait places: `monitorx; mov rdx, [rdi]` and, after it, the title's
+    /// timed `mwaitx; mov rdx, [rdi]`.
+    const WAIT_TABLE: [ConsolePlace; 2] = [
+        ConsolePlace { rva: 32, kind: ConsoleKind::MonitorxMov, bytes: &[0x0f, 0x01, 0xfa, 0x48, 0x8b, 0x17] },
+        ConsolePlace { rva: 64, kind: ConsoleKind::MwaitxMov, bytes: &[0x0f, 0x01, 0xfb, 0x48, 0x8b, 0x17] },
+    ];
+
+    /// The title's wait in a page of its own, as `fn(value: *const u64, timeout: u64, out:
+    /// *mut [u64; 5])`: `mov rax, rdi; xor ecx, ecx; xor edx, edx; monitorx; mov rdx, [rdi]`
+    /// (at 32), `mov ecx, <ecx>; xor eax, eax; mwaitx; mov rdx, [rdi]` (at 64) with the timeout
+    /// in EBX, then RAX, RCX, RDX, RBX and the flags stored at `out`.
+    fn wait_page(ecx: u8) -> usize {
+        let mut code = vec![
+            0x53, // push rbx
+            0x57, // push rdi
+            0x41, 0x50, // push r8
+            0x48, 0x89, 0xcf, // mov rdi, rcx
+            0x48, 0x89, 0xd3, // mov rbx, rdx
+            0x48, 0x89, 0xf8, // mov rax, rdi
+            0x31, 0xc9, // xor ecx, ecx
+            0x31, 0xd2, // xor edx, edx
+        ];
+        code.resize(32, 0x90);
+        code.extend(WAIT_TABLE[0].bytes);
+        code.resize(57, 0x90);
+        code.extend([0xb9, ecx, 0, 0, 0, 0x31, 0xc0]); // mov ecx, <ecx>; xor eax, eax
+        code.extend(WAIT_TABLE[1].bytes);
+        code.extend([
+            0x9c, // pushfq
+            0x41, 0x59, // pop r9
+            0x41, 0x58, // pop r8
+            0x49, 0x89, 0x00, // mov [r8], rax
+            0x49, 0x89, 0x48, 0x08, // mov [r8 + 8], rcx
+            0x49, 0x89, 0x50, 0x10, // mov [r8 + 16], rdx
+            0x49, 0x89, 0x58, 0x18, // mov [r8 + 24], rbx
+            0x4d, 0x89, 0x48, 0x20, // mov [r8 + 32], r9
+            0x5f, // pop rdi
+            0x5b, // pop rbx
+            0xc3, // ret
+        ]);
+        // SAFETY: memory of our own, written inside it.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+            page
+        }
+    }
+
+    /// Runs [`wait_page`]'s function: RAX, RCX, RDX, RBX, the flags, and the TSC ticks it took.
+    ///
+    /// # Safety
+    /// Its waits were rewritten to forms this CPU runs.
+    unsafe fn run_wait(page: usize, timeout: u64) -> ([u64; 5], u64) {
+        /// A line of its own: a store to the monitored line (a push to a stack nearby) ends
+        /// the wait.
+        #[repr(align(64))]
+        struct Line(u64);
+        let value = Box::new(Line(0x1234_5678_9abc_def0));
+        let value = &value.0;
+        let mut out = [0u64; 5];
+        // SAFETY: the function the page holds, of that signature (this function's contract).
+        let run: extern "system" fn(*const u64, u64, *mut [u64; 5]) = unsafe { std::mem::transmute(page) };
+        // SAFETY: no preconditions.
+        let start = unsafe { std::arch::x86_64::_rdtsc() };
+        run(value, timeout, &mut out);
+        // SAFETY: no preconditions.
+        let ticks = unsafe { std::arch::x86_64::_rdtsc() } - start;
+        (out, ticks)
+    }
+
+    fn forget_wait_page(page: usize) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        forget(page, &WAIT_TABLE.map(|p| p.rva));
+        // SAFETY: the test's own page.
+        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The gate over made-up CPUs: an AMD one with SSE4a, CLZERO and MONITORX gets nothing
+    /// rewritten (and not one byte written), an Intel one everything, the wait pair as `umwait`
+    /// with WAITPKG and as `pause` without it or when asked.
+    #[test]
+    fn the_cpu_decides_what_is_replaced() {
+        use ConsoleKind::*;
+        let kinds = [Insertq, Extrq, Monitorx, Mwaitx, ClzeroLoop, MonitorxMov, MwaitxMov];
+        let amd = Cpu { sse4a: true, clzero: true, monitorx: true, waitpkg: false };
+        let intel = Cpu { waitpkg: true, ..Cpu::default() };
+        let old_intel = Cpu::default();
+        assert!(kinds.iter().all(|&k| !replaces(k, amd)));
+        assert!(kinds.iter().all(|&k| replaces(k, intel) && replaces(k, old_intel)));
+        // An AMD CPU without CLZERO (before Zen): only the loops.
+        let older = Cpu { clzero: false, ..amd };
+        assert_eq!(kinds.map(|k| replaces(k, older)), [false, false, false, false, true, false, false]);
+        for asked in [None, Some("auto"), Some("umwait")] {
+            assert_eq!(wait_form(intel, asked).0, WaitForm::Umwait, "{asked:?}");
+            assert_eq!(wait_form(old_intel, asked).0, WaitForm::Pause, "{asked:?}");
+        }
+        assert_eq!(wait_form(intel, Some("pause")).0, WaitForm::Pause);
+
+        let page = wait_page(2);
+        let insertq: &'static [u8] = &[0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10];
+        let lp: &'static [u8] = &[0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4];
+        // SAFETY: memory of our own, inside the page.
+        unsafe {
+            std::ptr::copy_nonoverlapping(insertq.as_ptr(), (page + 0x100) as *mut u8, insertq.len());
+            std::ptr::copy_nonoverlapping(lp.as_ptr(), (page + 0x120) as *mut u8, lp.len());
+        }
+        let table = [
+            WAIT_TABLE[0],
+            WAIT_TABLE[1],
+            ConsolePlace { rva: 0x100, kind: Insertq, bytes: insertq },
+            ConsolePlace { rva: 0x120, kind: ClzeroLoop, bytes: lp },
+        ];
+        // SAFETY: the test's own page.
+        let before = unsafe { std::slice::from_raw_parts(page as *const u8, 4096) }.to_vec();
+        // SAFETY: the test's own page, which nothing runs.
+        let done = unsafe { replace_places(&table, page, 4096, amd, WaitForm::Pause) };
+        assert_eq!(done, Replaced { native: 4, ..Replaced::default() });
+        // SAFETY: as above.
+        assert!(unsafe { std::slice::from_raw_parts(page as *const u8, 4096) } == &before[..], "not one byte written");
+        forget_wait_page(page);
+    }
+
+    /// The 6-byte wait places on a CPU with WAITPKG: `umonitor` and a timed `umwait` in stubs.
+    /// The title's sequence runs, RDX holds the value at RDI, RAX, RCX, RBX and the flags are
+    /// what the original leaves (`umwait` itself clears ZF and may set CF), and the wait lasts
+    /// about its timeout. An `mwaitx` not after `mov ecx, 2; xor eax, eax` gets `pause`.
+    #[test]
+    fn a_timed_mwaitx_becomes_umwait() {
+        if !Cpu::this().waitpkg || !switches().waits {
+            eprintln!("this CPU lacks WAITPKG (or DARNER_PATCH_WAITS=0): the umwait form is not tested");
+            return;
+        }
+        let cpu = Cpu { waitpkg: true, ..Cpu::default() };
+        let page = wait_page(2);
+        // SAFETY: the test's own page, which nothing runs yet; the CPU has WAITPKG.
+        let done = unsafe { replace_places(&WAIT_TABLE, page, 4096, cpu, WaitForm::Umwait) };
+        assert_eq!(done, Replaced { replaced: [0, 0, 1, 1, 0], umwait: 2, ..Replaced::default() });
+        for place in &WAIT_TABLE {
+            // SAFETY: inside the page.
+            let now = unsafe { std::slice::from_raw_parts((page + place.rva) as *const u8, 6) };
+            assert_eq!((now[0], now[5]), (0xe9, 0x90), "a jump at {}", place.rva);
+        }
+        // SAFETY: rewritten to forms this CPU runs.
+        let ([rax, rcx, rdx, rbx, flags], _) = unsafe { run_wait(page, 10_000) };
+        assert_eq!([rax, rcx, rdx, rbx], [0, 2, 0x1234_5678_9abc_def0, 10_000]);
+        assert_eq!(flags & 0x41, 0x40, "ZF and CF as `xor eax, eax` left them: {flags:#x}");
+        // A wait ends early at an interrupt (as `mwaitx` may; the title's loop looks again),
+        // and the other tests of this module, changing page protection beside it, send the
+        // process's processors many: waits until one passes a tenth of its timeout (alone,
+        // most reach all of it), for at most two seconds.
+        let since = std::time::Instant::now();
+        let mut ticks = Vec::new();
+        while !ticks.iter().any(|&t| t > 300_000) && since.elapsed().as_secs() < 2 {
+            // SAFETY: as above.
+            ticks.push(unsafe { run_wait(page, 3_000_000) }.1);
+        }
+        let longest = ticks.iter().max().copied().unwrap_or(0);
+        eprintln!("{} umwaits of 3,000,000 ticks, the longest {longest}", ticks.len());
+        assert!(longest > 300_000, "{} umwaits of 3,000,000 ticks, the longest {longest}", ticks.len());
+        forget_wait_page(page);
+
+        // Without the timer's `mov ecx, 2`: `umonitor`, but `pause` for the wait.
+        let page = wait_page(3);
+        // SAFETY: as above.
+        let done = unsafe { replace_places(&WAIT_TABLE, page, 4096, cpu, WaitForm::Umwait) };
+        assert_eq!(done, Replaced { replaced: [0, 0, 1, 1, 0], umwait: 1, ..Replaced::default() });
+        // SAFETY: inside the page.
+        assert_eq!(unsafe { std::slice::from_raw_parts((page + 64) as *const u8, 6) }, [0xf3, 0x90, 0x90, 0x48, 0x8b, 0x17]);
+        // SAFETY: as above.
+        let ([rax, rcx, rdx, rbx, _], _) = unsafe { run_wait(page, 10_000) };
+        assert_eq!([rax, rcx, rdx, rbx], [0, 3, 0x1234_5678_9abc_def0, 10_000]);
+        forget_wait_page(page);
+    }
+
+    /// The 6-byte wait places in the `pause` form (no WAITPKG, or `DARNER_WAIT_INSN=pause`):
+    /// `pause` and a no-op in place of each wait, the `mov` after each untouched.
+    #[test]
+    fn the_wait_pair_keeps_its_pause_form_without_waitpkg() {
+        if !switches().waits {
+            return;
+        }
+        let page = wait_page(2);
+        // SAFETY: the test's own page, which nothing runs yet.
+        let done = unsafe { replace_places(&WAIT_TABLE, page, 4096, Cpu::default(), WaitForm::Pause) };
+        assert_eq!(done, Replaced { replaced: [0, 0, 1, 1, 0], ..Replaced::default() });
+        // SAFETY: inside the page.
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts((page + 32) as *const u8, 6), [0xf3, 0x90, 0x90, 0x48, 0x8b, 0x17]);
+            assert_eq!(std::slice::from_raw_parts((page + 64) as *const u8, 6), [0xf3, 0x90, 0x90, 0x48, 0x8b, 0x17]);
+        }
+        // SAFETY: rewritten to forms every CPU runs.
+        let ([rax, rcx, rdx, rbx, flags], _) = unsafe { run_wait(page, 10_000) };
+        assert_eq!([rax, rcx, rdx, rbx], [0, 2, 0x1234_5678_9abc_def0, 10_000]);
+        assert_eq!(flags & 0x41, 0x40);
+        forget_wait_page(page);
     }
 }

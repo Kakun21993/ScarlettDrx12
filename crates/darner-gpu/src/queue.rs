@@ -885,6 +885,12 @@ pub(crate) fn waiting_ranges(after: u64, most: usize) -> Vec<(u64, Vec<(usize, u
     behind::waiting_ranges(after, most)
 }
 
+/// As [`waiting_ranges`], with `DARNER_ASK_LINE=2`: those not in `asked`.
+#[cfg(windows)]
+pub(crate) fn waiting_wide(asked: &std::collections::BTreeSet<u64>, most: usize) -> Vec<(u64, Vec<(usize, usize)>)> {
+    behind::waiting_wide(asked, most)
+}
+
 /// Submissions the title made that the host has not begun ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn queued() -> u64 {
@@ -1448,7 +1454,7 @@ extern "system" fn suspend_x(_: This, flags: u32) -> HRESULT {
     {
         before_sync();
         if crate::host::late() {
-            crate::host::settle_for_fence();
+            crate::host::settle_for_fence(crate::host::Settler::Other);
         }
         release_held(false);
     }
@@ -1517,6 +1523,20 @@ impl Written {
                 return;
             }
             _ => {}
+        }
+        // A piece's address (`crate::pieces`) has no memory behind it: refused (as the port
+        // source's list writes are); one into a live piece's system copy is counted.
+        #[cfg(windows)]
+        if crate::pieces::holds(at as u64, bytes as u64) {
+            crate::pieces::refused(crate::pieces::Refused::ListWrite, at as u64, bytes as u64);
+            return;
+        }
+        // (Into the graphics heap's twin's range: as if the title announced it,
+        // `DARNER_HEAP_ANNOUNCE`; a copy's through `copy_mapped`.)
+        #[cfg(windows)]
+        if !matches!(self, Written::From(_)) {
+            crate::heap_announce::layer_wrote(at as usize, bytes);
+            crate::pieces::ours(at as usize, bytes, crate::pieces::Ours::BottomOfPipe);
         }
         let value = match self {
             Written::Own(_) | Written::Add(_) => return,
@@ -1714,6 +1734,7 @@ extern "system" fn present(
     {
         crate::streamline::simulation_end(frame as u32);
         crate::texture::ahead::presented();
+        crate::stagetimes::frame();
         crate::chain::present_called(frame);
     }
     // An outside tool's pins, patches to the title's code (put in and taken
@@ -1748,6 +1769,10 @@ extern "system" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
+        let masked = crate::list::take_partial_masks();
+        if masked > 0 {
+            tracing::info!(masked, "32-bit waits for a memory value with a partial mask since the last line (the mask applies to the word read)");
+        }
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
@@ -1826,6 +1851,7 @@ extern "system" fn present(
         #[cfg(all(feature = "ab", not(feature = "diagnostics")))]
         ab_frame_ends();
         run_on_present();
+        crate::gpuskip::presented();
         crate::frame::pace_pause_idle();
         return S_OK;
     }
@@ -1877,6 +1903,8 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "ab", not(feature = "diagnostics")))]
     ab_frame_ends();
     run_on_present();
+    #[cfg(windows)]
+    crate::gpuskip::presented();
     #[cfg(windows)]
     crate::frame::pace_pause_idle();
     S_OK

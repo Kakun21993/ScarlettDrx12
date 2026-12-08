@@ -97,6 +97,10 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#if FITS
+// DARNER_CLAMP_FITS: the whole group fitted, `fits` was not written.
+groupshared uint group_all_fit;
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -135,6 +139,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+#if FITS
+        group_all_fit = 0;
+#endif
     }
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -197,6 +204,25 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
+#if FITS
+        // DARNER_CLAMP_FITS (larpcity 81f6c0e): the group's cost summed
+        // once, `BUDGET + 1` as soon as it passes the budget (so that
+        // `BUDGET - total` never wraps). A group that fits whole in what is
+        // left is charged in one step and its records are not walked; one
+        // that does not is charged and walked as below.
+        uint total = 0;
+        uint largest = 0;
+        for (uint i = 0; i < n; i++) {
+            uint c = costs[i];
+            if (c > BUDGET - total) {
+                total = BUDGET + 1u;
+                break;
+            }
+            total += c;
+            largest = max(largest, c);
+        }
+        bool all_fit = false;
+#endif
         // What the records charge, from `before` on, in lane order: a
         // record that does not fit whole runs empty and takes the rest
         // (`rest`).
@@ -206,6 +232,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         [allow_uav_condition]
         while (before < BUDGET) {
             uint next = before;
+#if FITS
+            all_fit = total <= BUDGET - before;
+            if (all_fit) {
+                next = before + total;
+            } else
+#endif
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
                 if (c > 0 && next < BUDGET) {
@@ -221,6 +253,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint at = before;
         uint refused = 0;
         uint biggest = 0;
+#if FITS
+        if (all_fit && before < BUDGET) {
+            group_all_fit = 1u;
+            biggest = largest;
+        } else
+#endif
         for (uint k = 0; k < n; k++) {
             uint c = costs[k];
             uint fit = 1;
@@ -251,7 +289,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
+#if FITS
+    bool over = group_all_fit == 0u && fits[gi] == 0u;
+#else
     bool over = fits[gi] == 0;
+#endif
 #if PORTED_NOTES
     {
         // Diagnostics (the port source, DARNER_PORTED_CLAMP_NOTES=1), budget words 5 and
@@ -315,25 +357,41 @@ unsafe impl Send for Clamp {}
 // SAFETY: as above.
 unsafe impl Sync for Clamp {}
 
+/// `DARNER_CLAMP_FITS=1` (off; `crate::ab` can flip it in a run): the clamps
+/// charge a group whose records all fit in what is left of the budget in
+/// one step, without walking its records one by one (larpcity 81f6c0e,
+/// "whole group fits"; [`SOURCE`]'s and [`batch::SOURCE`]'s `FITS`). The
+/// records come out the same. Each variant is its own pipeline.
+fn fits() -> bool {
+    crate::asked_for!("DARNER_CLAMP_FITS")
+}
+
 /// Made aside ([`crate::host::made_aside`]): an indirect execution recorded
-/// before it is made is dropped, as when the host refuses it.
+/// before it is made is dropped, as when the host refuses it. One pipeline
+/// for each [`fits`] variant.
 fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    static ASKED: std::sync::Once = std::sync::Once::new();
-    crate::host::made_aside(&CLAMP, &ASKED, "darner-clamp", || match make() {
-        Ok(c) => Some(c),
-        Err(e) => {
-            tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
-            None
-        }
-    })
+    static CLAMP: [std::sync::OnceLock<Option<Clamp>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    static ASKED: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    let fits = fits();
+    let maker: fn() -> Option<Clamp> = if fits { || made(make(true)) } else { || made(make(false)) };
+    let i = usize::from(fits);
+    // (While one is being made aside after a `DARNER_AB` flip, the other
+    // serves: both clamp alike.)
+    crate::host::made_aside(&CLAMP[i], &ASKED[i], "darner-clamp", maker).or_else(|| CLAMP[1 - i].get()?.as_ref())
 }
 
-fn make() -> windows::core::Result<Clamp> {
+fn made(clamp: windows::core::Result<Clamp>) -> Option<Clamp> {
+    clamp
+        .inspect_err(|e| tracing::warn!(error = %e, "no argument clamp: indirect execution dropped"))
+        .ok()
+}
+
+fn make(fits: bool) -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    make_for(device)
+    make_with(device, SOURCE, fits)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
@@ -367,7 +425,7 @@ fn widest(wide_card: bool) -> u32 {
 }
 
 /// The vendor of `device`'s card (PCI id), if the system tells.
-fn vendor(device: &ID3D12Device) -> Option<u32> {
+pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
@@ -415,12 +473,19 @@ pub(crate) fn ported_split() -> bool {
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
-/// replaced).
+/// replaced), without [`fits`]' shortcut (the tests' and the replayer's).
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    make_with(device, source, false)
+}
+
+/// [`make_from`], with [`fits`]' shortcut if `fits`.
+fn make_with(device: &ID3D12Device, source: &str, fits: bool) -> windows::core::Result<Clamp> {
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define PORTED_NOTES {}\n{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define FITS {}\n#define PORTED_NOTES {}\n{source}",
         widest(wide_card(device)),
         rest(),
+        u32::from(fits),
         u32::from(ported_notes())
     );
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
@@ -489,8 +554,88 @@ pub(crate) fn bound(
     wait: bool,
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, (0, wait)).then_some(dst)
+    let (c, budget, (dst, slot)) = (clamp()?, list.budget()?, scratch(list, bytes)?);
+    clamp_into(list, c, &dst, slot, budget, src, count, spec, (0, wait)).then_some(dst)
+}
+
+/// `DARNER_CLAMP_RING=1` (off by default): each single clamp writes a
+/// scratch buffer of its own, the next of a ring of [`RING`] the recording
+/// takes from the card's scratch pool as it needs them
+/// ([`HostList::clamp_slot`]), and not offset 0 of the list's one buffer.
+/// That one was moved from indirect arguments back to unordered access
+/// before every clamp: a wait for the executions before to have read their
+/// records (a write after a read). A buffer of the ring is written the
+/// first time in a recording from the common state, where a buffer is
+/// promoted to unordered access with no barrier, and moved to indirect
+/// arguments after, as before; only when the ring wraps is a buffer an
+/// execution of the list may still read written again, after the barrier
+/// of today. (One buffer cannot be read as indirect arguments at one
+/// offset and written at another: a buffer has one state.) The ring's
+/// buffers go back to common when the list closes and to the pool at its
+/// reset, as the list's other scratch buffers.
+pub(crate) fn clamp_ring() -> bool {
+    crate::asked_for!("DARNER_CLAMP_RING")
+}
+
+/// The buffers in a recording's ring of clamp scratch buffers ([`clamp_ring`]).
+pub(crate) const RING: usize = 8;
+
+/// Where the next clamp through a recording's ring goes ([`ring_pick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingPick {
+    /// A buffer new to the recording, after the ring's last.
+    New,
+    /// Buffer `i` again: big enough.
+    Again(usize),
+    /// Buffer `i`'s place, with a bigger buffer than it had.
+    Bigger(usize),
+}
+
+/// The ring's next place for a clamp of `needed` bytes, of the capacities
+/// of its buffers so far in the recording (`slots`) after `clamps` clamps
+/// through it: the buffers in turn, a new one until there are [`RING`].
+pub(crate) fn ring_pick(slots: &[u64], clamps: usize, needed: u64) -> RingPick {
+    let i = clamps % RING;
+    match slots.get(i) {
+        None => RingPick::New,
+        Some(&cap) if cap >= needed => RingPick::Again(i),
+        Some(_) => RingPick::Bigger(i),
+    }
+}
+
+/// Since the last frame-rate line: clamps through the ring, the moves to
+/// unordered access left out (a buffer written from common), ring wraps (a
+/// buffer an execution may still read moved back first).
+static RING_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The counts per frame on the frame-rate line, with [`clamp_ring`] on or
+/// anything counted (`DARNER_AB`).
+pub(crate) fn ring_log(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if frames <= 0.0 {
+        return;
+    }
+    let s: Vec<f64> = RING_STATS.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+    if !clamp_ring() && s.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "clamp scratch ring per frame (DARNER_CLAMP_RING={}): {:.1} clamps through it, {:.1} clamp barriers left out, {:.1} ring wraps",
+        u8::from(clamp_ring()),
+        s[0],
+        s[1],
+        s[2],
+    );
+}
+
+/// The scratch buffer a single clamp writes: the list's one, or with
+/// [`clamp_ring`] the next of its ring with its place there and its state.
+fn scratch(list: &HostList, bytes: u64) -> Option<(ID3D12Resource, Option<(usize, D3D12_RESOURCE_STATES)>)> {
+    if clamp_ring() {
+        let (buffer, i, state) = list.clamp_slot(bytes)?;
+        return Some((buffer, Some((i, state))));
+    }
+    Some((list.indirect_scratch(bytes)?, None))
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -510,8 +655,8 @@ pub(crate) fn bound_ahead(
     wait: bool,
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, (AHEAD, wait)).then_some(dst)
+    let (c, budget, (dst, slot)) = (clamp()?, list.budget()?, scratch(list, bytes)?);
+    clamp_into(list, c, &dst, slot, budget, src, None, spec, (AHEAD, wait)).then_some(dst)
 }
 
 /// Bits of the clamp's `has_count` beyond bit 0 (a count buffer): a window
@@ -555,7 +700,7 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     validate_layout(spec, src.1, None)?;
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, (IN_PARTS, true)).then_some((dst, 0))
+    clamp_into(list, c, &dst, None, budget, src, None, spec, (IN_PARTS, true)).then_some((dst, 0))
 }
 
 /// Why an indirect dispatch of a program with a group base is executed as
@@ -753,23 +898,35 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// [`record_clamp`] into `list`'s scratch buffer `dst`, from the state
-/// the list left it in; afterwards the list knows it is readable as
-/// indirect arguments.
+/// the list left it in (`slot`: its place in the ring and its state there,
+/// [`clamp_ring`]); afterwards the list knows it is readable as indirect
+/// arguments.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into(
     list: &HostList,
     c: &Clamp,
     dst: &ID3D12Resource,
+    slot: Option<(usize, D3D12_RESOURCE_STATES)>,
     budget: (&ID3D12Resource, u64),
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     (how, wait): (u32, bool),
 ) -> bool {
-    let before = list.indirect_state(dst);
-    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (how, wait));
+    let before = slot.map_or_else(|| list.indirect_state(dst), |(_, state)| state);
+    let promote = slot.is_some();
+    let recorded = record_clamp(c, &list.list, (dst, before), budget, src, count, spec, (how, wait, promote));
     if recorded {
-        list.indirect_readable(dst);
+        match slot {
+            Some((i, _)) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                RING_STATS[0].fetch_add(1, Relaxed);
+                let common = before == D3D12_RESOURCE_STATE_COMMON;
+                RING_STATS[if common { 1 } else { 2 }].fetch_add(1, Relaxed);
+                list.clamp_slot_readable(i);
+            }
+            None => list.indirect_readable(dst),
+        }
     }
     recorded
 }
@@ -791,11 +948,14 @@ fn record_clamp_as(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
-    record_clamp(c, l, dst, budget, src, count, spec, (u32::from(ahead) * AHEAD, true))
+    record_clamp(c, l, dst, budget, src, count, spec, (u32::from(ahead) * AHEAD, true, false))
 }
 
 /// [`record_clamp_as`], with the pre-clamp scoped UAV waits only if `wait`;
 /// `how`: the clamp's mode bits ([`AHEAD`], [`IN_PARTS`], or 0).
+/// `promote`: `dst` from the common state is promoted to unordered access
+/// by the clamp's write, with no barrier ([`clamp_ring`]: a buffer no
+/// command of the list used yet).
 #[allow(clippy::too_many_arguments)]
 fn record_clamp(
     c: &Clamp,
@@ -805,7 +965,7 @@ fn record_clamp(
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
-    (how, wait): (u32, bool),
+    (how, wait, promote): (u32, bool, bool),
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -854,7 +1014,8 @@ fn record_clamp(
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
-    // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`. Scoped
+    // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT` (from
+    // `COMMON` with `promote`: promoted by the write, a buffer's). Scoped
     // UAV barriers order earlier writes to `src`, `count`, and `budget_buf`
     // before the clamp; `dst`'s transition to `INDIRECT_ARGUMENT` makes the
     // clamped records visible to `ExecuteIndirect`, and the next clamp's
@@ -868,13 +1029,18 @@ fn record_clamp(
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
     let wait = wait && waits;
+    let _m = crate::marks::event_n(l, "clamp pass, records", u64::from(records));
     let uavs: [&ID3D12Resource; 3] = match count {
         Some((buf, _)) => [src, buf, budget_buf],
         None => [src, budget_buf, budget_buf],
     };
     let uav_count = if count.is_some() { 3 } else { 2 };
-    let (first, first_len) =
+    let (first, mut first_len) =
         pre_clamp_barriers::<4>(&uavs[..uav_count], dst, before, wait && records > 0);
+    // (The move to unordered access is the last: left out for a promotion.)
+    if promote && before == D3D12_RESOURCE_STATE_COMMON {
+        first_len -= 1;
+    }
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -882,7 +1048,11 @@ fn record_clamp(
     );
     unsafe {
         // Earlier shader writes to the argument, count, and budget buffers first.
-        crate::barstat::rb(l, &first[..first_len]);
+        if first_len > 0 {
+            crate::barstat::rb_for(crate::barstat::Cause::ClampBefore, l, &first[..first_len]);
+        } else if records > 0 {
+            crate::barstat::clamp_ahead(l);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -891,9 +1061,14 @@ fn record_clamp(
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootUnorderedAccessView(4, budget);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+            crate::barstat::work(l, crate::barstat::Work::Other);
+            // `DARNER_GPU_SKIP`: the commands that read it are left out with it
+            // (`crate::gpuskip::skip_guarded`).
+            if !crate::gpuskip::skip(crate::gpuskip::Class::Clamps) {
+                l.Dispatch(records.div_ceil(64), 1, 1);
+            }
         }
-        crate::barstat::rb(l, &[after]);
+        crate::barstat::rb_for(crate::barstat::Cause::ClampAfter, l, &[after]);
     }
     true
 }
@@ -918,10 +1093,10 @@ pub(crate) fn early() {
 /// Made aside, as [`clamp`] is: records are clamped one at a time until it
 /// is made.
 fn batch_clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    static ASKED: std::sync::Once = std::sync::Once::new();
-    crate::host::made_aside(&CLAMP, &ASKED, "darner-batch-clamp", || {
-        let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+    static CLAMP: [std::sync::OnceLock<Option<Clamp>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    static ASKED: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    fn make(fits: bool) -> Option<Clamp> {
+        let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_with(&h.device, batch::SOURCE, fits));
         match made {
             Ok(c) => Some(c),
             Err(e) => {
@@ -929,7 +1104,12 @@ fn batch_clamp() -> Option<&'static Clamp> {
                 None
             }
         }
-    })
+    }
+    // One pipeline for each `fits` variant.
+    let fits = fits();
+    let maker: fn() -> Option<Clamp> = if fits { || make(true) } else { || make(false) };
+    let i = usize::from(fits);
+    crate::host::made_aside(&CLAMP[i], &ASKED[i], "darner-batch-clamp", maker).or_else(|| CLAMP[1 - i].get()?.as_ref())
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
@@ -3338,12 +3518,47 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(left, 50);
     }
 
+    /// `DARNER_CLAMP_FITS` (after larpcity 81f6c0e's clamp tests): a group that
+    /// fits whole is charged its sum and runs as asked; one that does not is
+    /// walked record by record exactly as without the shortcut.
+    #[test]
+    fn warp_the_whole_group_shortcut_clamps_as_the_walk_does() {
+        let Some(warp) = WarpHarness::new() else {
+            return;
+        };
+        make_with(&warp.device, batch::SOURCE, true).expect("the batched clamp with the shortcut compiles");
+        drop(warp);
+        for rest in [false, true] {
+            let (Some(walked), Some(fitted)) = (records_of_a_group(rest, false, 300), records_of_a_group(rest, true, 300)) else {
+                return;
+            };
+            assert_eq!(fitted, walked, "a group that does not fit, rest {rest}");
+        }
+        let Some((left, out)) = records_of_a_group(false, true, 1000) else {
+            return;
+        };
+        for (i, count) in [100, 250, 50, 100].into_iter().enumerate() {
+            assert_eq!(out[i * 4..i * 4 + 4], [count, 1, 7, 9], "record {i}");
+        }
+        assert_eq!(left, 500);
+        assert_eq!(records_of_a_group(false, false, 1000), Some((left, out)));
+        // Exactly what is left.
+        let (left, out) = records_of_a_group(false, true, 500).expect("WARP");
+        assert_eq!((left, out[4]), (0, 250));
+    }
+
     /// Draws of 100, 250, 50 and 100 with 300 left of the budget: what is
     /// left then, and the records as clamped.
     fn four_records_of_a_group(rest: bool) -> Option<(u32, Vec<u32>)> {
+        records_of_a_group(rest, false, 300)
+    }
+
+    /// [`four_records_of_a_group`] with `room` left of the budget, the
+    /// `DARNER_CLAMP_FITS` shortcut if `fits`.
+    fn records_of_a_group(rest: bool, fits: bool, room: u32) -> Option<(u32, Vec<u32>)> {
         let mut warp = WarpHarness::new()?;
         let source = SOURCE.replace("REST ?", if rest { "true ?" } else { "false ?" });
-        let clamp = make_from(&warp.device, &source).expect("the clamp must compile on WARP");
+        let clamp = make_with(&warp.device, &source, fits).expect("the clamp must compile on WARP");
         const KIND_DRAW: u32 = 0;
         const STRIDE: u32 = 16;
         const BUDGET_CAP: u32 = 1 << 27;
@@ -3364,7 +3579,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 );
             }
             std::ptr::write_bytes(budget_ptr, 0, 256);
-            (budget_ptr as *mut u32).write_volatile(BUDGET_CAP - 300);
+            (budget_ptr as *mut u32).write_volatile(BUDGET_CAP - room);
         }
         assert!(record_clamp_as(
             &clamp,
@@ -4245,6 +4460,24 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     }
 
     #[test]
+    fn clamp_ring_takes_new_buffers_then_wraps_in_turn() {
+        let mut slots: Vec<u64> = Vec::new();
+        // A new buffer for each of the first RING clamps: none is written twice.
+        for clamps in 0..RING {
+            assert_eq!(ring_pick(&slots, clamps, 100), RingPick::New);
+            slots.push(1 << 16);
+        }
+        // Then the first again, and the rest in turn.
+        assert_eq!(ring_pick(&slots, RING, 100), RingPick::Again(0));
+        assert_eq!(ring_pick(&slots, RING + 3, 100), RingPick::Again(3));
+        assert_eq!(ring_pick(&slots, 2 * RING + 1, 1 << 16), RingPick::Again(1));
+        // A buffer too small for the clamp: a bigger one in its place.
+        assert_eq!(ring_pick(&slots, RING + 5, (1 << 16) + 4), RingPick::Bigger(5));
+        // Half a ring so far: the next is new, whatever its size.
+        assert_eq!(ring_pick(&slots[..4], 4, 1 << 20), RingPick::New);
+    }
+
+    #[test]
     fn pre_clamp_barriers_scopes_and_deduplicates_uavs() {
         let Some(warp) = WarpHarness::new() else {
             return;
@@ -4401,6 +4634,10 @@ void main() {
 /// The benchmark of the clamp and its barriers (ignored by default).
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod mesh_bench;
+#[cfg(test)]
+mod lookup_bench;
 
 /// What one small draw costs this card, bare and with one thing changed
 /// between every two draws: a measurement, not a check (it asserts only

@@ -7,6 +7,11 @@
 // the same two symbols.)
 #[cfg(windows)]
 mod advisor;
+mod build_stamp;
+#[cfg(windows)]
+mod audio_lock;
+#[cfg(windows)]
+mod bvh_memory;
 mod census;
 #[cfg(windows)]
 mod copyback;
@@ -24,6 +29,8 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 #[cfg(windows)]
+mod pieces;
+#[cfg(windows)]
 mod play;
 #[cfg(windows)]
 mod port_profile;
@@ -34,23 +41,32 @@ mod preload_resume;
 mod preload_scope;
 #[cfg(windows)]
 mod preload_ui;
+#[cfg(windows)]
+mod rain_range;
+#[cfg(windows)]
+mod range_allocator;
+#[cfg(windows)]
+mod record_guard;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
+#[cfg(windows)]
+mod repack;
 #[cfg(windows)]
 mod rig;
 mod run;
 mod shader;
+mod stream_pager;
 #[cfg(windows)]
 mod subrender;
+#[cfg(windows)]
+mod subrender_up;
 mod translate;
 #[cfg(windows)]
 mod warm;
 // From the port source (`apps/*`): title hooks and replaced title functions (`DARNER_PORTED_HOOKS=1`),
-// the mods' host name, the startup advisor and the port source's log zip.
+// the mods' host name, the startup advisor and the port source's log zip (`pieces` is in the list above).
 #[cfg(windows)]
 mod mips;
-#[cfg(windows)]
-mod pieces;
 #[cfg(windows)]
 mod ziplogs;
 
@@ -501,6 +517,33 @@ enum Command {
         #[arg(long = "exe", value_name = "NAME")]
         exes: Vec<String>,
     },
+    /// Re-encode the game's compressed streaming ranges (from texture packs' tables,
+    /// an entry table, a streaming log) as GDeflate side stores in another folder;
+    /// the input is only read.
+    #[cfg(windows)]
+    Repack {
+        /// The game's folder.
+        #[arg(long)]
+        input: PathBuf,
+        /// Where the side stores go (`<archive>.gdeflate` folders).
+        #[arg(long)]
+        output: PathBuf,
+        /// A streaming log of the game's requests (DARNER_DSTORAGE_LOG; else requests.log in or beside the output).
+        #[arg(long)]
+        requests: Option<PathBuf>,
+        /// An entry table of the archives' chunks (else entries.tsv in or beside the output).
+        #[arg(long)]
+        entries: Option<PathBuf>,
+        /// Stop after this many GB of GDeflate streams written in this run.
+        #[arg(long)]
+        limit_gb: Option<f64>,
+        /// The folder of dstorage.dll and dstoragecore.dll (else DARNER_DSTORAGE_RUNTIME, else this program's).
+        #[arg(long)]
+        runtime: Option<PathBuf>,
+        /// Threads that decode, encode and check ranges (0: the logical processors less two, 1 to 16).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+    },
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.pads"))]
     Pads {
@@ -693,6 +736,7 @@ fn load_mods_and_mfg(darner_mfg: impl FnOnce()) {
 }
 
 fn main() -> Result<()> {
+    build_stamp::install();
     let command_line: Vec<_> = std::env::args_os().collect();
     // Settings, saves and caches kept under the project's earlier name are found under this one.
     // Not for a look at the help or the version (old tracker #171): those moved the old folder.
@@ -948,6 +992,10 @@ fn main() -> Result<()> {
             play::pad_settings();
             darner_hle::modules::gameinput::monitor_pads(seconds);
             Ok(())
+        }
+        #[cfg(windows)]
+        Command::Repack { input, output, requests, entries, limit_gb, runtime, threads } => {
+            repack::run(&input, &output, requests.as_deref(), entries.as_deref(), limit_gb, runtime.as_deref(), threads)
         }
         #[cfg(windows)]
         Command::PlayDefaults => {

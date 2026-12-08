@@ -1361,3 +1361,177 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+thread_local! {
+    /// The component masks of the title-memory accesses a lowering made:
+    /// (a store, the mask), loads first.
+    static MEMORY_MASKS: std::cell::RefCell<Vec<(bool, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The masks of the raw loads and stores of `words` lowered with s0, s1 as
+/// root constants, sorted.
+fn memory_masks(words: &[u32]) -> (Vec<i64>, Vec<i64>) {
+    INSPECT_OFFSETS.set(Some(|m| {
+        let loads = m.call_args("dx.op.rawBufferLoad.f32").map(|args| (false, m.int_value(args[4]).unwrap()));
+        let stores = m.call_args("dx.op.rawBufferStore.i32").map(|args| (true, m.int_value(args[8]).unwrap()));
+        let all: Vec<_> = loads.chain(stores).collect();
+        MEMORY_MASKS.with(|masks| *masks.borrow_mut() = all);
+    }));
+    lower_with(
+        words,
+        vec![RootParam {
+            sgprs: 2,
+            ..root(RootType::Constants, 0, 0)
+        }],
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+    let masks = MEMORY_MASKS.with(|masks| masks.take());
+    let pick = |store: bool| {
+        let mut v: Vec<_> = masks.iter().filter(|m| m.0 == store).map(|m| m.1).collect();
+        v.sort_unstable();
+        v
+    };
+    (pick(false), pick(true))
+}
+
+/// global_load_dword{,x2,x3,x4} (by width) of v[2:...] from v[0:1], each
+/// dword written to LDS so that all are used.
+fn global_load(width: u8) -> Vec<u32> {
+    let op = [0x0C, 0x0D, 0x0F, 0x0E][usize::from(width) - 1];
+    let mut words = COMPUTED.to_vec();
+    words.extend([0xDC00_8000 | op << 18, 0x027D_0000, 0xBF8C_0000]); // v[2:...], v[0:1], off
+    for k in 0..u32::from(width) {
+        words.extend([0xD834_0000 | (4 * k), (2 + k) << 8]); // ds_write_b32 v0, v(2+k) offset:4k
+    }
+    words.push(S_ENDPGM);
+    words
+}
+
+/// v_mov_b32 v0, s0; v_mov_b32 v1, s1: an address the program cannot know.
+const COMPUTED: [u32; 2] = [0x7E00_0200, 0x7E02_0201];
+
+/// A load of two to four dwords by an address that may cross a 64 KiB page
+/// looks up the next page and reads each split's two parts with the masks
+/// of their dwords; the whole group is one read on the path where it fits.
+/// One dword cannot cross: one look, one read. (Ported from CNF-Larp as
+/// carried by Gimzzy-Larp 2.0.0, GPL-3.0-or-later: its `same_page_x4_dxil`
+/// read the same out of `dxc -dumpbin`.)
+#[test]
+fn a_memory_load_that_may_cross_a_page_reads_each_part_through_its_own_page() {
+    // Directory looks have mask 3 (two dwords): one for the first page,
+    // one for the next.
+    assert_eq!(memory_masks(&global_load(1)), (vec![1, 3], vec![1]));
+    assert_eq!(memory_masks(&global_load(2)), (vec![1, 1, 3, 3, 3], vec![1, 1]));
+    // x3: 7 where it fits; split 3 + 1, 1 + 3.
+    assert_eq!(memory_masks(&global_load(3)), (vec![1, 1, 3, 3, 3, 3, 7], vec![1, 1]));
+    // x4: 15 where it fits; split 7 + 1, 3 + 3, 1 + 7.
+    assert_eq!(memory_masks(&global_load(4)), (vec![1, 1, 3, 3, 3, 3, 7, 7, 15], vec![1, 1]));
+}
+
+/// A store of two to four dwords that may cross writes each split's parts
+/// to their own pages, under the lane's guard; one dword is one write.
+#[test]
+fn a_memory_store_that_may_cross_a_page_writes_each_part_to_its_own_page() {
+    let store = |width: u8| {
+        let op = [0x1C, 0x1D, 0x1F, 0x1E][usize::from(width) - 1];
+        let mut words = COMPUTED.to_vec();
+        words.extend((0..u32::from(width)).map(|k| 0x7E00_0200 | (2 + k) << 17)); // v_mov_b32 v(2+k), s0
+        words.extend([0xDC00_8000 | op << 18, 0x007D_0200, S_ENDPGM]); // v[0:1], v[2:...], off
+        words
+    };
+    // The fault notes have mask 1, one a page looked up.
+    assert_eq!(memory_masks(&store(1)), (vec![3], vec![1, 1]));
+    assert_eq!(memory_masks(&store(2)), (vec![3, 3], vec![1, 1, 1, 1, 3]));
+    assert_eq!(memory_masks(&store(3)), (vec![3, 3], vec![1, 1, 1, 1, 3, 3, 7]));
+    assert_eq!(memory_masks(&store(4)), (vec![3, 3], vec![1, 1, 1, 1, 3, 3, 7, 7, 15]));
+}
+
+/// A scalar load by address is split in groups of four, each split where
+/// it may cross.
+#[test]
+fn a_scalar_memory_load_that_may_cross_a_page_reads_each_part_through_its_own_page() {
+    let load = |width: u8| {
+        // s_load_dwordxN s[8:...], s[0:1], 0, then each dword to LDS.
+        let mut words = vec![0xF400_0000 | width.ilog2() << 18 | 8 << 6, 0xFA00_0000, 0xBF8C_0000];
+        for k in 0..u32::from(width) {
+            words.extend([0x7E02_0208 + k, 0xD834_0000 | (4 * k), 1 << 8]); // v_mov_b32 v1, s(8+k); ds_write_b32 v0, v1
+        }
+        words.push(S_ENDPGM);
+        words
+    };
+    assert_eq!(memory_masks(&load(1)), (vec![1, 3], vec![1]));
+    assert_eq!(memory_masks(&load(2)), (vec![1, 1, 3, 3, 3], vec![1, 1]));
+    let x4 = vec![1, 1, 3, 3, 3, 3, 7, 7, 15];
+    assert_eq!(memory_masks(&load(4)), (x4.clone(), vec![1, 1]));
+    let x8: Vec<_> = {
+        let mut v = [x4.clone(), x4].concat();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(memory_masks(&load(8)), (x8, vec![1, 1, 1, 1]));
+}
+
+/// A loop whose test sits at its header and whose back edge is a block of its own (a latch
+/// reached only from the header's branch, whose other side leaves the loop): lanes run while
+/// v5 < v0, v5 counting up ([`super::super::loop_exit`]).
+const LATCH_LOOP: [u32; 8] = [
+    0x7E0A_0280, // v_mov_b32 v5, 0
+    0xBE90_047E, // s_mov_b64 s[16:17], exec
+    0x7DA8_0B00, // loop: v_cmpx_gt_u32 exec, v0, v5
+    0xBF88_0002, // s_cbranch_execz done
+    0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+    0xBF82_FFFC, // s_branch loop
+    0xBEFE_0410, // done: s_mov_b64 exec, s[16:17]
+    S_ENDPGM,
+];
+
+/// [`LATCH_LOOP`] lowered with `DARNER_LOOP_EXIT` and `DARNER_JOIN_EDGES` as `amd` says
+/// (`None`: as the host and the environment say).
+fn lower_latch_loop(wave64: bool, amd: Option<(bool, bool)>) -> Lowered {
+    let before = super::super::AMD_LOWER_HERE.replace(amd);
+    let out = lower_wave(&LATCH_LOOP, vec![], vec![], wave64);
+    super::super::AMD_LOWER_HERE.set(before);
+    out.expect("the latch loop lowers")
+}
+
+/// `DARNER_LOOP_EXIT` (ported from CNF-Larp 2026-12-06e): off, the latch counts the
+/// iteration and leaves the program from the abort block at the limit; on, the header's
+/// branch counts it and leaves through the loop's own exit, so no abort block is made.
+#[test]
+fn loop_exit_folds_the_latch_count_into_the_loops_exit() {
+    for wave64 in [false, true] {
+        let off = lower_latch_loop(wave64, Some((false, false)));
+        assert!(off.has_abort, "off: the latch leaves at the limit (wave64 {wave64})");
+        let on = lower_latch_loop(wave64, Some((true, false)));
+        assert!(!on.has_abort, "on: the loop's exit takes the limit (wave64 {wave64})");
+        // (the count's compare moves from the latch to the header's branch: no compare more)
+        assert_eq!(off.cmp_preds, on.cmp_preds, "wave64 {wave64}");
+        assert_ne!(off.dxil, on.dxil);
+    }
+}
+
+/// `DARNER_LOOP_EXIT` and `DARNER_JOIN_EDGES` off (the default off AMD cards: the tests' host
+/// is told of no card) leave a translation as it was before they were ported: the latch loop
+/// as the tree before the port wrote it (BLAKE3 of the DXIL, recorded there).
+#[test]
+fn amd_lowering_off_changes_no_translation() {
+    for wave64 in [false, true] {
+        let unset = lower_latch_loop(wave64, None);
+        let off = lower_latch_loop(wave64, Some((false, false)));
+        assert_eq!(unset.dxil, off.dxil, "wave64 {wave64}");
+        let both = lower_latch_loop(wave64, Some((true, true)));
+        assert!(!both.has_abort);
+    }
+    let hex = |b: &[u8]| blake3::hash(b).to_hex().to_string();
+    let got = [false, true].map(|w| hex(&lower_latch_loop(w, Some((false, false))).dxil));
+    assert_eq!(got, BEFORE_THE_PORT, "the latch loop's translation changed with the AMD switches off");
+}
+
+/// [`amd_lowering_off_changes_no_translation`]'s DXIL hashes (wave32, wave64), from the tree
+/// before the AMD lowering port.
+const BEFORE_THE_PORT: [&str; 2] = [
+    "da668285663a083993a4a0b11314800950e163b6c4e84ed47a046f97880ab8ed",
+    "9c91c2bf4b6eb8352ec5e0e532299a0c61241536cf115b3c38f8eb52662be61c",
+];

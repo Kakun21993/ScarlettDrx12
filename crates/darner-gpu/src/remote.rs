@@ -1184,7 +1184,7 @@ pub fn set_title_image(base: u64, end: u64) {
     *TITLE_IMAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some((base, end));
 }
 
-fn title_image() -> Option<(u64, u64)> {
+pub(crate) fn title_image() -> Option<(u64, u64)> {
     *TITLE_IMAGE.lock().unwrap_or_else(|e| e.into_inner())
 }
 

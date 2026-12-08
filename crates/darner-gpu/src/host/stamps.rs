@@ -2,6 +2,13 @@
 //! timeline (`crate::timeline`). Lists made ahead, each a timestamp and its
 //! way into memory the PC reads, go ahead of and behind every submission
 //! while the timeline records.
+//!
+//! The card's ticks go to the PC's counter by `GetClockCalibration`'s pair
+//! and the timestamp frequency, and then by a shift the stamps measure
+//! themselves once, when they are made ([`anchor`]). On some cards the
+//! pair disagrees with the clock the timestamp queries read, so every
+//! converted time comes out late by a fixed offset (several milliseconds
+//! seen). It is a constant bias, not drift, so one measured shift fixes it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -21,6 +28,13 @@ struct Stamps {
     _kept: (ID3D12CommandAllocator, ID3D12QueryHeap, ID3D12Resource),
     /// The card's ticks and the PC's counter at one moment.
     calibrated: (u64, u64),
+    /// PC ticks taken off every converted time ([`anchor`]; 0 where the
+    /// calibration agrees with the queries).
+    shift: f64,
+    /// The anchor's round trip, PC ticks (0: none was made): the test's
+    /// tolerance (outside it, only in the log line).
+    #[cfg_attr(not(test), allow(dead_code))]
+    round_trip: f64,
 }
 
 // SAFETY: free-threaded objects, and a mapping only read.
@@ -93,13 +107,15 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
     if frequency == 0 {
         return Vec::new();
     }
-    // By the two calibrations, the card's clock as it ran between them.
+    // By the two calibrations, the card's clock as it ran between them; then
+    // the anchor's shift.
     let (card0, pc0) = stamps.calibrated;
     let rate = match card.saturating_sub(card0) {
-        0 => 1e7 / frequency as f64,
+        0 => pc_frequency() / frequency as f64,
         passed => pc.saturating_sub(pc0) as f64 / passed as f64,
     };
-    let place = |ticks: u64| (pc0 as f64 + (ticks as f64 - card0 as f64) * rate) as u64;
+    let place =
+        |ticks: u64| (pc0 as f64 + (ticks as f64 - card0 as f64) * rate - stamps.shift) as u64;
     (0..taken)
         .map(|at| match (back[at], back[MOST + at]) {
             (0, _) | (_, 0) => (0, 0),
@@ -108,7 +124,147 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The PC's counter's ticks a second.
+fn pc_frequency() -> f64 {
+    let mut ticks = 0;
+    // SAFETY: a valid out pointer.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut ticks) };
+    ticks.max(1) as f64
+}
+
+/// Round trips the anchor counts (one more goes first, which also waits
+/// for what is on the card already).
+const TRIPS: usize = 5;
+
+/// What round trips on the queue say of the calibration. A trip is
+/// `(sent, at, done)` in the PC's ticks: the counter just before a list
+/// with a timestamp went to the queue, that timestamp as the calibration
+/// converts it, and the counter just after the CPU saw the list done. A
+/// stamp converted right lies inside its trip. Returns how late a stamp is
+/// from the middle of its trip, the trip's width, and whether every time is
+/// to be shifted by it: where stamps fall outside their trips by more than
+/// a trip's width. The middle (for a stamp outside, the same as its nearest
+/// end and half the width beyond): sending and seeing the fence complete
+/// each take some of the trip, and which takes more is not known; the
+/// middle is at most half a trip from the truth either way. Medians of the
+/// trips, so one held up (a thread switched out, a wait for memory made
+/// resident) moves nothing. `None` without trips.
+fn anchor(trips: &[(u64, f64, u64)]) -> Option<(f64, f64, bool)> {
+    if trips.is_empty() {
+        return None;
+    }
+    // The median over the trips of `f(sent, at, done)`.
+    let median = |f: fn(f64, f64, f64) -> f64| {
+        let mut of: Vec<f64> =
+            trips.iter().map(|&(sent, at, done)| f(sent as f64, at, done as f64)).collect();
+        of.sort_by(f64::total_cmp);
+        of[of.len() / 2]
+    };
+    let width = median(|sent, _, done| done - sent);
+    let late = median(|sent, at, done| at - (sent + done) / 2.0);
+    let outside = median(|sent, at, done| (sent - at).max(at - done).max(0.0));
+    Some((late, width, outside > width))
+}
+
 impl Host {
+    /// One more than [`TRIPS`] round trips of `list` on the queue, under the
+    /// submission lock, each `(sent, the card's ticks, done)` (the first,
+    /// which waited for what was on the card already, left out).
+    ///
+    /// # Safety
+    ///
+    /// `list` writes the card's ticks at `back`, a live mapping; nothing
+    /// else runs it meanwhile.
+    unsafe fn round_trips(
+        &self,
+        list: &ID3D12CommandList,
+        back: *mut u64,
+    ) -> windows::core::Result<Vec<(u64, u64, u64)>> {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Behind every submission published and not sent yet
+        // (`DARNER_SUBMIT_SPLIT`), whose fence values are lower.
+        wait_sent();
+        let mut trips = Vec::with_capacity(TRIPS);
+        for trip in 0..=TRIPS {
+            // SAFETY: as the caller says; a closed list; the fence and event
+            // are the host's, under its lock.
+            unsafe {
+                back.write_volatile(0);
+                before_send(&self.queue);
+                let sent = crate::timeline::ticks();
+                self.queue.ExecuteCommandLists(&[Some(list.clone())]);
+                self.queue.Signal(&self.fence, *submitted + 1)?;
+                *submitted += 1;
+                self.fence.SetEventOnCompletion(*submitted, self.event)?;
+                WaitForSingleObject(self.event, INFINITE);
+                let done = crate::timeline::ticks();
+                let ticks = back.read_volatile();
+                if trip > 0 && ticks != 0 {
+                    trips.push((sent, ticks, done));
+                }
+            }
+        }
+        Ok(trips)
+    }
+
+    /// The shift that puts the card's stamps on the PC's clock and the round
+    /// trip it was measured with ([`anchor`]), by trips of `list` against the
+    /// calibration `(card, pc)` just taken; logged once.
+    ///
+    /// # Safety
+    ///
+    /// As [`Host::round_trips`].
+    unsafe fn anchored(
+        &self,
+        list: &ID3D12CommandList,
+        back: *mut u64,
+        (card, pc): (u64, u64),
+    ) -> (f64, f64) {
+        // The trips are some milliseconds after the pair: the clocks' own
+        // rates are enough.
+        // SAFETY: a plain query.
+        let rate = match unsafe { self.queue.GetTimestampFrequency() } {
+            Ok(frequency) if frequency > 0 => pc_frequency() / frequency as f64,
+            _ => return (0.0, 0.0),
+        };
+        // SAFETY: as the caller says.
+        let trips = match unsafe { self.round_trips(list, back) } {
+            Ok(trips) => trips,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "card clock: no round trip to check the calibration by; stamps converted as calibrated"
+                );
+                return (0.0, 0.0);
+            }
+        };
+        let place = |ticks: u64| pc as f64 + (ticks as f64 - card as f64) * rate;
+        let trips: Vec<_> =
+            trips.into_iter().map(|(sent, ticks, done)| (sent, place(ticks), done)).collect();
+        let Some((late, width, shift)) = anchor(&trips) else {
+            tracing::warn!(
+                "card clock: the round trips wrote no stamp; stamps converted as calibrated"
+            );
+            return (0.0, 0.0);
+        };
+        let ms = |ticks: f64| ticks * 1000.0 / pc_frequency();
+        if shift {
+            tracing::info!(
+                "card clock: stamps shifted by {:+.2} ms to the PC's clock (calibration off on this card; round trip {:.2} ms)",
+                -ms(late),
+                ms(width)
+            );
+            (late, width)
+        } else {
+            tracing::info!(
+                "card clock: stamps fall inside their round trips by the calibration, not shifted ({:+.2} ms from the middle; round trip {:.2} ms)",
+                ms(late),
+                ms(width)
+            );
+            (0.0, width)
+        }
+    }
+
     fn make_stamps(&self) -> windows::core::Result<Stamps> {
         let Some((buffer, back)) = self.shared_buffer(16 * MOST as u64) else {
             return Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY));
@@ -127,7 +283,7 @@ impl Host {
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let mut lists = Vec::with_capacity(2 * MOST);
+            let mut lists: Vec<ID3D12CommandList> = Vec::with_capacity(2 * MOST);
             for at in 0..2 * MOST as u32 {
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
@@ -138,11 +294,17 @@ impl Host {
             }
             let (mut card, mut pc) = (0, 0);
             self.queue.GetClockCalibration(&mut card, &mut pc)?;
+            // The first list that goes ahead, run on its own: no submission
+            // has it yet.
+            let (shift, round_trip) = self.anchored(&lists[0], back.cast(), (card, pc));
+            std::ptr::write_bytes(back, 0, 16 * MOST);
             Ok(Stamps {
                 lists,
                 back: back as usize,
                 _kept: (allocator, heap, buffer),
                 calibrated: (card, pc),
+                shift,
+                round_trip,
             })
         }
     }
@@ -153,7 +315,15 @@ mod tests {
     use super::*;
 
     /// What goes ahead of and behind a submission says when it ran, by the
-    /// PC's own counter.
+    /// PC's own counter: inside its round trip, from just before
+    /// `ExecuteCommandLists` to just after the CPU saw its fence complete.
+    /// The conversion is the calibration's and the anchor's shift together
+    /// (made with the stamps, by trips of their own before this one); by
+    /// the calibration alone, a card whose pair is off puts both after the
+    /// CPU saw the fence. A shift of the wrong size or
+    /// sign, one left out, a rate gone wrong after the anchor or a stamp in
+    /// the wrong place still fails here: what is let through is one of the
+    /// anchor's trips (it is at most half one off) and 0.2 ms.
     #[test]
     fn a_submissions_times_are_the_pcs() {
         let Some(host) = host() else {
@@ -185,8 +355,36 @@ mod tests {
         let times = times(6);
         assert_eq!(times[4], (0, 0), "not run");
         let (from, to) = times[5];
-        // (The two clocks agree to some tens of microseconds.)
-        let near = 2_000;
-        assert!(from <= to && from + near >= sent && to <= done + near, "{sent} {from} {to} {done}");
+        // (The anchor put its stamps in the middle of its trips, so within
+        // half a trip of the truth; the two clocks agree to some tens of
+        // microseconds besides.)
+        let trip = STAMPS.get().and_then(Option::as_ref).map_or(0.0, |s| s.round_trip);
+        let near = 2_000 + trip as u64;
+        assert!(
+            from <= to && from + near >= sent && to <= done + near,
+            "sent={sent} from={from} to={to} done={done} near={near}"
+        );
+    }
+
+    /// The anchor: no shift for stamps inside their round trips; for those
+    /// outside by more than a trip, the shift that puts them in the middle
+    /// of theirs; one trip held up moves nothing.
+    #[test]
+    fn the_anchor_shifts_only_stamps_outside_their_trips() {
+        // Trips of 0.15 ms at 10 MHz, the stamp `late` from the middle.
+        let trip = |at: u64, late: f64| (at, at as f64 + 750.0 + late, at + 1_500);
+        let inside: Vec<_> = (0..5).map(|i| trip(i * 100_000, 300.0)).collect();
+        assert_eq!(anchor(&inside), Some((300.0, 1_500.0, false)));
+        // Just outside, by less than a trip: left as it is.
+        let near: Vec<_> = (0..5).map(|i| trip(i * 100_000, 1_500.0)).collect();
+        assert_eq!(anchor(&near), Some((1_500.0, 1_500.0, false)));
+        // 11.73 ms late, one trip held up 5 ms.
+        let mut late: Vec<_> = (0..5).map(|i| trip(i * 100_000, 117_300.0)).collect();
+        late[2].2 += 50_000;
+        assert_eq!(anchor(&late), Some((117_300.0, 1_500.0, true)));
+        // As early.
+        let early: Vec<_> = (0..5).map(|i| trip(1_000_000 + i * 100_000, -117_300.0)).collect();
+        assert_eq!(anchor(&early), Some((-117_300.0, 1_500.0, true)));
+        assert_eq!(anchor(&[]), None);
     }
 }

@@ -438,21 +438,32 @@ fn is_alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     }
 }
 
+/// The input method detached from the game window, on by default
+/// (`DARNER_IME_DETACH=0` leaves it attached; `DARNER_IME_ENGLISH=1` detaches
+/// it in any case). From CNF-Larp's `detach_ime`.
+fn ime_detached() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("DARNER_IME_DETACH").is_ok_and(|v| v.trim() == "0") || enabled("DARNER_IME_ENGLISH"))
+}
+
 fn english_input(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
-    if !enabled("DARNER_IME_ENGLISH") {
-        return;
-    }
     #[link(name = "imm32")]
     unsafe extern "system" {
         fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
     }
-    // SAFETY: detaches IME from the game window only (leaves other apps intact) so CJK IMEs
-    // (Sogou, MS Pinyin, etc.) never pop up candidate boxes during WASD/Shift gameplay.
-    unsafe {
-        if !hwnd.is_null() {
+    if ime_detached() && !hwnd.is_null() {
+        // SAFETY: detaches IME from the game window only (leaves other apps intact) so CJK IMEs
+        // (Sogou, MS Pinyin, etc.) never pop up candidate boxes during WASD/Shift gameplay.
+        unsafe {
             let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
         }
+    }
+    if !enabled("DARNER_IME_ENGLISH") {
+        return;
+    }
+    // SAFETY: the layout list read into room for it, and one of its layouts activated.
+    unsafe {
         static ENGLISH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let layout = *ENGLISH.get_or_init(|| {
             let mut layouts = vec![std::ptr::null_mut(); kb::GetKeyboardLayoutList(0, std::ptr::null_mut()).max(0) as usize];
@@ -913,8 +924,9 @@ extern "system" fn window_proc(
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
         // Answer for controller play too so the launcher cursor clears.
-        // Show the system arrow only while the settings menu is open.
-        let menu = darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        // Show the system arrow only while the settings menu or a panel (F2, F3) is open.
+        let menu = darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+            || darner_gpu::panels_open();
         unsafe {
             wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
         };
@@ -1317,8 +1329,9 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // A pad left rumbling would run on until it is switched off.
-    crate::modules::gameinput::stop_rumble();
+    // A pad left rumbling, or with a stiff DualSense trigger, would stay so
+    // until it is switched off.
+    crate::modules::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     darner_gpu::pipeline::save_pipeline_cache();

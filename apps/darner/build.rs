@@ -54,6 +54,7 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    stamp();
     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
         Ok("msvc") => {
             icon();
@@ -82,6 +83,65 @@ fn main() {
     }
     replacements();
 }
+/// The date of this build and what moves with the code, for the window title's build number
+/// (`src/build_stamp.rs` puts them together). Run on every build of this crate (a file that
+/// is never there counts as changed), so the date is the day the program was made; only this
+/// crate depends on it. Without git (a source archive) only the date is stamped. Empty values
+/// mean "not known".
+fn stamp() {
+    println!("cargo:rerun-if-changed=build-stamp-never-exists");
+    let git = |args: &[&str], env: &[(&str, &str)]| {
+        std::process::Command::new("git")
+            .args(args)
+            .envs(env.iter().copied())
+            .current_dir(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    // The local date: the clock plus the zone's offset, which git states in "<seconds> +0100"
+    // (given names, so it answers where no identity is set); UTC without git.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let offset = git(&["var", "GIT_COMMITTER_DATE"], &[("GIT_COMMITTER_NAME", "x"), ("GIT_COMMITTER_EMAIL", "x@x")])
+        .and_then(|s| {
+            let zone = s.split_whitespace().nth(1)?.to_owned();
+            let (sign, digits) = zone.split_at(1);
+            let (h, m) = (digits.get(..2)?.parse::<i64>().ok()?, digits.get(2..4)?.parse::<i64>().ok()?);
+            Some((h * 3600 + m * 60) * if sign == "-" { -1 } else { 1 })
+        })
+        .unwrap_or(0);
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = (now + offset).div_euclid(86400) + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let date = format!("{year:04}-{month:02}-{day:02}");
+    // Commits made on that date, and since the last release tag (as the build name counts them).
+    let today = git(&["rev-list", "--count", &format!("--since={date} 00:00:00"), "HEAD"], &[]);
+    let since = match git(&["describe", "--tags", "--match", "v20*", "--long", "HEAD"], &[]) {
+        Some(d) => d.rsplitn(3, '-').nth(1).map(str::to_owned),
+        None => git(&["rev-list", "--count", "HEAD"], &[]),
+    };
+    // A hand-made release (HEAD exactly on a release tag) keeps the tag's name in the title.
+    let tag = git(&["describe", "--tags", "--match", "v20*", "--exact-match", "HEAD"], &[]);
+    // A build named by hand (`DARNER_BUILD_NAME`) keeps that name in the title.
+    let named = std::env::var("DARNER_BUILD_NAME").is_ok_and(|v| !v.trim().is_empty());
+    println!("cargo:rustc-env=DARNER_STAMP_DATE={date}");
+    println!("cargo:rustc-env=DARNER_STAMP_TODAY={}", today.unwrap_or_default());
+    println!("cargo:rustc-env=DARNER_STAMP_SINCE={}", since.unwrap_or_default());
+    println!("cargo:rustc-env=DARNER_STAMP_TAG={}", tag.unwrap_or_default());
+    println!("cargo:rustc-env=DARNER_STAMP_NAMED={}", if named { "1" } else { "" });
+}
+
 /// Writes `darner.ico` as a `.res` (an empty first entry, each picture as RT_ICON, then the
 /// RT_GROUP_ICON that lists them) and hands it to the linker.
 fn icon() {

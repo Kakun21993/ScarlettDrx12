@@ -538,7 +538,7 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
     let chunks = unsafe { physical_chunks(map) };
-    darner_hle::streamed::placed(pager_windows(), &chunks);
+    darner_hle::streamed::placed_with(pager_windows(), &chunks);
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -550,7 +550,7 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
         unsafe { std::mem::transmute(RELEASE.load(Ordering::Acquire)) };
     // A byte, in the low byte of its register.
     if is_physical & 0xff != 0 {
-        darner_hle::streamed::released(
+        darner_hle::streamed::released_with(
             pager_windows(),
             address as usize,
             size as usize,
@@ -574,7 +574,7 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     let windows = pager_windows();
     for (address, size) in chunks {
         if address != 0 && (whole || size < 0x801) {
-            darner_hle::streamed::released(windows, address, size, darner_hle::streamed::Release::InMap);
+            darner_hle::streamed::released_with(windows, address, size, darner_hle::streamed::Release::InMap);
         }
     }
     original(manager, map)
@@ -605,7 +605,7 @@ fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64
             (buffer.memory, buffer.len)
         }
     };
-    darner_hle::streamed::filled(pager_windows(), memory, len);
+    darner_hle::streamed::filled_with(pager_windows(), memory, len);
     result
 }
 

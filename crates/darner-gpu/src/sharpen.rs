@@ -768,10 +768,13 @@ fn record_pass(
     );
     // SAFETY: an open list; live textures; a views slot no frame in flight reads.
     unsafe {
-        l.ResourceBarrier(&[
+        crate::barstat::rb(&l,&[
             transition(output, uav, source),
             transition(copy, read, dest),
         ]);
+        // (Subresource 0 of each: counted as the whole texture.)
+        crate::texcopy::resource(crate::texcopy::Cause::Upscaler, copy, output);
+        crate::barstat::work(l, crate::barstat::Work::Other);
         l.CopyTextureRegion(
             &D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(copy),
@@ -792,13 +795,13 @@ fn record_pass(
             },
             None,
         );
-        l.ResourceBarrier(&[
+        crate::barstat::rb(&l,&[
             transition(output, source, uav),
             transition(copy, dest, read),
         ]);
         dispatch(host, l, p, copy, output, plan, pipe);
         // What reads the output next (the title's post-processing) sees all of it.
-        l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+        crate::barstat::rb(&l,&[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -907,6 +910,7 @@ unsafe fn dispatch(
                 ptr: gpu.ptr + u64::from(2 * slot * p.step),
             },
         );
+        crate::barstat::work(l, crate::barstat::Work::Other);
         l.Dispatch(plan.groups[0], plan.groups[1], 1);
     }
 }
@@ -1042,9 +1046,9 @@ fn sharpen_plane(
             before.push(transition(base, state, read));
             after.push(transition(base, read, state));
         }
-        l.ResourceBarrier(&before);
+        crate::barstat::rb(&l,&before);
         dispatch(host, l, p, base, &shown, &plan, &pipe);
-        l.ResourceBarrier(&after);
+        crate::barstat::rb(&l,&after);
     }
     Some((shown, shown_state))
 }

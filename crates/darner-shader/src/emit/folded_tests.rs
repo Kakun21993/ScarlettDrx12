@@ -154,6 +154,8 @@ fn folded(native: &NativeProgram) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -613,6 +615,8 @@ fn two_dimensional_groups_of_several_host_waves_give_every_console_thread_once()
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -685,6 +689,8 @@ fn a_barrier_inside_a_branch_on_exec_still_waits_for_the_group() {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        table_cbvs: Vec::new(),
+        table_reads: Vec::new(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1186,4 +1192,118 @@ fn a_folded_first_lane_loop_counts_through_a_mask_join_on_its_back_edge() {
             check(&out, 64, 1, |_, _| constants[2], &["first active lane's count"]);
         }
     }
+}
+
+/// A DPP8 word: lane `i` of each 8 reads lane `sel[i]`, from `src`.
+fn dpp8(sel: [u32; 8], src: u8) -> u32 {
+    sel.iter().enumerate().fold(u32::from(src), |w, (i, &s)| w | s << (8 + 3 * i))
+}
+
+/// A DPP16 `row_mirror bound_ctrl:1` word, from `src`.
+fn row_mirror(src: u8) -> u32 {
+    0xFF09_4000 | u32::from(src)
+}
+
+/// The wave sums of the water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`
+/// and `_Tiled_LocalLights`, which the pipeline maker left out on 32-lane hosts): the water
+/// lanes are kept in a mask, lanes leave the march (`v_cmpx`), the whole wave comes back
+/// (`s_or_saveexec_b64 -1`), the lanes in the mask and still marching give their value and the
+/// others 0, then a sum over the console wave by `dpp8`, `row_mirror`, `v_permlanex16_b32` and
+/// the reads of lanes 32 and 0: a double's two halves moved apart and added with `v_add_f64`,
+/// and a count in single floats. Written here with our own registers and values.
+#[test]
+fn a_wave_sum_of_doubles_after_lanes_left_takes_only_the_lanes_that_stayed() {
+    const XOR1: [u32; 8] = [1, 0, 3, 2, 5, 4, 7, 6];
+    const PAIRS: [u32; 8] = [2, 2, 0, 0, 6, 6, 4, 4];
+    const QUADS: [u32; 8] = [4, 4, 4, 4, 0, 0, 0, 0];
+    let mut c = Code::default();
+    c.vop2("v_lshlrev_b32", 5, int(4), 0); // 16 t
+    c.vop2("v_add_nc_u32", 8, int(1), 0); // t + 1
+    // (as a double: no low bits, the single's bits moved to the double's exponent)
+    c.a.vop1("v_cvt_f32_u32", 8, vgpr(8));
+    c.vop2("v_lshrrev_b32", 7, int(3), 8);
+    c.vop2("v_add_nc_u32", 7, Src::Lit(0x3800_0000), 7);
+    c.a.vop1("v_mov_b32", 6, int(0));
+    c.a.vop1("v_mov_b32", 9, Src::Lit(1.0f32.to_bits()));
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0); // the water lanes: t < s0
+    c.a.sop1("s_mov_b64", 12, sgpr(EXEC));
+    c.vopc("v_cmpx_lt_u32", sgpr(1), 0); // still marching: t > s1
+    c.a.sop1("s_or_saveexec_b64", 6, int(-1));
+    c.a.sop2("s_and_b64", 24, sgpr(12), sgpr(6)); // (s[8:11] hold the view)
+    c.a.vop3("v_cndmask_b32", 2, 0, &[int(0), vgpr(6), sgpr(24)]);
+    c.a.vop3("v_cndmask_b32", 3, 0, &[int(0), vgpr(7), sgpr(24)]);
+    c.a.vop3("v_cndmask_b32", 10, 0, &[int(0), vgpr(9), sgpr(24)]);
+    for sel in [XOR1, PAIRS, QUADS] {
+        for (to, from) in [(12u8, 2u8), (13, 3)] {
+            c.a.vop1("v_mov_b32", to, Src::Code(0xE9));
+            c.a.words.push(dpp8(sel, from));
+        }
+        c.a.vop3("v_add_f64", 2, 0, &[vgpr(12), vgpr(2)]);
+        c.vop2("v_add_f32", 10, Src::Code(0xE9), 10);
+        c.a.words.push(dpp8(sel, 10));
+    }
+    for (to, from) in [(12u8, 2u8), (13, 3)] {
+        c.a.vop1("v_mov_b32", to, Src::Code(0xFA));
+        c.a.words.push(row_mirror(from));
+    }
+    c.a.vop3("v_add_f64", 2, 0, &[vgpr(12), vgpr(2)]);
+    c.vop2("v_add_f32", 10, Src::Code(0xFA), 10);
+    c.a.words.push(row_mirror(10));
+    for (to, from) in [(12u8, 2u8), (13, 3), (11, 10)] {
+        c.a.vop3("v_permlanex16_b32", to, 0, &[vgpr(from), int(0), int(0)]);
+    }
+    c.a.vop3("v_add_f64", 2, 0, &[vgpr(12), vgpr(2)]);
+    c.vop2("v_add_f32", 10, vgpr(11), 10);
+    for (to, from) in [(16u8, 2u8), (17, 3), (18, 10)] {
+        c.a.vop3("v_readlane_b32", to, 0, &[vgpr(from), int(32)]);
+    }
+    c.a.vop3("v_add_f64", 2, 0, &[sgpr(16), vgpr(2)]);
+    c.vop2("v_add_f32", 10, sgpr(18), 10);
+    for (to, from) in [(20u8, 2u8), (21, 3), (22, 10)] {
+        c.a.vop3("v_readlane_b32", to, 0, &[vgpr(from), int(0)]);
+    }
+    c.a.sop1("s_mov_b64", EXEC, sgpr(6));
+    c.a.sop1("s_mov_b64", EXEC, int(-1));
+    for (k, s) in [20u8, 21, 22].into_iter().enumerate() {
+        c.a.vop1("v_mov_b32", 4, sgpr(s));
+        c.store(4, 5, 4 * k as u32);
+    }
+    let program = native(&c.words(), 64, 0);
+    crate::oracle64::check_fold(&program, 8).expect("the folded form on the CPU model");
+    let shader = folded_as_translated(&program);
+    for (s0, s1) in [(64u32, 0u32), (40, 3), (33, 31), (32, 0), (64, 32), (64, 40), (20, 25)] {
+        let Some(out) = run(&shader, &[s0, s1], 64 * 4) else { return };
+        let lanes = (s1 + 1..s0).collect::<Vec<_>>();
+        // (from +0: an empty sum is +0 on the card, as on the console)
+        let sum = lanes.iter().fold(0.0f64, |s, &t| s + f64::from(t + 1)).to_bits();
+        let count = (lanes.len() as f32).to_bits();
+        let want = [sum as u32, (sum >> 32) as u32, count, 0];
+        check(&out, 64, 4, |_, j| want[j], &["sum lo", "sum hi", "count", ""]);
+    }
+}
+
+/// The left-out programs themselves, where their containers are at hand (named
+/// `<hash>.compute.cdxil` in `DARNER_EXACT64_SHADERS`; skipped without): the console's code
+/// as one wave of 64 against its folded form as one wave of 32 on the CPU model
+/// ([`crate::oracle64::check_fold`]), memory and LDS word for word: the water's tiled light
+/// (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`) and the triangle
+/// clip's heap defragmentation (`vfx_triangleClip:CS_DefragHeap_ComputeRelocations`).
+#[test]
+fn the_left_out_programs_fold_exactly() {
+    let Some(dir) = std::env::var_os("DARNER_EXACT64_SHADERS") else {
+        eprintln!("DARNER_EXACT64_SHADERS not set; not run");
+        return;
+    };
+    let mut seen = 0;
+    for hash in ["5dc3b25986622949", "6f225b641c5b0708", "02384a60fda6f2d0"] {
+        let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.compute.cdxil"))) else { continue };
+        let c = crate::dxbc::Container::parse(&bytes).expect("a container");
+        let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC)).expect("code");
+        let native = crate::native_programs(part.data).expect("programs").into_iter().find(|p| p.stage == HwStage::Cs).expect("compute");
+        seen += 1;
+        let (compared, words, steps) = crate::oracle64::check_fold(&native, 64).unwrap_or_else(|e| panic!("{hash}: {e}"));
+        eprintln!("{hash}: {compared} worlds the same ({words} memory words written, {steps} console instructions)");
+        assert!(compared > 0 && words > 0, "{hash}: no world finished or nothing written");
+    }
+    eprintln!("{seen} of 3 programs found");
 }

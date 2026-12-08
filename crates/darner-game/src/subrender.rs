@@ -1,7 +1,11 @@
-//! More recording threads than the build has (`DARNER_RECORD_THREADS`):
-//! what is changed in the title for it, for one exact executable. Ported
-//! from the port source's *-game `subrender.rs`; the mechanism and the order are in
-//! `apps/darner` `subrender.rs`.
+//! More recording threads than the build has: what the layer changes in the
+//! title for it, for one exact executable. The mechanism and the order are
+//! in `apps/darner` `subrender.rs`.
+//!
+//! Ported from the port source (GPL-3.0-or-later), its *-game `subrender.rs`
+//! and `subrender_table.rs`; adapted: `CallSite` is `crate::hooks::CallSite`
+//! (one type with `crate::mips::CallSite`). Data only: nothing here changes
+//! the title yet.
 //!
 //! The title records its parallel render phases on five threads. A thread's
 //! TLS block has a flag byte (1 on a recording thread) and an index byte
@@ -87,7 +91,7 @@ pub enum Act {
 /// element.
 #[derive(Debug, Clone, Copy)]
 pub struct Built {
-    pub call: CallSite,
+    pub call: crate::hooks::CallSite,
     pub stride: usize,
     pub by: By,
     pub act: Act,
@@ -126,7 +130,7 @@ pub struct AsyncQueue {
     pub free: Site,
     pub size: usize,
     /// The call of its constructor (`this`).
-    pub construct: CallSite,
+    pub construct: crate::hooks::CallSite,
     /// The events' offset in the object (by slot) and
     /// `frame_event_create_auto() -> handle`.
     pub events_at: usize,
@@ -207,7 +211,7 @@ pub struct Subrender {
     pub shadow_views: [Site; 2],
     /// In `tex_alloc_state_track`, the call that clears a record just
     /// allocated (rcx).
-    pub track_made: CallSite,
+    pub track_made: crate::hooks::CallSite,
     pub built: &'static [Built],
     pub slot_viewports: SlotViewports,
     /// Sizes of objects that end, or are made to end, with an array by
@@ -226,17 +230,7 @@ pub struct Subrender {
     pub added: &'static [u8],
 }
 
-/// A direct call in the title's code: where, and its five bytes (`E8 rel32`).
-/// One type with the port source's `mips` and `hooks` tables (`crate::mips::CallSite`),
-/// kept reachable here by its old path.
-pub use crate::mips::CallSite;
-
-/// The table for the build whose executable hashes to `blake3_hex`, if we
-/// have one (the Xbox Series master build only).
-pub fn for_build(blake3_hex: &str) -> Option<&'static Subrender> {
-    const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    blake3_hex.eq_ignore_ascii_case(RETAIL).then_some(&SUBRENDER)
-}
+use crate::hooks::CallSite;
 
 include!("subrender_table.rs");
 
@@ -340,25 +334,3 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_table_is_for_the_known_build_only_and_its_indices_hold() {
-        assert!(for_build("B99F876B74D4A77F03AF5F878223B27BD647B5C35A79D5DECD9F716504239E93").is_some());
-        assert!(for_build("00").is_none());
-        let s = &SUBRENDER;
-        for i in [s.wait_semaphores, s.dirty_words, s.reset.1, s.slot_viewports.table] {
-            assert!(i < s.tables.len());
-        }
-        assert_eq!(s.tables[s.dirty_words].rows.len(), 3);
-        // Consecutive index bytes behind the build's five.
-        assert!(s.added.windows(2).all(|w| w[1] == w[0] + 1));
-        assert!(s.added[0] > 5);
-        for site in [&s.count, &s.index_store, &s.tag_index, &s.async_compute, &s.context_slots] {
-            assert!(site.old.len() >= 5);
-        }
-    }
-}

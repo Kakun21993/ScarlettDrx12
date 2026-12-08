@@ -1,17 +1,152 @@
 //! The title's statements that a range of its graphics heap is written,
-//! heard for the heap as a card buffer (`darner_gpu::heapfeed`):
-//! each detour turns its function's
-//! arguments into byte ranges of title memory and tells the feed. The table
-//! for the build is `darner_game::hooks::HeapEvents`. What the feed does
-//! with a range is its own.
+//! heard by one of two sinks, each placed by its own entry and off by
+//! default: the heap as a card buffer (`darner_gpu::heapfeed`, the port
+//! source's feed, [`heap_events`] from the port source's hooks) or the heap's
+//! twin (`DARNER_HEAP_ANNOUNCE`, with `DARNER_HEAP_TWIN=1`,
+//! `darner_gpu::heap_announce`, [`heap_announce_events`]). Each detour turns
+//! its function's arguments into byte ranges of title memory and tells the
+//! sink that hears ([`heapfeed`] below). The table for the build is
+//! `darner_game::hooks::HeapEvents`. Nothing is placed unless asked for.
+//!
+//! Ported from the port source (GPL-3.0-or-later), its `heap_events.rs`;
+//! adapted for the twin: its frame mark for Reflex and the diagnostics'
+//! table-slot census (with its hit-record hook) go with the feed only, and
+//! with the twin alone a material bind waits for a setter only with
+//! `DARNER_HEAP_ANNOUNCE=replace` (where the twin's copies follow the
+//! announcements; with `check` nothing waits).
+//!
+//! One detour of them is placed without either: the view-finish job's guard
+//! ([`view_finish_guard`], on by default, `DARNER_VIEW_FINISH_GUARD=0`
+//! leaves the title's code as it is), which keeps the job's endless probe of
+//! the frame's instance map from turning for ever. Ported from the port
+//! source (GPL-3.0-or-later), its `heap_events.rs` `without_unheld`; there
+//! every heap-event detour is placed on every run, and the guard rests on
+//! none of the others, so here it is placed alone.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use darner_game::hooks::{Function, HeapEvents, ViewItems};
-use darner_hle::heapfeed::{self, Event};
+use darner_hle::transient_census as census;
+use heapfeed::Event;
+
+/// The two sinks the detours tell, each only while it hears: the port
+/// source's feed of the heap as a card buffer (`darner_hle::heapfeed`) and the
+/// heap's twin (`darner_hle::heap_announce`).
+mod heapfeed {
+    use darner_hle::heap_announce as twin;
+    use darner_hle::heapfeed as feed;
+
+    pub use twin::{info, say};
+
+    /// What the title's announcement was.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Event {
+        WriteBack,
+        Flip,
+        TransientRelease,
+        TransientKick,
+        TransientRetired,
+        Material,
+        RecordPool,
+        InstanceLists,
+    }
+
+    impl Event {
+        fn feed(self) -> feed::Event {
+            match self {
+                Event::WriteBack => feed::Event::WriteBack,
+                Event::Flip => feed::Event::Flip,
+                Event::TransientRelease => feed::Event::TransientRelease,
+                Event::TransientKick => feed::Event::TransientKick,
+                Event::TransientRetired => feed::Event::TransientRetired,
+                Event::Material => feed::Event::Material,
+                Event::RecordPool => feed::Event::RecordPool,
+                Event::InstanceLists => feed::Event::InstanceLists,
+            }
+        }
+        fn twin(self) -> twin::Event {
+            match self {
+                Event::WriteBack => twin::Event::WriteBack,
+                Event::Flip => twin::Event::Flip,
+                Event::TransientRelease => twin::Event::TransientRelease,
+                Event::TransientKick => twin::Event::TransientKick,
+                Event::TransientRetired => twin::Event::TransientRetired,
+                Event::Material => twin::Event::Material,
+                Event::RecordPool => twin::Event::RecordPool,
+                Event::InstanceLists => twin::Event::InstanceLists,
+            }
+        }
+    }
+
+    /// A named part of the heap, `[from, to)`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Region {
+        pub name: &'static str,
+        pub from: usize,
+        pub to: usize,
+    }
+
+    /// Whether either sink hears: otherwise a hook has nothing to tell.
+    pub fn on() -> bool {
+        feed::on() || twin::on()
+    }
+
+    /// Whether a material bind waits for its setters: always for the feed;
+    /// for the twin alone only with `DARNER_HEAP_ANNOUNCE=replace`.
+    pub fn bind_waits() -> bool {
+        feed::on() || twin::level() == twin::Level::Replace
+    }
+
+    pub fn written(at: usize, len: usize, event: Event) {
+        if feed::on() {
+            feed::written(at, len, event.feed());
+        }
+        if twin::on() {
+            twin::written(at, len, event.twin());
+        }
+    }
+
+    pub fn cards_own(ranges: &[(usize, usize)]) {
+        if feed::on() {
+            feed::cards_own(ranges);
+        }
+        if twin::on() {
+            twin::cards_own(ranges);
+        }
+    }
+
+    pub fn regions(parts: &[Region]) {
+        if feed::on() {
+            let named: Vec<feed::Region> = parts.iter().map(|r| feed::Region { name: r.name, from: r.from, to: r.to }).collect();
+            feed::regions(&named);
+        }
+        if twin::on() {
+            let named: Vec<twin::Region> = parts.iter().map(|r| twin::Region { name: r.name, from: r.from, to: r.to }).collect();
+            twin::regions(&named);
+        }
+    }
+
+    pub fn transient_pool(range: (usize, usize)) {
+        if feed::on() {
+            feed::transient_pool(range);
+        }
+        if twin::on() {
+            twin::transient_pool(range);
+        }
+    }
+
+    pub fn flipped() {
+        if feed::on() {
+            feed::flipped();
+        }
+        if twin::on() {
+            twin::flipped();
+        }
+    }
+}
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -113,7 +248,7 @@ impl Pool {
     /// The mark of the page at `memory`, if it is a page of the pool.
     fn mark(&self, memory: usize) -> Option<&AtomicUsize> {
         let offset = memory.wrapping_sub(self.base);
-        if offset % self.page != 0 {
+        if !offset.is_multiple_of(self.page) {
             return None;
         }
         self.marks.get(offset / self.page)
@@ -215,8 +350,9 @@ extern "system" fn flipping() -> u64 {
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
         unsafe { flip_ranges(t, *image) };
+        census::flipped();
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
-        if flips % FLIPS_PER_LINE == 0 {
+        if flips.is_multiple_of(FLIPS_PER_LINE) {
             print_seen();
         }
     }
@@ -302,7 +438,7 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
 /// The line of what the detours saw ([`SEEN`]).
 fn print_seen() {
     let n = |i: usize| SEEN[i].load(Ordering::Relaxed);
-    tracing::debug!(
+    heapfeed::say(false, format_args!(
         "heap events: since the start: page walks stopped at the pool's length {}, pages or cursors outside the \
          pool {}, marks of a page's earlier lifetime {}; bytes below the trimmed cursor at the nested enqueue: \
          kicks {}, ends of phase {}; transient bytes allocated inside an async kick {}; material binds ended while a \
@@ -315,7 +451,7 @@ fn print_seen() {
         n(ASYNC_KICK_ALLOCATED),
         n(BIND_WHILE_SETTING),
         n(BIND_WAITED),
-    );
+    ));
 }
 
 /// Each page on the freed chains of a batch's entries, the pages the title
@@ -377,6 +513,23 @@ unsafe fn walk_pages(
             }
             entry = load(entry + tp.entry_next_at);
         }
+    }
+}
+
+/// `DARNER_TRANSIENT_CENSUS`: the pages a batch names as taken, then those
+/// it releases (`darner_gpu::transient_census`). Reads only.
+///
+/// # Safety
+/// As [`walk_freed`].
+unsafe fn census_batch(t: &HeapEvents, image: usize, batch: usize) {
+    if !census::on() {
+        return;
+    }
+    let tp = &t.transient;
+    // SAFETY: by the contract.
+    unsafe {
+        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, _| census::page_taken(memory));
+        walk_freed(t, image, batch, |_, memory, _| census::page_released(memory));
     }
 }
 
@@ -639,7 +792,10 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
         // on this thread.
         let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe { kept_at_enqueue(t, *image, keeping) });
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { enqueue_pages(t, *image, batch, held) };
+        unsafe {
+            census_batch(t, *image, batch);
+            enqueue_pages(t, *image, batch, held);
+        }
     }
     original(batch, b, c)
 }
@@ -654,7 +810,10 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { release_freed(t, *image, batch) };
+        unsafe {
+            census_batch(t, *image, batch);
+            release_freed(t, *image, batch);
+        }
     }
     original(queue, batch, c)
 }
@@ -672,6 +831,7 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe {
+            census_batch(t, *image, batch);
             walk_freed(t, *image, batch, |pool, memory, _| {
                 if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
                     mark.store(0, Ordering::Release);
@@ -1106,7 +1266,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     }
     let result = original(material, ctx, descriptor);
     fence(Ordering::SeqCst);
-    if SETTING.load(Ordering::Relaxed) != 0 {
+    if SETTING.load(Ordering::Relaxed) != 0 && heapfeed::bind_waits() {
         setters_done(material);
     }
     result
@@ -1323,6 +1483,10 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
     }
 }
 
+/// Whether the view-finish guard is placed ([`view_finish_guard`]): the
+/// detour asks the map first only then, whoever placed it.
+static GUARD: AtomicBool = AtomicBool::new(false);
+
 /// How often the finish job was spared an object its map does not hold.
 static UNHELD: AtomicU64 = AtomicU64::new(0);
 
@@ -1391,7 +1555,7 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
                     // index from a 4-bit field: does the map hold the object
                     // under the index's low four bits?
                     let low = instance_key(v, image, object, pool & 0xF).is_some_and(|k| map_holds(v, image, k));
-                    tracing::warn!(
+                    heapfeed::say(true, format_args!(
                         "view finish: the frame's instance map does not hold the object of entry {i} of view \
                          {view}'s {count} (object {object:#x}, pool {pool}, key {key:#010x}, entity \
                          {entity:#x}, has an item: {}); held under pool {}: {low}; map {} groups, {} entries; \
@@ -1401,7 +1565,7 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
                         global::<u32>(image + v.map),
                         global::<u32>(image + v.map + 4),
                         n + 1,
-                    );
+                    ));
                 }
                 continue;
             }
@@ -1418,15 +1582,21 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
     }
 }
 
-/// In place of `frameheap_view_finish_fill_items(vis)`: the function, then
-/// the per-LOD instance lists of the items it filled, final now: the items
-/// of the view's CPU-path entities, each list whole (as many entries as the
-/// item's draw record says; the function fills a part).
+/// In place of `frameheap_view_finish_fill_items(vis)`: the function (behind
+/// the guard [`without_unheld`] when [`GUARD`] is on), then, when the
+/// announcements are heard, the per-LOD instance lists of the items it
+/// filled, final now: the items of the view's CPU-path entities, each list
+/// whole (as many entries as the item's draw record says; the function fills
+/// a part).
 extern "system" fn view_finished(vis: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize) -> u64 = unsafe { original(VIEW_FINISH) };
-    // SAFETY: the view the title passed, at the entry of its finish job.
-    let result = unsafe { without_unheld(vis, original) };
+    let result = if GUARD.load(Ordering::Relaxed) {
+        // SAFETY: the view the title passed, at the entry of its finish job.
+        unsafe { without_unheld(vis, original) }
+    } else {
+        original(vis)
+    };
     if !heapfeed::on() {
         return result;
     }
@@ -1489,12 +1659,57 @@ extern "system" fn view_finished(vis: usize) -> u64 {
 /// written, in the image at `base`, if it is a build we have them for, and
 /// tells the feed when all are in (`darner_gpu::heapfeed::hooked`):
 /// without all of them the heap is not fed (its buffers have host copies
-/// of their own). Call before the title runs.
+/// of their own). Call before the title runs. The port source's hooks'
+/// entry; for the heap's twin, [`heap_announce_events`].
 pub fn heap_events(blake3_hex: &str, base: usize) {
     let Some(events) = darner_game::hooks::hooks(blake3_hex).and_then(|h| h.heap_events) else {
-        tracing::warn!("hook: none for this build (heap events); the graphics heap is not fed");
+        heapfeed::say(true, format_args!("hook: none for this build (heap events); the graphics heap is not fed"));
         return;
     };
+    // The view finish's guard, as the port source has it (on unless
+    // `DARNER_VIEW_FINISH_GUARD=0`).
+    if !guard_off() {
+        GUARD.store(true, Ordering::Relaxed);
+    }
+    if place(events, base) {
+        // Diagnostics: the hit records' builder, for the slots their material
+        // tables name (`darner_gpu` `tableslots`). Nothing rests on it.
+        #[cfg(feature = "diagnostics")]
+        {
+            let f = &events.hit_record;
+            // SAFETY: the table is for this exact image (its hash), mapped at
+            // `base`, and no title code runs yet.
+            match unsafe {
+                darner_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, hit_record_built as *const () as usize, &ORIGINALS[HIT_RECORD])
+            } {
+                Ok(()) => heapfeed::say(false, format_args!("hook: the hit records' builder at title+{:#x} (material tables' slots)", f.rva)),
+                Err(e) => heapfeed::say(false, format_args!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva)),
+            }
+        }
+        darner_hle::heapfeed::hooked();
+        heapfeed::say(false, format_args!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard (feed)"));
+    }
+}
+
+/// Detours the title's statements that a range of its graphics heap is
+/// written, in the image at `base` whose build's table is `hooks`, and tells
+/// the twin when all are in (`darner_gpu::heap_announce::hooked`): without all
+/// of them nothing is heard, and the twin is synced by the kernel's write-watch
+/// as without the switch. Call before the title runs.
+pub fn heap_announce_events(hooks: &'static darner_game::hooks::Hooks, base: usize) {
+    let Some(events) = hooks.heap_events else {
+        heapfeed::say(true, format_args!("hook: none for this build (heap events); the heap's announcements are not heard"));
+        return;
+    };
+    if place(events, base) {
+        darner_hle::heap_announce::hooked();
+        heapfeed::say(false, format_args!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard"));
+    }
+}
+
+/// The 17 detours of `events` in the image at `base` (the view finish's
+/// left as it is where its guard placed it): whether all are in.
+fn place(events: HeapEvents, base: usize) -> bool {
     let _ = TABLE.set((events, base));
     let e = &events;
     // The enqueues and the discard first, which take what the kicks note
@@ -1541,33 +1756,68 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         ("frameheap_view_finish_fill_items", &e.view_finish, view_finished as *const () as usize, VIEW_FINISH),
     ];
     for (name, f, hook, row) in detours {
+        // The view finish's detour is in already when its guard placed it
+        // ([`view_finish_guard`]): the same hook, which serves both.
+        if ORIGINALS[row].load(Ordering::Acquire) != 0 {
+            heapfeed::say(false, format_args!("hook: {name} at title+{:#x} placed already (heap events)", f.rva));
+            continue;
+        }
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { darner_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
+        match unsafe { darner_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
+            Ok(()) => heapfeed::say(false, format_args!("hook: {name} at title+{:#x} (heap events)", f.rva)),
             Err(e) => {
-                tracing::warn!(
+                heapfeed::say(true, format_args!(
                     "hook: {name} at title+{:#x} not placed: {e}; the hooks after it are not placed and the \
                      graphics heap is not fed (heap events)",
                     f.rva
-                );
-                return;
+                ));
+                return false;
             }
         }
     }
-    // Diagnostics: the hit records' builder, for the slots their material
-    // tables name (`darner_gpu` `tableslots`). Nothing rests on it.
-    #[cfg(feature = "diagnostics")]
-    {
-        let f = &e.hit_record;
-        // SAFETY: as above.
-        match unsafe {
-            darner_loader::detour(base + f.rva, f.entry, f.rip_relative, hit_record_built as *const () as usize, &ORIGINALS[HIT_RECORD])
-        } {
-            Ok(()) => tracing::debug!("hook: the hit records' builder at title+{:#x} (material tables' slots)", f.rva),
-            Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
-        }
+    true
+}
+
+/// Whether `DARNER_VIEW_FINISH_GUARD=0` asks to leave the title's code as it is.
+fn guard_off() -> bool {
+    std::env::var("DARNER_VIEW_FINISH_GUARD").is_ok_and(|v| v.trim() == "0")
+}
+
+/// Places the view finish's detour ([`view_finished`]) with its guard on
+/// ([`without_unheld`]), in the image at `base` whose build's table is
+/// `hooks`, unless the switch says 0: the detour compares the function's
+/// entry bytes first and changes nothing when they differ. Without the heap's
+/// announcements the detour only guards and calls the function. Call once,
+/// before the title runs and before [`heap_events`], which then leaves this
+/// detour as it is.
+pub fn view_finish_guard(hooks: &'static darner_game::hooks::Hooks, base: usize) {
+    const WITHOUT: &str = "a view whose list names an object the frame's instance map does not hold stops the frame";
+    if guard_off() {
+        heapfeed::info(format_args!("hook: view finish guard off, the title's code as it is (DARNER_VIEW_FINISH_GUARD=0)"));
+        return;
     }
-    heapfeed::hooked();
-    tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    let Some(events) = hooks.heap_events else {
+        heapfeed::say(true, format_args!("hook: none for this build (view finish guard): {WITHOUT}"));
+        return;
+    };
+    let _ = TABLE.set((events, base));
+    let f = &events.view_finish;
+    GUARD.store(true, Ordering::Relaxed);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the entry bytes are compared first, and no title code runs yet.
+    let placed = match unsafe {
+        darner_loader::detour::detour(base + f.rva, f.entry, f.rip_relative, view_finished as *const () as usize, &ORIGINALS[VIEW_FINISH])
+    } {
+        Ok(()) => true,
+        Err(e) => {
+            GUARD.store(false, Ordering::Relaxed);
+            heapfeed::say(true, format_args!("hook: view finish at title+{:#x} not placed: {e}; {WITHOUT}", f.rva));
+            false
+        }
+    };
+    heapfeed::info(format_args!(
+        "hook: view finish guard on (DARNER_VIEW_FINISH_GUARD=0 turns it off): {}",
+        if placed { "placed, objects the frame's instance map does not hold are left out of the finish job's list" } else { "NOT placed" }
+    ));
 }

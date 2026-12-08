@@ -996,6 +996,7 @@ pub mod sys {
     #[track_caller]
     #[inline]
     pub unsafe fn VirtualProtect(at: *const c_void, size: usize, new: PAGE_PROTECTION_FLAGS, old: *mut PAGE_PROTECTION_FLAGS) -> BOOL {
+        crate::touch_audit::open_range(at as usize, size, false);
         metered!(Api::VirtualProtect, size, 0, unsafe { m::VirtualProtect(at, size, new, old) })
     }
 

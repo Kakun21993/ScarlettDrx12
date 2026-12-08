@@ -412,6 +412,8 @@ mod tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage,
             dxil: s.finish(),
             user_data: Vec::new(),

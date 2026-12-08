@@ -31,6 +31,20 @@
 //!    may read what the title writes before it meets the wait, after it was
 //!    put in the line: nothing behind a wait, or behind work whose parts are
 //!    not known yet, is asked ahead ([`crate::queue`]'s look at the line).
+//!    With `DARNER_ASK_LINE=2` only a wait that the CPU may be the one to meet
+//!    counts. One whose value or fence a flight, or an earlier submission of
+//!    the line that itself stands at no such wait, writes when it is done is
+//!    the card's order (as [`crate::queue`]'s line takes it for the heaps'
+//!    records, `Work::raises`): the title can tell nothing by it and has no
+//!    moment of its own between its submit and that wait in which to write
+//!    what the lists read. And one that is met already was met, with all the
+//!    title wrote before meeting it, before this asking. What stands behind
+//!    any other wait in its queue is asked at its preparing, as are all whose
+//!    parts are not known yet (their lists are not translated). Submissions
+//!    prepared together use the answers of all of them, if each has one: a
+//!    piece is held if the answers together cover it, each of them made after
+//!    its own submission was put in the line, and what one of them alone
+//!    refreshes is in its own answer.
 //! 4. Our own writes into title memory between the answer and the
 //!    preparing (landings of what shaders wrote, the title's buffer copies
 //!    done by our steps, mappings changed) are logged with write epochs
@@ -56,7 +70,7 @@ use std::sync::{Condvar, Mutex};
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("DARNER_ASK_LINE").is_some_and(|v| v == "1");
+        let asked = std::env::var_os("DARNER_ASK_LINE").is_none_or(|v| v == "1" || v == "2");
         let on = asked && !crate::host::watch_pipe::on() && !crate::watch::first() && crate::watch::once();
         if asked {
             tracing::info!(on, "write-watch askings made ahead for the submissions in the line (DARNER_ASK_LINE=1; not with DARNER_SUBMIT_PIPE or DARNER_ASK_FIRST)");
@@ -65,20 +79,31 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// `DARNER_ASK_LINE=2` ([`on`] too): rule 3 for the waits the CPU may meet
+/// alone, submissions prepared together, and those translated but not taken
+/// apart yet.
+pub(crate) fn wide() -> bool {
+    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WIDE.get_or_init(|| std::env::var_os("DARNER_ASK_LINE").is_none_or(|v| v == "2") && on())
+}
+
 thread_local! {
-    /// The line's number of the submission this thread prepares, plus one
-    /// (0: none, or one of no line's: a submission prepared on a title's
-    /// thread never takes an answer).
-    static SERVING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The line's numbers of the submissions this thread prepares (none: one
+    /// of no line's, a submission prepared on a title's thread never takes an
+    /// answer), in order.
+    static SERVING: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Whether the submission being prepared asks for itself whatever was
     /// asked ahead (it waited for flights or settled them: rule 5).
     static FRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The line begins (`Some`) or ends (`None`) the submission numbered so, on
-/// this thread.
-pub(crate) fn serving(number: Option<u64>) {
-    SERVING.with(|s| s.set(number.map_or(0, |n| n + 1)));
+/// The line begins the submissions numbered so, prepared together, on this
+/// thread, or ends them (none).
+pub(crate) fn serving(numbers: &[u64]) {
+    SERVING.with_borrow_mut(|s| {
+        s.clear();
+        s.extend_from_slice(numbers);
+    });
 }
 
 pub(crate) fn fresh(yes: bool) {
@@ -88,7 +113,7 @@ pub(crate) fn fresh(yes: bool) {
 /// Whether the submission being prepared was told to ask fresh (rule 5),
 /// while it is one of the line's.
 pub(crate) fn fresh_now() -> bool {
-    SERVING.with(std::cell::Cell::get) != 0 && FRESH.with(std::cell::Cell::get)
+    SERVING.with_borrow(|s| !s.is_empty()) && FRESH.with(std::cell::Cell::get)
 }
 
 /// An answer asked ahead: the line's numbers it was asked for, the pages
@@ -169,18 +194,24 @@ pub(crate) fn pages_of(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
 pub(crate) fn covered_now(
     since: impl Fn(u64) -> Option<Vec<(usize, usize)>>,
 ) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
-    let serving = SERVING.with(std::cell::Cell::get);
-    if serving == 0 || FRESH.with(std::cell::Cell::get) {
+    let serving = SERVING.with_borrow(Vec::clone);
+    let Some(&number) = serving.iter().min() else {
+        detail(Detail::NoSubmissionNumber);
+        return None;
+    };
+    if FRESH.with(std::cell::Cell::get) {
+        detail(Detail::NoSubmissionNumber);
         return None;
     }
-    let number = serving - 1;
     let answers: Vec<Answer> = {
         let mut kept = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
         // (Those of submissions already prepared go.)
         kept.retain(|a| a.numbers.iter().any(|&n| n >= number));
-        kept.iter().filter(|a| a.numbers.contains(&number)).cloned().collect()
+        kept.iter().filter(|a| a.numbers.iter().any(|n| serving.contains(n))).cloned().collect()
     };
-    if answers.is_empty() {
+    // (Each of them has one, or none is used.)
+    if answers.is_empty() || serving.iter().any(|n| !answers.iter().any(|a| a.numbers.contains(n))) {
+        detail(Detail::NoAnswerReady);
         return None;
     }
     let (mut covered, mut rewritten) = (Vec::new(), Vec::new());
@@ -193,6 +224,7 @@ pub(crate) fn covered_now(
         rewritten.extend(pages_of(&written));
     }
     if covered.is_empty() {
+        detail(Detail::EpochUnavailable);
         return None;
     }
     Some((merge(covered), merge(rewritten)))
@@ -230,6 +262,10 @@ pub(crate) fn line_moved() {
 /// The submissions asked ahead at most, past the one being prepared.
 const AHEAD: usize = 6;
 
+/// The same with [`wide`], and the numbers asked for with it.
+const AHEAD_WIDE: usize = 16;
+static ASKED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
 fn helper() {
     crate::cores::keep_on_fast_cores("darner-ask-line");
     let mut seen = 0u64;
@@ -248,18 +284,31 @@ fn helper() {
 /// Asks for the submissions waiting in the line that may be asked for and
 /// were not.
 fn ask_waiting() {
-    let after = *ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner());
-    let waiting = crate::queue::waiting_ranges(after, AHEAD);
+    let waiting = if wide() {
+        let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::queue::waiting_wide(&asked, AHEAD_WIDE)
+    } else {
+        let after = *ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+        crate::queue::waiting_ranges(after, AHEAD)
+    };
     let Some(&(last, _)) = waiting.last() else {
         return;
     };
     let numbers: Vec<u64> = waiting.iter().map(|w| w.0).collect();
     let ranges: Vec<(usize, usize)> = waiting.into_iter().flat_map(|w| w.1).collect();
-    {
+    if wide() {
+        // (Not up to the last of them: one behind a wait is passed over, and
+        // asked for when its wait is no more.)
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        asked.extend(&numbers);
+        while asked.len() > 4096 {
+            asked.pop_first();
+        }
+    } else {
         let mut asked = ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner());
         *asked = (*asked).max(last + 1);
     }
-    if ranges.is_empty() {
+    if ranges.is_empty() && !wide() {
         return;
     }
     let began = std::time::Instant::now();
@@ -278,6 +327,27 @@ fn ask_waiting() {
 
 /// Counters, taken by [`line`].
 pub(crate) static STATS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+#[derive(Clone, Copy)]
+pub(crate) enum Detail {
+    JoinedJobs,
+    ForcedJobs,
+    NoSubmissionNumber,
+    FreshAfterFlights,
+    NoAnswerReady,
+    EpochUnavailable,
+    RangeNotCovered,
+    RangeRewritten,
+}
+
+static DETAIL: [AtomicU64; Detail::RangeRewritten as usize + 1] =
+    [const { AtomicU64::new(0) }; Detail::RangeRewritten as usize + 1];
+
+pub(crate) fn detail(reason: Detail) {
+    if crate::host::submit_detail::on() {
+        DETAIL[reason as usize].fetch_add(1, Relaxed);
+    }
+}
 /// The submitting thread's askings ([`crate::watch::ask_once_direct`]):
 /// calls of it, nanoseconds in all.
 pub(crate) const ONCE_CALLS: usize = 0;
@@ -415,6 +485,25 @@ pub(crate) fn line(frames: f64) {
 
 fn print(frames: f64) {
     let s: [f64; 32] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64);
+    if crate::host::submit_detail::on() && on() {
+        let take = |reason: Detail| DETAIL[reason as usize].swap(0, Relaxed);
+        // A lookup can have both uncovered and rewritten ranges. Joined and
+        // forced counts describe queue jobs, not individual watch lookups.
+        tracing::info!(
+            frames,
+            answers_made = s[HELPER_ASKINGS],
+            answers_used = s[USED],
+            joined_jobs = take(Detail::JoinedJobs),
+            forced_jobs = take(Detail::ForcedJobs),
+            no_submission_number = take(Detail::NoSubmissionNumber),
+            fresh_after_flights = take(Detail::FreshAfterFlights),
+            no_answer_ready = take(Detail::NoAnswerReady),
+            epoch_unavailable = take(Detail::EpochUnavailable),
+            range_not_covered = take(Detail::RangeNotCovered),
+            range_rewritten = take(Detail::RangeRewritten),
+            "write-watch ahead answer detail"
+        );
+    }
     let ms = |ns: f64| ns / 1e6 / frames;
     let per = |n: f64| n / frames;
     let (cost, samples) = crate::askcost::now();
@@ -534,9 +623,15 @@ mod tests {
         ANSWERS.lock().unwrap().push_back(Answer { numbers: vec![7, 8], pages: vec![(0, 10)], epoch: 5 });
         ANSWERS.lock().unwrap().push_back(Answer { numbers: vec![9], pages: vec![(20, 30)], epoch: 6 });
         let none = |_| Some(Vec::new());
-        serving(None);
+        serving(&[]);
         assert!(covered_now(none).is_none());
-        serving(Some(8));
+        // Prepared together with one no answer was asked for; and with one
+        // that has another.
+        serving(&[8, 10]);
+        assert!(covered_now(none).is_none());
+        serving(&[8, 9]);
+        assert_eq!(covered_now(none).unwrap().0, vec![(0, 10), (20, 30)]);
+        serving(&[8]);
         let (covered, rewritten) = covered_now(none).unwrap();
         assert_eq!(covered, vec![(0, 10)]);
         assert!(rewritten.is_empty());
@@ -551,10 +646,10 @@ mod tests {
         assert!(covered_now(none).is_none());
         fresh(false);
         // A submission no answer was asked for.
-        serving(Some(10));
+        serving(&[10]);
         assert!(covered_now(none).is_none());
         // Answers of submissions prepared already were let go on the way.
         assert!(ANSWERS.lock().unwrap().is_empty());
-        serving(None);
+        serving(&[]);
     }
 }

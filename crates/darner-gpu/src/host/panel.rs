@@ -1,7 +1,7 @@
 //! The run's numbers on the picture, in every build (`DARNER_PANEL=1`; off
 //! by default; F3 or the settings menu shows and hides it while our window
 //! has the focus; the time spent recording is counted in diagnostics builds
-//! only): a slim box of names and numbers in the upper left corner of what
+//! with `DARNER_CALL_STATS=1` only): a slim box of names and numbers in the upper left corner of what
 //! is shown, so that a screenshot carries them, with what it costs itself on
 //! the submitting thread. Made again twice a second from the counters of
 //! the frame-rate line, memory and textures; a frame itself only copies the
@@ -66,7 +66,8 @@ fn look(kind: CardKind) -> (&'static str, &'static str, Rgb) {
         K::AliasHeap => ("ALI", "panel.vram.alias_heap", (235, 130, 180)),
         K::SwapChain => ("SWP", "panel.vram.swap_chain", (170, 155, 255)),
         K::Streamline => ("SL", "panel.vram.streamline", (150, 215, 60)),
-        K::BufferCopy | K::BufferCopyMapped => ("BUF", "panel.vram.buffer_copy", theme::AMBER),
+        // (Streamed buffers' pieces stand in for their copies.)
+        K::BufferCopy | K::BufferCopyMapped | K::PieceChunks => ("BUF", "panel.vram.buffer_copy", theme::AMBER),
         K::BeforeTwin => ("BTW", "panel.vram.before_twin", (215, 165, 110)),
         K::Window | K::WindowMapped => ("WIN", "panel.vram.window", (255, 140, 70)),
         K::PagedTiles => ("PGT", "panel.vram.paged_tiles", (245, 215, 120)),
@@ -83,7 +84,7 @@ fn look(kind: CardKind) -> (&'static str, &'static str, Rgb) {
         K::External => ("EXT", "panel.vram.external", theme::LABEL),
         // (The pieces' heaps, `crate::heaps`, with the pieces path on: their own figures are
         // in the pieces' frame line.)
-        K::OtherMapped | K::OtherLocal | K::PieceHeaps | K::Shared => (OTHER, OTHER_NAME, theme::MUTED),
+        K::OtherMapped | K::OtherLocal | K::PieceHeaps | K::Shared | K::PieceSpare => (OTHER, OTHER_NAME, theme::MUTED),
     }
 }
 
@@ -498,6 +499,12 @@ enum StatRow {
     Bar { name: &'static str, unit: Unit, pieces: Vec<Piece>, whole: u64, mark: u64, over: bool, hover: Option<usize> },
 }
 
+/// The GAME RAM value from bytes: the working set, and committed memory after it.
+fn game_ram(working: u64, private: u64) -> String {
+    let gb = |bytes: u64| format!("{:.1}", bytes as f64 / (1u64 << 30) as f64);
+    tr_format("panel.metric.game_ram_value", &[&gb(working), &gb(private)])
+}
+
 fn metric(label: &str, value: String, color: Rgb) -> StatRow {
     StatRow::Metric { label: tr(label).to_owned(), value, color, bold: false, small: false }
 }
@@ -617,7 +624,9 @@ struct Numbers {
     cost: f64,
     c: [f64; COUNTERS],
     pc: Pc,
-    /// The game's committed memory, and the card's: the budget, what is used, and shared.
+    /// The game's memory (its working set, and committed), and the card's: the budget,
+    /// what is used, and shared.
+    working: u64,
     private: u64,
     budget: u64,
     windows_budget: u64,
@@ -695,7 +704,7 @@ fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
         let vram = if n.budget > 0 && n.used as f64 > n.budget as f64 * 0.85 { theme::CORAL } else { theme::TEXT };
         let label = if n.budget < n.windows_budget { "panel.metric.vram_limit" } else { "panel.metric.vram" };
         groups.push(vec![
-            metric("panel.metric.game_ram", format!("{:.1} GB", gb(n.private)), theme::TEXT),
+            metric("panel.metric.game_ram", game_ram(n.working, n.private), theme::TEXT),
             metric(label, format!("{:.1}/{:.1} GB", gb(n.used), gb(n.budget)), vram),
             metric("panel.metric.shared_vram", format!("{:.1} GB", gb(n.shared)), theme::MUTED),
         ]);
@@ -757,10 +766,11 @@ fn below(n: &Numbers, parts: Parts) -> Vec<StatRow> {
 /// The numbers now. `c`: [`Counters`] per frame, `output` the picture's size.
 #[allow(clippy::too_many_arguments)]
 fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host, parts: Parts) -> Numbers {
-    // The RAM row: the private memory in the PC's physical memory, the
-    // number Task Manager shows (as the port source's panel does), not the
-    // committed bytes.
-    let private = super::private_resident();
+    // The RAM row: first the private memory in the PC's physical memory,
+    // the number Task Manager shows (as the port source's panel does), in
+    // place of the whole working set; the committed bytes after it.
+    let (_, private) = process_memory();
+    let working = super::private_resident();
     let ([budget, used, _, shared], windows_budget) = host.video_memory_with_windows_budget().unwrap_or_default();
     let console = match crate::console::current() {
         crate::console::Console::SeriesS => "panel.console.series_s",
@@ -782,6 +792,7 @@ fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (
         cost,
         c,
         pc,
+        working,
         private,
         budget,
         windows_budget,
@@ -1239,6 +1250,7 @@ impl Buffers {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w.min(width - at.0), bottom: h.min(height - at.1), back: 1 };
+            crate::texcopy::region(crate::texcopy::Cause::Overlay, &to, &from, Some(&part));
             list.CopyTextureRegion(&to, at.0, at.1, 0, &from, Some(&part));
         }
     }
@@ -1546,6 +1558,12 @@ impl Notice {
 pub(super) fn advisor_shown() -> &'static AtomicBool {
     static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
     SHOWN.get_or_init(|| AtomicBool::new(crate::switch::on("DARNER_ADVISOR")))
+}
+
+/// Whether the stats panel (F3) or the advisor (F2) is asked for: the window then shows the
+/// pointer, as it does while F1 is open (the first start's automatic minute does not count).
+pub fn panels_open() -> bool {
+    shown().load(Ordering::Relaxed) || advisor_shown().load(Ordering::Relaxed)
 }
 
 /// The lines [`advice`] may fill; the first start's two ([`FIRST_START`]) come under them.
@@ -2009,6 +2027,13 @@ mod tests {
         rows_fit(&[fsr_upscaler("4.1.2", Some(Mode::UltraPerformance), true)]);
     }
 
+    /// GAME RAM shows the working set first and the committed memory after it.
+    #[test]
+    fn game_ram_shows_the_working_set() {
+        assert_eq!(game_ram(12 << 30, 19 << 30), "12.0 GB (19.0 COMMITTED)");
+        rows_fit(&[metric("panel.metric.game_ram", game_ram(99 << 30, 999 << 30), theme::TEXT)]);
+    }
+
     /// Each row's name and number lie beside each other inside the box, with a space
     /// between, at every scale.
     fn rows_fit(rows: &[StatRow]) {
@@ -2044,7 +2069,8 @@ mod tests {
             cost: 99_999.0,
             c,
             pc: Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 },
-            private: 99 << 30,
+            working: 99 << 30,
+            private: 999 << 30,
             budget: 48 << 30,
             windows_budget: 48 << 30,
             used: 47 << 30,
@@ -2552,6 +2578,7 @@ mod tests {
             worst: 52.0,
             c,
             pc: Pc { cpu_game: 31.0, cpu_pc: 44.0, free: 14 << 30, total: 32 << 30, commit_left: 21 << 30 },
+            working: 9 << 30,
             private: 11 << 30,
             budget: 11 << 30,
             windows_budget: 11 << 30,
