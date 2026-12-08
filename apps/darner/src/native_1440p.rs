@@ -363,11 +363,26 @@ fn prepare_for(image: &mut PreparedImage, render_1080p: bool, series_s: bool, ou
     // 1080 to 1440 is three quarters of the output each way, whatever its
     // shape: 1920x1080 at 16:9, 2580x1080 at 21:9, 1440x1080 at 4:3 (the
     // title scales both sides by this one factor).
-    let (render_width, render_height) = if render_1080p { render_1080p_size(output) } else { output };
+    let (render_width, render_height) = if render_1080p {
+        render_1080p_size(output)
+    } else if two_thirds_scene() {
+        // The stock scale stays: the scene at two thirds of the output each
+        // way (1707x960 for 2560x1440), scaled up by the title's own
+        // temporal pass, as the console does for its 4K output.
+        return Ok(((output.0 * 2).div_ceil(3), (output.1 * 2).div_ceil(3)));
+    } else {
+        output
+    };
     *scale = (render_height as f32 / output.1 as f32).to_le_bytes();
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
     // UI size, which is right with the legacy flag set: left stock.
     Ok((render_width, render_height))
+}
+
+/// `DARNER_RENDER_TWO_THIRDS=1`: the scene at the title's stock two thirds of
+/// the output (960 lines for 1440), its own temporal pass scaling it up.
+pub(super) fn two_thirds_scene() -> bool {
+    std::env::var("DARNER_RENDER_TWO_THIRDS").as_deref() == Ok("1")
 }
 
 /// The scene of `DARNER_RENDER_1080P` (F1 RESOLUTION 1920X1080 TO 2560X1440):
