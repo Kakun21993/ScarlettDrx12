@@ -1021,6 +1021,8 @@ fn wait_asked(asked: u64) {
 /// Lists sent to `queue` after this wait on the card for what
 /// [`resident_soon`] asked for.
 pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
+    // Behind every copy the copy-queue relay was sent so far (`DARNER_PORTED_CORE_UPLOAD=1`).
+    ported_core_upload::behind_copies(queue);
     let asked = ASKED.load(Ordering::Acquire);
     if asked == 0 {
         return;
@@ -9842,6 +9844,8 @@ pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
 mod heapfeed;
+/// The copy-queue relay (`DARNER_PORTED_CORE_UPLOAD=1`, from the port source).
+pub(crate) mod ported_core_upload;
 /// The mip handles' copies ahead of a submission (`crate::mips`, from the port source).
 mod mipsend;
 pub(crate) mod watch_pipe;
@@ -12338,6 +12342,7 @@ impl Host {
         let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
+            ported_core_upload::behind_copies(&self.queue);
             let _cq = crate::host::compute_queue::to_queue(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
             drop(_cq);
@@ -13140,6 +13145,9 @@ impl Host {
         if crate::mips::installed() {
             self.texture_send(this_submission);
         }
+        // The copy-queue relay (`DARNER_PORTED_CORE_UPLOAD=1`): the bytes taken at the
+        // title's events so far go up ahead of this submission's lists.
+        ported_core_upload::ahead(self, this_submission, runs);
         let started = std::time::Instant::now();
         if crate::bench::on() {
             let before = started.saturating_duration_since(called).as_micros() as u64;
@@ -20727,6 +20735,7 @@ impl Meter {
         crate::indirect::merge::line(frames);
         upq::line(frames);
         heapfeed::line(frames);
+        ported_core_upload::line(frames);
         crate::shadow::exact_line(frames);
         crate::shadow::class_line(frames);
         crate::descriptor::sync_line(frames);
