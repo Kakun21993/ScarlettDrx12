@@ -48,6 +48,47 @@ pub fn view_start_remainder() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_REMAINDER").is_none_or(|v| v != "0"))
 }
+
+/// 2026-12-08: with [`view_start_remainder`], an access through a view that
+/// may start early costs two operations, `min(byte, VIEW_START_FAR) + start`,
+/// instead of the size query and the check against the logical size before
+/// every access. A widened view on the host holds exactly the start remainder
+/// and the console view's bytes ([`VIEW_START_SHIFT`]), so the card's own
+/// bounds check of the descriptor stops an access past the console view's
+/// end; the minimum keeps a "negative" offset (`x - 4` at `x = 0`) from
+/// wrapping onto the remainder's bytes. A view that starts aligned adds 0.
+/// The dwords of one console load stay `base + 4k` of one base, which the
+/// driver can join. DARNER_VIEW_START_FAST=1 turns it on (default off).
+pub fn view_start_fast() -> bool {
+    #[cfg(test)]
+    if let Some(on) = VIEW_START_FAST_FOR_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_FAST").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: [`view_start_fast`] for this thread.
+    static VIEW_START_FAST_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: runs `f` with [`view_start_fast`] set to `on` on this thread
+/// (a translation runs on the thread that asks for it).
+#[cfg(test)]
+pub(crate) fn with_view_start_fast<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let old = VIEW_START_FAST_FOR_TEST.replace(Some(on));
+    let r = f();
+    VIEW_START_FAST_FOR_TEST.set(old);
+    r
+}
+
+/// Under [`view_start_fast`], the byte a console offset at or past it reads
+/// from: past every host buffer view (D3D12 lets one hold at most 2^27
+/// dwords), with room for the start remainder and the dwords of the longest
+/// console load after it, so the sum never wraps.
+pub const VIEW_START_FAR: u32 = 1 << 31;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After upstream.)

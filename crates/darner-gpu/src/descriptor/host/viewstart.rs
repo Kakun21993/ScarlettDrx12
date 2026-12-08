@@ -52,6 +52,12 @@ pub(super) fn window(view: Geometry, write: bool, carries_bias: bool, writable: 
 }
 
 pub(in crate::descriptor) fn line(frames: f64) {
+    static FAST: std::sync::Once = std::sync::Once::new();
+    if view_start_remainder() && darner_shader::emit::view_start_fast() {
+        FAST.call_once(|| tracing::info!(
+            "DARNER_VIEW_START_FAST=1: views that start early add their remainder without a size query or check (the descriptor's bounds stop accesses past the end)"
+        ));
+    }
     let rewritten = REWRITTEN.swap(0, Relaxed);
     let counts = VIEWS.each_ref().map(|kind| kind.each_ref().map(|n| n.swap(0, Relaxed)));
     if rewritten == 0 && counts.iter().flatten().all(|&n| n == 0) {
