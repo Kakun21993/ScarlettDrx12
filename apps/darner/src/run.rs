@@ -2690,6 +2690,16 @@ mod pipeline_residency_tests {
 /// - `pager`: the port source's streaming allocator in the title's pager's place (`stream_pager`), the
 ///   mip streaming replacements it cannot run without (`crate::mips::install`) and the streamed chunks'
 ///   events (`streamed_final`). Not with `DARNER_STREAM_ARENA=1`, which replaces the same functions.
+///   The three can be asked for apart, to find which of them a fault follows:
+///   - `spager`: the allocator alone (`stream_pager`). Only with `pmips`: with the arena the title's
+///     own pager init never runs, and its mip streaming reads the pool's page table that init builds.
+///   - `pmips`: the mip streaming replacements alone (`crate::mips::install`). With `spager`, or with
+///     the title's own pager (a pairing neither the port source nor Darner runs: experimental). Not
+///     with `DARNER_STREAM_ARENA=1`, which places them itself.
+///   - `sfinal`: the streamed chunks' events alone (`streamed_final`): a placed chunk is final, a
+///     released one is not, loaded textures' pages are given up at the place, vertex copies' fills go
+///     to their pieces. With either allocator: the port source's, Darner's own
+///     (`DARNER_STREAM_ARENA=1`), or the title's pager.
 /// - `pieces`: `bufobj` and `pager` together: a buffer the title makes over the allocator's arena is a
 ///   piece of the layer's buffers (`darner_gpu::pieces`), once `DARNER_PORTED_CORE_PIECES=1` opens their
 ///   range.
@@ -2700,33 +2710,59 @@ fn ported_core_hooks(image: &darner_loader::LoadedImage, hash: &str) -> Result<(
     if v.is_empty() || v == "0" {
         return Ok(());
     }
-    const OPT_IN: [&str; 5] = ["copyback", "tables", "bufobj", "pager", "pieces"];
+    const OPT_IN: [&str; 8] = ["copyback", "tables", "bufobj", "pager", "pieces", "spager", "pmips", "sfinal"];
     let has = |part: &str| if v == "1" { !OPT_IN.contains(&part) } else { v.split('+').any(|p| p == part) };
     tracing::info!("the port source's core hooks (DARNER_PORTED_CORE_HOOKS={v})");
-    let (bufobj, pager) = (has("bufobj") || has("pieces"), has("pager") || has("pieces"));
+    let bufobj = has("bufobj") || has("pieces");
+    let whole = has("pager") || has("pieces");
+    let (spager, pmips, sfinal) = (whole || has("spager"), whole || has("pmips"), whole || has("sfinal"));
     if has("const") {
         crate::hooks::constant_uploads(hash, image.base());
     }
     // (The port source's order: the buffer replacements, the pager, the mip streaming, the streamed chunks.)
-    if pager {
+    if spager {
         anyhow::ensure!(
             !darner_hle::pager::wanted(),
-            "DARNER_PORTED_CORE_HOOKS part pager (or pieces) with DARNER_STREAM_ARENA=1: both replace the title's pager"
+            "DARNER_PORTED_CORE_HOOKS part pager, spager (or pieces) with DARNER_STREAM_ARENA=1: both replace the title's pager"
         );
-        // The pager is not placed unless the mip streaming replacements can be: without them the
+        // The pager is not placed unless the mip streaming replacements are: without them the
         // title's mip streaming reads the pool's page table the arena never builds.
+        anyhow::ensure!(
+            pmips,
+            "DARNER_PORTED_CORE_HOOKS part spager without pmips: the title's mip streaming would read the pool's page \
+             table the arena never builds"
+        );
+    }
+    if pmips {
+        anyhow::ensure!(
+            !darner_hle::pager::wanted(),
+            "DARNER_PORTED_CORE_HOOKS part pmips with DARNER_STREAM_ARENA=1: the stream arena places the mip streaming \
+             replacements itself"
+        );
         crate::mips::check(hash, image.base()).map_err(anyhow::Error::msg)?;
     }
     if bufobj {
         crate::pieces::install(hash, image.base()).map_err(anyhow::Error::msg)?;
         tracing::info!("core hooks: the title's buffer creation and lock are replaced (bufobj): their events reach the write-combined heap");
     }
-    if pager {
+    if spager {
         let stream_budget = ported_budgets_asked().0;
         crate::hooks::stream_pager(hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    }
+    if pmips {
         crate::mips::install(hash, image.base()).map_err(anyhow::Error::msg)?;
+    }
+    if sfinal {
         crate::hooks::streamed_final(hash, image.base());
-        tracing::info!("core hooks: the title's streaming pager and mip streaming are replaced (pager)");
+    }
+    if spager || pmips || sfinal {
+        tracing::info!(
+            "core hooks: the title's streaming pager {}, its mip streaming {}, the streamed chunks' events {} \
+             (pager parts: spager {spager}, pmips {pmips}, sfinal {sfinal})",
+            if spager { "replaced" } else if darner_hle::pager::wanted() { "Darner's stream arena" } else { "the title's" },
+            if pmips || darner_hle::pager::wanted() { "replaced" } else { "the title's" },
+            if sfinal { "heard" } else { "not heard" },
+        );
     }
     if has("phases") {
         crate::hooks::render_phases_create(hash, image.base());
