@@ -7978,6 +7978,13 @@ impl Drop for Resource {
             crate::texback::released(address);
             crate::readwatch::released(address);
             textures().remove(&address);
+            // One the title created at an address (those `texture_at` makes
+            // are marked placed): out of the registry's table of objects.
+            if let Backing::Address(at) = self.backing
+                && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                crate::ported_core_tex::object_released(at as u64, address);
+            }
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -8167,7 +8174,7 @@ pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HR
 /// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
 /// description; its sampler feedback region is not needed.
 pub(crate) extern "system" fn create_at_address(
-    _: This,
+    device: This,
     address: u64,
     desc: *const ResourceDesc,
     layout: u32,
@@ -8211,7 +8218,7 @@ pub(crate) extern "system" fn create_at_address(
         creation_nodes: 1,
         visible_nodes: 1,
     };
-    hand_out_resource(
+    let made = hand_out_resource(
         desc,
         DEFAULT,
         0,
@@ -8220,7 +8227,16 @@ pub(crate) extern "system" fn create_at_address(
         clear,
         iid,
         out,
-    )
+    );
+    // The title's own texture objects at addresses (not those `texture_at`
+    // makes, which pass no device): placed views of their memory are theirs
+    // ([`object_at`]; `DARNER_PORTED_CORE_TEX=1`, nothing otherwise).
+    #[cfg(windows)]
+    if made == S_OK && !device.is_null() && !out.is_null() && desc.dimension != BUFFER {
+        // SAFETY: on success the title's out pointer holds the resource.
+        crate::ported_core_tex::object_created(address, unsafe { out.read() } as usize);
+    }
+    made
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -8571,6 +8587,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // registry's (`crate::descriptor::host`'s `make_mip`).
     #[cfg(windows)]
     if crate::mips::installed() && crate::mips::is_handle(address) {
+        return None;
+    }
+    // A placed texture the registry takes (`DARNER_PORTED_CORE_TEX=1`): its
+    // views are the registry's too, and no resource is made for its memory.
+    #[cfg(windows)]
+    if crate::ported_core_tex::registry_words(address, desc) {
         return None;
     }
     // Words 1 and 13 of the description are the filler of its layout
@@ -12360,8 +12382,16 @@ pub(crate) enum ObjectAt {
 /// placed textures are not the registry's).
 #[cfg(windows)]
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
-    let _ = address;
-    None
+    // (With `DARNER_PORTED_CORE_TEX=1` the registry takes placed texture
+    // views, and asks, as in the port source: one the host writes, wherever
+    // its memory is, or one the title created at that address.)
+    if !crate::ported_core_tex::asked() {
+        return None;
+    }
+    if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
+        return Some(ObjectAt::HostWritten);
+    }
+    crate::ported_core_tex::created_at(address).then_some(ObjectAt::Created)
 }
 
 /// The port source's feed state of a title texture's host copy (`crate::texevents` `feed`,

@@ -6309,6 +6309,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::ported_core_tex::memory_freed(at, len);
     if crate::gpu_owned::has_any() {
         let freed = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
         crate::gpu_owned::drop_range(at, freed);

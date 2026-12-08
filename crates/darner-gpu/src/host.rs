@@ -20851,6 +20851,7 @@ impl Meter {
             self.each.line();
             crate::procmem::line();
             crate::shadow::ported_line();
+            crate::ported_core_tex::line(frames);
             crate::cardledger::summary_line();
             crate::hwrt::report_line(frames);
             let table_slot_drops = crate::draw::take_table_slot_drops();
