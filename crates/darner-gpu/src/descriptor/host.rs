@@ -7496,6 +7496,15 @@ impl HostHeap {
         self.made.set(index, 0);
     }
 
+    /// [`HostHeap::make_again`] for every title slot made from a record
+    /// for which `names` holds (`super::make_again_in`). How many.
+    pub(crate) fn make_again_where(&self, names: impl Fn(u32) -> bool) -> usize {
+        if self.sampler {
+            return 0;
+        }
+        (0..self.count).filter(|&index| self.made.get(index).unwrap_or(0) != 0 && names(index)).map(|index| self.make_again(index)).count()
+    }
+
     /// What the queue of textures picked by index knows of title slot
     /// `index` at `frame`, in a few words (diagnostics).
     #[cfg(feature = "diagnostics")]

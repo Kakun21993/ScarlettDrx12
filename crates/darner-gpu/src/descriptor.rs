@@ -3054,6 +3054,35 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Every host slot of the shader-visible heaps whose title record names an
+/// address in `[start, end)` is made again at its next use, as if the title
+/// had written it: the host copy that answers there is another from now on
+/// (`crate::pieces`: a buffer of pieces let go, or made over slots another
+/// had), and a slot made from the same record words would go on showing the
+/// old one. How many. (Every slot's record is read: for rare changes.)
+#[cfg(windows)]
+pub(crate) fn make_again_in(start: u64, end: u64) -> usize {
+    if end <= start {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(made)) = heap.host.get() {
+            n += made.make_again_where(|index| {
+                heap.handle(index)
+                    .and_then(view)
+                    .as_ref()
+                    .and_then(self::host::view_address)
+                    .is_some_and(|a| (start..end).contains(&a))
+            });
+        }
+    }
+    n
+}
+
 /// The port source's staged views (`descriptor::stage`) are not ported: no
 /// staged view of a placed texture is kept, so none is made again.
 pub(crate) mod stage {
