@@ -3717,6 +3717,10 @@ pub(crate) struct HostList {
     /// (`crate::cardzones`); marks are taken only with `DARNER_CARD_TIMES`
     /// or a profiler build, idle otherwise.
     pub(crate) zones: crate::cardzones::OnList,
+    /// `DARNER_PORTED_CORE_FINDCACHE=1`: the copies the list holds, once
+    /// each, and its uses of buffer objects under an open write lock
+    /// (`crate::ported_core_findcache`); idle otherwise.
+    pub(crate) findcache: crate::ported_core_findcache::OnList,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -10472,6 +10476,7 @@ impl Host {
                 stamps: OnceLock::new(),
                 ported_queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
+                findcache: Default::default(),
             })
         }
     }
@@ -14776,6 +14781,7 @@ impl HostList {
         }
         self.recycle_read_backs();
         self.deferred().clear();
+        self.findcache.clear();
         self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 = 0;
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();

@@ -434,6 +434,9 @@ pub mod ported_core_tex;
 /// `DARNER_PORTED_CORE_RECORD`: the port source's recording of the title's lists.
 #[cfg(windows)]
 mod ported_core_record;
+/// `DARNER_PORTED_CORE_FINDCACHE`: the port source's kept answers of the table of title buffers.
+#[cfg(windows)]
+mod ported_core_findcache;
 #[cfg(windows)]
 pub use ported_mips::{ContentName as TextureContentName, ported_card_only_mips_on, use_content_name};
 mod memhook;
