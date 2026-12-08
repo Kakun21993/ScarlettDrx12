@@ -9755,6 +9755,7 @@ fn late_line(frames: f64) {
     }
     place::log_narrow(frames);
     crate::list::enhanced::log(frames);
+    crate::ported_core_record::log(frames);
     card_steps::log(frames);
     crate::barstat::log(frames);
     crate::port::log(frames);

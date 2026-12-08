@@ -12474,6 +12474,8 @@ pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, allow_u
 /// are no staged views to tell; kept as the place the port source tells them.
 fn stage_changed(start: u64, end: u64) {
     let _ = (start, end);
+    // (`DARNER_PORTED_CORE_RECORD`: what the recordings of input buffers rest on.)
+    crate::ported_core_record::told();
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`;

@@ -859,6 +859,10 @@ pub(crate) struct State {
     pub(crate) root_binds: [u64; 2],
     /// `DARNER_BARRIER_STATS`: the title's waits and dispatches in this list.
     pub(crate) bar: crate::barstat::Track,
+    /// `DARNER_PORTED_CORE_RECORD`: what the host list's input buffers and
+    /// the note of its depth target were recorded from
+    /// ([`crate::ported_core_record::Recorded`]).
+    recorded: crate::ported_core_record::Recorded,
 }
 
 impl Drop for State {
@@ -895,6 +899,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self, retire_resources: bool) {
+        self.recorded.forget();
         if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
             return;
         }
@@ -2363,6 +2368,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        self.recorded.forget();
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n, true);
         }
@@ -2476,6 +2482,7 @@ impl State {
     /// resources and descriptor-table allocations needed by previously
     /// recorded commands.
     pub(crate) fn clear_state(&mut self, pipeline: This) {
+        self.recorded.forget();
         self.pipeline = pipeline as usize;
         self.sample_mask = None;
         self.heaps = [0; 2];
@@ -2649,6 +2656,9 @@ impl State {
                 *slot = *v;
             }
         }
+        if changed {
+            self.recorded.vertex_set();
+        }
         self.rebound(OTHERS, changed);
     }
 
@@ -2658,11 +2668,17 @@ impl State {
             changed |= *slot != VertexView::default();
             *slot = VertexView::default();
         }
+        if changed {
+            self.recorded.vertex_set();
+        }
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
+        if self.index != index {
+            self.recorded.index_set();
+        }
         self.rebound(OTHERS, self.index != index);
         self.index = index;
     }
@@ -2676,6 +2692,7 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
+        self.recorded.targets_set();
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.targets.clear();
@@ -2831,6 +2848,7 @@ impl State {
     /// Restore guest bindings after a list cut or an internal depth pass.
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.recorded.forget();
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.host_pipeline = 0;
@@ -3150,11 +3168,22 @@ impl State {
             return false;
         }
         let l = &list.list;
+        // (`DARNER_PORTED_CORE_RECORD`, the port source's way: recorded where
+        // they changed, and nothing below.)
+        let ported = crate::ported_core_record::inputs();
+        if ported {
+            let (vertex, index) = (&self.vertex, self.index);
+            let vertex = |slot: usize| (vertex[slot].address, vertex[slot].size, vertex[slot].stride);
+            if !self.recorded.input_buffers(list, vertex, (index.address, index.size, index.format), p.slots, indexed) {
+                return false;
+            }
+        }
+        let slots = if ported { 0 } else { p.slots };
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
+            if slots & 1 << slot == 0 {
                 continue;
             }
             count = slot + 1;
@@ -3177,7 +3206,7 @@ impl State {
                 l.IASetVertexBuffers(0, Some(&views[..count]));
             }
         }
-        if indexed {
+        if indexed && !ported {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
@@ -3202,7 +3231,10 @@ impl State {
             }
             self.targets_synced = true;
         }
-        if self.depth != 0 {
+        // (`DARNER_PORTED_CORE_RECORD`, the port source's way: not noted again
+        // while the list has the depth target as the last note left it.)
+        let tested = TESTED_DEPTH.get();
+        if self.depth != 0 && !self.recorded.depth_stands(list, self.depth, self.depth_state, tested) {
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(self.depth as This, false, true);
             // A view that writes neither plane keeps the texture readable:
@@ -3235,6 +3267,7 @@ impl State {
                 crate::list::ensure_state(list, self.depth as This, state);
             });
             self.last_depth_state = state;
+            self.recorded.note_depth(list, self.depth, self.depth_state, tested);
         }
         true
     }
@@ -7534,6 +7567,10 @@ impl State {
         let ran = ready
             && expanded.is_some()
             && (!rects || self.rectangles(list, vertices, first));
+        if rects {
+            // (The expansion set vertex buffers of its own on the host list.)
+            self.recorded.vertex_set();
+        }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -8018,6 +8055,7 @@ impl State {
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
+        self.recorded.targets_set();
         self.targets_synced = false;
         self.last_depth_state = 0;
         if self.batch.as_ref().is_some_and(|b| b.wrote && (batches() != 3 || b.anywhere)) {
