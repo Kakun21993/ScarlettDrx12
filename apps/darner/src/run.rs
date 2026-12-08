@@ -1171,6 +1171,8 @@ pub fn run(
     #[cfg(windows)]
     if execute && ported_hooks_wanted() {
         ported_title_hooks(&image, &hash, original.as_deref(), console)?;
+    } else if execute {
+        ported_core_hooks(&image, &hash)?;
     }
     drop(original);
     // The port source's map mouse and vehicle hooks: each placed only when the port source's mouse and keyboard
@@ -2672,6 +2674,41 @@ mod pipeline_residency_tests {
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
     }
+}
+
+/// `DARNER_PORTED_CORE_HOOKS` (off by default): only the port source's hooks that tell the renderer core what
+/// the title wrote, without the rest of the port source's start (its ray-tracing builder, pager, upscaler
+/// and settings). `1` places the heap announcements, the write-combined heap's, the constant alignment and
+/// the pipeline wait; a `+`-separated list of `heap`, `wcheap`, `const`, `phases`, `copyback`, `tables`
+/// places only those.
+#[cfg(windows)]
+fn ported_core_hooks(image: &darner_loader::LoadedImage, hash: &str) -> Result<()> {
+    let Ok(v) = std::env::var("DARNER_PORTED_CORE_HOOKS") else { return Ok(()) };
+    let v = v.trim().to_ascii_lowercase();
+    if v.is_empty() || v == "0" {
+        return Ok(());
+    }
+    let has = |part: &str| if v == "1" { part != "copyback" && part != "tables" } else { v.split('+').any(|p| p == part) };
+    tracing::info!("the port source's core hooks (DARNER_PORTED_CORE_HOOKS={v})");
+    if has("const") {
+        crate::hooks::constant_uploads(hash, image.base());
+    }
+    if has("phases") {
+        crate::hooks::render_phases_create(hash, image.base());
+    }
+    if has("tables") {
+        crate::hooks::descriptor_tables(hash, image.base());
+    }
+    if has("wcheap") {
+        crate::hooks::wcheap_final(hash, image.base());
+    }
+    if has("copyback") {
+        crate::copyback::install(hash, image.base()).map_err(anyhow::Error::msg)?;
+    }
+    if has("heap") {
+        crate::heap_events::heap_events(hash, image.base());
+    }
+    Ok(())
 }
 
 /// The port source's start (`DARNER_PORTED_HOOKS=1`), in the port source's order, after Darner's own code changes and
