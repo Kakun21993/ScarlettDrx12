@@ -2155,7 +2155,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // last pass, and no round over the others (`crate::ported_core_desc`).
     let ported = crate::ported_core_desc::on();
     let (changed, named) = if ported {
-        let (slots, all, why) = picks.begin(changed, || host.buffer_slots());
+        let (slots, all, why) = picks.begin(frame, changed, || host.buffer_slots());
         (Vec::new(), Some((slots, all, why)))
     } else {
         (changed, None)
@@ -2209,6 +2209,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
     let mut unordered = Vec::new();
+    // (The pass's parts for its once-a-second line, `crate::ported_core_desc::line`.)
+    let chosen = std::time::Instant::now();
+    crate::ported_core_desc::spent(crate::ported_core_desc::Part::Choose, (chosen - started).as_micros() as u64);
     /// The title's heap, for the threads that look.
     struct Shared<'a>(&'a crate::descriptor::Heap);
     // SAFETY: a heap is free-threaded (its methods are called by any thread of
@@ -2304,6 +2307,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::error!(why, "the host device went while buffer views of the heap were made");
         crate::host::log_removal_context();
     }
+    let after = std::time::Instant::now();
+    crate::ported_core_desc::spent(crate::ported_core_desc::Part::Looks, (after - chosen).as_micros() as u64);
     for (index, shows, kept) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
@@ -2414,6 +2419,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             "buffer views of the heap made ready for shaders that pick them by index"
         );
     }
+    crate::ported_core_desc::spent(crate::ported_core_desc::Part::After, after.elapsed().as_micros() as u64);
+    crate::ported_core_desc::spent(crate::ported_core_desc::Part::Whole, started.elapsed().as_micros() as u64);
     found
 }
 

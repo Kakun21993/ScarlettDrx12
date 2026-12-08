@@ -19,13 +19,18 @@
 //! and works out the span of every copy from every slot at every pass. With
 //! it a pass looks at the slots an event named since the last one and at no
 //! other ([`Picks::begin`]), and the spans are kept as slots are taken and
-//! put ([`Span`]). A heap's first pass, and a pass after more releases or
-//! changes than the logs keep, looks at all of them.
+//! put ([`Span`]). A heap's first pass looks at all of them; a pass after
+//! more releases or changes than the logs keep looks at every slot a
+//! release or a change could name (those that name a view's entry, those
+//! with a watched range), not at every slot of the heap.
 //!
 //! One thing is Darner's own: a slot a draw read through a table in the last
 //! frames is that draw's to make (`HostHeap::copied_tabled`), and the pass
-//! leaves it. No event says when that is over, so such a slot waits here and
-//! is asked again at every pass until it is the pass's ([`Look::Tabled`]).
+//! leaves it. No event says when that is over, but its table stamp says the
+//! last frame it can be a table's unless a draw reads it again: such a slot
+//! waits here and is asked again at that frame ([`Look::Tabled`]), not at
+//! every pass (the draws' tables are tens of thousands of slots, all asked
+//! again at every pass before).
 //! And a slot whose view's memory had no host copy at its look is asked
 //! again every [`BARE_ROUND`] passes, as every slot was before: a copy that
 //! could not be made (memory the title had not mapped yet) can be made
@@ -33,7 +38,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 
 /// `DARNER_PORTED_CORE_DESC=1`, read once (not switched while the title
 /// runs: the logs are only kept with it).
@@ -57,7 +62,9 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`changes_in`]).
-const LOG: usize = 4096;
+/// (A frame tells some thousands when the title makes and lets go of
+/// buffers; 4,096 were too few to be sure of a pass a frame.)
+const LOG: usize = 1 << 16;
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`, with the copies' table locked: it
@@ -153,6 +160,60 @@ impl Copy for std::sync::Arc<crate::shadow::Shadow> {
     }
 }
 
+/// Counts for the once-a-second line ([`line`]): passes; passes over all
+/// slots (the heap's first); passes whose copy-change log or ended-view log
+/// had lost some (each names every slot such events could name); slots
+/// left to draws' tables now; of them asked again this second; slots
+/// without a copy now; microseconds in the pass on the thread that runs it
+/// (whole, choosing the slots, the looks on several threads, the rest after
+/// them).
+pub(crate) static PASS_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static PASS_MICROS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const PASSES: usize = 0;
+const FULL: usize = 1;
+const LOST_CHANGES: usize = 2;
+const LOST_ENDS: usize = 3;
+const TABLED_NOW: usize = 4;
+const BARE_NOW: usize = 5;
+
+/// The parts of a pass's time ([`PASS_MICROS`]).
+pub(crate) enum Part {
+    Whole = 0,
+    Choose = 1,
+    Looks = 2,
+    After = 3,
+}
+
+/// `micros` more in part `part` of the passes.
+pub(crate) fn spent(part: Part, micros: u64) {
+    PASS_MICROS[part as usize].fetch_add(micros, Relaxed);
+}
+
+/// The once-a-second line of the pass over buffer views picked by index:
+/// the slots looked at by what named them (`crate::draw::HEAP_PASS_WHY`,
+/// counted with the switch or without), and with the switch the passes'
+/// kinds and their time on the thread that runs them. Over `frames` frames.
+pub(crate) fn line(frames: f64) {
+    let why = |i: usize| crate::draw::HEAP_PASS_WHY[i].swap(0, Relaxed) as f64 / frames;
+    let [written, released, moved, every, again] = [0, 1, 2, 3, 4].map(why);
+    let count = |i: usize| PASS_COUNTS[i].swap(0, Relaxed);
+    let [passes, full, lost_changes, lost_ends] = [PASSES, FULL, LOST_CHANGES, LOST_ENDS].map(count);
+    let [tabled, bare] = [TABLED_NOW, BARE_NOW].map(|i| PASS_COUNTS[i].load(Relaxed));
+    let ms = |i: usize| PASS_MICROS[i].swap(0, Relaxed) as f64 / 1e3 / frames;
+    let [whole, choose, looks, after] = [0, 1, 2, 3].map(ms);
+    if written + released + moved + every + again == 0.0 && passes == 0 {
+        return;
+    }
+    tracing::info!(
+        "heap buffer pass per frame: slots looked at {written:.0} written, {released:.0} their view ended, {moved:.0} their \
+         copies changed, {every:.0} in passes over all, {again:.0} asked again (table's or without a copy at their \
+         look); DARNER_PORTED_CORE_DESC={}: {passes} passes, {full} over all, {lost_changes} after the copy-change log \
+         lost some, {lost_ends} after the ended-view log lost some; {tabled} slots left to draws' tables, {bare} without \
+         a copy; {whole:.2} ms a frame in the pass (choosing {choose:.2}, looking {looks:.2}, after {after:.2})",
+        u8::from(on()),
+    );
+}
+
 /// What the pass keeps of a title slot from pass to pass.
 pub(crate) struct Picked<C> {
     /// The host copy the slot's view reads and the range `[from, to)` it
@@ -168,8 +229,9 @@ pub(crate) struct Picked<C> {
 pub(crate) enum Look<C> {
     /// No buffer view (none, another kind, an empty range).
     Nothing,
-    /// A draw's table's, left to the draw: asked again at the next pass.
-    Tabled,
+    /// A draw's table's, left to the draw until the frame given at least
+    /// (`HostHeap::copied_tabled_until`): asked again then.
+    Tabled(u64),
     /// A buffer view.
     View(Picked<C>),
 }
@@ -205,8 +267,13 @@ pub(crate) struct Picks<C> {
     spans: crate::host::FastMap<usize, Span<C>>,
     /// The slots whose view reads a copy.
     views: u32,
-    /// The slots left to a draw's table at their last look ([`Look::Tabled`]).
-    tabled: BTreeSet<u32>,
+    /// The slots left to a draw's table at their last look ([`Look::Tabled`]),
+    /// each with the frame it is asked again at, and those slots by that
+    /// frame (a slot is asked when its frame here is still its own).
+    tabled: crate::host::FastMap<u32, u64>,
+    tabled_due: BTreeMap<u64, Vec<u32>>,
+    /// The frame of the pass that began last.
+    frame: u64,
     /// The slots whose view's memory had no host copy at their last look.
     bare: BTreeSet<u32>,
 }
@@ -226,7 +293,9 @@ impl<C> Default for Picks<C> {
             by_watch: BTreeMap::new(),
             spans: Default::default(),
             views: 0,
-            tabled: BTreeSet::new(),
+            tabled: Default::default(),
+            tabled_due: BTreeMap::new(),
+            frame: 0,
             bare: BTreeSet::new(),
         }
     }
@@ -241,16 +310,20 @@ pub(crate) type Why = [u64; 5];
 impl<C: Copy> Picks<C> {
     /// A pass begins: the slots to look at, in order and each once, whether
     /// they are all of the heap's, and their counts by what named them.
-    /// `written`: the slots the title wrote since the last pass; `every`:
-    /// all the slots of the heap that hold buffer views.
-    pub(crate) fn begin(&mut self, written: Vec<u32>, every: impl FnOnce() -> Vec<u32>) -> (Vec<u32>, bool, Why) {
+    /// `frame`: the pass's; `written`: the slots the title wrote since the
+    /// last pass; `every`: all the slots of the heap that hold buffer views.
+    pub(crate) fn begin(&mut self, frame: u64, written: Vec<u32>, every: impl FnOnce() -> Vec<u32>) -> (Vec<u32>, bool, Why) {
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
         let (seq, ended) = (seq(), ended_count());
         let changes = changes_in(self.seq, seq);
         let entries = ended_in(self.ended, ended);
-        self.begin_at((seq, ended), changes, entries, written, every)
+        let out = self.begin_at((seq, ended), frame, changes, entries, written, every);
+        PASS_COUNTS[PASSES].fetch_add(1, Relaxed);
+        PASS_COUNTS[TABLED_NOW].store(self.tabled.len() as u64, Relaxed);
+        PASS_COUNTS[BARE_NOW].store(self.bare.len() as u64, Relaxed);
+        out
     }
 
     /// [`Picks::begin`] at the counts `now` (of copy changes, of ended
@@ -259,21 +332,41 @@ impl<C: Copy> Picks<C> {
     fn begin_at(
         &mut self,
         now: (u64, u64),
+        frame: u64,
         changes: Option<Vec<(u64, u64)>>,
         entries: Option<Vec<u32>>,
         written: Vec<u32>,
         every: impl FnOnce() -> Vec<u32>,
     ) -> (Vec<u32>, bool, Why) {
+        self.frame = frame;
         let mut slots = written;
         let mut why = [0u64; 5];
-        let all = match (self.passes, changes, entries) {
-            (1.., Some(changes), Some(entries)) => {
-                let written = slots.len();
-                for entry in entries {
-                    slots.extend(self.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+        let all = if self.passes == 0 {
+            slots.extend(every());
+            slots.extend(self.slots.keys().copied());
+            slots.extend(self.tabled.keys().copied());
+            self.tabled_due.clear();
+            true
+        } else {
+            let written = slots.len();
+            // A release can name only a slot whose record names a view's
+            // entry: with the log short of some, all of those.
+            match entries {
+                Some(entries) => {
+                    for entry in entries {
+                        slots.extend(self.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+                    }
                 }
-                let released = slots.len();
-                if !changes.is_empty() {
+                None => {
+                    PASS_COUNTS[LOST_ENDS].fetch_add(1, Relaxed);
+                    slots.extend(self.by_entry.iter().map(|&(_, slot)| slot));
+                }
+            }
+            let released = slots.len();
+            // A change of copies can name only a slot with a watched range:
+            // with the log short of some, all of those.
+            match changes {
+                Some(changes) if !changes.is_empty() => {
                     let changes = joined(changes);
                     for (watch, at) in &self.by_watch {
                         if meets(&changes, *watch) {
@@ -281,27 +374,34 @@ impl<C: Copy> Picks<C> {
                         }
                     }
                 }
-                let moved = slots.len();
-                slots.extend(self.tabled.iter().copied());
-                let turn = (self.passes % BARE_ROUND) as u32;
-                slots.extend(self.bare.iter().copied().filter(|slot| slot % BARE_ROUND as u32 == turn));
-                why[0] = written as u64;
-                why[1] = (released - written) as u64;
-                why[2] = (moved - released) as u64;
-                why[4] = (slots.len() - moved) as u64;
-                false
+                Some(_) => {}
+                None => {
+                    PASS_COUNTS[LOST_CHANGES].fetch_add(1, Relaxed);
+                    for at in self.by_watch.values() {
+                        slots.extend(at.iter().copied());
+                    }
+                }
             }
-            _ => {
-                slots.extend(every());
-                slots.extend(self.slots.keys().copied());
-                slots.extend(self.tabled.iter().copied());
-                true
+            let moved = slots.len();
+            // The table's slots whose frame came (still theirs: a slot looked
+            // at since has another, or none).
+            let later = self.tabled_due.split_off(&(frame + 1));
+            for (due, at) in std::mem::replace(&mut self.tabled_due, later) {
+                slots.extend(at.into_iter().filter(|slot| self.tabled.get(slot) == Some(&due)));
             }
+            let turn = (self.passes % BARE_ROUND) as u32;
+            slots.extend(self.bare.iter().copied().filter(|slot| slot % BARE_ROUND as u32 == turn));
+            why[0] = written as u64;
+            why[1] = (released - written) as u64;
+            why[2] = (moved - released) as u64;
+            why[4] = (slots.len() - moved) as u64;
+            false
         };
         slots.sort_unstable();
         slots.dedup();
         if all {
             why[3] = slots.len() as u64;
+            PASS_COUNTS[FULL].fetch_add(1, Relaxed);
         }
         (self.seq, self.ended) = now;
         self.passes += 1;
@@ -313,8 +413,13 @@ impl<C: Copy> Picks<C> {
         self.take(slot);
         match now {
             Look::Nothing => {}
-            Look::Tabled => {
-                self.tabled.insert(slot);
+            Look::Tabled(until) => {
+                // Asked again at the last frame the stamp gives (a stamp
+                // may be put a frame back by a thread that read the frame
+                // before it moved on), and never before the next pass.
+                let due = until.max(self.frame + 1);
+                self.tabled.insert(slot, due);
+                self.tabled_due.entry(due).or_default().push(slot);
             }
             Look::View(picked) => self.put(slot, picked),
         }
@@ -441,8 +546,8 @@ pub(crate) fn look(
     frame: u64,
     copy: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
 ) -> Look<std::sync::Arc<crate::shadow::Shadow>> {
-    if host.copied_tabled(index, frame) {
-        return Look::Tabled;
+    if let Some(until) = host.copied_tabled_until(index, frame) {
+        return Look::Tabled(until);
     }
     let Some(handle) = handle else {
         return Look::Nothing;
@@ -485,40 +590,47 @@ mod tests {
     #[test]
     fn the_first_pass_looks_at_every_slot() {
         let mut picks = Picks::<usize>::default();
-        let (slots, all, why) = picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), vec![7], || vec![1, 2, 7]);
+        let (slots, all, why) = picks.begin_at((0, 0), 0, Some(Vec::new()), Some(Vec::new()), vec![7], || vec![1, 2, 7]);
         assert_eq!((slots, all, why), (vec![1, 2, 7], true, [0, 0, 0, 3, 0]));
     }
 
     #[test]
     fn a_pass_looks_at_what_events_named_and_no_other() {
         let mut picks = Picks::<usize>::default();
-        picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), Vec::new(), || vec![1, 2, 3, 4]);
+        picks.begin_at((0, 0), 0, Some(Vec::new()), Some(Vec::new()), Vec::new(), || vec![1, 2, 3, 4]);
         picks.looked(1, view(Some((100, 0x1000, 0x1100)), (0x1000, 0x2000), Some(5)));
         picks.looked(2, view(Some((100, 0x1800, 0x1900)), (0x1000, 0x2000), None));
         picks.looked(3, view(Some((200, 0x9000, 0x9100)), (0x9000, 0x9100), Some(6)));
         picks.looked(4, view(None, (0x5000, 0x5100), Some(5)));
         // Nothing happened: nothing is looked at.
-        let (slots, all, why) = picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), Vec::new(), none);
+        let (slots, all, why) = picks.begin_at((0, 0), 0, Some(Vec::new()), Some(Vec::new()), Vec::new(), none);
         assert_eq!((slots, all, why), (Vec::new(), false, [0; 5]));
         // A write, a release of entry 5, a change that meets the first watch.
         let (slots, all, why) =
-            picks.begin_at((1, 1), Some(vec![(0x1fff, 0x3000)]), Some(vec![5]), vec![3], none);
+            picks.begin_at((1, 1), 0, Some(vec![(0x1fff, 0x3000)]), Some(vec![5]), vec![3], none);
         assert_eq!((slots, all), (vec![1, 2, 3, 4], false));
         assert_eq!(why, [1, 2, 2, 0, 0]);
         // A change beside every watch names nothing.
-        let (slots, ..) = picks.begin_at((2, 1), Some(vec![(0x2000, 0x5000), (0x5100, 0x9000)]), Some(Vec::new()), Vec::new(), none);
+        let (slots, ..) = picks.begin_at((2, 1), 0, Some(vec![(0x2000, 0x5000), (0x5100, 0x9000)]), Some(Vec::new()), Vec::new(), none);
         assert!(slots.is_empty());
     }
 
     #[test]
-    fn a_log_that_lost_some_makes_a_pass_over_all() {
+    fn a_log_that_lost_some_names_every_slot_it_could_name() {
         let mut picks = Picks::<usize>::default();
-        picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), Vec::new(), Vec::new);
-        picks.looked(9, view(None, (0, 1), None));
-        let (slots, all, _) = picks.begin_at((5, 0), None, Some(Vec::new()), Vec::new(), || vec![1]);
-        assert_eq!((slots, all), (vec![1, 9], true));
-        let (slots, all, _) = picks.begin_at((5, 9), Some(Vec::new()), None, Vec::new(), || vec![1]);
-        assert_eq!((slots, all), (vec![1, 9], true));
+        picks.begin_at((0, 0), 0, Some(Vec::new()), Some(Vec::new()), Vec::new(), Vec::new);
+        picks.looked(9, view(Some((100, 0, 1)), (0, 1), None));
+        picks.looked(7, view(Some((100, 0x10, 0x11)), (0x10, 0x11), Some(3)));
+        // Copy changes lost: every watched slot, no pass over all.
+        let (slots, all, why) = picks.begin_at((5, 0), 1, None, Some(Vec::new()), Vec::new(), none);
+        assert_eq!((slots, all, why), (vec![7, 9], false, [0, 0, 2, 0, 0]));
+        // Ends lost: every slot that names an entry.
+        let (slots, all, why) = picks.begin_at((5, 9), 2, Some(Vec::new()), None, Vec::new(), none);
+        assert_eq!((slots, all, why), (vec![7], false, [0, 1, 0, 0, 0]));
+        // Only the heap's first pass is over all.
+        let mut picks = Picks::<usize>::default();
+        let (slots, all, _) = picks.begin_at((5, 9), 0, None, None, Vec::new(), || vec![1]);
+        assert_eq!((slots, all), (vec![1], true));
     }
 
     #[test]
@@ -547,27 +659,45 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_left_to_a_table_is_asked_again_until_it_is_the_passes() {
+    fn a_slot_left_to_a_table_is_asked_again_at_its_frame() {
         let mut picks = Picks::<usize>::default();
-        picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), Vec::new(), Vec::new);
+        let empty = |picks: &mut Picks<usize>, frame| {
+            picks.begin_at((0, 0), frame, Some(Vec::new()), Some(Vec::new()), Vec::new(), none)
+        };
+        picks.begin_at((0, 0), 10, Some(Vec::new()), Some(Vec::new()), Vec::new(), Vec::new);
         picks.looked(4, view(Some((100, 0, 16)), (0, 16), None));
-        picks.looked(4, Look::Tabled);
+        // A table's until frame 14: not asked at 11 to 13.
+        picks.looked(4, Look::Tabled(14));
         assert_eq!((picks.views(), picks.copies()), (0, 0));
-        let (slots, _, why) = picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), Vec::new(), none);
+        for frame in 11..14 {
+            assert!(empty(&mut picks, frame).0.is_empty());
+        }
+        let (slots, _, why) = empty(&mut picks, 14);
         assert_eq!((slots, why), (vec![4], [0, 0, 0, 0, 1]));
+        // Still the table's at its last frame: asked again at the next pass,
+        // even one some frames later.
+        picks.looked(4, Look::Tabled(14));
+        assert_eq!(empty(&mut picks, 17).0, vec![4]);
         picks.looked(4, view(Some((100, 0, 16)), (0, 16), None));
-        let (slots, ..) = picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), Vec::new(), none);
-        assert!(slots.is_empty());
+        assert!(empty(&mut picks, 18).0.is_empty());
+        // A slot written meanwhile is looked at as written, and its old frame
+        // asks nothing.
+        picks.looked(4, Look::Tabled(30));
+        let (slots, ..) = picks.begin_at((0, 0), 19, Some(Vec::new()), Some(Vec::new()), vec![4], none);
+        assert_eq!(slots, vec![4]);
+        picks.looked(4, Look::Tabled(40));
+        assert!(empty(&mut picks, 30).0.is_empty());
+        assert_eq!(empty(&mut picks, 40).0, vec![4]);
     }
 
     #[test]
     fn a_slot_without_a_copy_is_asked_again_at_its_turn() {
         let mut picks = Picks::<usize>::default();
-        picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), Vec::new(), Vec::new);
+        picks.begin_at((0, 0), 0, Some(Vec::new()), Some(Vec::new()), Vec::new(), Vec::new);
         picks.looked(3, view(None, (0, 16), None));
         let mut asked = 0;
         for _ in 0..BARE_ROUND * 2 {
-            let (slots, all, _) = picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), Vec::new(), none);
+            let (slots, all, _) = picks.begin_at((0, 0), 0, Some(Vec::new()), Some(Vec::new()), Vec::new(), none);
             assert!(!all);
             asked += slots.len();
         }
@@ -575,7 +705,7 @@ mod tests {
         // With a copy it waits for an event.
         picks.looked(3, view(Some((100, 0, 16)), (0, 16), None));
         for _ in 0..BARE_ROUND {
-            assert!(picks.begin_at((0, 0), Some(Vec::new()), Some(Vec::new()), Vec::new(), none).0.is_empty());
+            assert!(picks.begin_at((0, 0), 0, Some(Vec::new()), Some(Vec::new()), Vec::new(), none).0.is_empty());
         }
     }
 
