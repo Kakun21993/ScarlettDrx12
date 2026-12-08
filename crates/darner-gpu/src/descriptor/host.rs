@@ -418,6 +418,9 @@ pub(crate) struct HostHeap {
     /// is built or made again elsewhere. (Ported from a contributor's fork.)
     has_tlas_slots: std::sync::atomic::AtomicBool,
     tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
+    /// `DARNER_PORTED_CORE_SLOTS`: the record each title slot showed when
+    /// what it shows last changed ([`HostHeap::keep`]); empty without it.
+    slots_told: crate::ported_core_slots::Told,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -3797,6 +3800,7 @@ impl HostHeap {
             remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).cursor()),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
+            slots_told: crate::ported_core_slots::Told::new(if sampler { 0 } else { count }),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -6583,6 +6587,8 @@ impl HostHeap {
             }
             std::mem::replace(&mut *slot, resource)
         };
+        // `DARNER_PORTED_CORE_SLOTS`: the record shown there, told.
+        self.slots_told.kept(index, self.made.get(index).unwrap_or(0));
         // A running submission may still read the old resource through
         // this slot — EXCEPT dynamic slots (`index >= self.count`), which are
         // only returned to the pool after their previous flight has landed.

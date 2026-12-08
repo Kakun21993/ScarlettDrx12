@@ -437,6 +437,11 @@ mod ported_core_record;
 /// `DARNER_PORTED_CORE_FINDCACHE`: the port source's kept answers of the table of title buffers.
 #[cfg(windows)]
 mod ported_core_findcache;
+/// `DARNER_PORTED_CORE_SLOTS`: the port source's descriptor model (records' host-side events, table lists).
+/// (Its readers come with the draw path's binding of the lists, not ported yet.)
+#[cfg(windows)]
+#[allow(dead_code)]
+mod ported_core_slots;
 #[cfg(windows)]
 pub use ported_mips::{ContentName as TextureContentName, ported_card_only_mips_on, use_content_name};
 mod memhook;

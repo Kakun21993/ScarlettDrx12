@@ -2264,6 +2264,7 @@ static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
+    crate::ported_core_slots::resource_changed(resource);
     let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
     made.push(resource);
     HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
@@ -3088,13 +3089,20 @@ pub(crate) fn make_again_in(start: u64, end: u64) -> usize {
 pub(crate) mod stage {
     /// What lay in `[start, end)` lies there no more.
     pub(crate) fn left(start: u64, end: u64) {
+        #[cfg(windows)]
+        crate::ported_core_slots::range_left(start, end);
+        #[cfg(not(windows))]
         let _ = (start, end);
     }
     /// The answer for `[start, end)` may be another from now on (heard
-    /// by `crate::ported_core_desc`, with its switch).
+    /// by `crate::ported_core_desc` and `crate::ported_core_slots`, with
+    /// their switches).
     pub(crate) fn changed(start: u64, end: u64) {
         #[cfg(windows)]
-        crate::ported_core_desc::changed(start, end);
+        {
+            crate::ported_core_desc::changed(start, end);
+            crate::ported_core_slots::range_changed(start, end);
+        }
         #[cfg(not(windows))]
         let _ = (start, end);
     }
