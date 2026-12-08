@@ -584,6 +584,8 @@ impl State {
         if tells() {
             crate::title_memory_allocated(at, len);
         }
+        // Told as a mapping too with `DARNER_ARENA_FIX=1` (counted either way).
+        crate::arena_fix::committed(at, len, tells());
         true
     }
 
@@ -596,6 +598,8 @@ impl State {
         let _zone = darner_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        // Told as an unmapping first with `DARNER_ARENA_FIX=1` (counted either way).
+        crate::arena_fix::decommitting(at, len, tells());
         if tells() {
             crate::title_memory_freed(at, len);
         }

@@ -105,6 +105,8 @@ pub mod heapfeed;
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
+/// The stream arena's commits and decommits told as mappings (`DARNER_ARENA_FIX=1`).
+pub mod arena_fix;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
