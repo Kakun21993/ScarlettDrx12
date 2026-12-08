@@ -42,6 +42,10 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+// (the port source's top levels: built in place, copies cloned; `DARNER_PORTED_CORE_RT=1`)
+#[path = "ported_core_rt.rs"]
+mod ported_core_rt;
+
 /// `DARNER_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The title's `XboxBvhBuilder` calls (`darner-hle`'s `xboxbvh` module, in
 /// place of the title's DLL) become DXR 1.1 structures built by the host, and
@@ -367,6 +371,8 @@ fn tlas_fresh() -> bool {
         // On by default since 2026-12-05: with it a tester's hardware-RT run went ~1.5 h
         // without the device hang it otherwise met (#567).
         let on = std::env::var_os("DARNER_HW_RT_TLAS_FRESH").is_none_or(|v| v != "0");
+        // (`DARNER_PORTED_CORE_RT=1`: in place, a top-level copy being a clone then.)
+        let on = !ported_core_rt::in_place(ported_core_rt::on(), on);
         if on {
             tracing::info!("hardware RT: every TLAS build gets a buffer of its own (DARNER_HW_RT_TLAS_FRESH=0 turns it off)");
         }
@@ -5496,6 +5502,9 @@ impl HwRtManager {
 
     fn execute_copy(&self, list: &HostList, dest: u64, src: u64, _mode: u32) {
         if dest == 0 || src == 0 || dest == src {
+            return;
+        }
+        if ported_core_rt::on() && self.clone_top_level(list, dest, src) {
             return;
         }
         let mut is_blas = false;
