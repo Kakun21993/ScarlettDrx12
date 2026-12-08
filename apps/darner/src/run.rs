@@ -1051,6 +1051,26 @@ pub fn run(
             }
         }
     }
+    // First-person view (DARNER_FIRST_PERSON=1, off by default): the
+    // title's camera selector holds the first-person camera when the view
+    // mode says so (`darner_hle::firstperson`). Another build: nothing.
+    #[cfg(windows)]
+    if execute && darner_hle::firstperson::wanted() {
+        match build.and_then(|b| b.first_person) {
+            None => println!("first person  not for this build (DARNER_FIRST_PERSON)"),
+            Some(fp) => {
+                let base = image.base();
+                // SAFETY: the original executable's hash matched this build;
+                // the image stays mapped and nothing of it has run yet.
+                match unsafe {
+                    darner_hle::firstperson::install((base + fp.select.rva as usize, fp.select.entry), base + fp.view_state as usize, fp.view_mode_at as usize)
+                } {
+                    Ok(()) => {}
+                    Err(e) => println!("first person  not installed: {e}"),
+                }
+            }
+        }
+    }
     // The frame rate. DARNER_FRAME_INTERVAL_MS, or else
     // DARNER_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):
     // our frame clock ticks at that interval (darner-gpu), and the title

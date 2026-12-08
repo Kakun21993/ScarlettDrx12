@@ -41,6 +41,7 @@ pub use darner_gpu::frames_begun;
 pub use darner_gpu::cpu_mirror_files;
 
 pub mod awake;
+pub mod firstperson;
 pub mod modules;
 #[cfg(windows)]
 pub mod mousehook;
