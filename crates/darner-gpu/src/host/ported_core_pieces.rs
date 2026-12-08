@@ -159,6 +159,7 @@ pub(crate) fn geometry_tiles_sent(host: &Host) {
         fail(format_args!("the tile mappings' fence could not be signalled on the drawing queue ({e})"));
     }
     t.sent = value;
+    hang_watch::sent(hang_watch::TILES, &t.fence, value);
     MAPPED.store(true, Ordering::Release);
 }
 

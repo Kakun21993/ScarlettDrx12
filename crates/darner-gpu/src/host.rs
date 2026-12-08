@@ -2171,6 +2171,7 @@ pub(crate) fn removal_context() -> String {
         finished,
     );
     let _ = write!(text, "{}", landing_waits_note(now, thread_id_of_submitter()));
+    let _ = write!(text, "{}", hang_watch::removal_note());
     // Command allocators alive, one per host list and per prelude: on AMD cards each was said
     // to take about 1 MiB of the card's 2 GB aperture, filled by 1,000 to 1,600 lists at the
     // world-load burst (a contributor's traces, RX 6950 XT). Whether the losses here line up.
@@ -9858,6 +9859,8 @@ pub(crate) mod ported_core_upload;
 /// Streamed geometry's pieces on the copy queue and reserved buffers' tile mappings
 /// (`DARNER_PORTED_CORE_PIECES=1`, `DARNER_PORTED_CORE_SPARSE`, from the port source).
 pub(crate) mod ported_core_pieces;
+/// Which queue stood still before the device went, and the streaming arena on the generic path.
+pub(crate) mod hang_watch;
 /// The mip handles' copies ahead of a submission (`crate::mips`, from the port source).
 mod mipsend;
 pub(crate) mod watch_pipe;
@@ -18989,7 +18992,12 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // (The kernel's read does not fault into the handler that makes lazily
     // mapped title memory real.)
     crate::watch::materialize(src as usize, len);
-    read_plain(src, dst, len)
+    let read = read_plain(src, dst, len);
+    if !read {
+        // (The streaming arena's pages given back: counted for the hang watch.)
+        hang_watch::read_failed(src as usize, len);
+    }
+    read
 }
 
 /// [`read`] of memory the host has mapped, or has not.
@@ -20760,6 +20768,7 @@ impl Meter {
         upq::line(frames);
         heapfeed::line(frames);
         ported_core_upload::line(frames);
+        hang_watch::line(frames);
         crate::shadow::exact_line(frames);
         crate::shadow::class_line(frames);
         crate::descriptor::sync_line(frames);
