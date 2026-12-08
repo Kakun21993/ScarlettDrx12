@@ -419,6 +419,8 @@ mod tiles;
 mod texdiscard;
 /// `DARNER_PORTED_CARD_ONLY_MIPS`: streamed textures on the card only, and their kept side.
 #[cfg(windows)]
+mod ported_core_desc;
+#[cfg(windows)]
 mod ported_mips;
 /// `DARNER_PORTED_CORE_TEX`: placed texture views driven by the title's events (the registry).
 #[cfg(windows)]

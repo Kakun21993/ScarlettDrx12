@@ -1967,6 +1967,8 @@ impl Views {
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
+        #[cfg(windows)]
+        crate::ported_core_desc::ended(i);
     }
 
     fn entry_made(&mut self, view: View) -> [u32; 2] {
@@ -3059,8 +3061,12 @@ pub(crate) mod stage {
     pub(crate) fn left(start: u64, end: u64) {
         let _ = (start, end);
     }
-    /// The answer for `[start, end)` may be another from now on.
+    /// The answer for `[start, end)` may be another from now on (heard
+    /// by `crate::ported_core_desc`, with its switch).
     pub(crate) fn changed(start: u64, end: u64) {
+        #[cfg(windows)]
+        crate::ported_core_desc::changed(start, end);
+        #[cfg(not(windows))]
         let _ = (start, end);
     }
 }
@@ -3193,6 +3199,23 @@ pub(crate) fn named(handle: u64) -> Named {
     view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
+/// (the port source) The table entry the record at `handle` names, if it names one: a
+/// view its entry's end ends ([`forget`]). A view its record holds whole is
+/// of no entry.
+#[cfg(windows)]
+pub(crate) fn entry_at(handle: u64) -> Option<u32> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation] = if ported_record_stripes() {
+        read_record::<3>(handle)
+    } else {
+        // SAFETY: the handle is a descriptor slot of the title's heap.
+        unsafe { (handle as *const [u32; 3]).read_unaligned() }
+    };
+    (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some(i)
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -3220,6 +3243,8 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
+        #[cfg(windows)]
+        crate::ported_core_desc::ended(i);
     }
 }
 
