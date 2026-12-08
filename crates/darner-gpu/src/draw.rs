@@ -7042,7 +7042,10 @@ impl State {
             // twin, `DARNER_CBV_ALIGN`, is mirrored at its place like others.)
             let cbvs_fresh = group.has_cbv
                 && !(crate::heap_twin::cbv_direct()
-                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_direct(group, table)));
+                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_direct(group, table)))
+                // (`DARNER_PORTED_CORE_CONST`: so is one whose constant views all lie in the fed heap.)
+                && !(crate::ported_core_const::on()
+                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_fed(group, table)));
             let needs_snapshot = cbvs_fresh
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
@@ -7418,6 +7421,18 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         constants = true;
+                        // `DARNER_PORTED_CORE_CONST`: in the fed graphics heap it
+                        // is bound where it lies; nothing is copied.
+                        if let Some((buffer, gpu, how)) = crate::ported_core_const::table_constant(address, size) {
+                            let raw = how == crate::ported_core_const::Bind::Raw;
+                            if !raw || host.constant_raw_at(index, buffer, gpu, size) {
+                                if !raw {
+                                    host.constant_at(index, buffer, gpu, size);
+                                }
+                                crate::ported_core_const::bound(how);
+                                continue;
+                            }
+                        }
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -9127,6 +9142,20 @@ fn constant_direct(view: &View) -> bool {
     address.is_multiple_of(256) && crate::heap_twin::constants_at(address, bytes).is_some_and(|(_, gpu)| gpu.is_multiple_of(256))
 }
 
+/// Whether every constant buffer view of `group`'s table at `table` lies in
+/// the fed graphics heap, bound there (`crate::ported_core_const`): the
+/// table is then left at its place.
+fn cbvs_fed(group: &TableGroup, table: u64) -> bool {
+    let all = group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        crate::descriptor::view(handle).is_some_and(|view| crate::ported_core_const::direct(&view))
+    });
+    if all {
+        crate::ported_core_const::table_left();
+    }
+    all
+}
+
 /// Whether every constant buffer view of `group`'s table at `table` reads in
 /// the twin ([`constant_direct`]).
 fn cbvs_direct(group: &TableGroup, table: u64) -> bool {
@@ -9138,6 +9167,10 @@ fn cbvs_direct(group: &TableGroup, table: u64) -> bool {
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     if kind == ResourceType::Cbv && crate::heap_twin::cbv_direct() && constant_direct(view) {
+        return;
+    }
+    // (`DARNER_PORTED_CORE_CONST`: nor of one bound in the fed graphics heap.)
+    if kind == ResourceType::Cbv && crate::ported_core_const::direct(view) {
         return;
     }
     #[cfg(feature = "diagnostics")]

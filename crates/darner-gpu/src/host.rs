@@ -9760,6 +9760,7 @@ fn late_line(frames: f64) {
     crate::barstat::log(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
+    crate::ported_core_const::log(frames);
     card_copy::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
