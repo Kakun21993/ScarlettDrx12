@@ -64,6 +64,13 @@
 //! With it on and `DARNER_CORES` unset this module is listed for the logging
 //! alone: `CreateThread` and `SetThreadAffinityMask` then do exactly what the
 //! host's do.
+//!
+//! `DARNER_DENORMALS=flush` (off by default; from the port source) sets
+//! flush-to-zero and denormals-are-zero on the title's threads as the console
+//! runs them ([`console_float_mode`]): the main thread and our threads that
+//! run title code ([`title_thread`]), and each thread a title image creates
+//! (its start routine behind ours, [`CreateThread`]). With it on and the other
+//! switches unset this module is listed for that alone.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -362,9 +369,69 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Binds the calling thread, one of ours that runs title code, where the
-/// title's threads run (the module's text). Called before the thread runs title code.
+/// title's threads run (the module's text), and gives it the console's
+/// floating point mode ([`console_float_mode`]). Called before the thread
+/// runs title code.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// `DARNER_DENORMALS=flush` (off by default; from the port source): title
+/// threads get [`FTZ_DAZ`]. Read once.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DARNER_DENORMALS").is_ok_and(|v| v.trim() == "flush");
+        if on {
+            tracing::info!("title threads: denormal floats flushed to zero as on the console (DARNER_DENORMALS=flush)");
+        }
+        on
+    })
+}
+
+/// Under [`flush_denormals`], flush-to-zero and denormals-are-zero on the
+/// calling thread, as the console runs title code. A Windows thread starts
+/// with both off, and audio tails decaying into denormal floats then cost
+/// the mixer many times the CPU.
+fn console_float_mode() {
+    if flush_denormals() {
+        set_ftz_daz();
+    }
+}
+
+/// [`FTZ_DAZ`] on for the calling thread.
+fn set_ftz_daz() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// A title thread's start routine and its parameter, for [`title_start`].
+struct Start {
+    start: unsafe extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// Where a title image's new thread starts under [`flush_denormals`]: the
+/// console's floating point mode first, then the title's own start routine.
+unsafe extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by `CreateThread` with `Box::into_raw`, for this thread alone.
+    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    console_float_mode();
+    // SAFETY: the title's start routine and parameter, as it gave them.
+    unsafe { start(parameter) }
 }
 
 /// [`title_thread`] for the title's main thread (`spawn_main`'s, before any
@@ -405,9 +472,30 @@ pub extern "system" fn CreateThread(
 ) -> *mut c_void {
     use windows_sys::Win32::System::Threading::{CreateThread as host_create, ResumeThread};
     let log = threads_log();
+    // `DARNER_DENORMALS=flush`: the title's start routine behind ours, which
+    // sets the console's floating point mode first ([`title_start`]).
+    let wrapped: Option<*mut Start> = match start {
+        Some(routine) if flush_denormals() => {
+            Some(Box::into_raw(Box::new(Start { start: routine, parameter: parameter.cast_mut() })))
+        }
+        _ => None,
+    };
+    let (run, argument): (LPTHREAD_START_ROUTINE, *const c_void) = match wrapped {
+        Some(wrapped) => (Some(title_start as unsafe extern "system" fn(*mut c_void) -> u32), wrapped as *const c_void),
+        None => (start, parameter),
+    };
+    let free_if_not_made = |thread: *mut c_void| {
+        if thread.is_null()
+            && let Some(wrapped) = wrapped
+        {
+            // SAFETY: no thread was made to take it.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
+        thread
+    };
     if bound_to().is_none() && !log {
-        // SAFETY: the title's arguments, as given.
-        return unsafe { host_create(attributes.cast(), stack, start, parameter, flags, id) };
+        // SAFETY: the title's arguments, as given (its start routine behind ours under `DARNER_DENORMALS`).
+        return free_if_not_made(unsafe { host_create(attributes.cast(), stack, run, argument, flags, id) });
     }
     // (Read before the thread runs and may free it.)
     let words = if log { parameter_words(parameter as usize) } else { String::new() };
@@ -416,7 +504,7 @@ pub extern "system" fn CreateThread(
     let id_out = if log && id.is_null() { &raw mut own_id } else { id };
     if bound_to().is_none() {
         // SAFETY: the title's arguments, as given (the id into ours where it gave none).
-        let thread = unsafe { host_create(attributes.cast(), stack, start, parameter, flags, id_out) };
+        let thread = free_if_not_made(unsafe { host_create(attributes.cast(), stack, run, argument, flags, id_out) });
         if !thread.is_null() {
             // SAFETY: written by the call that made the thread.
             created(start, stack, flags, unsafe { *id_out }, &words);
@@ -424,7 +512,8 @@ pub extern "system" fn CreateThread(
         return thread;
     }
     // SAFETY: as above, suspended.
-    let thread = unsafe { host_create(attributes.cast(), stack, start, parameter, flags | CREATE_SUSPENDED, id_out) };
+    let thread =
+        free_if_not_made(unsafe { host_create(attributes.cast(), stack, run, argument, flags | CREATE_SUSPENDED, id_out) });
     if thread.is_null() {
         return thread;
     }
@@ -907,12 +996,14 @@ pub(crate) fn place_worker(thread: *mut c_void, affinity: *const GROUP_AFFINITY)
 /// The module, where `DARNER_CORES` is set: the title's `CreateThread` and
 /// `SetThreadAffinityMask` are ours; with `DARNER_TITLE_THREADS_LOG=1` also
 /// (logging alone where `DARNER_CORES` is unset) its `SetThreadDescription`
-/// and `SetThreadIdealProcessorEx`. Both unset, there is none and those calls
-/// go to the host as before.
+/// and `SetThreadIdealProcessorEx`; with `DARNER_DENORMALS=flush` the
+/// `CreateThread` that starts the title's threads in the console's floating
+/// point mode. All unset, there is none and those calls go to the host as
+/// before.
 pub(crate) fn module() -> Option<HleModule> {
     // (`DARNER_TITLE_CORES` read and its line said at start; it needs no module.)
     workers();
-    if mode().is_none() && !threads_log() {
+    if mode().is_none() && !threads_log() && !flush_denormals() {
         return None;
     }
     start();

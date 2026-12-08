@@ -135,37 +135,88 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Two takes short of room at once make a heap each
+/// (unless [`one_at_a_time`]); one that empties goes by the rule for empty
+/// heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
-        }
-        if pool.refused {
-            return None;
+    match cut(kind, len) {
+        Cut::Piece(piece) => return Some(piece),
+        Cut::Refused => return None,
+        Cut::NoRoom => {}
+    }
+    // One maker of each kind at a time: the others short of room wait for
+    // their turn, then look again, since the heap made before may have room.
+    let turn = one_at_a_time().then(|| TURNS[kind as usize].lock().unwrap_or_else(|e| e.into_inner()));
+    if turn.is_some() {
+        match cut(kind, len) {
+            Cut::Piece(piece) => return Some(piece),
+            Cut::Refused => return None,
+            Cut::NoRoom => {}
         }
     }
+    make(device, kind, len)
+}
+
+/// `DARNER_HEAP_ONE=1` (off unless asked): one heap of each kind is made at
+/// a time; the other takes short of room wait for it, then look in it ([`take`]).
+/// Off, each makes its own, which in a burst (entering the world) is many
+/// heaps of 128 MiB asked of the driver at once.
+fn one_at_a_time() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DARNER_HEAP_ONE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("heaps of placed buffers: one of each kind is made at a time (DARNER_HEAP_ONE=1)");
+        }
+        on
+    })
+}
+
+/// The turn to make a heap of each kind ([`one_at_a_time`]).
+static TURNS: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+
+/// What a look among the heaps there are found ([`cut`]).
+enum Cut {
+    /// A piece: the heap, its number and the offset.
+    Piece((ID3D12Heap, usize, u64)),
+    /// No heap has room, and no more can be made of this kind.
+    Refused,
+    /// No heap has room: one is to be made.
+    NoRoom,
+}
+
+/// A piece of `len` bytes of a heap of `kind` there is ([`take`]).
+fn cut(kind: Kind, len: u64) -> Cut {
+    let mut pools = pools();
+    let pool = &mut pools[kind as usize];
+    let fullest = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+            Some((h.free_bytes, i, at, n))
+        })
+        .min_by_key(|&(free, ..)| free);
+    if let Some((_, i, at, n)) = fullest
+        && let Some(h) = pool.heaps[i].as_mut()
+    {
+        h.free.remove(&at);
+        if n > len {
+            h.free.insert(at + len, n - len);
+        }
+        h.free_bytes -= len;
+        return Cut::Piece((h.heap.clone(), i, at));
+    }
+    if pool.refused { Cut::Refused } else { Cut::NoRoom }
+}
+
+/// A new heap of `kind`, installed with its first piece of `len` bytes cut
+/// from it ([`take`]); `None` (said once) where the driver refuses it.
+#[track_caller]
+fn make(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {

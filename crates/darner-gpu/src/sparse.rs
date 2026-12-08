@@ -28,6 +28,13 @@
 //! one registry: a send maps and unmaps every buffer's chunks, whichever way it is given its
 //! queue.
 //!
+//! **The in-place side of hardware ray tracing** (`crate::hwrt`, `DARNER_HW_RT_RESERVED=1`,
+//! off by default): its structure memory and positions' pool are ray tracing's classes made
+//! with [`Sparse::reserved`], not ported-core buffers: their chunks come from the heaps here and
+//! are counted in the card ledger as the kind the caller names (the structures' memory as
+//! `AccelStructure`), and they are mapped by the same sends. Their unmappings go behind every
+//! submission published so far, whichever way the send is given its queue ([`send`]).
+//!
 //! A [`Sparse`] is a D3D12 reserved buffer (`CreateReservedResource`): its address range is its
 //! whole size, and card memory is mapped into it chunk by chunk, a chunk a whole number of
 //! 64 KiB tiles (`ID3D12CommandQueue::UpdateTileMappings`, whose ranges count "in tiles (not
@@ -104,6 +111,17 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+/// Whether a chunk whose last user went at `at` has stood idle for [`IDLE_US`] at `now`.
+fn idle_due(at: u64, now: u64) -> bool {
+    at + IDLE_US <= now
+}
+
+/// Whether a chunk queued idle at `queued` may be unmapped: mapped, with no user, and not used
+/// again since (its idle time still the one it was queued with).
+fn unmappable(mapped: bool, users: u32, idle_at: Option<u64>, queued: u64) -> bool {
+    mapped && users == 0 && idle_at == Some(queued)
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -142,7 +160,7 @@ impl Class {
         }
     }
 
-    /// Ray tracing's classes: reserved only as ported-core buffers.
+    /// Ray tracing's classes: reserved only as ported-core buffers, or by [`Sparse::reserved`].
     fn ray_tracing(self) -> bool {
         matches!(self, Class::Positions | Class::Structures)
     }
@@ -159,6 +177,8 @@ pub(crate) struct Sparse {
     class: Class,
     /// A ported-core buffer (module comment): its chunks' memory from `crate::heaps`.
     ported: bool,
+    /// The card ledger's kind its chunks of the heaps here are counted as.
+    used: crate::cardledger::Kind,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -418,6 +438,44 @@ fn ported_tier(device: &ID3D12Device) -> i32 {
     tier
 }
 
+/// The tier [`Sparse::reserved`] buffers are made at, decided once (-1: not yet; 0: none).
+static HW_RT_TIER: AtomicI32 = AtomicI32::new(-1);
+
+/// The tier the in-place side's reserved buffers ([`Sparse::reserved`]) are made at (0: none),
+/// decided once from the device's ([`tier`]) with the same switches as [`ported_tier`]:
+/// `DARNER_WINE_NO_SPARSE` (on by default under Wine) and `DARNER_RT_WHOLE` make every buffer
+/// whole.
+fn hw_rt_tier(device: &ID3D12Device) -> i32 {
+    let known = HW_RT_TIER.load(Ordering::Relaxed);
+    if known >= 0 {
+        return known;
+    }
+    let mut tier = tier(device);
+    let no_sparse = match std::env::var("DARNER_WINE_NO_SPARSE") {
+        Ok(v) => v != "0",
+        Err(_) => crate::host::on_wine(),
+    };
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
+        tracing::warn!(
+            tier,
+            "DARNER_HW_RT_RESERVED with DARNER_WINE_NO_SPARSE: no reserved buffers (NVIDIA GPU VA mapping crash under \
+             Wine); the in-place structure memory and positions' pool are made whole"
+        );
+        tier = 0;
+    } else if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && std::env::var_os("DARNER_RT_WHOLE").is_some() {
+        tracing::info!(tier, "DARNER_RT_WHOLE: the in-place structure memory and positions' pool are made whole");
+        tier = 0;
+    } else if tier < D3D12_TILED_RESOURCES_TIER_1.0 {
+        tracing::warn!(
+            tier,
+            "DARNER_HW_RT_RESERVED: no tiled resources on the host device; the in-place structure memory and positions' \
+             pool are made whole"
+        );
+    }
+    HW_RT_TIER.store(tier, Ordering::Relaxed);
+    tier
+}
+
 /// A buffer of `class` was made whole where a reserved one was asked for (counted).
 pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
@@ -464,6 +522,39 @@ impl Sparse {
         } else if class.ray_tracing() || tier(&host.device) < class.tier() {
             return None;
         }
+        Self::make(&host.device, size, chunk, state, class, ported, crate::cardledger::Kind::PieceChunks)
+    }
+
+    /// A reserved buffer of ray tracing's `class` for the in-place side of hardware ray tracing
+    /// (`crate::hwrt`, `DARNER_HW_RT_RESERVED=1`), as [`Sparse::new`] makes one: its chunks
+    /// from the heaps here, counted in the card ledger as `used`, mapped by every [`send`].
+    /// `None` for another class, below tiled resources tier 1 or with the switches of
+    /// [`hw_rt_tier`], or where it cannot be made: the caller makes the buffer whole.
+    pub(crate) fn reserved(
+        size: u64,
+        chunk: u64,
+        state: D3D12_RESOURCE_STATES,
+        class: Class,
+        used: crate::cardledger::Kind,
+    ) -> Option<Arc<Sparse>> {
+        let _timed = crate::makestall::begin(crate::makestall::Kind::SparseBuffer, size);
+        let host = crate::host::host()?;
+        if !class.ray_tracing() || hw_rt_tier(&host.device) < class.tier() {
+            return None;
+        }
+        Self::make(&host.device, size, chunk, state, class, false, used)
+    }
+
+    /// The reserved buffer itself, registered: [`Sparse::new`]'s and [`Sparse::reserved`]'s.
+    fn make(
+        device: &ID3D12Device,
+        size: u64,
+        chunk: u64,
+        state: D3D12_RESOURCE_STATES,
+        class: Class,
+        ported: bool,
+        used: crate::cardledger::Kind,
+    ) -> Option<Arc<Sparse>> {
         if chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -484,7 +575,7 @@ impl Sparse {
         };
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a buffer.
-        let r = unsafe { host.device.CreateReservedResource(&raw const desc, state, None, &mut made) };
+        let r = unsafe { device.CreateReservedResource(&raw const desc, state, None, &mut made) };
         let Some(resource) = r.as_ref().ok().and(made) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -501,7 +592,7 @@ impl Sparse {
         };
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
-        Some(Arc::new(Sparse { id, resource, width, chunk, class, ported }))
+        Some(Arc::new(Sparse { id, resource, width, chunk, class, ported, used }))
     }
 
     /// The buffer (its width the size asked for, on its chunk).
@@ -515,7 +606,7 @@ impl Sparse {
         if self.ported {
             crate::heaps::tiles(device, crate::heaps::Kind::Card, self.class.pool(), self.chunk).map(Piece::Heaps)
         } else {
-            tiles(device, self.chunk).map(Piece::Own)
+            tiles_as(device, self.chunk, self.used).map(Piece::Own)
         }
     }
 
@@ -755,6 +846,8 @@ pub(crate) fn send<T: SendTo + ?Sized>(to: &T) -> bool {
     let mut ported_geometry = false;
     let mut back: Vec<Piece> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
+    // Whether a chunk of a [`Sparse::reserved`] buffer is among those unmapped.
+    let mut rt_unmaps = false;
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -773,15 +866,16 @@ pub(crate) fn send<T: SendTo + ?Sized>(to: &T) -> bool {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if !idle_due(at, now) {
                 break;
             }
             idle.pop_front();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+            if !e.chunks.get(&c).is_some_and(|k| unmappable(k.mapped, k.users, k.idle_at, at)) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            rt_unmaps |= e.class.ray_tracing() && !e.ported;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -793,6 +887,7 @@ pub(crate) fn send<T: SendTo + ?Sized>(to: &T) -> bool {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            rt_unmaps |= e.class.ray_tracing() && !e.ported && !e.chunks.is_empty();
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 if k.users == 0 {
@@ -826,7 +921,16 @@ pub(crate) fn send<T: SendTo + ?Sized>(to: &T) -> bool {
             }
         }
         To::Queue(queue) => {
-            if !unmaps.is_empty() {
+            // (The in-place side's structure memory: its unmappings behind every submission
+            // published so far, as the host's sends put them, on the host's queue, the one
+            // `crate::host`'s `pieces_send` gives. Only its buffers are sent so: without
+            // `DARNER_HW_RT_RESERVED` there are none.)
+            let behind = if rt_unmaps { crate::host::host() } else { None };
+            if !unmaps.is_empty()
+                && let Some(host) = behind
+            {
+                crate::host::ported_core_pieces::tiles_send(host, true, |queue| update(queue, &mut unmaps));
+            } else if !unmaps.is_empty() {
                 update_on(queue, &mut unmaps);
             }
             if !maps.is_empty() {
@@ -922,6 +1026,8 @@ pub(crate) struct Tiles {
     number: usize,
     at: u64,
     len: u64,
+    /// The card ledger's kind it is counted as while held.
+    used: crate::cardledger::Kind,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -966,7 +1072,7 @@ impl Drop for Tiles {
             };
             WATCH.set(Some((drops + 1, held + u32::from(under))));
         }
-        crate::cardledger::unplace(crate::cardledger::Kind::PieceSpare, crate::cardledger::Kind::PieceChunks, self.len);
+        crate::cardledger::unplace(crate::cardledger::Kind::PieceSpare, self.used, self.len);
         put_back(self.number, self.at, self.len);
     }
 }
@@ -1014,6 +1120,12 @@ fn take_from(heaps: &mut [Option<Heap>], len: u64) -> Option<(ID3D12Heap, usize,
 /// A piece of `len` bytes (whole tiles, at most a heap) of a heap of ours in the card's memory;
 /// `None` where no heap has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, len: u64) -> Option<Tiles> {
+    tiles_as(device, len, crate::cardledger::Kind::PieceChunks)
+}
+
+/// [`tiles`], counted in the card ledger as `used` while held (the pieces' chunks as
+/// `PieceChunks`, the in-place structure memory's as `AccelStructure`).
+fn tiles_as(device: &ID3D12Device, len: u64, used: crate::cardledger::Kind) -> Option<Tiles> {
     if len == 0 || !len.is_multiple_of(TILE) || len > HEAP {
         return None;
     }
@@ -1033,8 +1145,8 @@ pub(crate) fn tiles(device: &ID3D12Device, len: u64) -> Option<Tiles> {
             take_from(&mut hs, len)?
         }
     };
-    crate::cardledger::place(crate::cardledger::Kind::PieceSpare, crate::cardledger::Kind::PieceChunks, len);
-    Some(Tiles { heap, number, at, len })
+    crate::cardledger::place(crate::cardledger::Kind::PieceSpare, used, len);
+    Some(Tiles { heap, number, at, len, used })
 }
 
 fn make_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
@@ -1133,7 +1245,43 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{round_up_to_chunk, span_chunks};
+    use super::{IDLE_US, idle_due, round_up_to_chunk, span_chunks, unmappable};
+
+    /// The in-place side's chunks: a structure's range in a block of 64 KiB chunks, a pool
+    /// range in 1 MiB ones, takes every chunk it touches and no other.
+    #[test]
+    fn a_range_takes_the_chunks_it_touches() {
+        const BLOCK: u64 = 64 << 10;
+        const POOL: u64 = 1 << 20;
+        let width = 64 << 20;
+        assert_eq!(span_chunks(width, BLOCK, 0, BLOCK), Some((0, 0)));
+        assert_eq!(span_chunks(width, BLOCK, 0x1_0100, 0x200), Some((1, 1)));
+        assert_eq!(span_chunks(width, BLOCK, BLOCK - 256, 512), Some((0, 1)));
+        assert_eq!(span_chunks(width, BLOCK, 3 * BLOCK, 5 * BLOCK + 1), Some((3, 8)));
+        assert_eq!(span_chunks(width, POOL, 16, 36 * 1000), Some((0, 0)));
+        assert_eq!(span_chunks(width, POOL, POOL - 16, 32), Some((0, 1)));
+        assert_eq!(span_chunks(width, POOL, width, 16), None);
+    }
+
+    /// A chunk is due for unmapping two seconds after its last user went, not before.
+    #[test]
+    fn a_chunk_is_unmapped_only_after_two_idle_seconds() {
+        assert_eq!(IDLE_US, 2_000_000);
+        assert!(!idle_due(1_000, 1_000));
+        assert!(!idle_due(1_000, 1_000 + IDLE_US - 1));
+        assert!(idle_due(1_000, 1_000 + IDLE_US));
+        assert!(idle_due(1_000, 1_000 + 10 * IDLE_US));
+    }
+
+    /// A chunk in use, used again since it was queued idle, or never mapped is not unmapped.
+    #[test]
+    fn a_chunk_in_use_is_never_unmapped() {
+        assert!(unmappable(true, 0, Some(7), 7));
+        assert!(!unmappable(true, 1, Some(7), 7), "a user holds it");
+        assert!(!unmappable(true, 0, None, 7), "in use again");
+        assert!(!unmappable(true, 0, Some(9), 7), "used and let go again since: queued anew");
+        assert!(!unmappable(false, 0, Some(7), 7), "its mapping was never sent");
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {

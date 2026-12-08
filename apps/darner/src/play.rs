@@ -1577,6 +1577,16 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             _ => {}
         }
     }
+    // The test build's defaults (`DARNER_TEST_PROFILE=0`: none): the switches under test, under what
+    // the player saved, the environment and `--set`, so that the bare exe runs as the test runs do.
+    if std::env::var("DARNER_TEST_PROFILE").as_deref() != Ok("0") {
+        for (k, v) in TEST_PROFILE {
+            if saved(k).is_none() && std::env::var_os(k).is_none() {
+                s.insert((*k).to_owned(), (*v).to_owned());
+            }
+        }
+        println!("settings       test profile: {} switches of the test build on by default (DARNER_TEST_PROFILE=0: off)", TEST_PROFILE.len());
+    }
     // (`--set` with a name from before a rename sets the new name: scripts keep working.)
     let more: Vec<String> = o.more.iter().map(|m| darner_core::renamed::new_names(m)).collect();
     for (k, v) in more.iter().filter_map(|m| m.split_once('=')) {
@@ -1977,6 +1987,44 @@ fn amd_loss_guard(guard: Option<&str>, upload_heaps: impl FnOnce() -> bool) -> V
         _ => vec![("DARNER_RELAY", "0")],
     }
 }
+
+/// The switches a test build starts with (`settings`): the bench configuration and what is under test.
+const TEST_PROFILE: &[(&str, &str)] = &[
+    ("DARNER_PORTED_CORE_UPLOAD", "1"),
+    ("DARNER_PORTED_CORE_TRACK", "1"),
+    ("DARNER_PORTED_CORE_READBACK", "1"),
+    ("DARNER_PORTED_CORE_RECORD", "1"),
+    ("DARNER_PORTED_CORE_CONST", "1"),
+    ("DARNER_PORTED_CORE_DESC", "1"),
+    ("DARNER_HEAP_TWIN", "0"),
+    ("DARNER_LEAVE_OUT", "0"),
+    ("DARNER_MEMORY_REPORT", "1"),
+    ("DARNER_PORTED_OWNED_MEMORY", "1"),
+    ("DARNER_PORTED_CORE_OWNED_READS", "1"),
+    ("DARNER_PORTED_CORE_HOOKS", "heap+wcheap+const+phases"),
+    ("DARNER_PORTED_CORE_SUBMIT", "1"),
+    ("DARNER_PORTED_CORE_RTMEM", "1"),
+    ("DARNER_PORTED_CORE_FINDCACHE", "1"),
+    ("DARNER_PORTED_STALL_S", "10"),
+    ("DARNER_PORTED_BY_HASH", "1"),
+    ("DARNER_PORTED_COUNTED_LOOPS", "1"),
+    ("DARNER_PORTED_FIXED", "1"),
+    ("DARNER_INDIRECT_DIRECT", "1"),
+    ("DARNER_PORTED_SPLIT", "1"),
+    ("DARNER_VIEW_START_FAST", "1"),
+    ("DARNER_PORTED_USE_POOL", "1"),
+    ("DARNER_HW_RT_RESERVED", "1"),
+    ("DARNER_RT_FAST_DEFAULTS", "1"),
+    ("DARNER_AHEAD_CLASSES", "1"),
+    ("DARNER_DENORMALS", "flush"),
+    ("DARNER_WC_KEEP", "1"),
+    ("DARNER_PHOTO_WAIT", "1"),
+    ("DARNER_PREMAKE_DRAWN", "1"),
+    ("DARNER_HEAP_ONE", "1"),
+    ("DARNER_STALL_SAMPLE_MS", "250"),
+    ("DARNER_PORTED_SHADER_REPLACE", "1"),
+    ("DARNER_SHADER_REPLACE", "C:/b/shader-replace-water"),
+];
 
 /// Whether the game's card has GPU upload heaps, asked by a process of our own (`darner
 /// hardware-rt`, as [`card_has_hardware_rt`]). `false` when it cannot tell. `gpu_upload` is

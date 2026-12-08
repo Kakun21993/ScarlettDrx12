@@ -423,24 +423,45 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if after_s() == 0 {
+    if after_s() == 0 && sampling().is_none() {
         return;
     }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
+        if let Some((ms, most)) = sampling() {
+            tracing::info!(ms, most, "stall: every thread's stack printed for stalls of this long (DARNER_STALL_SAMPLE_MS)");
+        }
         let _ = std::thread::Builder::new().name("darner-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // This stall's stacks printed ([`sampling`]).
+            let mut sampled = false;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (frame, since, said, sampled) = (now, std::time::Instant::now(), 0, false);
+                    continue;
+                }
+                if let Some((ms, most)) = sampling()
+                    && !sampled
+                    && since.elapsed().as_millis() as u64 >= ms
+                {
+                    sampled = true;
+                    if take_sample(&SAMPLES, most)
+                        && let Some(dump) = STACKS.get()
+                    {
+                        tracing::warn!(ms, frame, "stall sample: no frame begun yet; every thread's stack follows");
+                        dump();
+                    }
+                }
+                // (With only the samples asked for, `after_s` is 0: nothing is said.)
+                if after_s() == 0 {
                     continue;
                 }
                 let s = since.elapsed().as_secs();
@@ -454,6 +475,31 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+/// `DARNER_STALL_SAMPLE_MS=<ms>[,<most>]` (unset: off): a stall of `ms`
+/// without a new frame has every thread's stack printed once ([`STACKS`]),
+/// for stalls too short for `DARNER_PORTED_STALL_S`; at most `most` times a
+/// run (30 by default). The watcher looks every 100 ms, so shorter values
+/// act as 100.
+fn sampling() -> Option<(u64, u64)> {
+    static S: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| parse_sampling(std::env::var("DARNER_STALL_SAMPLE_MS").ok().as_deref()))
+}
+
+/// [`sampling`]'s value: `None` when unset, not a number above 0, or empty.
+fn parse_sampling(value: Option<&str>) -> Option<(u64, u64)> {
+    let mut parts = value?.split(',');
+    let ms = parts.next()?.trim().parse::<u64>().ok().filter(|ms| *ms > 0)?;
+    Some((ms, parts.next().and_then(|most| most.trim().parse::<u64>().ok()).unwrap_or(30)))
+}
+
+/// Stall samples printed this run ([`sampling`]).
+static SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+/// Takes one of `most` samples from `taken`: false once they are all taken.
+fn take_sample(taken: &AtomicU64, most: u64) -> bool {
+    taken.fetch_update(Relaxed, Relaxed, |n| (n < most).then_some(n + 1)).is_ok()
 }
 
 /// What prints every thread's stack (`darner_loader::dump_stacks`,
@@ -590,6 +636,21 @@ mod tests {
         let after = [t(1, 30_000_000), t(2, 10_000_000), t(3, 5), t(4, 20_000)];
         let b = busy(&before, &after);
         assert_eq!(b.iter().map(|x| (x.0, x.2)).collect::<Vec<_>>(), [(1, 3000), (4, 2)]);
+    }
+
+    #[test]
+    fn stall_samples_are_off_unless_a_time_is_given_and_capped() {
+        assert_eq!(parse_sampling(None), None);
+        assert_eq!(parse_sampling(Some("")), None);
+        assert_eq!(parse_sampling(Some("0")), None);
+        assert_eq!(parse_sampling(Some("soon")), None);
+        assert_eq!(parse_sampling(Some(" 250 ")), Some((250, 30)));
+        assert_eq!(parse_sampling(Some("500, 5")), Some((500, 5)));
+        let taken = AtomicU64::new(0);
+        assert!(take_sample(&taken, 2));
+        assert!(take_sample(&taken, 2));
+        assert!(!take_sample(&taken, 2));
+        assert_eq!(taken.load(Relaxed), 2);
     }
 
     #[test]

@@ -104,6 +104,10 @@ impl Opt {
             None if self.def.key == "taa" && darner_gpu::dlss::external_active() && !keep_game_taa() => {
                 "default (0)".to_owned()
             }
+            // A value `rt_default` puts in is not the title's: say what runs.
+            None if let Some(v) = self.title.and_then(|t| rt_default(self.def.key, None, t, rt_fast_defaults())) => {
+                format!("default ({})", self.number(v))
+            }
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -127,6 +131,13 @@ impl Opt {
             }
             None if self.def.key == "taa" && darner_gpu::dlss::external_active() && !keep_game_taa() => {
                 format!("{} (0)", darner_core::i18n::text("menu.value.default"))
+            }
+            None if let Some(v) = self.title.and_then(|t| rt_default(self.def.key, None, t, rt_fast_defaults())) => {
+                format!(
+                    "{} ({})",
+                    darner_core::i18n::text("menu.value.default"),
+                    display_choice(self.def.target, &self.number(v))
+                )
             }
             None => {
                 let title_word = darner_core::i18n::text("menu.value.title");
@@ -204,6 +215,37 @@ fn effective_block_value(
         return Some(0.0);
     }
     None
+}
+
+/// The ray-tracing options [`rt_default`] decides, in its log line's order.
+const RT_FAST_KEYS: [&str; 3] = ["bvh_quality", "shadow_soft_shadows", "rt_directional_shadows"];
+
+/// `DARNER_RT_FAST_DEFAULTS=1` (off by default): faster ray-tracing values
+/// for options left at "default" ([`rt_default`]). Read once.
+fn rt_fast_defaults() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_RT_FAST_DEFAULTS").is_some_and(|v| v == "1"))
+}
+
+/// What `key` is written as under `DARNER_RT_FAST_DEFAULTS` (`on`):
+/// `written` (ours, or `None` to leave the title's `title`). Left at
+/// "default", the ray-tracing structures (`bvh_quality`) and the soft
+/// shadows run at Low (the title's own is High), and the ray-traced sun
+/// shadows at Medium at least (their Low gave blocky tiles); local shadows
+/// are the title's own Low already and stay. A value the player set
+/// (settings.ini, the menu or the environment) always stays; with the
+/// switch off, `written` as it was.
+fn rt_default(key: &str, written: Option<f64>, title: f64, on: bool) -> Option<f64> {
+    const LOW: f64 = 0.0;
+    const MEDIUM: f64 = 1.0;
+    if !on || written.is_some() {
+        return written;
+    }
+    match key {
+        "bvh_quality" | "shadow_soft_shadows" if title > LOW => Some(LOW),
+        "rt_directional_shadows" if title < MEDIUM => Some(MEDIUM),
+        _ => None,
+    }
 }
 
 pub(super) fn set_menu_open(open: bool) {
@@ -903,13 +945,31 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let external_upscaler = darner_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
+    let rt_fast = rt_fast_defaults();
     let mut ours = Vec::new();
+    let mut rt = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
+        let chosen = rt_default(
+            o.def.key,
+            effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa),
+            was,
+            rt_fast,
+        );
+        if first && rt_fast && RT_FAST_KEYS.contains(&o.def.key) {
+            let whose = if o.written().is_some() {
+                "set by the player"
+            } else if chosen.is_some() {
+                "fast default"
+            } else {
+                "the title's"
+            };
+            rt.push(format!("{} {} ({whose})", o.def.key, o.number(chosen.unwrap_or(was))));
+        }
+        match chosen {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -942,6 +1002,9 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        if rt_fast {
+            println!("settings       DARNER_RT_FAST_DEFAULTS=1: {}", rt.join(", "));
+        }
     }
 }
 
@@ -1074,7 +1137,42 @@ fn thread() -> String {
 mod tests {
     use darner_game::settings::{SETTINGS, Target, size_of};
 
-    use super::{effective_block_value, legacy_ui_size, parse_pick};
+    use super::{effective_block_value, legacy_ui_size, parse_pick, rt_default};
+
+    #[test]
+    fn rt_fast_defaults_lower_only_options_left_at_default() {
+        // The title's High -> Low for the structures and the soft shadows.
+        assert_eq!(rt_default("bvh_quality", None, 2.0, true), Some(0.0));
+        assert_eq!(rt_default("shadow_soft_shadows", None, 2.0, true), Some(0.0));
+        // Already Low: the title's stays.
+        assert_eq!(rt_default("bvh_quality", None, 0.0, true), None);
+        assert_eq!(rt_default("shadow_soft_shadows", None, 0.0, true), None);
+        // Local shadows are not touched.
+        assert_eq!(rt_default("rt_local_shadows", None, 2.0, true), None);
+        assert_eq!(rt_default("rt_local_shadows", None, 0.0, true), None);
+        // Other settings are unaffected.
+        assert_eq!(rt_default("taa", None, 1.0, true), None);
+    }
+
+    #[test]
+    fn rt_fast_defaults_keep_an_explicit_value() {
+        assert_eq!(rt_default("bvh_quality", Some(2.0), 2.0, true), Some(2.0));
+        assert_eq!(rt_default("shadow_soft_shadows", Some(3.0), 2.0, true), Some(3.0));
+        assert_eq!(rt_default("rt_directional_shadows", Some(0.0), 0.0, true), Some(0.0));
+        assert_eq!(rt_default("rt_local_shadows", Some(1.0), 0.0, true), Some(1.0));
+    }
+
+    #[test]
+    fn rt_sun_shadows_low_to_medium_only_under_the_switch() {
+        assert_eq!(rt_default("rt_directional_shadows", None, 0.0, true), Some(1.0));
+        assert_eq!(rt_default("rt_directional_shadows", None, 1.0, true), None);
+        assert_eq!(rt_default("rt_directional_shadows", None, 2.0, true), None);
+        // Switch off: exactly today's behaviour, whatever the values.
+        assert_eq!(rt_default("rt_directional_shadows", None, 0.0, false), None);
+        assert_eq!(rt_default("bvh_quality", None, 2.0, false), None);
+        assert_eq!(rt_default("shadow_soft_shadows", None, 2.0, false), None);
+        assert_eq!(rt_default("bvh_quality", Some(1.0), 2.0, false), Some(1.0));
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

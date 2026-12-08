@@ -290,7 +290,7 @@ fn page_of(var: &str) -> &'static str {
         "DARNER_AMBIENT" | "DARNER_SHADOW_LIFT" | "DARNER_EXPOSURE" | "DARNER_PROBE_NEUTRAL" | "DARNER_AMBIENT_SPECULAR"
         | "DARNER_AMBIENT_AIR" | "DARNER_WATER_LIGHT" | "DARNER_LEAVE_OUT" | "DARNER_PAINTED_EVERY" => "lighting",
         "DARNER_INPLACE_VIEW" | "DARNER_VRAM_BUDGET_MB" | "DARNER_SOFT_VIEWS" | "DARNER_TEXTURE_NO_WAIT"
-        | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" => "memory",
+        | "DARNER_TEXTURE_QUALITY" | "DARNER_WC_NO_BACK" | "DARNER_GPU_UPLOAD" => "memory",
         FRAMEGEN | "DARNER_MENU_FG_TYPE" | "DARNER_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
         "DARNER_ADVISOR" | "DARNER_FPS_LINE" | HUD_SIDE | "DARNER_FULLSCREEN" | "DARNER_HDR" | LANGUAGE | "DARNER_SKIP_BINK" => "display",
         v if v == "DARNER_PANEL" || v.starts_with("DARNER_PANEL_") => "stats",
@@ -688,6 +688,9 @@ const ITEMS: &[Item] = &[
     Item { var: "DARNER_LEAVE_OUT", label: "menu.setting.face_relocation_heat_haze", values: &[("", "menu.option.face_relocation_heat_haze.default"), ("02384a60fda6f2d0,731a39171b568298", "menu.option.face_relocation_heat_haze.02384a60fda6f2d0_731a39171b568298")], live: false },
     Item { var: "DARNER_EARLY_DEPTH", label: "menu.setting.early_depth_test", values: ON_UNSET, live: false },
     Item { var: "DARNER_WC_NO_BACK", label: "menu.setting.skip_big_copy_backs", values: ON_UNSET, live: false },
+    // ReBAR (GPU upload heaps): the title's buffers live in card memory the processor writes straight
+    // into. On unless switched off; read at the start. Off: the copies go through upload buffers.
+    Item { var: "DARNER_GPU_UPLOAD", label: "menu.setting.rebar", values: &[("", "menu.value.on"), ("0", "menu.value.off")], live: false },
     // The card reads the game's memory where it is, in place of a copy (crate::inplace).
     Item { var: "DARNER_INPLACE_VIEW", label: "menu.setting.card_reads_game_memory", values: &[("", "menu.option.card_reads_game_memory.default"), ("1", "menu.option.card_reads_game_memory.1"), ("2", "menu.option.card_reads_game_memory.2")], live: false },
     Item { var: "DARNER_VRAM_BUDGET_MB", label: "menu.setting.vram_limit", values: &[("", "menu.value.auto"), ("4096", "4 GB"), ("6144", "6 GB"), ("8192", "8 GB"), ("10240", "10 GB"), ("12288", "12 GB")], live: false },
@@ -1059,6 +1062,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "menu.setting.early_depth_test.help.1",
             "menu.setting.early_depth_test.help.2",
             "menu.setting.early_depth_test.help.3",
+        ],
+        "DARNER_GPU_UPLOAD" => [
+            "menu.setting.rebar.help.1",
+            "menu.setting.rebar.help.2",
+            "menu.setting.rebar.help.3",
         ],
         "DARNER_WC_NO_BACK" => [
             "menu.setting.skip_big_copy_backs.help.1",

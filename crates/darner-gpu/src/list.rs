@@ -2763,6 +2763,17 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    // The title records this copy (a phone photo's readback among them)
+    // with no barrier of its own, so without one the copy may read the
+    // texture before the card finished writing it: a black photo. With
+    // `DARNER_PHOTO_WAIT=1` the copy waits for every write before it and
+    // later work waits for the copy. (The narrower per-layout bracket needs
+    // per-subresource layouts the layer does not keep; the full waits are
+    // that fix's own fallback for a texture of unknown layout.)
+    let wait = photo_wait();
+    if wait {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -2778,8 +2789,28 @@ pub(crate) fn copy_into_block(
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
+    if wait {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
     list.keep(buffer);
     true
+}
+
+/// `DARNER_PHOTO_WAIT=1` (off by default): [`copy_into_block`]'s copy of a
+/// readback item's level waits for the card's writes of the texture and is
+/// waited for by later work, so a phone photo is not saved black. Off by
+/// default because every readback item's copy (capture targets and others,
+/// not only photos) goes through it. Read once.
+#[cfg(windows)]
+fn photo_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_PHOTO_WAIT").is_some_and(|v| v == "1");
+        if on {
+            println!("photos         DARNER_PHOTO_WAIT=1: a readback item's copy waits for the card's writes before it");
+        }
+        on
+    })
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]

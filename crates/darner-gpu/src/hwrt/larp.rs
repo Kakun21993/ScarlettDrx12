@@ -10,8 +10,8 @@
 //! [`crate::list::external`] work (in the list's order with `DARNER_THIN=1`),
 //! the buffers of a call (instances, decoded inputs, a rehydrate's scratch)
 //! are leases of [`super::HwRtManager`], the empty top level is the
-//! manager's, the blocks of structure memory are made whole (Larp's reserved
-//! blocks and `LARP_RT_WHOLE` are left out), and heap slots are pointed at a
+//! manager's, the blocks of structure memory are made whole unless
+//! `DARNER_HW_RT_RESERVED=1` (below), and heap slots are pointed at a
 //! top level by [`crate::descriptor::refresh_tlas_views`] once its first
 //! build is submitted (Larp's `Remake`).
 //!
@@ -88,6 +88,26 @@
 //! `DARNER_HW_RT_INPLACE_STALE=1` counts traces of a top level after a
 //! bottom level it names was written again in place ([`stale`]); the
 //! report's "bisect" line counts them.
+//!
+//! **Memory where it is used** (`DARNER_HW_RT_RESERVED=1`, off by default,
+//! [`reserved`]; as the port source keeps them). The blocks of the title's
+//! structure memory and the positions' pool are named by addresses that must
+//! not change and are used in a small part of their size: with the switch
+//! each is a reserved buffer (`crate::sparse::Sparse::reserved`) whose memory
+//! is mapped where it is used, in chunks of [`BLOCK_CHUNK`] and
+//! [`POOL_CHUNK`], made whole where that cannot be. What names bytes of one
+//! holds the span of them ([`Span`]) for as long as it does, so a chunk is
+//! not unmapped under it: a structure's record ([`Structure`]), the top
+//! levels built over it ([`Holds`]), every list that builds into it, copies
+//! from or into it or binds a top level (until its reset); a range of the
+//! pool, which its holders hold ([`Range`]). A build's span is taken when
+//! its list is recorded, of the bytes [`plan`] says it writes; a copy's at
+//! the call. Either is mapped by `crate::sparse::send` ahead of the
+//! submission the list goes in, and a chunk with no holder is unmapped two
+//! seconds later, behind every submission published by then. Not held: a
+//! heap slot's view of a top level ([`view`]) keeps its buffer, not its
+//! span (the title rewrites a slot before it traces a structure it freed).
+//! Prebuilt structures' slabs stay whole, as in the port source.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -98,6 +118,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, s};
 
 use crate::host::{HostList, transition};
+use crate::sparse::{Class, Span, Sparse};
 
 /// `DARNER_HW_RT_HOST` unset or `inplace` (the default; `legacy` for the earlier side) with `DARNER_HW_RT=1`: the two detours of the
 /// title's structure memory are to be placed (`apps/darner`), and with them
@@ -134,6 +155,47 @@ fn checks() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("DARNER_HW_RT_INPLACE_CHECKS").is_none_or(|v| v.to_str().map_or(v != "0", |t| t.trim() != "0"))
     })
+}
+
+/// `DARNER_HW_RT_RESERVED=1` (off unless set so), read once: the blocks of
+/// the title's structure memory and the positions' pool are reserved buffers
+/// whose memory is mapped only where it is used (module comment), as the port
+/// source keeps them. Off: they are made whole, as before.
+fn reserved() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DARNER_HW_RT_RESERVED").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                block_chunk_kb = BLOCK_CHUNK >> 10,
+                pool_chunk_kb = POOL_CHUNK >> 10,
+                "DARNER_HW_RT_RESERVED=1: hardware ray tracing, in place: the title's structure memory and the positions' \
+                 pool are reserved buffers, mapped in chunks where structures and copies lie, a chunk unused for 2 s \
+                 unmapped (made whole where tiled resources are not had)"
+            );
+        }
+        on
+    })
+}
+
+/// A chunk of a block of the title's structure memory where it is a reserved
+/// buffer: one tile (where the title's allocators put a structure in a block
+/// is not known), as the port source has it.
+const BLOCK_CHUNK: u64 = 64 << 10;
+
+/// The positions' pool's chunk where it is a reserved buffer: its ranges are
+/// taken first fit ([`Runs`]), so what is in use lies low, and a chunk of
+/// several tiles is mapped in one go.
+const POOL_CHUNK: u64 = 1 << 20;
+
+/// The bytes a build recorded as `plan` writes at its destination, which the
+/// span it holds of a reserved block covers ([`record_jobs`]); `None` for a
+/// refused one. Pure, for testing.
+fn span_bytes(plan: Plan) -> Option<u64> {
+    match plan {
+        Plan::Update(n) | Plan::Full(n, _) => Some(n),
+        Plan::Refused(..) => None,
+    }
 }
 
 // ---- the differences from `super`'s side, one switch each ----
@@ -415,6 +477,8 @@ pub fn memory_hooked() {
     if !set.is_empty() {
         tracing::info!(set = set.join(" "), "hardware ray tracing, in place: switches DARNER_HW_RT_INPLACE_* that differ from the default");
     }
+    // (read here, so that its line is said at the start)
+    let _ = reserved();
 }
 
 /// Whether the builder's calls are answered here: asked, the detours placed,
@@ -849,6 +913,11 @@ struct Structure {
     /// Its range of a [`Slab`]: a prebuilt structure's. `None`: one the title
     /// allocates.
     lease: Option<Arc<Lease>>,
+    /// One the title allocates in a reserved [`Block`] ([`reserved`]): the
+    /// span of its bytes, held by the record, the top levels built over it
+    /// ([`Holds`]) and every list that names it. `None` in a slab or a block
+    /// made whole.
+    span: Option<Arc<Span>>,
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
@@ -1078,9 +1147,19 @@ fn map_read() -> std::sync::RwLockReadGuard<'static, Option<BTreeMap<u64, Struct
 /// after one.
 static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 
-/// What the instance pass reads of a bottom level; `None` for a top level.
-fn bottom(s: &Structure) -> Option<(u64, usize, usize)> {
-    (!s.top).then(|| (s.gpu, s.resource.as_raw() as usize, s.range.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize)))
+/// What the instance pass reads of a bottom level, with the chunks of its
+/// span (what a top level built over it holds of its memory; `None` without
+/// [`reserved`]); `None` for a top level.
+#[allow(clippy::type_complexity)]
+fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)> {
+    (!s.top).then(|| {
+        (
+            s.gpu,
+            s.resource.as_raw() as usize,
+            s.range.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
+            s.span.as_ref().map(|p| p.chunks()),
+        )
+    })
 }
 
 /// Maps `s` at `at`.
@@ -1179,8 +1258,15 @@ fn live() -> Arc<Live> {
             )
         });
         let (table, offsets, buffers, leases, ranges) = live_parts(items, count);
-        (at, table, offsets, buffers, leases, ranges)
+        // (the spans of the bottom levels in reserved blocks: none without [`reserved`])
+        let spans: Vec<Arc<Span>> = if reserved() {
+            m.as_ref().into_iter().flat_map(|m| m.values()).filter(|s| !s.top).filter_map(|s| s.span.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        (at, table, offsets, buffers, leases, (ranges, spans))
     };
+    let (ranges, spans) = ranges;
     // (the names the title's instances give bottom levels in window A)
     let (mut table, mut offsets) = (table, offsets);
     moved(&mut table, &mut offsets, windows());
@@ -1191,7 +1277,7 @@ fn live() -> Arc<Live> {
         table,
         offsets,
         ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { _buffers: buffers, _leases: leases }),
+        holds: Arc::new(Holds { _buffers: buffers, _leases: leases, _spans: spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
@@ -1202,10 +1288,23 @@ fn live() -> Arc<Live> {
 /// buffers they lie in, each once (the arena's [`Block`], the [`Slab`]s), and
 /// the prebuilt ones' ranges ([`Lease`]), so that no buffer a top level's
 /// instances may name is released and no slab range is another structure's
-/// while the top level stands or a list that built or used it is not reset.
+/// while the top level stands or a list that built or used it is not reset;
+/// with [`reserved`], the spans of the others' bytes in reserved blocks too,
+/// so that no chunk of a bottom level's memory is unmapped meanwhile.
 struct Holds {
     _buffers: Vec<ID3D12Resource>,
     _leases: Vec<Arc<Lease>>,
+    _spans: Vec<Arc<Span>>,
+}
+
+/// `list` keeps the span of a structure's bytes (if it has one) until it is
+/// reset: once.
+fn keep_span(list: &HostList, span: &Option<Arc<Span>>) {
+    if let Some(span) = span
+        && list.first_use(Arc::as_ptr(span) as usize)
+    {
+        list.hold(Box::new(span.clone()));
+    }
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -1283,17 +1382,18 @@ pub(crate) fn bind(list: &HostList, title: u64) -> u64 {
                     }
                     add(C_STALE_ENDED, ended);
                 }
-                (s.gpu, s.resource.clone(), s.holds.clone(), s.ranges.clone(), moved)
+                (s.gpu, s.resource.clone(), s.holds.clone(), s.ranges.clone(), moved, s.span.clone())
             })
         })
         .flatten();
-    if let Some((gpu, resource, holds, ranges, moved)) = top {
+    if let Some((gpu, resource, holds, ranges, moved, span)) = top {
         if full_barriers() {
             // SAFETY: an open list.
             unsafe { crate::barstat::rb(&list.list, &full()) };
             add(C_TRACE_BARRIERS, 1);
         }
         list.keep(&resource);
+        keep_span(list, &span);
         if let Some(holds) = holds {
             list.hold(Box::new(holds));
         }
@@ -1379,7 +1479,7 @@ fn missed(title: u64, why: usize, w: Option<(u64, u64, u64)>) {
 /// programs read the pool; on by default with this side,
 /// `darner_shader::emit::hw_rt_positions` decides), else no
 /// pool, no copies and no instance arrays (the pool here is a whole buffer,
-/// not Larp's reserved one).
+/// or with `DARNER_HW_RT_RESERVED=1` a reserved one, [`reserved`]).
 fn pool_bytes() -> Option<u64> {
     static MB: OnceLock<Option<u64>> = OnceLock::new();
     *MB.get_or_init(|| {
@@ -1412,12 +1512,20 @@ const NONE: u32 = u32::MAX;
 /// the geometry's Transform3x4 (the bottom level's space). An array: one
 /// dword an instance, in the top level's instance order: the pool offset of
 /// the copy of the bottom level the instance names, or [`NONE`].
+///
+/// In a reserved pool ([`reserved`]) it holds the span of its bytes: every
+/// list that names them holds the range, so they are mapped while it lives,
+/// and a pass writes them before anything reads them.
 pub(crate) struct Range {
     at: u64,
     len: u64,
     /// A copy's triangles; 0 for an array.
     triangles: u64,
     array: bool,
+    /// Its bytes' memory in a reserved pool ([`allocate`]); `None` in a whole
+    /// one. (Dropped after the pool's lock is let go: a field drops after
+    /// [`Drop::drop`].)
+    span: Option<Span>,
 }
 
 impl Drop for Range {
@@ -1432,6 +1540,8 @@ impl Drop for Range {
 /// report).
 struct Pool {
     size: u64,
+    /// The pool's buffer where it is reserved ([`reserved`]).
+    sparse: Option<Arc<Sparse>>,
     free: Runs,
     used: u64,
     most: u64,
@@ -1443,9 +1553,10 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(size: u64) -> Pool {
+    fn new(size: u64, sparse: Option<Arc<Sparse>>) -> Pool {
         Pool {
             size,
+            sparse,
             free: Runs::new(size),
             used: 0,
             most: 0,
@@ -1470,7 +1581,7 @@ impl Pool {
             self.copy_bytes += len;
             self.triangles += triangles;
         }
-        Some(Range { at, len, triangles, array })
+        Some(Range { at, len, triangles, array, span: None })
     }
 
     /// `r`'s bytes free again, joined with the free ranges beside them.
@@ -1491,16 +1602,30 @@ impl Pool {
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
 /// The pool's ranges (taken inside [`map`]'s lock where both are held, never
-/// the reverse).
+/// the reverse; the reserved buffers' lock, `crate::sparse`, is taken after
+/// this one, never before).
 fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
     POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A range of `len` bytes (on 16), or `None` when the pool has no room (or
-/// there is no pool).
+/// there is no pool). In a reserved pool the range takes the span of its
+/// bytes now, with the pool's lock let go (memory for its chunks that have
+/// none): where no heap memory can be had it is refused as with no room.
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
-    let r = ranges().as_mut()?.take(len, triangles, array).map(Arc::new);
+    let (taken, sparse) = {
+        let mut p = ranges();
+        let p = p.as_mut()?;
+        (p.take(len, triangles, array), p.sparse.clone())
+    };
+    // (a range refused here drops, outside the pool's lock, and gives its bytes back)
+    let r = taken.and_then(|mut r| {
+        if let Some(s) = &sparse {
+            r.span = Some(s.span(r.at, r.len)?);
+        }
+        Some(Arc::new(r))
+    });
     if r.is_none() {
         pos(if array { X_ARRAYS_REFUSED } else { X_REFUSED }, 1);
     }
@@ -1759,7 +1884,8 @@ impl Lease {
             Some(f) => f,
             None => {
                 let whole = if len > SLAB_OWN { len } else { SLAB };
-                let resource = structure_buffer(whole, "ray tracing prebuilt structures")?;
+                // (whole, as the port source makes its slabs)
+                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "hardware ray tracing, in place:prebuilt structures".into());
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
@@ -1817,13 +1943,21 @@ fn slab_counts() -> (u64, u64, usize, u64) {
 // takes them one after the other); [`SLABS`] is held while a structure
 // buffer is made, which takes no other lock of this module. A structure
 // dropped under [`MAP`]'s lock gives its range back ([`SLABS`]): taken after
-// [`MAP`]'s there and never before it.
+// [`MAP`]'s there and never before it. The reserved buffers' lock
+// (`crate::sparse`, [`reserved`]) comes after every lock of this module: a
+// span is dropped under any of them or none, and taken with none held but
+// [`MAP`]'s (a copy of positions, [`allocate`]); that module takes none of
+// this one's.
 
 /// A block of structure memory the title asked for
 /// (`xmem_alloc_wc_256_or_break`): a host buffer in the structures' state,
-/// named by its card address ([`BLOCKS`]), made whole.
+/// named by its card address ([`BLOCKS`]), made whole; with [`reserved`] a
+/// reserved buffer mapped where structures lie (made whole where one cannot
+/// be made).
 struct Block {
     resource: ID3D12Resource,
+    /// The reserved buffer it is ([`reserved`]); `None` for a block made whole.
+    sparse: Option<Arc<Sparse>>,
     /// The size the title asked for.
     len: u64,
     /// The buffer's bytes.
@@ -1863,28 +1997,49 @@ const ASIDE_MOST: usize = 16;
 /// window test on a top level's view address is never true. (That range is
 /// known only with `DARNER_STREAM_ARENA=1`; the title's own windows are not
 /// avoided, and the names the title moves out of them are moved back where
-/// they are looked up: [`windows`].) `None` when no buffer could be made, or
-/// every one tried met the range.
-fn structure_buffer(size: u64, what: &'static str) -> Option<ID3D12Resource> {
+/// they are looked up: [`windows`].) With `reserved`, a reserved buffer
+/// (`crate::sparse::Sparse::reserved`, chunks of [`BLOCK_CHUNK`], its mapped
+/// chunks counted as `AccelStructure`; its card range is its whole size, and
+/// one set aside costs no memory) where one can be made, else a whole one.
+/// `None` when no buffer could be made, or every one tried met the range.
+fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
+    const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let device = &super::manager()?.device;
     let mut aside = Vec::new();
     loop {
-        let made = match super::create_default_buffer(
-            device,
-            size.max(256).next_multiple_of(256),
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        ) {
-            Ok(made) => made,
-            Err(e) => {
-                add(C_NO_MEMORY, 1);
-                tracing::warn!(error = %e, size, what, "hardware ray tracing, in place:no buffer");
-                return None;
+        let sparse = if reserved {
+            Sparse::reserved(size, BLOCK_CHUNK, STATE, Class::Structures, crate::cardledger::Kind::AccelStructure)
+        } else {
+            None
+        };
+        let made = match sparse {
+            Some(s) => {
+                crate::host::note_buffer(what, s.resource(), size);
+                (s.resource().clone(), Some(s))
+            }
+            None => {
+                if reserved {
+                    crate::sparse::whole(Class::Structures);
+                }
+                let made = match super::create_default_buffer(
+                    device,
+                    size.max(256).next_multiple_of(256),
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    STATE,
+                ) {
+                    Ok(made) => made,
+                    Err(e) => {
+                        add(C_NO_MEMORY, 1);
+                        tracing::warn!(error = %e, size, what, "hardware ray tracing, in place:no buffer");
+                        return None;
+                    }
+                };
+                crate::cardledger::retag(&made, crate::cardledger::Kind::AccelStructure);
+                (made, None)
             }
         };
-        crate::cardledger::retag(&made, crate::cardledger::Kind::AccelStructure);
         // SAFETY: a live buffer.
-        let (gpu, width) = unsafe { (made.GetGPUVirtualAddress(), made.GetDesc().Width) };
+        let (gpu, width) = unsafe { (made.0.GetGPUVirtualAddress(), made.0.GetDesc().Width) };
         if !crate::pager::meets_window(gpu, width) {
             return Some(made);
         }
@@ -1912,7 +2067,7 @@ pub fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     if !on() {
         return title(size);
     }
-    let Some(resource) = structure_buffer(size, "ray tracing structure memory") else {
+    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", reserved()) else {
         add(C_BLOCKS_TITLE, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -1931,7 +2086,7 @@ pub fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     crate::host::name(&resource, || format!("hardware ray tracing, in place:structure memory, {size} bytes"));
     // SAFETY: a live buffer.
     let (gpu, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
-    blocks().by_gpu.insert(gpu, Block { resource, len: size, width, arena: false });
+    blocks().by_gpu.insert(gpu, Block { resource, sparse, len: size, width, arena: false });
     add(C_BLOCKS_MADE, 1);
     tracing::trace!(at = format_args!("{gpu:#x}"), size, "hardware ray tracing, in place:a block of the title's structure memory made");
     gpu
@@ -1983,7 +2138,11 @@ pub fn freed(at: u64) -> bool {
         }
         arrays_end(at, block.len);
         add(C_BLOCKS_RELEASED, 1);
-        crate::host::retire_resource(block.resource);
+        match block.sparse {
+            // (a reserved block's memory goes once no span of it is left either)
+            Some(sparse) => crate::host::retire((block.resource, sparse)),
+            None => crate::host::retire_resource(block.resource),
+        }
         return false;
     }
     if !title {
@@ -2005,10 +2164,11 @@ pub fn freed(at: u64) -> bool {
 /// The block a structure the title allocated at `dest` lies in, and the size
 /// of the range the title gave it: the arena's size entry for an address in
 /// the arena's block (0 for one it did not hand out), the block's size for a
-/// block's own address, else 0. `None`: in no block of ours. Calls the
+/// block's own address, else 0; with the block's reserved buffer and `dest`'s
+/// offset in it ([`reserved`]). `None`: in no block of ours. Calls the
 /// arena's entries, which take a lock of the title's: with no lock of this
 /// module held.
-fn range_at(dest: u64) -> Option<(ID3D12Resource, u64)> {
+fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>)> {
     let in_arena = in_arena(dest);
     let handed = if in_arena { handed_out(dest) } else { 0 };
     let mut b = blocks();
@@ -2024,28 +2184,35 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64)> {
     } else {
         0
     };
-    Some((block.resource.clone(), range))
+    Some((block.resource.clone(), range, block.sparse.clone().map(|s| (s, dest - base))))
 }
 
 /// Where a build or copy of the title's at `dest` (a call of the title's list
 /// `list`) goes: its block's buffer and the range the title gave it
 /// ([`range_at`]), when it has one and the host's size `need` fits it (no
-/// size given: decided when the list is recorded, [`checks`]). Else refused,
-/// counted, and the record at `dest` ends ([`forget`]). `what`: the kind of
-/// call, for the line.
-fn placed(list: crate::object::This, dest: u64, need: Option<u64>, what: &'static str) -> Option<(ID3D12Resource, u64)> {
+/// size given: decided when the list is recorded, [`checks`]); with the
+/// block's reserved buffer and `dest`'s offset in it. Else refused, counted,
+/// and the record at `dest` ends ([`forget`]). `what`: the kind of call, for
+/// the line.
+#[allow(clippy::type_complexity)]
+fn placed(
+    list: crate::object::This,
+    dest: u64,
+    need: Option<u64>,
+    what: &'static str,
+) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>)> {
     match range_at(dest) {
-        None | Some((_, 0)) => {
+        None | Some((_, 0, _)) => {
             add(C_UNPLACED, 1);
             forget(list, dest);
             None
         }
-        Some((_, range)) if need.is_some_and(|need| need > range) => {
+        Some((_, range, _)) if need.is_some_and(|need| need > range) => {
             larger(dest, need.unwrap_or(0), range, what);
             forget(list, dest);
             None
         }
-        Some((block, range)) => Some((block, range)),
+        Some(placed) => Some(placed),
     }
 }
 
@@ -2103,6 +2270,12 @@ fn block_counts() -> (u64, u64, u64, u64) {
     (arena.len() as u64, bytes(&arena), other.len() as u64, bytes(&other))
 }
 
+/// The bytes of the reserved blocks alive ([`reserved`]): their address
+/// range, which [`block_counts`] counts, not card memory.
+fn reserved_block_bytes() -> u64 {
+    blocks().by_gpu.values().filter(|b| b.sparse.is_some()).map(|b| b.width).sum()
+}
+
 // ---- the builder's calls ----
 
 /// One structure of a call, as the host builds it.
@@ -2140,6 +2313,10 @@ struct Job {
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None`
     /// for a rehydrate's (a prebuilt structure, in a [`Slab`]).
     block: Option<ID3D12Resource>,
+    /// A build's in a reserved block ([`reserved`]): the block's buffer and
+    /// the destination's offset in it, whose span the build takes when its
+    /// list is recorded ([`record_jobs`]).
+    sparse: Option<(Arc<Sparse>, u64)>,
     /// A build's: its range of the title's scratch buffer, the host address
     /// and the bytes ([`title_scratch`]). `None`: ours is used (a rehydrate's,
     /// or a title scratch the card does not own).
@@ -2221,9 +2398,10 @@ pub(crate) fn built(list: crate::object::This, count: u32, descs: *const u8) {
                     None => (Some(job.info.ResultDataMaxSizeInBytes), "a build"),
                 }
             };
-            let Some((block, range)) = placed(list, dest, need, what) else { continue };
+            let Some((block, range, sparse)) = placed(list, dest, need, what) else { continue };
             let Some(scratch) = title_scratch(list, dest, scratches[i as usize], &scratches, &mut copies) else { continue };
             job.block = Some(block);
+            job.sparse = sparse;
             job.range = Some(range);
             job.scratch = scratch;
             jobs.push(job);
@@ -2375,8 +2553,23 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
         map().as_mut().and_then(|m| gone(m, dest));
         return;
     };
-    let Some((block, given)) = placed(list, dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((block, given, sparse)) = placed(list, dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
+    };
+    // (a reserved block, [`reserved`]: the span of the bytes the copy may
+    // write, taken at the call as the port source takes it, so that they are
+    // mapped ahead of the submission its list goes in; with the checks the
+    // size is decided when the list is recorded, at most the range given)
+    let span = match &sparse {
+        Some((s, offset)) => match s.span(*offset, size.unwrap_or(given)) {
+            Some(span) => Some(Arc::new(span)),
+            None => {
+                add(C_NO_MEMORY, 1);
+                forget(list, dest);
+                return;
+            }
+        },
+        None => None,
     };
     let block = Carried(block);
     let recorded = crate::list::external(
@@ -2421,6 +2614,7 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             }
             let from_resource = from.resource.clone();
             let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+            let from_span = from.span.clone();
             let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
                 gone(m, dest);
                 return false;
@@ -2486,6 +2680,8 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
             }
             l.keep(&from_resource);
             l.keep(block);
+            keep_span(l, &from_span);
+            keep_span(l, &span);
             put(
                 m,
                 dest,
@@ -2494,6 +2690,7 @@ pub(crate) fn copied(list: crate::object::This, dest: u64, source: u64, mode: u3
                     gpu: dest,
                     size,
                     lease: None,
+                    span,
                     top,
                     updatable,
                     holds,
@@ -2572,6 +2769,7 @@ fn job(list: crate::object::This, dest: u64, inputs: u64, copies: &mut Copies) -
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
+        sparse: None,
         scratch: None,
         posts: Vec::new(),
         shape: Shape::of(flags, Vec::new(), if top { count } else { 0 }),
@@ -3520,12 +3718,40 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
                 }
             }
         };
+        // In a reserved block ([`reserved`]): the span of the bytes the build
+        // writes, taken now, with no lock of this module held (it may make a
+        // heap), so that they are mapped ahead of the submission this list
+        // goes in: a chunk is mapped before the first build into it. Where no
+        // heap memory can be had the build is refused (counted).
+        let span = match (&job.sparse, span_bytes(plan)) {
+            (Some((sparse, offset)), Some(bytes)) if at_place.is_some() => match sparse.span(*offset, bytes) {
+                Some(span) => Some((Arc::new(span), bytes)),
+                None => {
+                    add(C_NO_MEMORY, 1);
+                    map().as_mut().and_then(|m| gone(m, job.dest));
+                    continue;
+                }
+            },
+            _ => None,
+        };
         let mut m = map();
         let m = m.get_or_insert_with(BTreeMap::new);
         let Some((resource, gpu, lease)) = at_place else {
             gone(m, job.dest);
             continue;
         };
+        // (an update writes the bytes of the structure that stands now, which
+        // the span must cover: another list recorded meanwhile may have built
+        // a larger one there)
+        if updating
+            && let Some((_, bytes)) = &span
+            && m.get(&job.dest).is_some_and(|s| s.size > *bytes)
+        {
+            add(C_UPDATE_WITHOUT, 1);
+            gone(m, job.dest);
+            continue;
+        }
+        let span = span.map(|(span, _)| span);
         // (with the checks: the structure an update was planned over still
         // stands, as it was, now the map is written: another list recorded
         // meanwhile, or a free of the title's, may have changed it)
@@ -3568,6 +3794,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
             None => info.ResultDataMaxSizeInBytes,
         };
         l.keep(&resource);
+        keep_span(l, &span);
         if let Some(lease) = &lease {
             l.hold(Box::new(lease.clone()));
         }
@@ -3654,6 +3881,7 @@ fn record_jobs(mgr: &super::HwRtManager, l: &HostList, mut jobs: Vec<Job>, rehyd
                 gpu,
                 size,
                 lease,
+                span,
                 top: job.top,
                 updatable: flags & 0x1 != 0,
                 holds,
@@ -4051,17 +4279,43 @@ fn make_positions(mgr: &super::HwRtManager, size: u64) -> Option<Positions> {
     let made = (|| {
         let triangles = pass(&mgr.device, "triangle positions", TRIANGLES)?;
         let copy = pass(&mgr.device, "copies of positions", COPY)?;
-        let pool = super::create_default_buffer(
-            &mgr.device,
-            size,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )
-        .ok()?;
+        // With [`reserved`], a reserved buffer (chunks of [`POOL_CHUNK`], its
+        // mapped chunks counted as the whole pool is, `OtherLocal`): a run uses
+        // what its triangles need of it, and its offsets stay where they are.
+        // Where one cannot be made it is made whole.
+        let sparse = if reserved() {
+            Sparse::reserved(
+                size,
+                POOL_CHUNK,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                Class::Positions,
+                crate::cardledger::Kind::OtherLocal,
+            )
+        } else {
+            None
+        };
+        let pool = match &sparse {
+            Some(s) => {
+                crate::host::note_buffer("hardware ray tracing, in place: the positions' pool", s.resource(), size);
+                s.resource().clone()
+            }
+            None => {
+                if reserved() {
+                    crate::sparse::whole(Class::Positions);
+                }
+                super::create_default_buffer(
+                    &mgr.device,
+                    size,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )
+                .ok()?
+            }
+        };
         crate::host::name(&pool, || "hardware ray tracing, in place:the positions' pool".into());
         // SAFETY: a live buffer.
         let gpu = unsafe { pool.GetGPUVirtualAddress() };
-        *ranges() = Some(Pool::new(size));
+        *ranges() = Some(Pool::new(size, sparse));
         Some(Positions { _pool: pool, gpu, triangles, copy })
     })();
     match &made {
@@ -4381,10 +4635,17 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// levels built (builds and rehydrates), updated, top levels built, nothing
 /// deferred, evicted or rebuilt (none is), top-level look-ups that found no
 /// host structure, compaction copies and their bytes before and after
-/// (none deferred), the bytes of structure memory alive (blocks and slabs).
+/// (none deferred), the bytes of structure memory alive (blocks and slabs;
+/// of a reserved block, its chunks with memory).
 pub(crate) fn census_totals() -> super::census::Totals {
     let (_, arena, _, other) = block_counts();
     let (_, _, _, slabs) = slab_counts();
+    let (arena, other) = if reserved() {
+        let held = crate::sparse::held_now(Class::Structures).held;
+        (arena + other - reserved_block_bytes().min(arena + other), held)
+    } else {
+        (arena, other)
+    };
     super::census::Totals {
         counts: [
             got(C_BUILDS) + got(C_REHYDRATES),
@@ -4486,6 +4747,20 @@ pub(crate) fn report_line() {
         got(C_CLAMPED),
         got(C_SANITISED),
     );
+    if reserved() {
+        let (s, p) = (crate::sparse::held_now(Class::Structures), crate::sparse::held_now(Class::Positions));
+        tracing::info!(
+            "hardware ray tracing, in place,reserved (DARNER_HW_RT_RESERVED=1): structure memory {} MB mapped of {} MB \
+             reserved ({} buffers, {} MB idle), positions' pool {} MB mapped of {} MB reserved ({} MB idle)",
+            s.held >> 20,
+            s.reserved >> 20,
+            s.buffers,
+            s.idle >> 20,
+            p.held >> 20,
+            p.reserved >> 20,
+            p.idle >> 20,
+        );
+    }
     tracing::info!(
         "hardware ray tracing, in place,decoded on the card: packed index buffers {}, quantised position buffers {} ({} \
          vertices)",
@@ -4571,8 +4846,9 @@ pub(crate) fn report_line() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALLOW_COMPACTION, Compaction, Full, GeomKey, Over, Place, Plan, Refused, Shape, Standing, TRIANGLES, a_to_b, b_to_a,
-        compaction_of, instance_names, live_parts, moved, named, no_refit, over_of, plan, rehydrate_place, stale,
+        ALLOW_COMPACTION, BLOCK_CHUNK, Compaction, Full, GeomKey, Over, POOL_CHUNK, Place, Plan, Refused, Shape, Standing,
+        TRIANGLES, a_to_b, b_to_a, compaction_of, instance_names, live_parts, moved, named, no_refit, over_of, plan,
+        rehydrate_place, span_bytes, stale,
     };
     use std::collections::BTreeMap;
 
@@ -4675,6 +4951,27 @@ mod tests {
         assert_eq!(plan(false, false, true, &other, true, stands, full, Some(10)), Plan::Update(4096));
         assert_eq!(plan(false, false, true, &asked, false, None, full, Some(10)), Plan::Full(full, Some(Full::Without)));
         assert_eq!(plan(false, false, false, &built, false, None, full, Some(10)), Plan::Full(full, None));
+    }
+
+    /// With `DARNER_HW_RT_RESERVED=1` a build in a reserved block holds the
+    /// span of the bytes its plan writes: an update the structure's that
+    /// stands, a full build its own; a refused one takes none. A block's chunk
+    /// is one tile and the pool's 1 MiB, as the port source has them, so a
+    /// 4 KiB update at 62 KiB into a block needs its first two chunks.
+    #[test]
+    fn a_build_holds_the_bytes_its_plan_writes() {
+        let built = bottom();
+        let asked = Shape::of(0x21, built.geometries.clone(), 0);
+        let stands = Some(Standing { top: false, updatable: true, size: 4096, shape: &built });
+        let (full, range) = (6144, Some(8192));
+        assert_eq!(span_bytes(plan(true, false, true, &asked, false, stands, full, range)), Some(4096));
+        assert_eq!(span_bytes(plan(true, false, false, &built, false, None, full, range)), Some(full));
+        assert_eq!(span_bytes(plan(true, false, true, &asked, false, None, full, range)), Some(full));
+        assert_eq!(span_bytes(plan(true, false, false, &built, false, None, full, Some(6000))), None);
+        assert_eq!(span_bytes(plan(true, false, true, &asked, true, stands, full, range)), None);
+        assert_eq!((BLOCK_CHUNK, POOL_CHUNK), (64 << 10, 1 << 20));
+        let (at, bytes) = (62 << 10, 4096u64);
+        assert_eq!((at / BLOCK_CHUNK, (at + bytes - 1) / BLOCK_CHUNK), (0, 1));
     }
 
     /// The title's windows of a run with its own pager (A, size, B).

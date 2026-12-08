@@ -93,8 +93,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
-    // `DARNER_CORES` or `DARNER_TITLE_THREADS_LOG=1` (both unset: none): the
-    // title's `CreateThread` and `SetThreadAffinityMask` are ours.
+    // `DARNER_CORES`, `DARNER_TITLE_THREADS_LOG=1` or `DARNER_DENORMALS=flush`
+    // (all unset: none): the title's `CreateThread` and `SetThreadAffinityMask` are ours.
     #[cfg(windows)]
     all.extend(placement::module());
     // The title's `Sleep`, with its caller noted for the frame's waits

@@ -144,3 +144,29 @@ These are kept as published, each with its own licence file or header:
 - AMD FidelityFX CAS (AMD, MIT): the header of `crates/darner-gpu/src/sharpen/cas.hlsl`.
 - NVIDIA Streamline, DLSS and Reflex are not in this repository: they are loaded at run time
   from a folder the player supplies, under NVIDIA's licences.
+
+## Ported from GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later)
+
+Written by GIMZZY in the larp fork v3.0.0 (`COPYRIGHT-GIMZZY.txt`) and fitted by the
+DropItLikeItsHot (larp-dilih) project, both under GPL-3.0-or-later; ported to Darner and
+modified, each off by default:
+
+- `DARNER_DENORMALS=flush` (`crates/darner-hle/src/modules/placement.rs`), from `LARP_DENORMALS`.
+- `DARNER_WC_KEEP=1` (`crates/darner-gpu/src/wcdemand.rs`), from `LARP_WC_KEEP`.
+
+- The wait around a readback item's copy (`DARNER_PHOTO_WAIT`, phone photos no longer black): larpcity/larp #2259
+  by laranjeirajulianoo, GPL-3.0-or-later, as fitted by the DropItLikeItsHot project.
+- The ray-tracing setting defaults (`DARNER_RT_FAST_DEFAULTS`): the DropItLikeItsHot project, 1.2.3, GPL-3.0-or-later.
+
+## Ported from the VIgilante fork of larp (GPL-3.0-or-later)
+
+Written in VIgilante (a fork of larp, snapshot of 2026-12-08), licensed under GPL-3.0-or-later; its
+README's credits name no separate author for these items. Ported to Darner and modified, each off by
+default:
+
+- `DARNER_PREMAKE_DRAWN=1` and `DARNER_DRAWN_KEEP_MAX` (`crates/darner-gpu/src/pipeline/make.rs`), from
+  `LARP_PREMAKE_DRAWN` and `LARP_DRAWN_KEEP_MAX`; Darner keeps the pipelines of its own early list.
+- `DARNER_HEAP_ONE=1` (`crates/darner-gpu/src/heaps.rs`), from `LARP_HEAP_ONE`.
+- `DARNER_STALL_SAMPLE_MS` (`crates/darner-gpu/src/stall.rs`), from `LARP_STALL_SAMPLE_MS`.
+- The water tiles' replacement shader `reference/port-source/shaders/replace/1aa247ed3653b616.compute.hlsl`,
+  used only with `DARNER_PORTED_SHADER_REPLACE=1` once compiled.

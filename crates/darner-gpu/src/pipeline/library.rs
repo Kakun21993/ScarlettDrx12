@@ -2048,11 +2048,17 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .get()
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        let set = early_lines(&listed);
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
         *used = Some(set);
     }
     used
+}
+
+/// The keys of the early list's text: a key a line, empty lines left out
+/// (also what `make::premake_drawn` keeps made).
+fn early_lines(listed: &str) -> HashSet<String> {
+    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
@@ -2874,5 +2880,15 @@ mod tests {
         assert!(note_used("a-used-key-is-new-once"));
         assert!(!note_used("a-used-key-is-new-once"));
         assert!(wanted_early("a-used-key-is-new-once"));
+    }
+
+    /// The early list's text (the pipelines `DARNER_PREMAKE_DRAWN=1` keeps
+    /// made): a key a line, empty lines left out, a repeat counted once.
+    #[test]
+    fn early_list_lines_are_keys() {
+        let keys = early_lines("aaa\n\nbbb\naaa\n");
+        assert_eq!(keys, std::collections::HashSet::from(["aaa".to_owned(), "bbb".to_owned()]));
+        assert!(early_lines("").is_empty());
+        assert!(early_lines("\n\n").is_empty());
     }
 }

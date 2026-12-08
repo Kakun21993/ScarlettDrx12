@@ -618,8 +618,8 @@ fn release_ahead() -> bool {
 static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 
 /// Sets [`KEEP_GRAPHICS_PIPELINES`] before any host pipeline is made. From the port source.
-/// shortcut: the port source's commit-headroom report and its keeping of the pipelines
-/// drawn in earlier runs (its list of creations) are not ported.
+/// shortcut: the port source's commit-headroom report is not ported; its keeping of the
+/// pipelines drawn in earlier runs is `DARNER_PREMAKE_DRAWN=1` ([`Pending::kept_as_drawn`]).
 pub fn configure_graphics_pipeline_residency(keep: bool) {
     if KEEP_GRAPHICS_PIPELINES.set(keep).is_ok() {
         tracing::info!(keep_graphics_pipelines = keep, "pipelines: graphics pipeline residency");
@@ -640,6 +640,46 @@ pub(crate) fn making_now() -> u64 {
 
 fn release_ahead_from(v: Option<&str>) -> bool {
     v.is_none_or(|v| v.trim() != "0")
+}
+
+/// `DARNER_PREMAKE_DRAWN=1` (off unless asked): the graphics pipelines draws
+/// of earlier runs asked for (the early list, `super::library`), made ahead
+/// at the start, are kept made instead of let go by [`release_ahead`], at
+/// most [`drawn_keep_max`] of them, so a draw in play does not make them
+/// again from the library on the title's thread. The price is the driver's
+/// code of each kept one in the PC's memory for the run.
+fn premake_drawn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DARNER_PREMAKE_DRAWN").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                keep_max = drawn_keep_max(),
+                "pipelines: graphics pipelines drawn in earlier runs kept made (DARNER_PREMAKE_DRAWN=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Graphics pipelines kept made for [`premake_drawn`] ([`Pending::kept_as_drawn`]).
+static DRAWN_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// `DARNER_DRAWN_KEEP_MAX=<n>`: at most this many drawn pipelines are kept
+/// made for `DARNER_PREMAKE_DRAWN=1` (default 6000).
+fn drawn_keep_max() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| drawn_keep_max_from(std::env::var("DARNER_DRAWN_KEEP_MAX").ok().as_deref()))
+}
+
+fn drawn_keep_max_from(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse().ok()).unwrap_or(6000)
+}
+
+/// Whether a pipeline made ahead is kept as one drawn before: it is
+/// `listed` and a place is left under `max` (taken from `kept` if so).
+fn keep_drawn(listed: bool, kept: &AtomicU64, max: u64) -> bool {
+    listed && kept.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < max).then_some(n + 1)).is_ok()
 }
 
 /// Graphics pipelines made ahead and let go ([`release_ahead`]) since the start.
@@ -665,6 +705,16 @@ impl Pending {
             && !self.used.load(Ordering::Relaxed)
             && self.waiters.load(Ordering::Relaxed) == 0
             && self.left_out.is_none()
+            && !self.kept_as_drawn()
+    }
+
+    /// [`premake_drawn`]: a graphics pipeline a draw of an earlier run asked
+    /// for (on the early list, `super::library::listed`) is kept made rather
+    /// than let go, while fewer than [`drawn_keep_max`] were kept. Asked
+    /// last, when it would otherwise be let go, so only a kept one takes a
+    /// place.
+    fn kept_as_drawn(&self) -> bool {
+        premake_drawn() && keep_drawn(super::library::listed(&self.key), &DRAWN_KEPT, drawn_keep_max())
     }
 
     fn queues_early_as_screen(&self) -> bool {
@@ -2734,6 +2784,28 @@ mod tests {
         assert!(super::release_ahead_from(None));
         assert!(!super::release_ahead_from(Some(" 0 ")));
         assert!(super::release_ahead_from(Some("1")));
+    }
+
+    #[test]
+    fn drawn_keep_max_defaults_to_6000() {
+        assert_eq!(super::drawn_keep_max_from(None), 6000);
+        assert_eq!(super::drawn_keep_max_from(Some(" 250 ")), 250);
+        assert_eq!(super::drawn_keep_max_from(Some("0")), 0);
+        assert_eq!(super::drawn_keep_max_from(Some("many")), 6000);
+    }
+
+    /// Only a listed pipeline is kept, and no more than the cap; one not
+    /// listed takes no place.
+    #[test]
+    fn drawn_pipelines_are_kept_up_to_the_cap() {
+        let kept = std::sync::atomic::AtomicU64::new(0);
+        assert!(!super::keep_drawn(false, &kept, 2));
+        assert_eq!(kept.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(super::keep_drawn(true, &kept, 2));
+        assert!(super::keep_drawn(true, &kept, 2));
+        assert!(!super::keep_drawn(true, &kept, 2));
+        assert_eq!(kept.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(!super::keep_drawn(true, &std::sync::atomic::AtomicU64::new(0), 0));
     }
 
     use super::*;
