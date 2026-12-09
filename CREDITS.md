@@ -1,10 +1,10 @@
 # Credits
 
 This repository was restarted with a single first commit on 2026-12-01. The code is the work of
-everyone below, who wrote the commits of the history before that, and of the projects named in
-the README's Credits section. Thank you.
+everyone below, who wrote the commits of the history before that, and of the upstream work named in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Thank you.
 
-The graphics-heap twin, the 256-byte constant buffers and the conditional flag stores come from a contributor's performance fork (the "scarlett" branch, 2026-12-02).
+The graphics-heap twin, the 256-byte constant buffers and the conditional flag stores come from a contributor's performance fork (2026-12-02).
 
 The name Darner was suggested by [u/Virtual_Spare_3037](https://www.reddit.com/user/Virtual_Spare_3037/).
 

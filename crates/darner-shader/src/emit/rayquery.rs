@@ -18,19 +18,67 @@
 //! and every post-loop BVH memory load accounted for) is left untouched so it
 //! safely falls back to the software `intersect.rs` lowering.
 //!
-//! Ported from Leslie-d-a and contributors 570a7f7c (hwrt branch 7fdb87fa);
-//! original by dakisback2 and contributors 85b0b11b (GPL-3.0). Adapted to
+//! A program that reads the hit triangle's three vertices from the structure
+//! gets a made-up triangle facing the ray (`AttrKind::SynthTriVertex`); with
+//! `DARNER_HW_RT_POSITIONS=1` it reads them from the host's pool of
+//! hit-triangle positions where there is a copy ([`pool_vertex`]).
+//!
+//! Ported from a contributor's fork (GPL-3.0). Adapted to
 //! this tree's lowering; their tests (which read the title's shader cache) are
 //! left out, ours are synthetic (`rayquery_tests.rs`).
+//!
+//! # Listed sites (ported from the port source)
+//!
+//! A second, separate path (`DARNER_PORTED_SITES=1`, off by default; see `emit::sites`):
+//! The synthetic instructions of [`super::super::sites`](crate::emit::sites) as inline DXIL ray queries
+//! (`AllocateRayQuery`, `TraceRayInline`, `Proceed`, `CommittedStatus`), and the counting
+//! of the sites with a candidate body (diagnostics builds).
+//!
+//! The query of a site without a candidate body, under the instruction's lane guard:
+//!
+//! ```text
+//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
+//!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
+//!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
+//!     hit = CommittedStatus(q) == triangle
+//!     t = CommittedRayT(q)    (when an output gives it)
+//! else: a miss
+//! ```
+//!
+//! A site with a candidate body is a loop the program's own control flow makes
+//! ([`sites`]' substitution); each synthetic instruction of it does one step, under its
+//! lane guard:
+//!
+//! ```text
+//! E (Trace):          q = AllocateRayQuery(flags); traced = guard and ray valid;
+//!                     where traced: TraceRayInline(q, ...)
+//! P (Proceed):        flag = traced and Proceed(q)        (in every lane)
+//! P' (Candidate):     candidate registers and fields from q's candidate getters -> C
+//! J (Commit):         where the decision register holds a commit value:
+//!                     CommitNonOpaqueTriangleHit(q)        -> P
+//! X' (Committed):     outputs and committed fields from q's committed getters, the
+//!                     outputs' values at E where it missed -> X
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use darner_core::FastHashMap as HashMap;
 
-use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::super::shader::{
+    SLOT_HIT_ARRAYS, SLOT_HIT_POOL, SLOT_TABLE_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX, Shader, USER_HIT_POSITIONS,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRUCTURE, rq_op, view_start_remainder,
+};
+use super::super::{WalkLoop, WalkRefusal};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
+
+// Twin walks of folded wave64 programs.
+#[path = "rayquery_twin.rs"]
+mod twin;
+
+// Listed-site ray queries (ported from the port source; reached only through `emit::sites`).
+use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
 
 /// DXR `RAY_FLAG_*` bit definitions (matches HLSL / D3D12).
 pub(super) mod ray_flag {
@@ -42,10 +90,26 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_TRIANGLES: u32 = 0x100;
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+}
+
+/// The constant flags of an emitted ray query: `flags`, with
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` where the host's structures hold
+/// triangles alone ([`super::super::hw_rt_triangles_only`]), the drivers' faster
+/// triangle-only walk; not with `RAY_FLAG_SKIP_TRIANGLES`, which may not
+/// be given with it. (Ported from larp (larpcity), commit 7e0a7f0, which
+/// adds it always: its host builds triangles alone.)
+pub(in crate::emit) fn query_flags(flags: u32) -> u32 {
+    if super::super::hw_rt_triangles_only() && flags & ray_flag::SKIP_TRIANGLES == 0 {
+        flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES
+    } else {
+        flags
+    }
 }
 
 /// Whether diagnostic lifting logs are enabled (`DARNER_HW_RT_WHY=1`).
-fn why_enabled() -> bool {
+pub(crate) fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_HW_RT_WHY").is_some_and(|v| v != "0"))
 }
@@ -102,8 +166,82 @@ pub(super) enum LiveOutKind {
     IterOverflowZero,
     /// Provably dead outside the loop (only referenced by non-pruned dead SSA PHIs).
     DeadZero,
+    /// A register the walk uses for its own scratch (see
+    /// [`is_walk_scratch_with_node_copies`]): its value at the loop's entry
+    /// (the header PHI). A lane that never writes it inside the walk keeps
+    /// that value; for a lane that does, the register holds nothing the
+    /// program needs after the walk, so any value serves.
+    EntryValue(Value),
     /// Index into `Query::accumulators`.
     Accumulator(usize),
+    /// `DARNER_HW_RT_CAP=1`: the walk's pass counter (its header PHI): its
+    /// value at the loop's entry plus the host query's steps.
+    PassCount(Value),
+    /// `DARNER_HW_RT_CAP=1`: the walk's overflow flag, `v_cndmask_b32 0, -1`
+    /// of `test` on the pass counter (its header PHI): `test` of the count
+    /// [`Self::PassCount`] gives, as -1 or 0.
+    PassFlag(Value, PassTest),
+}
+
+/// A test of a walk's pass counter against a constant, as the walk bounds
+/// its passes: `v_cmp_{lt,gt}_u32 K, x` (constant first) or
+/// `s_cmpk_{lt,gt}_u32 x, K` / `s_cmp_{lt,gt}_u32 x, K` (constant second).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::emit) struct PassTest {
+    pub k: u32,
+    /// `<` (else `>`), unsigned.
+    pub less: bool,
+    /// `K op x` (else `x op K`).
+    pub const_first: bool,
+}
+
+impl PassTest {
+    /// Whether the test holds for a count of `x`.
+    pub fn holds(self, x: u32) -> bool {
+        let (a, b) = if self.const_first { (self.k, x) } else { (x, self.k) };
+        if self.less { a < b } else { a > b }
+    }
+
+    /// The count at which the walk stops if this test bounds it: the least
+    /// count where the test changes its answer from what it says at 0 (a
+    /// "go on" test `x < K` stops at K, an "overflow" test `x > K` at K + 1).
+    /// `None` when it never changes (`K > x` with K = 0, `x > K` at the top).
+    pub fn limit(self) -> Option<u32> {
+        let at_zero = self.holds(0);
+        // Both forms are monotonic in `x`: the change is at K or K + 1.
+        [self.k, self.k.checked_add(1)?].into_iter().find(|&x| self.holds(x) != at_zero)
+    }
+
+    /// The test of `inst`, if it is one, and the value it tests.
+    fn of(inst: &Inst) -> Option<(Self, Value)> {
+        let less = match inst.name() {
+            "v_cmp_lt_u32" | "s_cmpk_lt_u32" | "s_cmp_lt_u32" => true,
+            "v_cmp_gt_u32" | "s_cmpk_gt_u32" | "s_cmp_gt_u32" => false,
+            _ => return None,
+        };
+        match &inst.fields {
+            Fields::Valu(v) if v.src.len() >= 2 && v.neg == 0 && v.abs == 0 && v.sdwa.is_none() && v.dpp.is_none() => {
+                if let Some(k) = const_u32(&v.src[0]) {
+                    Some((Self { k, less, const_first: true }, read_op(inst, &v.src[1])?))
+                } else {
+                    let k = const_u32(&v.src[1])?;
+                    Some((Self { k, less, const_first: false }, read_op(inst, &v.src[0])?))
+                }
+            }
+            Fields::Sop { src, imm: Some(k), .. } if src.len() == 1 && inst.name().starts_with("s_cmpk") => {
+                Some((Self { k: u32::from(*k), less, const_first: false }, read_op(inst, &src[0])?))
+            }
+            Fields::Sop { src, .. } if src.len() >= 2 => {
+                if let Some(k) = const_u32(&src[1]) {
+                    Some((Self { k, less, const_first: false }, read_op(inst, &src[0])?))
+                } else {
+                    let k = const_u32(&src[0])?;
+                    Some((Self { k, less, const_first: true }, read_op(inst, &src[1])?))
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A user-level loop-carried accumulator updated inside a non-opaque candidate
@@ -249,7 +387,7 @@ pub(super) enum AttrKind {
     /// Synthetic triangle vertex (`0` = origin, `1`/`2` = Duff orthonormal
     /// basis vectors `(t1, t2)` whose cross product faces `-ObjectRayDir * ff`)
     /// for shaders that fetch BLAS triangle vertices solely to compute a
-    /// geometric normal (e.g. `CS_RaytraceVBuffer_*` screen-space normal test).
+    /// geometric normal (e.g. the ray-traced visibility buffer's screen-space normal test).
     SynthTriVertex(u8),
 }
 
@@ -293,6 +431,11 @@ pub(super) struct Query {
     /// is materialized from the `RayQuery`, plus its optional pre-loop initial
     /// value (`header_phi`) preserved for inactive lanes when `active_mask` is set.
     pub live_outs: Vec<(Value, LiveOutKind, Option<Value>)>,
+    /// A half of a twin walk of a folded wave64 program (`twin`).
+    pub twin: Option<twin::TwinQuery>,
+    /// `DARNER_HW_RT_CAP=1`: the walk's pass counter (its header PHI) and the
+    /// count at which the walk stops ([`PassTest::limit`]).
+    pub pass_cap: Option<(Value, u32)>,
 }
 
 /// Complete lifting plan computed before `Lower::new` / `Lower::run`.
@@ -302,6 +445,8 @@ pub(super) struct Plan {
     pub query_list: Vec<Query>,
     /// Lookup by loop header block `H` -> index into `query_list`.
     pub by_header: HashMap<usize, usize>,
+    /// A twin walk's first query -> its second, traced right after it (`twin`).
+    pub twin_next: HashMap<usize, usize>,
     /// All blocks in `L \ {H}` for every lifted query (skipped by `Lower::run`
     /// and excluded from wave64/LDS analysis; callback blocks are lowered
     /// explicitly inside `emit_ray_query`).
@@ -330,6 +475,8 @@ pub(super) struct Plan {
     pub lifted: [u16; 2],
     /// Why the first loop left in software was.
     pub first_skip: Option<String>,
+    /// Every loop found, in the order found, and why it was not lifted.
+    pub loops: Vec<WalkLoop>,
 }
 
 /// Why a program whose lifted form the lowering refused keeps its software
@@ -347,12 +494,21 @@ impl Plan {
 
     /// The counters of this plan.
     pub(super) fn counts(&self) -> super::super::RayQueries {
+        let kept = self.loops.len().min(super::super::WALK_LOOPS_KEPT);
         super::super::RayQueries {
             tlas_srvs: Vec::new(),
             found: self.found,
             lifted: self.lifted,
             why: self.first_skip.clone(),
+            loops: self.loops[..kept].to_vec(),
+            loops_more: u16::try_from(self.loops.len() - kept).unwrap_or(u16::MAX),
         }
+    }
+
+    /// A loop found: its index in [`Self::loops`].
+    fn found_loop(&mut self, bvh32: bool, refused: Option<WalkRefusal>) -> usize {
+        self.loops.push(WalkLoop { bvh32, refused });
+        self.loops.len() - 1
     }
 
     fn skipped(&mut self, tag: &str, reason: &str) {
@@ -710,7 +866,10 @@ fn primary_write(inst: &Inst) -> Option<Value> {
 /// traversal loop into DXIL `RayQuery`.
 pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut plan = Plan::default();
-    if !super::super::hw_rt()
+    // (the port source, `DARNER_PORTED_SHADERS=1`) the programs the port source replaces with host ray queries are
+    // lifted without `DARNER_HW_RT` (`emit::ported_rt`).
+    let ported_only = !super::super::hw_rt() && super::super::ported_rt::lift_here();
+    if !(super::super::hw_rt() || ported_only)
         || parts.native.stage != HwStage::Cs
         || parts.res.bvh.is_empty()
     {
@@ -719,6 +878,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
 
     let ir = IrIndex::build(parts.p);
     let why = why_enabled();
+    LIVE_MEETS.set(crate::structure::Meets::exact());
 
     // Collect all `image_bvh64_intersect_ray` and `image_bvh_intersect_ray` sites.
     let mut bvh64_sites: Vec<Site> = Vec::new();
@@ -735,17 +895,75 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
 
     plan.found[0] = u16::try_from(bvh64_sites.len()).unwrap_or(u16::MAX);
 
+    // The twin walks of a folded wave64 program: each half's walk is matched in a view of
+    // the program without the other half (`twin`).
+    let twins = twin::pairs(parts.p, &bvh64_sites, |a, b| {
+        ir.innermost_loop_containing(a.0).map(|l| l.0) == ir.innermost_loop_containing(b.0).map(|l| l.0)
+    });
+    let views: Vec<twin::View> =
+        twins.iter().flat_map(|t| [twin::view(parts.p, t, twin::Half::A), twin::view(parts.p, t, twin::Half::B)]).collect();
+    let view_irs: Vec<IrIndex<'_>> = views.iter().map(|v| IrIndex::build(&v.prog)).collect();
+    let view_parts: Vec<Parts<'_>> = views.iter().map(|v| twin::parts_with(parts, &v.prog)).collect();
+    // (the site of each half's node test -> its view)
+    let site_view: HashMap<Site, usize> =
+        twins.iter().enumerate().flat_map(|(k, t)| [(t.a, 2 * k), (t.b, 2 * k + 1)]).collect();
+    let in_view = |view: Option<usize>| match view {
+        Some(k) => (&view_parts[k], &view_irs[k]),
+        None => (parts, &ir),
+    };
+    if why {
+        for (t, k) in twins.iter().zip(0..) {
+            eprintln!("HWRT-TWIN {:?} + {:?} (N {}, E s{}) views {} {}", t.a, t.b, t.n, t.e, 2 * k, 2 * k + 1);
+            if std::env::var_os("DARNER_HW_RT_TWIN_DUMP").is_some()
+                && let Some((h, body)) = ir.innermost_loop_containing(t.a.0)
+            {
+                twin::dump(parts.p, t, &body, h);
+            }
+        }
+    }
+
     // Phase 1: Run structural analysis (Steps 1..7) on every `bvh64` site AND
     // every outer `bvh32` loop pair to collect all non-overlapping candidate loops!
     let mut candidates: Vec<LoopCandidate> = Vec::new();
+    // Each candidate's index in `plan.loops`.
+    let mut records: Vec<usize> = Vec::new();
     let mut claimed_blocks: HashSet<usize> = HashSet::new();
+    // (ported) Without `DARNER_HW_RT`, a structure from a view of the descriptor heap is a host
+    // structure only once the host says so (`ported_rt::heap_views`).
+    let heap_refused = |cand: &LoopCandidate| {
+        ported_only && matches!(cand.tlas_info.kind, TlasKind::Heap { .. }) && !super::super::ported_rt::heap_views()
+    };
+    const HEAP_REFUSED: &str = "DARNER_PORTED_SHADERS: a structure from a heap view, which the host does not bind as one";
     for bvh_site in bvh64_sites {
-        match analyze_bvh64_structure(parts, &ir, bvh_site, &claimed_blocks) {
-            Ok(cand) => {
+        let view = site_view.get(&bvh_site).copied();
+        let (vparts, vir) = in_view(view);
+        let _in_view = twin::enter(view.map(|k| &twins[k / 2]));
+        // (the second half of a twin shares the first's loop)
+        let partner_blocks = twin::partner_blocks(view, &candidates, |c| (c.view, &c.loop_blocks));
+        let claimed: std::borrow::Cow<'_, HashSet<usize>> = match &partner_blocks {
+            Some(pb) => std::borrow::Cow::Owned(claimed_blocks.difference(pb).copied().collect()),
+            None => std::borrow::Cow::Borrowed(&claimed_blocks),
+        };
+        let mut stage = WalkRefusal::LoopShape;
+        match analyze_bvh64_structure(vparts, vir, bvh_site, &claimed, &mut stage)
+            .and_then(|c| if heap_refused(&c) { Err(HEAP_REFUSED.to_owned()) } else { Ok(c) })
+            .and_then(|mut c| {
+                // (a half walks in the lanes its EXEC dword holds where the loop is entered)
+                if let Some(k) = view {
+                    let half = views[k].half;
+                    c.active_mask = Some(twin::entry_mask(vparts, vir, &twins[k / 2], half, c.header, &c.loop_blocks)?);
+                }
+                Ok(c)
+            })
+        {
+            Ok(mut cand) => {
+                cand.view = view;
                 claimed_blocks.extend(cand.loop_blocks.iter().copied());
                 candidates.push(cand);
+                records.push(plan.found_loop(false, None));
             }
             Err(reason) => {
+                plan.found_loop(false, Some(stage));
                 plan.skipped("bvh64", &reason);
                 if why {
                     let off = parts.p.blocks[bvh_site.0].insts[bvh_site.1].machine.offset;
@@ -778,6 +996,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     }
     plan.found[1] = u16::try_from(bvh32_outer_candidates.len()).unwrap_or(u16::MAX);
     for (outer_bvh, outer_header, outer_blocks) in bvh32_outer_candidates {
+        let mut stage = WalkRefusal::LoopShape;
         match analyze_bvh32_structure(
             parts,
             &ir,
@@ -785,12 +1004,17 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             outer_header,
             outer_blocks,
             &claimed_blocks,
-        ) {
+            &mut stage,
+        )
+        .and_then(|c| if heap_refused(&c) { Err(HEAP_REFUSED.to_owned()) } else { Ok(c) })
+        {
             Ok(cand) => {
                 claimed_blocks.extend(cand.loop_blocks.iter().copied());
                 candidates.push(cand);
+                records.push(plan.found_loop(true, None));
             }
             Err(reason) => {
+                plan.found_loop(true, Some(stage));
                 plan.skipped("bvh32", &reason);
                 if why {
                     let off = parts.p.blocks[outer_bvh.0].insts[outer_bvh.1].machine.offset;
@@ -805,6 +1029,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     for bvh_site in bvh32_other {
         if !claimed_blocks.contains(&bvh_site.0) {
             plan.found[1] = plan.found[1].saturating_add(1);
+            plan.found_loop(true, Some(WalkRefusal::Unpaired));
             plan.skipped("bvh32", "orphan inner/unpaired bvh32");
             if why {
                 let off = parts.p.blocks[bvh_site.0].insts[bvh_site.1].machine.offset;
@@ -821,6 +1046,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // with hardware ray tracing (`intersect::bvh_miss`).
     if !super::super::hw_rt_lift() {
         plan.first_skip = Some("DARNER_HW_RT_LIFT=0: no loop lifted".to_owned());
+        for &r in &records {
+            plan.loops[r].refused = Some(WalkRefusal::LiftOff);
+        }
         return plan;
     }
 
@@ -834,7 +1062,10 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // AND lift multi-query shaders completely!
     let mut active: Vec<bool> = vec![true; candidates.len()];
     let mut final_results: Vec<Option<FinalizedCandidate>> = (0..candidates.len()).map(|_| None).collect();
-    let mut skip_reasons: Vec<Option<String>> = vec![None; candidates.len()];
+    let mut skip_reasons: Vec<Option<(WalkRefusal, String)>> = vec![None; candidates.len()];
+    // The header PHIs whose entry values each lifted candidate reads
+    // ([`LiveOutKind::EntryValue`]): inputs of it as much as its ray.
+    let mut entry_reads: Vec<BTreeSet<Value>> = vec![BTreeSet::new(); candidates.len()];
 
     loop {
         let mut dropped_any = false;
@@ -896,6 +1127,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                     seed_input(&mut other_seeds, other.dir_vals[c]);
                 }
                 seed_input(&mut other_seeds, other.tmax_val);
+                for &hp in &entry_reads[j] {
+                    seed_input(&mut other_seeds, hp);
+                }
                 if let TMin::Value(v) = other.tri_info.tmin {
                     other_seeds.push((v, other.header));
                 }
@@ -956,15 +1190,27 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             }
             let _ = &all_active_blocks;
 
+            let (vparts, vir) = in_view(candidates[idx].view);
+            let _in_view = twin::enter(candidates[idx].view.map(|k| &twins[k / 2]));
             match finalize_candidate(
-                parts,
-                &ir,
+                vparts,
+                vir,
                 &candidates[idx],
                 &other_skipped,
                 &other_dead_sites,
                 &other_seeds,
             ) {
                 Ok(fin) => {
+                    // New inputs: the others are verified again with them. (The
+                    // sets only grow, a seed too many only keeps more live, so
+                    // the rounds end.)
+                    for &(_, k, _) in &fin.live_outs {
+                        if let LiveOutKind::EntryValue(hp) = k
+                            && entry_reads[idx].insert(hp)
+                        {
+                            dropped_any = true;
+                        }
+                    }
                     final_results[idx] = Some(fin);
                 }
                 Err(reason) => {
@@ -974,6 +1220,13 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                     dropped_any = true;
                 }
             }
+        }
+        // A twin walk is lifted whole or not at all, its halves' live-outs each bound once.
+        let cand_views: Vec<Option<usize>> = candidates.iter().map(|c| c.view).collect();
+        let callbacks: Vec<Option<CallbackKind>> =
+            candidates.iter().map(|c| c.tri_info.callback.as_ref().map(|cb| cb.kind.clone())).collect();
+        if twin::settle(parts.p, &twins, &cand_views, &callbacks, &mut active, &mut final_results, &mut skip_reasons) {
+            dropped_any = true;
         }
         if !dropped_any {
             break;
@@ -990,10 +1243,14 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     for (idx, cand) in candidates.into_iter().enumerate() {
         let tag = if cand.is_bvh32 { "bvh32" } else { "bvh64" };
         let Some(mut fin) = final_results[idx].take() else {
-            plan.skipped(tag, skip_reasons[idx].as_deref().unwrap_or("skipped"));
+            let (code, reason) = match &skip_reasons[idx] {
+                Some((code, reason)) => (*code, reason.as_str()),
+                None => (WalkRefusal::LiveOut, "skipped"),
+            };
+            plan.loops[records[idx]].refused = Some(code);
+            plan.skipped(tag, reason);
             if why {
                 let off = parts.p.blocks[cand.bvh_site.0].insts[cand.bvh_site.1].machine.offset;
-                let reason = skip_reasons[idx].as_deref().unwrap_or("skipped");
                 eprintln!(
                     "HWRT-SKIP {tag} at B{}:{} ({off:#x}): {reason}",
                     cand.bvh_site.0, cand.bvh_site.1
@@ -1008,6 +1265,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                     slot
                 } else {
                     if next_tlas_slot > SLOT_TLAS_MAX {
+                        plan.loops[records[idx]].refused = Some(WalkRefusal::TlasSlots);
                         plan.skipped(tag, "more than 12 TLAS root SRV slots");
                         if why {
                             let off = parts.p.blocks[cand.bvh_site.0].insts[cand.bvh_site.1].machine.offset;
@@ -1057,6 +1315,8 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             callback: cand.tri_info.callback,
             accumulators: fin.accumulators,
             live_outs: fin.live_outs,
+            twin: cand.view.map(|k| twin::query(&views[k], &twins[k / 2])),
+            pass_cap: fin.pass_cap,
         };
 
         if why {
@@ -1076,7 +1336,15 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             );
         }
 
-        plan.by_header.insert(query.header, qidx);
+        // (a twin's second half: traced after the first, at the same header)
+        match plan.by_header.get(&query.header) {
+            Some(&first) if query.twin.is_some() => {
+                plan.twin_next.insert(first, qidx);
+            }
+            _ => {
+                plan.by_header.insert(query.header, qidx);
+            }
+        }
         for &b in &query.loop_blocks {
             if b != query.header {
                 plan.skipped_blocks.insert(b);
@@ -1134,7 +1402,53 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             .map(|q| q.accumulators.iter().map(|a| a.min_t).collect())
             .collect();
     });
+    #[cfg(test)]
+    TEST_PASS_CAP.with_borrow_mut(|m| {
+        *m = plan
+            .query_list
+            .iter()
+            .map(|q| {
+                let count = |f: fn(&LiveOutKind) -> bool| q.live_outs.iter().filter(|(_, k, _)| f(k)).count();
+                (
+                    q.pass_cap.map(|(_, l)| l),
+                    count(|k| matches!(k, LiveOutKind::PassCount(_))),
+                    count(|k| matches!(k, LiveOutKind::PassFlag(..))),
+                    count(|k| matches!(k, LiveOutKind::IterOverflowZero)),
+                )
+            })
+            .collect();
+    });
+    #[cfg(test)]
+    {
+        let rooted = |q: usize| matches!(plan.query_list[q].tlas, TlasSource::RootTable { .. });
+        let vertices = plan.attr_loads.values().filter(|a| matches!(a.kind, AttrKind::SynthTriVertex(_)));
+        TEST_TRI_VERTICES.set(vertices.fold((0, 0), |(n, r), a| {
+            let all = match a.source {
+                AttrSource::Single(q) => rooted(q),
+                AttrSource::Merged(i) => plan.merged_queries[i].queries.iter().all(|&q| rooted(q)),
+            };
+            (n + 1, r + usize::from(all))
+        }));
+    }
     plan
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's last [`analyze`]: the hit-triangle vertex loads, and of
+    /// those the ones every query of which traces a structure bound as a
+    /// root view (`DARNER_HW_RT_POSITIONS=1` reads those from the pool).
+    pub(in crate::emit) static TEST_TRI_VERTICES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per lifted query of this thread's last [`analyze`]: the pass cap's
+    /// count, and the live-outs that are pass counts, overflow flags, and
+    /// still 0 (`DARNER_HW_RT_CAP`).
+    pub(in crate::emit) static TEST_PASS_CAP: std::cell::RefCell<Vec<(Option<u32>, usize, usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -1143,6 +1457,71 @@ thread_local! {
     /// accumulators are running minima of `t` ([`Accumulator::min_t`]).
     pub(in crate::emit) static TEST_MIN_T: std::cell::RefCell<Vec<Vec<bool>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: the header and blocks of the one loop of `p`.
+#[cfg(test)]
+fn test_the_loop(ir: &IrIndex<'_>) -> (usize, HashSet<usize>) {
+    (0..ir.p.blocks.len())
+        .find_map(|h| Some((h, ir.natural_loop(h)?)))
+        .expect("a loop")
+}
+
+/// Tests: each instruction of the one loop of `p` that writes a register,
+/// by name in order, and whether the live-out classification takes its
+/// value for a pass counter or a flag of one ([`IterVals`]).
+#[cfg(test)]
+pub(in crate::emit) fn test_iter_vals(p: &Program) -> Vec<(String, bool)> {
+    let ir = IrIndex::build(p);
+    let (header, loop_blocks) = test_the_loop(&ir);
+    let back: Vec<usize> =
+        (0..p.blocks[header].preds.len()).filter(|&i| loop_blocks.contains(&p.blocks[header].preds[i])).collect();
+    let iter = IterVals::find(&ir, header, &loop_blocks, &back, &HashSet::new());
+    let mut blocks: Vec<usize> = loop_blocks.iter().copied().collect();
+    blocks.sort_by_key(|&b| ir.rpo[b]);
+    let mut out = Vec::new();
+    for b in blocks {
+        for inst in &p.blocks[b].insts {
+            if let Some(w) = primary_write(inst) {
+                let hp = find_updated_header_phi(&ir, w, header, &loop_blocks);
+                out.push((inst.name().to_owned(), iter.holds(&ir, w, hp, header, &loop_blocks)));
+            }
+        }
+    }
+    out
+}
+
+/// Tests: whether the last value the one loop of `p` writes to `out` is the
+/// walk's scratch ([`is_walk_scratch_with_node_copies`]) with the loop's
+/// header as the hit block and the header PHI of `node` as the walk's node.
+#[cfg(test)]
+pub(in crate::emit) fn test_node_copy_scratch(p: &Program, node: Reg, out: Reg) -> bool {
+    let ir = IrIndex::build(p);
+    let (header, loop_blocks) = test_the_loop(&ir);
+    let node_phi = p.blocks[header].phis.iter().find(|phi| phi.reg == node).map(|phi| phi.value);
+    let mut blocks: Vec<usize> = loop_blocks.iter().copied().collect();
+    blocks.sort_by_key(|&b| ir.rpo[b]);
+    let last = blocks
+        .iter()
+        .flat_map(|&b| p.blocks[b].insts.iter())
+        .filter_map(|i| i.write(out))
+        .last()
+        .expect("a write");
+    is_walk_scratch_with_node_copies(&ir, last, header, &loop_blocks, &HashSet::from([header]), node_phi)
+}
+
+/// Tests: each `v_mov_b32` of `p` (one block) by its written value in
+/// order, and whether the copies of the first one's value
+/// ([`expand_ptr_vals`]) hold it.
+#[cfg(test)]
+pub(in crate::emit) fn test_ptr_copies(p: &Program) -> Vec<bool> {
+    let ir = IrIndex::build(p);
+    let st = crate::structure::structure(p).expect("structure");
+    let moves: Vec<Value> =
+        p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "v_mov_b32").filter_map(primary_write).collect();
+    let blocks: HashSet<usize> = (0..p.blocks.len()).collect();
+    let set = expand_ptr_vals(&ir, &st, &HashSet::from([moves[0]]), &blocks);
+    moves.iter().map(|v| set.contains(v)).collect()
 }
 
 struct SurvivingMeta {
@@ -1170,12 +1549,18 @@ struct LoopCandidate {
     tri_info: TriHitInfo,
     const_ray_flags: u32,
     tlas_root_load: Option<Site>,
+    /// The wave-shared walk's current node (its header PHI, which starts at
+    /// the structure's root), for the pair form.
+    node_phi: Option<Value>,
     bvh32_preloop_regs: Vec<Value>,
     bvh32_preloop_dead: Vec<Site>,
+    /// The twin view it was matched in (`twin`), if a half of a twin walk.
+    view: Option<usize>,
 }
 
 struct FinalizedCandidate {
     live_outs: Vec<(Value, LiveOutKind, Option<Value>)>,
+    pass_cap: Option<(Value, u32)>,
     accumulators: Vec<Accumulator>,
     attr_loads: Vec<(Site, AttrLoad)>,
     dead_sites: Vec<(Site, u32)>,
@@ -1190,15 +1575,18 @@ fn analyze_bvh64_structure(
     ir: &IrIndex<'_>,
     bvh_site: Site,
     claimed_blocks: &HashSet<usize>,
+    stage: &mut WalkRefusal,
 ) -> Result<LoopCandidate, String> {
     let p = parts.p;
     let st = parts.st;
 
     // 1. Find innermost natural loop containing `bvh_site.0`.
+    *stage = WalkRefusal::LoopShape;
     let (header, loop_blocks) = ir
         .innermost_loop_containing(bvh_site.0)
         .ok_or_else(|| "not inside a natural loop".to_owned())?;
     if loop_blocks.iter().any(|b| claimed_blocks.contains(b)) {
+        *stage = WalkRefusal::Overlap;
         return Err("overlaps an already-lifted loop".to_owned());
     }
     // Verify no second `image_bvh*_intersect_ray` inside this same loop.
@@ -1208,7 +1596,27 @@ fn analyze_bvh64_structure(
         .filter(|i| i.name().starts_with("image_bvh"))
         .count();
     if bvh_count != 1 {
-        return Err(format!("loop contains {bvh_count} image_bvh instructions"));
+        // Node tests of other rays (another extent register): walks of
+        // several queries fused into one loop, which one host query is not.
+        let extent = |inst: &Inst| match &inst.fields {
+            Fields::Image { addr, .. } => addr
+                .iter()
+                .flat_map(|a| match *a {
+                    Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg + u16::from(k)).collect(),
+                    _ => Vec::new(),
+                })
+                .nth(2)
+                .and_then(|r| inst.read(Reg::V(r))),
+            _ => None,
+        };
+        let own = extent(ir.inst(bvh_site));
+        let fused = loop_blocks
+            .iter()
+            .flat_map(|&b| p.blocks[b].insts.iter())
+            .filter(|i| i.name().starts_with("image_bvh"))
+            .any(|i| extent(i) != own);
+        let what = if fused { ": walks of other rays fused into the loop" } else { "" };
+        return Err(format!("loop contains {bvh_count} image_bvh instructions{what}"));
     }
 
     // 2. Find loop entry preds and single exit edge `(latch -> exit)` in `st.exits`.
@@ -1256,6 +1664,7 @@ fn analyze_bvh64_structure(
     }
 
     // 3. Extract `image_bvh64_intersect_ray` operands & results.
+    *stage = WalkRefusal::RayInputs;
     let bvh_inst = ir.inst(bvh_site);
     let Fields::Image { data, addr, .. } = &bvh_inst.fields else {
         return Err("not an image instruction".to_owned());
@@ -1303,17 +1712,21 @@ fn analyze_bvh64_structure(
     }
 
     // 4. Trace TLAS table descriptor `(table_root_slot, table_dword)` & `(s_tlas_lo, s_tlas_hi)`.
+    *stage = WalkRefusal::TlasSource;
     let tlas_info = trace_tlas_source(parts, ir, bvh_addr[0], header, &loop_blocks)?;
 
     // 5. Find leaf/instance-fetch block (`global_load_dwordx4` right after `bvh_inst`)
     //    to identify `v_inst48`, `cur_inst`, `cur_tri`.
+    *stage = WalkRefusal::LeafFetch;
     let leaf_info = find_leaf_fetch_info(ir, bvh_site, header, &loop_blocks)?;
 
     // 6. Find instance block (`kind == 6`): extract `instance_mask` & `cull/opacity flags`.
+    *stage = WalkRefusal::Instance;
     let inst_block_info = find_instance_block_info(ir, &leaf_info, &loop_blocks)?;
 
     // 7. Find triangle-hit block (`v_rcp_f32` of `bvh_res[1]`): extract `tmin`,
     //    `accept_first_hit`, committed hit PHIs, and optional non-opaque `Callback`.
+    *stage = WalkRefusal::Triangle;
     let tri_info = find_triangle_hit_info(
         parts,
         ir,
@@ -1324,6 +1737,7 @@ fn analyze_bvh64_structure(
         tmax_phi,
         &leaf_info,
         &inst_block_info,
+        stage,
     )?;
 
     // Combine constant ray flags.
@@ -1361,8 +1775,10 @@ fn analyze_bvh64_structure(
         tri_info,
         const_ray_flags,
         tlas_root_load: None,
+        node_phi: None,
         bvh32_preloop_regs: Vec::new(),
         bvh32_preloop_dead: Vec::new(),
+        view: None,
     })
 }
 
@@ -1376,6 +1792,7 @@ fn analyze_bvh32_structure(
     outer_header: usize,
     outer_blocks: HashSet<usize>,
     claimed_blocks: &HashSet<usize>,
+    stage: &mut WalkRefusal,
 ) -> Result<LoopCandidate, String> {
     let p = parts.p;
     let st = parts.st;
@@ -1383,8 +1800,10 @@ fn analyze_bvh32_structure(
     // 1. Verify no overlap with previously claimed loops and find the unique
     //    inner `image_bvh_intersect_ray` loop nested strictly inside `outer_blocks`.
     if outer_blocks.iter().any(|b| claimed_blocks.contains(b)) {
+        *stage = WalkRefusal::Overlap;
         return Err("overlaps an already-lifted loop".to_owned());
     }
+    *stage = WalkRefusal::LoopShape;
     let mut inner_bvh_opt = None;
     for &b in &outer_blocks {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
@@ -1482,6 +1901,7 @@ fn analyze_bvh32_structure(
         .unwrap();
 
     // 3. Extract outer (11 addr VGPRs + 4 rsrc SGPRs) and inner `image_bvh_intersect_ray` operands.
+    *stage = WalkRefusal::RayInputs;
     let outer_inst = ir.inst(outer_bvh);
     let Fields::Image { addr: outer_addr_ops, rsrc: outer_rsrc, .. } = &outer_inst.fields else {
         return Err("outer bvh32 not an image instruction".to_owned());
@@ -1559,6 +1979,7 @@ fn analyze_bvh32_structure(
         find_bvh32_active_mask_and_preloop(ir, st, outer_header, &outer_blocks);
 
     // 4. Trace TLAS source & pre-loop `s_load_dword s_root, [TLAS + 48]`!
+    *stage = WalkRefusal::TlasSource;
     let (tlas_info, tlas_root_load) =
         trace_tlas_source_bvh32(parts, ir, outer_rsrc_lo, s_node_phi, outer_header, &outer_blocks)?;
 
@@ -1600,6 +2021,7 @@ fn analyze_bvh32_structure(
     }
 
     // 5. Collect outer instance `dw0_vals`, scalar `cur_inst_vals`, and inner `cur_tri_vals`!
+    *stage = WalkRefusal::LeafFetch;
     let leaf_info = find_leaf_fetch_info_bvh32(
         ir,
         inner_bvh,
@@ -1611,10 +2033,12 @@ fn analyze_bvh32_structure(
     )?;
 
     // 6. Extract scalar instance mask (in `outer_blocks \ inner_blocks`) & `v_bfi_b32 ..., 60, ...` flags!
+    *stage = WalkRefusal::Instance;
     let inst_block_info = find_instance_block_info_bvh32(ir, &leaf_info, &outer_blocks, &inner_blocks)?;
 
     // 7. Find triangle-hit block & optional non-opaque callback inside `inner_blocks`
     //    (tracing PHIs all the way back to `outer_header`!).
+    *stage = WalkRefusal::Triangle;
     let tri_info = find_triangle_hit_info(
         parts,
         ir,
@@ -1625,6 +2049,7 @@ fn analyze_bvh32_structure(
         tmax_phi,
         &leaf_info,
         &inst_block_info,
+        stage,
     )?;
 
     // Combine constant ray flags.
@@ -1662,8 +2087,10 @@ fn analyze_bvh32_structure(
         tri_info,
         const_ray_flags,
         tlas_root_load,
+        node_phi: Some(s_node_phi),
         bvh32_preloop_regs,
         bvh32_preloop_dead,
+        view: None,
     })
 }
 
@@ -1678,13 +2105,14 @@ fn finalize_candidate(
     other_skipped: &HashSet<usize>,
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
-) -> Result<FinalizedCandidate, String> {
+) -> Result<FinalizedCandidate, (WalkRefusal, String)> {
     let p = parts.p;
     let st = parts.st;
+    let node_load = |e: String| (WalkRefusal::NodeLoad, e);
 
     // 8. Identify EVERY genuinely live-out SSA value defined in `loop_blocks` and
     //    used outside `loop_blocks`, and verify every single one is accounted for!
-    let (live_outs, accumulators, committed_inst_vals, committed_tri_vals) = classify_live_outs(
+    let (live_outs, accumulators, committed_inst_vals, committed_tri_vals, pass_cap) = classify_live_outs(
         ir,
         st,
         cand.header,
@@ -1695,8 +2123,10 @@ fn finalize_candidate(
         other_dead_sites,
         other_seeds,
         cand.tmax_phi,
+        cand.node_phi,
         &cand.tri_info,
-    )?;
+    )
+    .map_err(|e| (WalkRefusal::LiveOut, e))?;
 
     // 9. Identify ALL `global_load_dword*` attribute loads (both candidate loads
     //    inside `callback` and committed loads outside `loop_blocks`), and verify
@@ -1720,7 +2150,8 @@ fn finalize_candidate(
             true,
             &mut attr_loads,
             &mut dead_sites_raw,
-        )?;
+        )
+        .map_err(node_load)?;
     }
 
     // 9b. Committed attribute loads outside `loop_blocks` (ignoring other skipped loops).
@@ -1738,7 +2169,8 @@ fn finalize_candidate(
         false,
         &mut attr_loads,
         &mut dead_sites_raw,
-    )?;
+    )
+    .map_err(node_load)?;
 
     // 10. Find dead pre-loop setup instructions (TLAS+48 root load, LDS stack init `ds_write_b32` + `v_mbcnt`).
     if !cand.is_bvh32 {
@@ -1748,6 +2180,7 @@ fn finalize_candidate(
     let dead_sites = dead_sites_raw.into_iter().map(|s| (s, 0u32)).collect();
     Ok(FinalizedCandidate {
         live_outs,
+        pass_cap,
         accumulators,
         attr_loads,
         dead_sites,
@@ -2766,7 +3199,7 @@ fn extract_cull_opacity_from_bfi60(
         }
     } else {
         // Check if `opacity_op` comes from `v_cndmask_b32(inst_op, v_and_b32(12, v_lshlrev_b32(2, dyn_flags)), _)`
-        // (dynamic `RayFlags` passed to `TraceRayInline`, e.g. `CS_RTShadowTrace32HQ`!).
+        // (dynamic `RayFlags` passed to `TraceRayInline`, e.g. the directional shadow rays!).
         if let Some(ov) = read_op(packed_inst, &opacity_op)
             && let Some(&cm_site) = ir.def_inst.get(&ov)
             && ir.inst(cm_site).name() == "v_cndmask_b32"
@@ -2826,7 +3259,7 @@ fn extract_cull_opacity_from_bfi60(
         ray_flag::NONE
     } else {
         // Check for dynamic cull dir `v_max_i32(-1, v_bfe_i32(dyn_flags, 4, 2))`
-        // (e.g. `CS_RTDistantLODLightShadow`)!
+        // (e.g. the distant lights' shadows)!
         let mut dyn_cull_flags = None;
         for op in [&cv.src[0], &cv.src[1]] {
             if let Some(mv) = read_op(cull_inst, op)
@@ -2903,6 +3336,7 @@ fn find_triangle_hit_info(
     tmax_phi: Option<Value>,
     leaf: &LeafFetchInfo,
     inst_info: &InstanceBlockInfo,
+    stage: &mut WalkRefusal,
 ) -> Result<TriHitInfo, String> {
     let p = parts.p;
     let st = parts.st;
@@ -3143,7 +3577,7 @@ fn find_triangle_hit_info(
     // 7d. If NO non-opaque callback (`nonop_idx.is_none()`):
     //     Detect `RAY_FLAG_CULL_NON_OPAQUE` / `CULL_OPAQUE` (when `tri_block` is
     //     pre-filtered by `v_and_or_b32(..., tri_dw12, 1, ...) == 1` as in
-    //     `CS_ComputeClosestDepth`), and trace which header PHIs are updated!
+    //     the closest-depth program), and trace which header PHIs are updated!
     if nonop_idx.is_none() {
         let mut cull_non_opaque = false;
         let mut cull_opaque = false;
@@ -3243,6 +3677,7 @@ fn find_triangle_hit_info(
 
     // 7e. Non-opaque callback exists at `(search_blk, ni)`!
     let ni = nonop_idx.unwrap();
+    *stage = WalkRefusal::Callback;
     let (cb_kind, tri_merge_block, cb_inst_sites) =
         extract_callback_region(p, st, ir, search_blk, ni, loop_blocks)?;
 
@@ -3456,6 +3891,32 @@ fn find_triangle_hit_info(
     let mut prebound_mask_phis = Vec::new();
     let mut seen_lanes = HashSet::new();
     let mut seen_phis = HashSet::new();
+    // What holds in every lane that runs the callback: a lane bit from the skipped walk that
+    // it forces (the `else` side of a node-type test the walk branches on, say) is bound to
+    // that, and only one it leaves open to the compare's own reading.
+    let cb_reach: Vec<(Bool, bool)> = match &cb_kind {
+        CallbackKind::Blocks { blocks, .. } => vec![(st.reach[blocks[0]], true)],
+        CallbackKind::Inline { block, start, .. } => {
+            let mut c = vec![(st.reach[*block], true)];
+            if let Some(g) = st.guards[*block][*start] {
+                c.push((g, true));
+            }
+            c
+        }
+    };
+    let forced = |lv: Value| -> Option<bool> {
+        let lane = st.bools.atom_bool(Atom::Lane(lv))?;
+        let can = |holds: bool| {
+            let mut all = cb_reach.clone();
+            all.push((lane, holds));
+            st.bools.meet(&all)
+        };
+        match (can(true), can(false)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    };
     let mut collect_bool_atoms = |b: Bool| {
         for atom in st.bools.support(b) {
             match atom {
@@ -3465,7 +3926,7 @@ fn find_triangle_hit_info(
                         && loop_blocks.contains(&site.0)
                         && !cb_site_set.contains(&site)
                     {
-                        let val = eval_pre_callback_lane_bit(
+                        let guess = eval_pre_callback_lane_bit(
                             ir,
                             site,
                             inv_d,
@@ -3474,6 +3935,10 @@ fn find_triangle_hit_info(
                             header,
                             loop_blocks,
                         );
+                        let val = match guess {
+                            PreboundLane::CandFrontFace => guess,
+                            PreboundLane::Const(_) => forced(lv).map_or(guess, PreboundLane::Const),
+                        };
                         prebound_lanes.push((lv, val));
                     }
                 }
@@ -3545,7 +4010,7 @@ fn find_triangle_hit_info(
 
     // Collect implicit old-dst VGPR reads on guarded instructions inside the callback
     // whose definitions lie in `loop_blocks \ cb_inst_sites` (e.g. `v_mov_b32 v50, v28`
-    // right before `v_cmpx_ne_u32 exec, 1, v51` in `CS_ScreenProbes`!).
+    // right before `v_cmpx_ne_u32 exec, 1, v51` in the screen probes!).
     let mut dead_old_dsts = Vec::new();
     let mut seen_old = HashSet::new();
     for &site in &cb_inst_sites {
@@ -3861,7 +4326,9 @@ fn extract_callback_region(
 ) -> Result<(CallbackKind, usize, Vec<Site>), String> {
     let blk = &p.blocks[search_blk];
     // Case 1: Branched callback (`ni + 1` is the block's `s_cbranch_execz` terminator).
-    if ni + 2 == blk.insts.len() && blk.insts[ni + 1].name() == "s_cbranch_execz" {
+    // (in a twin half's view: past the fold's EXEC bookkeeping, `twin::skip_neutral`)
+    let nx = twin::skip_neutral(&blk.insts, ni + 1);
+    if nx + 1 == blk.insts.len() && blk.insts[nx].name() == "s_cbranch_execz" {
         let LaneExit::Branch { taken, not_taken, .. } = st.exits[search_blk] else {
             return Err("non-opaque branch exit is not LaneExit::Branch".to_owned());
         };
@@ -4035,6 +4502,118 @@ fn callback_sites(p: &Program, cb: &Callback) -> Vec<Site> {
             (*start..*end).map(|i| (*block, i)).collect()
         }
     }
+}
+
+/// `DARNER_HW_RT_OWN_LANE=1` ([`super::super::hw_rt_own_lane`], off by default): what in a
+/// lifted query's candidate callback is each lane's own.
+///
+/// On the console the wave walks the top level together: every lane that runs the callback
+/// sits on the same candidate, so the compiler takes the candidate's material and UV-matrix
+/// indices from the first lane (`v_readfirstlane_b32`) and the texture's descriptor by a scalar
+/// load at an address made from them. On the host each lane's `Proceed` loop has a candidate of
+/// its own: the first lane's read would alpha-test every lane's triangle with that lane's
+/// material. So each such read gives the lane's own value, and a scalar descriptor load whose
+/// address is made from one is indexed non-uniformly (as a waterfall loop's are).
+#[derive(Default, Debug)]
+pub(super) struct OwnLane {
+    /// `v_readfirstlane_b32` sites inside a callback: the lane's own value.
+    pub reads: HashSet<Site>,
+    /// Scalar loads (`s_load_*`, `s_buffer_load_*`) whose address is made from one of
+    /// `reads`, through scalar instructions: a descriptor they read differs between lanes.
+    pub loads: HashSet<Site>,
+}
+
+/// [`OwnLane`] of the lifted queries of `plan` (empty with the switch off).
+pub(super) fn own_lane(p: &Program, plan: &Plan) -> OwnLane {
+    if !super::super::hw_rt_own_lane() {
+        return OwnLane::default();
+    }
+    let sites: HashSet<Site> = plan
+        .query_list
+        .iter()
+        .filter_map(|q| q.callback.as_ref())
+        .flat_map(|cb| callback_sites(p, cb))
+        .collect();
+    let own = own_lane_in(p, &sites);
+    #[cfg(test)]
+    {
+        let at = |s: &Site| p.blocks[s.0].insts[s.1].machine.offset;
+        let mut reads: Vec<usize> = own.reads.iter().map(at).collect();
+        let mut loads: Vec<usize> = own.loads.iter().map(at).collect();
+        reads.sort_unstable();
+        loads.sort_unstable();
+        TEST_LAST_OWN_LANE.with(|l| l.borrow_mut().push((reads, loads)));
+    }
+    own
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the byte offsets of each [`own_lane`]'s reads and loads on this thread.
+    pub(in crate::emit) static TEST_LAST_OWN_LANE: std::cell::RefCell<Vec<(Vec<usize>, Vec<usize>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: [`own_lane_in`]'s reads and loads, sorted.
+#[cfg(test)]
+pub(in crate::emit) fn test_own_lane(p: &Program, sites: &HashSet<Site>) -> (Vec<Site>, Vec<Site>) {
+    let own = own_lane_in(p, sites);
+    let mut reads: Vec<Site> = own.reads.into_iter().collect();
+    let mut loads: Vec<Site> = own.loads.into_iter().collect();
+    reads.sort_unstable();
+    loads.sort_unstable();
+    (reads, loads)
+}
+
+/// [`OwnLane`] for the callback instructions `sites` of `p`.
+fn own_lane_in(p: &Program, sites: &HashSet<Site>) -> OwnLane {
+    let mut out = OwnLane::default();
+    let lane_mask = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(_)) && !lane_mask(r);
+    let mut own: HashSet<Value> = HashSet::new();
+    for &(b, i) in sites {
+        let inst = &p.blocks[b].insts[i];
+        if inst.name() == "v_readfirstlane_b32" {
+            out.reads.insert((b, i));
+            own.extend(inst.writes.iter().filter(|w| scalar(w.0)).map(|w| w.1));
+        }
+    }
+    if own.is_empty() {
+        return out;
+    }
+    // What scalar instructions make of them (a VALU's result is per lane already, and its
+    // scalar writes are lane masks).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &p.blocks {
+            for phi in &block.phis {
+                if scalar(phi.reg) && phi.args.iter().any(|a| own.contains(a)) {
+                    changed |= own.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                if matches!(inst.fields, Fields::Valu(_)) || !inst.reads.iter().any(|r| own.contains(&r.1)) {
+                    continue;
+                }
+                for w in inst.writes.iter().filter(|w| scalar(w.0)) {
+                    changed |= own.insert(w.1);
+                }
+            }
+        }
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let name = inst.name();
+            if matches!(inst.fields, Fields::Smem { .. })
+                && (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
+                && inst.reads.iter().any(|r| own.contains(&r.1))
+            {
+                out.loads.insert((b, i));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -4283,7 +4862,8 @@ fn compute_live_outside(
 ) -> HashSet<Value> {
     let mut obs: HashMap<Value, ObsState> = HashMap::default();
     let mut work: Vec<Value> = Vec::new();
-    let mut meets = crate::structure::Meets::default();
+    // (what earlier walks of this program found out: the same lane conditions come up for each)
+    let mut meets = LIVE_MEETS.replace(crate::structure::Meets::default());
 
     let mark = |obs: &mut HashMap<Value, ObsState>, work: &mut Vec<Value>, val: Value, cs: ClauseSet| {
         match obs.get_mut(&val) {
@@ -4434,7 +5014,14 @@ fn compute_live_outside(
         }
     }
 
+    LIVE_MEETS.set(meets);
     obs.into_keys().collect()
+}
+
+thread_local! {
+    /// [`compute_live_outside`]'s searches for lanes, kept from one walk of the program being
+    /// analysed to the next ([`analyze`] starts each program with none).
+    static LIVE_MEETS: std::cell::Cell<crate::structure::Meets> = std::cell::Cell::new(crate::structure::Meets::exact());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4449,6 +5036,7 @@ fn classify_live_outs(
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
     tmax_phi: Option<Value>,
+    node_phi: Option<Value>,
     tri: &TriHitInfo,
 ) -> Result<
     (
@@ -4456,6 +5044,7 @@ fn classify_live_outs(
         Vec<Accumulator>,
         HashSet<Value>,
         HashSet<Value>,
+        Option<(Value, u32)>,
     ),
     String,
 > {
@@ -4527,92 +5116,17 @@ fn classify_live_outs(
         back_to_header_phi.insert(phi.value, phi.value);
     }
 
-    // Identify iteration-overflow flag & counter values:
-    //  - `v_cndmask_b32(..., 0, -1, ...)`
-    //  - `s_add_i32 s_iter, s_iter, 1`
-    //  - `v_add_nc_u32 v_iter, 1, v_iter` (Template B per-lane iteration counter!)
-    let is_iter_inst = |v: Value| -> bool {
-        let vs = ir.strip_mov(v);
-        let Some(&site) = ir.def_inst.get(&vs) else {
-            return false;
-        };
-        let inst = ir.inst(site);
-        if inst.name() == "v_cndmask_b32"
-            && let Fields::Valu(val) = &inst.fields
-            && val.src.len() >= 2
-            && const_u32(&val.src[0]) == Some(0)
-            && const_u32(&val.src[1]) == Some(u32::MAX)
-        {
-            return true;
-        }
-        if inst.name() == "s_add_i32"
-            && let Fields::Sop { src, .. } = &inst.fields
-            && src.len() >= 2
-            && const_u32(&src[1]) == Some(1)
-        {
-            return true;
-        }
-        if inst.name() == "v_add_nc_u32"
-            && let Fields::Valu(val) = &inst.fields
-            && val.src.len() >= 2
-            && (const_u32(&val.src[0]) == Some(1) || const_u32(&val.src[1]) == Some(1))
-        {
-            return true;
-        }
-        false
-    };
     let cb_site_set: HashSet<Site> = tri
         .callback
         .as_ref()
         .map(|cb| callback_sites(p, cb).into_iter().collect())
         .unwrap_or_default();
-    let mut iter_counter_phis: HashSet<Value> = HashSet::new();
-    for phi in &p.blocks[header].phis {
-        if back_edge_indices
-            .iter()
-            .any(|&bi| is_iter_inst(phi.args[bi]))
-        {
-            iter_counter_phis.insert(phi.value);
-        }
-    }
-    // Also detect loop-carried iteration counters whose back-edge passes through
-    // inner-loop / box-join merge PHIs (`v_add_nc_u32 v_iter, 1, v_iter` or
-    // `s_add_i32 s_iter, s_iter, 1` outside callback, reading & feeding the same header PHI)!
-    for &b in loop_blocks {
-        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            if cb_site_set.contains(&(b, i)) {
-                continue;
-            }
-            let src_val = match (inst.name(), &inst.fields) {
-                ("v_add_nc_u32", Fields::Valu(val)) if val.src.len() >= 2 => {
-                    if const_u32(&val.src[0]) == Some(1) {
-                        read_op(inst, &val.src[1])
-                    } else if const_u32(&val.src[1]) == Some(1) {
-                        read_op(inst, &val.src[0])
-                    } else {
-                        None
-                    }
-                }
-                ("s_add_i32", Fields::Sop { src, .. }) if src.len() >= 2 => {
-                    if const_u32(&src[1]) == Some(1) {
-                        read_op(inst, &src[0])
-                    } else if const_u32(&src[0]) == Some(1) {
-                        read_op(inst, &src[1])
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some(sv) = src_val
-                && let Some(w) = primary_write(inst)
-                && let Some(hp) = ir.trace_to_header_phi(sv, header, loop_blocks)
-                && find_updated_header_phi(ir, w, header, loop_blocks) == Some(hp)
-            {
-                iter_counter_phis.insert(hp);
-            }
-        }
-    }
+    let iter = IterVals::find(ir, header, loop_blocks, &back_edge_indices, &cb_site_set);
+    let increments = &iter.increments;
+
+    // `DARNER_HW_RT_CAP=1`: the pass counters, their bound and overflow flags.
+    let cap = super::super::hw_rt_cap();
+    let pass = if cap { find_pass_counters(ir, header, loop_blocks, &cb_site_set, increments) } else { PassCounters::default() };
 
     for v in live_out_vals {
         // Resolve `v` to a header PHI if it's carried around the loop.
@@ -4624,8 +5138,17 @@ fn classify_live_outs(
                 find_updated_header_phi(ir, v, header, loop_blocks)
             });
 
-        if is_iter_inst(v) || header_phi.is_some_and(|hp| iter_counter_phis.contains(&hp)) {
-            live_outs.push((v, LiveOutKind::IterOverflowZero, None));
+        if iter.holds(ir, v, header_phi, header, loop_blocks) {
+            let kind = if let Some((c, test)) = pass.flag(ir, v, header_phi, header, loop_blocks) {
+                LiveOutKind::PassFlag(c, test)
+            } else if let Some(hp) = header_phi
+                && pass.counters.contains(&hp)
+            {
+                LiveOutKind::PassCount(hp)
+            } else {
+                LiveOutKind::IterOverflowZero
+            };
+            live_outs.push((v, kind, None));
             continue;
         }
 
@@ -4708,6 +5231,14 @@ fn classify_live_outs(
             || is_only_implicit_old_dst_outside(ir, v, loop_blocks, other_skipped)
         {
             live_outs.push((v, LiveOutKind::DeadZero, None));
+            continue;
+        }
+        // The same scratch, where the hit block also parks the walk's current
+        // node in the register: its value at the loop's entry.
+        if let Some(hp) = header_phi
+            && is_walk_scratch_with_node_copies(ir, v, header, loop_blocks, &tri.hit_and_cb_blocks, node_phi)
+        {
+            live_outs.push((v, LiveOutKind::EntryValue(hp), Some(hp)));
             continue;
         }
 
@@ -4793,7 +5324,297 @@ fn classify_live_outs(
         live_outs.push((dv, LiveOutKind::DeadZero, None));
     }
 
-    Ok((live_outs, accumulators, committed_inst_vals, committed_tri_vals))
+    Ok((live_outs, accumulators, committed_inst_vals, committed_tri_vals, pass.cap))
+}
+
+/// A walk's pass counters and their overflow flags, which the host query
+/// has no counterpart of (`IterOverflowZero`, or with `DARNER_HW_RT_CAP=1`
+/// the query's steps).
+#[derive(Default)]
+struct IterVals {
+    /// Header PHIs carried by `v_add_nc_u32 x, 1` / `s_add_i32 x, 1` of
+    /// themselves (the pair form: a per-lane counter), on a back edge
+    /// directly or through inner-loop / box-join merge PHIs.
+    counters: HashSet<Value>,
+    /// Header PHIs of overflow flags: every back edge keeps the flag or sets
+    /// it by a test of a counter.
+    flags: HashSet<Value>,
+    /// Each increment outside the callback: its block and counter (for the pass cap).
+    increments: Vec<(usize, Value)>,
+}
+
+impl IterVals {
+    fn find(
+        ir: &IrIndex<'_>,
+        header: usize,
+        loop_blocks: &HashSet<usize>,
+        back_edge_indices: &[usize],
+        cb_sites: &HashSet<Site>,
+    ) -> Self {
+        let p = ir.p;
+        let mut it = Self::default();
+        for phi in &p.blocks[header].phis {
+            let counts_itself = |arg: Value| {
+                ir.def_inst
+                    .get(&ir.strip_mov(arg))
+                    .and_then(|&s| add_one_src(ir.inst(s)))
+                    .is_some_and(|src| ir.trace_to_header_phi(ir.strip_mov(src), header, loop_blocks) == Some(phi.value))
+            };
+            if back_edge_indices.iter().any(|&bi| counts_itself(phi.args[bi])) {
+                it.counters.insert(phi.value);
+            }
+        }
+        for &b in loop_blocks {
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                if cb_sites.contains(&(b, i)) {
+                    continue;
+                }
+                if let Some(sv) = add_one_src(inst)
+                    && let Some(w) = primary_write(inst)
+                    && let Some(hp) = ir.trace_to_header_phi(sv, header, loop_blocks)
+                    && find_updated_header_phi(ir, w, header, loop_blocks) == Some(hp)
+                {
+                    it.counters.insert(hp);
+                    it.increments.push((b, hp));
+                }
+            }
+        }
+        for phi in &p.blocks[header].phis {
+            let mut set = false;
+            let all = back_edge_indices.iter().all(|&bi| {
+                let arg = phi.args[bi];
+                let flag = it.is_counter_flag(ir, arg, header, loop_blocks);
+                set |= flag;
+                flag || ir.trace_to_header_phi(ir.strip_mov(arg), header, loop_blocks) == Some(phi.value)
+            });
+            if all && set {
+                it.flags.insert(phi.value);
+            }
+        }
+        it
+    }
+
+    /// A counter's value: a header PHI of one, a copy, or one more.
+    fn is_counter_value(&self, ir: &IrIndex<'_>, v: Value, header: usize, loop_blocks: &HashSet<usize>) -> bool {
+        let v = ir.strip_mov(v);
+        let of = |x: Value| ir.trace_to_header_phi(x, header, loop_blocks).is_some_and(|hp| self.counters.contains(&hp));
+        of(v) || ir.def_inst.get(&v).and_then(|&s| add_one_src(ir.inst(s))).is_some_and(|src| of(ir.strip_mov(src)))
+    }
+
+    /// An overflow flag of a counter: `v_cndmask_b32 0, -1` of a test of a
+    /// counter against a constant. Any other `v_cndmask_b32 0, -1` is a flag
+    /// of something else, classified as any other value.
+    fn is_counter_flag(&self, ir: &IrIndex<'_>, v: Value, header: usize, loop_blocks: &HashSet<usize>) -> bool {
+        let Some(&site) = ir.def_inst.get(&ir.strip_mov(v)) else { return false };
+        let inst = ir.inst(site);
+        let Fields::Valu(val) = &inst.fields else { return false };
+        if inst.name() != "v_cndmask_b32"
+            || val.src.len() < 3
+            || const_u32(&val.src[0]) != Some(0)
+            || const_u32(&val.src[1]) != Some(u32::MAX)
+        {
+            return false;
+        }
+        read_op(inst, &val.src[2])
+            .and_then(|m| ir.def_inst.get(&ir.strip_mov(m)))
+            .and_then(|&s| counter_test_of(ir.inst(s)))
+            .is_some_and(|x| self.is_counter_value(ir, x, header, loop_blocks))
+    }
+
+    /// Whether the live-out `v` (carried by the header PHI `hp`, if it is)
+    /// is a counter or one of its flags.
+    fn holds(&self, ir: &IrIndex<'_>, v: Value, hp: Option<Value>, header: usize, loop_blocks: &HashSet<usize>) -> bool {
+        self.is_counter_flag(ir, v, header, loop_blocks)
+            || self.is_counter_value(ir, v, header, loop_blocks)
+            || hp.is_some_and(|hp| self.counters.contains(&hp) || self.flags.contains(&hp))
+    }
+}
+
+/// `DARNER_HW_RT_CAP=1`: the pass counters of a walk loop that count at least
+/// one pass for every node test, their bound and the flags made of them.
+#[derive(Default)]
+struct PassCounters {
+    /// Header PHIs of counters incremented by one in a block that dominates
+    /// each node test of the walk within the innermost loop around it: every
+    /// node test (and so every leaf test that can give a candidate) counts
+    /// once at least, so the count is never below the host query's candidate
+    /// steps. (The wave-shared pair form counts its outer passes only: its
+    /// inner, per-lane tests are not counted, so it gets no counter.)
+    counters: HashSet<Value>,
+    /// The counter and the count at which the walk stops: of the tests of a
+    /// counter inside the loop ([`PassTest::of`]), the largest
+    /// [`PassTest::limit`] (the latest end, should they differ).
+    cap: Option<(Value, u32)>,
+}
+
+/// The `x` of an integer test of `x` against a constant (`v_cmp_*_{u,i}32`,
+/// `s_cmp[k]_*_{u,i}32`), as a walk tests its pass counter.
+fn counter_test_of(inst: &Inst) -> Option<Value> {
+    if let Some((_, x)) = PassTest::of(inst) {
+        return Some(x);
+    }
+    let name = inst.name();
+    let int = name.ends_with("_u32") || name.ends_with("_i32");
+    if !int || !(name.starts_with("v_cmp_") || name.starts_with("s_cmp")) {
+        return None;
+    }
+    match &inst.fields {
+        Fields::Valu(v) if v.src.len() >= 2 && v.neg == 0 && v.abs == 0 && v.sdwa.is_none() && v.dpp.is_none() => {
+            match (const_u32(&v.src[0]), const_u32(&v.src[1])) {
+                (Some(_), None) => read_op(inst, &v.src[1]),
+                (None, Some(_)) => read_op(inst, &v.src[0]),
+                _ => None,
+            }
+        }
+        Fields::Sop { src, imm: Some(_), .. } if src.len() == 1 && name.starts_with("s_cmpk") => read_op(inst, &src[0]),
+        Fields::Sop { src, .. } if src.len() >= 2 => match (const_u32(&src[0]), const_u32(&src[1])) {
+            (Some(_), None) => read_op(inst, &src[1]),
+            (None, Some(_)) => read_op(inst, &src[0]),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The `v_add_nc_u32 x, 1` / `s_add_i32 x, 1` of `inst`: the `x`.
+fn add_one_src(inst: &Inst) -> Option<Value> {
+    match (inst.name(), &inst.fields) {
+        ("v_add_nc_u32", Fields::Valu(val)) if val.src.len() >= 2 => {
+            if const_u32(&val.src[0]) == Some(1) {
+                read_op(inst, &val.src[1])
+            } else if const_u32(&val.src[1]) == Some(1) {
+                read_op(inst, &val.src[0])
+            } else {
+                None
+            }
+        }
+        ("s_add_i32", Fields::Sop { src, .. }) if src.len() >= 2 => {
+            if const_u32(&src[1]) == Some(1) {
+                read_op(inst, &src[0])
+            } else if const_u32(&src[0]) == Some(1) {
+                read_op(inst, &src[1])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn find_pass_counters(
+    ir: &IrIndex<'_>,
+    header: usize,
+    loop_blocks: &HashSet<usize>,
+    cb_sites: &HashSet<Site>,
+    increments: &[(usize, Value)],
+) -> PassCounters {
+    let p = ir.p;
+    let mut pass = PassCounters::default();
+    // Each node test's block, and the header of the innermost loop around it.
+    let mut tests: Vec<(usize, usize)> = Vec::new();
+    for &b in loop_blocks {
+        if p.blocks[b].insts.iter().any(|i| i.name().starts_with("image_bvh"))
+            && let Some((h, _)) = ir.innermost_loop_containing(b)
+        {
+            tests.push((b, h));
+        }
+    }
+    if tests.is_empty() {
+        return pass;
+    }
+    // An increment counts every pass of a node test when it lies in the same
+    // innermost loop and dominates the test: each pass to the test goes
+    // through it.
+    let counts_test = |&(b, hp): &(usize, Value), &(t, h): &(usize, usize)| {
+        increments.contains(&(b, hp))
+            && ir.innermost_loop_containing(b).is_some_and(|(hb, _)| hb == h)
+            && ir.dominates(b, t)
+    };
+    for &(_, hp) in increments {
+        if tests.iter().all(|t| increments.iter().any(|i| i.1 == hp && counts_test(i, t))) {
+            pass.counters.insert(hp);
+        }
+    }
+    for &b in loop_blocks {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if cb_sites.contains(&(b, i)) {
+                continue;
+            }
+            if let Some((test, x)) = PassTest::of(inst)
+                && let Some(c) = pass.counter_of(ir, x, header, loop_blocks)
+                && let Some(limit) = test.limit()
+                && pass.cap.is_none_or(|(_, l)| limit > l)
+            {
+                pass.cap = Some((c, limit));
+            }
+        }
+    }
+    pass
+}
+
+impl PassCounters {
+    /// The counter `x` is (a copy of) or is one more than: its header PHI.
+    /// One more counts as the counter itself: a test of it then ends the
+    /// walk one pass later than the host query would, never sooner.
+    fn counter_of(&self, ir: &IrIndex<'_>, x: Value, header: usize, loop_blocks: &HashSet<usize>) -> Option<Value> {
+        let x = ir.strip_mov(x);
+        let hp = ir.trace_to_header_phi(x, header, loop_blocks).or_else(|| {
+            let src = add_one_src(ir.inst(*ir.def_inst.get(&x)?))?;
+            ir.trace_to_header_phi(ir.strip_mov(src), header, loop_blocks)
+        })?;
+        self.counters.contains(&hp).then_some(hp)
+    }
+
+    /// The counter and test of a walk's overflow flag `v` (`v_cndmask_b32 0,
+    /// -1` of a test of a counter, or a header PHI `hp` every back edge of
+    /// which is one, all the same), if it is one.
+    fn flag(
+        &self,
+        ir: &IrIndex<'_>,
+        v: Value,
+        hp: Option<Value>,
+        header: usize,
+        loop_blocks: &HashSet<usize>,
+    ) -> Option<(Value, PassTest)> {
+        if self.counters.is_empty() {
+            return None;
+        }
+        let of_cndmask = |w: Value| -> Option<(Value, PassTest)> {
+            let inst = ir.inst(*ir.def_inst.get(&ir.strip_mov(w))?);
+            let Fields::Valu(val) = &inst.fields else { return None };
+            if inst.name() != "v_cndmask_b32"
+                || val.src.len() < 3
+                || const_u32(&val.src[0]) != Some(0)
+                || const_u32(&val.src[1]) != Some(u32::MAX)
+            {
+                return None;
+            }
+            let mask = read_op(inst, &val.src[2])?;
+            let (test, x) = PassTest::of(ir.inst(*ir.def_inst.get(&mask)?))?;
+            Some((self.counter_of(ir, x, header, loop_blocks)?, test))
+        };
+        if let Some(f) = of_cndmask(v) {
+            return Some(f);
+        }
+        // A PHI of the flag: every back edge of its header PHI keeps it or
+        // sets it by the same test.
+        let hp = hp?;
+        let &(hb, pi) = ir.def_phi.get(&hp)?;
+        let mut found = None;
+        for (k, &arg) in ir.p.blocks[hb].phis[pi].args.iter().enumerate() {
+            if !loop_blocks.contains(&ir.p.blocks[hb].preds[k])
+                || ir.trace_to_header_phi(ir.strip_mov(arg), header, loop_blocks) == Some(hp)
+            {
+                continue;
+            }
+            let f = of_cndmask(arg)?;
+            if found.is_some_and(|g| g != f) {
+                return None;
+            }
+            found = Some(f);
+        }
+        found
+    }
 }
 
 /// Returns true if `start` (defined inside `loop_blocks`) is produced solely by
@@ -4837,6 +5658,61 @@ fn is_pure_bvh_internal_scratch(
         }
     }
     saw_bvh_internal_def
+}
+
+/// [`is_pure_bvh_internal_scratch`], except that a definition inside
+/// `hit_and_cb_blocks` is allowed when it is a plain copy of the walk's
+/// current node (`node_phi`, a header PHI that starts at the structure's root):
+/// a node pointer of the console's structure is no hit result (the lift
+/// replaces the root load itself) and no callback state. Every value that
+/// reaches `start` through in-loop PHIs must come from such definitions or
+/// from before the loop.
+fn is_walk_scratch_with_node_copies(
+    ir: &IrIndex<'_>,
+    start: Value,
+    header: usize,
+    loop_blocks: &HashSet<usize>,
+    hit_and_cb_blocks: &HashSet<usize>,
+    node_phi: Option<Value>,
+) -> bool {
+    let Some(node_phi) = node_phi else { return false };
+    let node_copy = |inst: &Inst| -> bool {
+        let src = match (inst.name(), &inst.fields) {
+            ("v_mov_b32" | "v_readfirstlane_b32", Fields::Valu(val)) if val.src.len() == 1 => read_op(inst, &val.src[0]),
+            ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => read_op(inst, &src[0]),
+            _ => None,
+        };
+        src.is_some_and(|s| {
+            let s = ir.strip_mov(s);
+            s == node_phi || ir.trace_to_header_phi(s, header, loop_blocks) == Some(node_phi)
+        })
+    };
+    let mut visited = HashSet::new();
+    let mut work = vec![start];
+    let mut saw_def = false;
+    while let Some(v) = work.pop() {
+        if !visited.insert(v) {
+            continue;
+        }
+        if let Some(&site) = ir.def_inst.get(&v) {
+            if !loop_blocks.contains(&site.0) {
+                continue;
+            }
+            if hit_and_cb_blocks.contains(&site.0) && !node_copy(ir.inst(site)) {
+                return false;
+            }
+            saw_def = true;
+        } else if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+            if !loop_blocks.contains(&pb) {
+                continue;
+            }
+            if hit_and_cb_blocks.contains(&pb) {
+                return false;
+            }
+            work.extend(ir.p.blocks[pb].phis[pi].args.iter().copied());
+        }
+    }
+    saw_def
 }
 
 /// Checks if `v` has any data use outside `loop_blocks`.
@@ -5108,9 +5984,9 @@ fn find_attr_loads(
 ) -> Result<(), String> {
     // Expand `inst_ptr_roots` and `tri_ptr_roots` through `v_mov_b32` and PHIs in `sites`.
     let site_blocks: HashSet<usize> = sites.iter().map(|&(b, _)| b).collect();
-    let inst_ptrs = expand_ptr_vals(ir, inst_ptr_roots, &site_blocks);
-    let tri_ptrs = expand_ptr_vals(ir, tri_ptr_roots, &site_blocks);
-    let mut meets = crate::structure::Meets::default();
+    let inst_ptrs = expand_ptr_vals(ir, st, inst_ptr_roots, &site_blocks);
+    let tri_ptrs = expand_ptr_vals(ir, st, tri_ptr_roots, &site_blocks);
+    let mut meets = crate::structure::Meets::exact();
 
     // Pass 1: Find all instance-node loads (`tlas_base + ((inst_ptr >> 3) << 6) + offset`).
     //         Track `[instance + 60]` results as `blas_base_vals`!
@@ -5939,7 +6815,7 @@ fn classify_tri_vertex_loads(
 
     // `v0` is the vertex subtracted from both `v1` and `v2` (`sub_src1_count >= 2`).
     let Some(v0_idx) = (0..3).max_by_key(|&i| sub_src1_count[i]).filter(|&i| sub_src1_count[i] >= 2) else {
-        // Fallback matching `CS_RaytraceVBuffer` standard emit order `(v1, v0, v2)`.
+        // Fallback matching the ray-traced visibility buffer's emit order `(v1, v0, v2)`.
         return [1, 0, 2];
     };
     let others: Vec<usize> = (0..3).filter(|&i| i != v0_idx).collect();
@@ -5994,7 +6870,17 @@ fn classify_tri_vertex_loads(
     roles
 }
 
-fn expand_ptr_vals(ir: &IrIndex<'_>, roots: &HashSet<Value>, allowed_blocks: &HashSet<usize>) -> HashSet<Value> {
+/// `roots` and their copies (`v_mov_b32` / `s_mov_b32` of them) and PHIs in
+/// `allowed_blocks`. A `v_mov_b32` also reads its register's old value, which
+/// it keeps only for lanes its guard leaves out: an unguarded one that takes
+/// the register over for another value (a later query's hit, say) is no copy
+/// of the old one.
+fn expand_ptr_vals(
+    ir: &IrIndex<'_>,
+    st: &crate::structure::Structured,
+    roots: &HashSet<Value>,
+    allowed_blocks: &HashSet<usize>,
+) -> HashSet<Value> {
     let mut set = roots.clone();
     let mut work: Vec<Value> = roots.iter().copied().collect();
     while let Some(v) = work.pop() {
@@ -6004,7 +6890,14 @@ fn expand_ptr_vals(ir: &IrIndex<'_>, roots: &HashSet<Value>, allowed_blocks: &Ha
                     continue;
                 }
                 let ui = ir.inst(u);
-                if matches!(ui.name(), "v_mov_b32" | "s_mov_b32")
+                let copies_v = match (ui.name(), &ui.fields) {
+                    ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => {
+                        read_op(ui, &val.src[0]) == Some(v) || st.guards[u.0][u.1].is_some()
+                    }
+                    ("s_mov_b32", _) => true,
+                    _ => false,
+                };
+                if copies_v
                     && let Some(w) = primary_write(ui)
                     && set.insert(w)
                 {
@@ -6524,7 +7417,7 @@ fn is_prim_id_subtri_offset(ir: &IrIndex<'_>, v: Value) -> bool {
 /// Checks if `blas_base_val` explicitly flows into the address of any
 /// `global_load_*` inside `allowed_blocks` that is NOT already in
 /// `handled_loads` (e.g. vertex position or quantization scale fetch in
-/// `CS_RaytraceVBuffer`).
+/// the ray-traced visibility buffer).
 fn blas_base_has_unhandled_load(
     ir: &IrIndex<'_>,
     start: Value,
@@ -6874,6 +7767,18 @@ impl<'a> Lower<'a> {
     /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`.
     pub(super) fn emit_ray_query(&mut self, header_block: usize) -> Result<(), Stop> {
         let qidx = self.rq.by_header[&header_block];
+        // (a twin walk with candidate callbacks: one loop for both queries, `twin`)
+        if let Some(&next) = self.rq.twin_next.get(&qidx)
+            && self.rq.query_list[qidx].callback.is_some()
+        {
+            return self.emit_twin_ray_queries(header_block, qidx, next);
+        }
+        self.emit_ray_query_at(header_block, qidx, true)
+    }
+
+    /// [`Self::emit_ray_query`] of query `qidx`; `first`: the first at its header (not the
+    /// second half of a twin walk, traced after the first, `twin`).
+    fn emit_ray_query_at(&mut self, header_block: usize, qidx: usize, first: bool) -> Result<(), Stop> {
         let q = self.rq.query_list[qidx].clone();
         let offset = self.x.p.blocks[header_block].offset;
         let fail = |w: Why| Stop::Fail(crate::ShaderError::Unsupported { offset, what: w });
@@ -6882,7 +7787,9 @@ impl<'a> Lower<'a> {
         //    When there is only 1 entry pred, resolve directly from `self.vals` (no single-pred PHI);
         //    when there are >= 2 entry preds, create a DXIL PHI whose back-edge is skipped in `fill_phis`.
         let p = self.x.p;
-        if q.entry_preds.len() == 1 {
+        if !first {
+            // (bound by the first)
+        } else if q.entry_preds.len() == 1 {
             let ep = q.entry_preds[0];
             let ep_idx = p.blocks[header_block]
                 .preds
@@ -6922,8 +7829,11 @@ impl<'a> Lower<'a> {
 
         // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        let rq = self.s.allocate_ray_query(self.s.entry, query_flags(q.const_ray_flags));
         self.rq_handles.insert(qidx, rq);
+        // `Some`: whether the heap slot shows a host structure; a lane whose
+        // slot does not skips the walk as a miss (below, with `active_guard`).
+        let mut structure = None;
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
             TlasSource::Heap { const_off, dynamic } => {
@@ -6935,6 +7845,18 @@ impl<'a> Lower<'a> {
                 }
                 let k5 = self.s.m.i32(5);
                 let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
+                // A slot read as a structure must show one: its word in the
+                // table of view kinds (`VIEW_STRUCTURE`, read through the
+                // table binding, which makes the host ready no buffers).
+                // (Ported from larp (larpcity), commit d6fd4bf.)
+                if view_start_remainder() {
+                    let slot = self.clamp_view_slot(idx);
+                    let word = self.load_slot_word(SLOT_TABLE_STRIDES, slot);
+                    let kind = self.s.m.i32(VIEW_INTEGER | VIEW_SIGNED);
+                    let kind = self.s.m.bin(c, Bin::And, word, kind);
+                    let shows = self.s.m.i32(VIEW_STRUCTURE);
+                    structure = Some(self.s.m.cmp(c, pred::EQ, kind, shows));
+                }
                 // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
                 self.s.heap_handle(c, idx, false, false, (16, 0))
             }
@@ -6983,19 +7905,55 @@ impl<'a> Lower<'a> {
             })?;
             acc_inits.push(iv);
         }
+        // `DARNER_HW_RT_CAP=1`: the pass counters' values at the loop's entry
+        // (the steps are counted only when there are any).
+        let mut pass_inits: HashMap<Value, V> = HashMap::new();
+        let counters = q.live_outs.iter().filter_map(|&(_, kind, _)| match kind {
+            LiveOutKind::PassCount(c) | LiveOutKind::PassFlag(c, _) => Some(c),
+            _ => None,
+        });
+        for c in counters.chain(q.pass_cap.map(|(c, _)| c)) {
+            if !pass_inits.contains_key(&c) {
+                // (Unknown: 0, which only lowers the count: never a sooner end.)
+                let iv = self.i32_of(c).unwrap_or_else(|_| self.s.m.i32(0));
+                pass_inits.insert(c, iv);
+            }
+        }
+        // The walk's scratch registers' values at the loop's entry.
+        let mut entry_vals: HashMap<Value, V> = HashMap::new();
+        for &(_, kind, _) in &q.live_outs {
+            if let LiveOutKind::EntryValue(hp) = kind
+                && !entry_vals.contains_key(&hp)
+            {
+                let iv = self.i32_of(hp).map_err(fail)?;
+                entry_vals.insert(hp, iv);
+            }
+        }
 
         // 3b. Optional per-lane active-mask guard (Template B wave-shared loops:
         //     skip `TraceRayInline` + `Proceed` for lanes whose bit in `s_active` is 0,
         //     preserving their pre-loop initial values in `merge_blk`!).
+        //     A lane whose heap slot shows no structure skips them the same way.
         let zero = self.s.m.i32(0);
-        let active_guard = if let Some(mask_v) = q.active_mask
+        let active = if let Some(mask_v) = q.active_mask
             && let Some(&b_node) = self.x.st.masks.get(&mask_v)
             && self.x.st.bools.meet_seen(
                 &[(self.x.st.reach[header_block], true), (b_node, false)],
                 &mut crate::structure::Meets::default(),
             )
         {
-            let active_cond = self.boolean(b_node, entry_blk).map_err(fail)?;
+            Some(self.boolean(b_node, entry_blk).map_err(fail)?)
+        } else {
+            None
+        };
+        let guard = match (active, structure) {
+            (Some(a), Some(s)) => {
+                let no = self.s.m.bool(false);
+                Some(self.s.m.select(entry_blk, a, s, no))
+            }
+            (a, s) => a.or(s),
+        };
+        let active_guard = if let Some(active_cond) = guard {
             // Capture pre-loop initial values for all live-outs before branching!
             let mut live_inits = Vec::with_capacity(q.live_outs.len());
             for &(_, kind, init_phi) in &q.live_outs {
@@ -7003,6 +7961,10 @@ impl<'a> Lower<'a> {
                     LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
                     LiveOutKind::Accumulator(ai) => acc_inits[ai],
                     LiveOutKind::CommittedRayT => tmax_i32,
+                    // A lane that does not walk: its counter as it came, no flag.
+                    LiveOutKind::PassCount(c) => pass_inits[&c],
+                    LiveOutKind::PassFlag(..) => zero,
+                    LiveOutKind::EntryValue(hp) => entry_vals[&hp],
                     _ => init_phi
                         .and_then(|hp| self.i32_of(hp).ok())
                         .unwrap_or(zero),
@@ -7051,7 +8013,14 @@ impl<'a> Lower<'a> {
             acc_phis.push(self.s.m.phi(proceed_hdr, i32t));
         }
 
-        let has_more = self.s.ray_query_proceed(proceed_hdr, rq);
+        // `DARNER_HW_RT_CAP=1`: the steps (`Proceed` returning true) counted
+        // in `proceed_hdr`, and the walk's bound tested there before the next.
+        let steps = (!pass_inits.is_empty()).then(|| {
+            let cap = q.pass_cap.map(|(c, limit)| (pass_inits[&c], limit));
+            bounded_proceed(&mut self.s, proceed_hdr, done_blk, cap)
+        });
+        let proceed_blk = steps.map_or(proceed_hdr, |s| s.go);
+        let has_more = self.s.ray_query_proceed(proceed_blk, rq);
 
         if let Some(cb) = &q.callback {
             let cb_check = self.s.m.new_block();
@@ -7059,7 +8028,10 @@ impl<'a> Lower<'a> {
             let cb_latch = self.s.m.new_block();
             self.s
                 .m
-                .terminate(proceed_hdr, Term::CondBr(has_more, cb_check, done_blk));
+                .terminate(proceed_blk, Term::CondBr(has_more, cb_check, done_blk));
+            if let Some(s) = steps {
+                s.close(&mut self.s, trace_c, cb_latch);
+            }
 
             // Guard: only run triangle candidate callback if `CandidateType(rq) == 0` (non-opaque triangle).
             let ctype = self.s.ray_query_state_i32(cb_check, rq, rq_op::CANDIDATE_TYPE);
@@ -7373,7 +8345,10 @@ impl<'a> Lower<'a> {
             // Opaque-only: trivial `while (rayQuery_Proceed(rq)) {}` loop.
             self.s
                 .m
-                .terminate(proceed_hdr, Term::CondBr(has_more, proceed_hdr, done_blk));
+                .terminate(proceed_blk, Term::CondBr(has_more, proceed_hdr, done_blk));
+            if let Some(s) = steps {
+                s.close(&mut self.s, trace_c, proceed_blk);
+            }
         }
 
         // 6. Materialize all live-out committed values in `done_blk`!
@@ -7446,7 +8421,17 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_blk, ff, k_fe, k_ff)
                 }),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
+                LiveOutKind::EntryValue(hp) => entry_vals[&hp],
                 LiveOutKind::Accumulator(idx) => acc_outs[idx],
+                LiveOutKind::PassCount(c) => {
+                    let steps = steps.expect("counted").steps;
+                    self.s.m.bin(done_blk, Bin::Add, pass_inits[&c], steps)
+                }
+                LiveOutKind::PassFlag(c, test) => {
+                    let steps = steps.expect("counted").steps;
+                    let count = self.s.m.bin(done_blk, Bin::Add, pass_inits[&c], steps);
+                    pass_flag(&mut self.s, done_blk, count, test)
+                }
             };
             rq_live_vals.push(v);
         }
@@ -7477,6 +8462,12 @@ impl<'a> Lower<'a> {
             done_blk
         };
 
+        // (a twin walk: the second half's query next, from here)
+        if let Some(&next) = self.rq.twin_next.get(&qidx) {
+            self.cur = final_blk;
+            return self.emit_ray_query_at(header_block, next, false);
+        }
+
         // 7. Connect `final_blk` directly to `q.exit`, masquerading as `q.latch` for `q.exit`'s PHIs!
         self.tail[q.latch] = Some(final_blk);
         if self.rpo[q.exit] > self.rpo[q.latch] {
@@ -7487,9 +8478,35 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` in `self.cur`,
-    /// returning the 1, 3, or 4 `i32` words to store into `dst..dst+N`.
-    fn emit_rq_attr_words(&mut self, rq: V, candidate: bool, kind: AttrKind) -> Vec<V> {
+    /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` (of lifted
+    /// query `qidx`) in `self.cur`, returning the 1, 3, or 4 `i32` words to
+    /// store into `dst..dst+N`. (A hit vertex read from the pool,
+    /// [`pool_vertex`], leaves `self.cur` at the block after the read.)
+    fn emit_rq_attr_words(&mut self, rq: V, qidx: usize, candidate: bool, kind: AttrKind) -> Vec<V> {
+        if let AttrKind::SynthTriVertex(role) = kind {
+            let made = self.synth_tri_vertex(rq, candidate, role);
+            // `DARNER_HW_RT_POSITIONS=1`: the hit triangle's own vertex where
+            // the host has a copy of it, for a structure bound as a root view
+            // (one picked from the heap has no instance array beside it).
+            let TlasSource::RootTable { tlas_slot } = self.rq.query_list[qidx].tlas else {
+                return made.to_vec();
+            };
+            if !super::super::hw_rt_positions() {
+                return made.to_vec();
+            }
+            let ops = if candidate {
+                [rq_op::CANDIDATE_INSTANCE_INDEX, rq_op::CANDIDATE_GEOMETRY_INDEX, rq_op::CANDIDATE_PRIMITIVE_INDEX]
+            } else {
+                [rq_op::COMMITTED_INSTANCE_INDEX, rq_op::COMMITTED_GEOMETRY_INDEX, rq_op::COMMITTED_PRIMITIVE_INDEX]
+            };
+            let c = self.cur;
+            let ids = ops.map(|op| self.s.ray_query_state_i32(c, rq, op));
+            let size = self.host_word(RootType::Other(USER_HIT_POSITIONS), 0, 0);
+            let array = SLOT_HIT_ARRAYS + (tlas_slot - SLOT_TLAS_BASE);
+            let (end, words) = pool_vertex(&mut self.s, c, size, array, ids, role, made);
+            self.cur = end;
+            return words.to_vec();
+        }
         let c = self.cur;
         match kind {
             AttrKind::InstanceId => {
@@ -7548,11 +8565,20 @@ impl<'a> Lower<'a> {
                     .collect()
             }
             AttrKind::ConstU32(k) => vec![self.s.m.i32(k)],
-            AttrKind::SynthTriVertex(0) => {
+            AttrKind::SynthTriVertex(_) => unreachable!("made above"),
+        }
+    }
+
+    /// The made-up hit triangle's vertex `idx` (as `i32` words) in `self.cur`:
+    /// the origin, or one of two vectors whose cross product faces the ray.
+    fn synth_tri_vertex(&mut self, rq: V, candidate: bool, idx: u8) -> [V; 3] {
+        let c = self.cur;
+        match idx {
+            0 => {
                 let z = self.s.m.i32(0);
-                vec![z, z, z]
+                [z, z, z]
             }
-            AttrKind::SynthTriVertex(idx) => {
+            _ => {
                 // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
                 // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
                 // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
@@ -7607,7 +8633,7 @@ impl<'a> Lower<'a> {
                     let z = self.s.m.bin(c, Bin::Sub, k_zero, ny);
                     (b, y, z)
                 };
-                vec![self.as_int(vx), self.as_int(vy), self.as_int(vz)]
+                [self.as_int(vx), self.as_int(vy), self.as_int(vz)]
             }
         }
     }
@@ -7629,7 +8655,8 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), v, guard);
                 return Ok(());
             }
-            AttrKind::SynthTriVertex(0) => {
+            // (Read from the query with `DARNER_HW_RT_POSITIONS=1`.)
+            AttrKind::SynthTriVertex(0) if !super::super::hw_rt_positions() => {
                 let z = self.s.m.i32(0);
                 for comp in 0..3u8 {
                     self.write(inst, Reg::V(reg + u16::from(comp)), z, guard);
@@ -7645,7 +8672,7 @@ impl<'a> Lower<'a> {
                     .rq_handles
                     .get(&qidx)
                     .ok_or("RayQuery handle not yet allocated for attribute load")?;
-                let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
+                let words = self.emit_rq_attr_words(rq, qidx, al.candidate, al.kind);
                 for (comp, w) in words.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + comp as u16), w, guard);
                 }
@@ -7690,7 +8717,7 @@ impl<'a> Lower<'a> {
                         .ok_or("RayQuery handle not yet allocated for merged attribute load")?;
                     let is_last = pos + 1 == queries.len() && !has_none;
                     if is_last {
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(rq, qidx, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -7706,7 +8733,7 @@ impl<'a> Lower<'a> {
                             .m
                             .terminate(cur_blk, Term::CondBr(eq, hit_blk, next_blk));
                         self.cur = hit_blk;
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(rq, qidx, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -7740,9 +8767,670 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// `DARNER_HWRT_MIN_T=1` (off by default, under test, CodeFloe #214): [`Accumulator::min_t`]
+/// `DARNER_HWRT_MIN_T=1` (off by default, under test, old tracker #214): [`Accumulator::min_t`]
 /// live-outs are clamped to the committed hit. In the shader cache key.
 fn min_t_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DARNER_HWRT_MIN_T").is_ok_and(|v| v.trim() == "1"))
+}
+
+// ---------------------------------------------------------------------------
+// Listed-site ray queries (ported from the port source: `emit::sites` synthetic instructions).
+// ---------------------------------------------------------------------------
+
+/// What [`Lower::ray_query`] gives.
+struct Traced {
+    /// Whether it hit (false in lanes it does not run).
+    hit: V,
+    /// The committed t (0 where it did not hit), when the site gives it.
+    t: Option<V>,
+}
+
+/// A site's structure and ray ([`Lower::site_ray`]).
+struct Ray {
+    handle: V,
+    tmax: V,
+    origin: [V; 3],
+    direction: [V; 3],
+    tmin: V,
+    /// As dwords: origin, direction, t min, t max.
+    ray: [V; 8],
+}
+
+/// The query of a site with a candidate body, from its trace at E to its committed hit at
+/// X' ([`Kind::Trace`]).
+pub(super) struct OpenQuery {
+    rq: V,
+    /// Whether the lane traced (in E's guard, with a valid ray).
+    traced: V,
+    /// The ray as traced, as dwords: origin, direction, t min, t max.
+    ray: [V; 8],
+}
+
+impl<'a> Lower<'a> {
+    /// A synthetic instruction of [`sites`].
+    pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
+        let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
+        match s.kind {
+            Kind::Init => {
+                let zero = self.s.m.i32(0);
+                for k in 0..SPARES {
+                    self.write_placed(inst, Reg::V(s.spare + k), zero, None);
+                }
+                Ok(())
+            }
+            Kind::Query => {
+                let guard = self.guard(b, i)?;
+                let q = self.ray_query(inst, s, site, guard)?;
+                for &(reg, meaning) in site.outputs {
+                    let v = self.output(inst, reg, meaning, q.hit, q.t)?;
+                    self.write_placed(inst, Reg::V(u16::from(reg)), v, guard);
+                }
+                Ok(())
+            }
+            Kind::Trace => self.ray_trace(inst, b, i, s, site),
+            Kind::Proceed => self.ray_proceed(inst, s),
+            Kind::Candidate => self.ray_candidate(inst, b, i, s, site),
+            Kind::Commit => self.ray_commit(inst, b, i, s, site),
+            Kind::Committed => self.ray_committed(inst, b, i, s, site),
+        }
+    }
+
+    /// The value of output `reg` with this meaning after the query: `hit` and the committed
+    /// t (when the site gives it), the register's value at E read from `inst`.
+    fn output(&mut self, inst: &Inst, reg: u8, meaning: Meaning, hit: V, t: Option<V>) -> Result<V, Why> {
+        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        Ok(match meaning {
+            Meaning::Hit => self.s.m.select(self.cur, hit, one, zero),
+            Meaning::Zero => zero,
+            Meaning::CommittedTOrEntry => {
+                let entry = inst.read(Reg::V(u16::from(reg))).ok_or("an unread committed-t output")?;
+                let entry = self.i32_of(entry)?;
+                let t = t.ok_or("a committed-t output without the query's t")?;
+                let t = self.as_int(t);
+                self.s.m.select(self.cur, hit, t, entry)
+            }
+            _ => return Err("an output a query without a candidate body cannot give"),
+        })
+    }
+
+    /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
+    /// of its own (`self.cur`).
+    fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
+        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
+        let fls = self.s.m.bool(false);
+        let no_t = self.s.m.f32(0);
+        let gate = self.begin_guarded(guard);
+        let c = self.cur;
+        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (trace, walk, done, join) =
+            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(valid, trace, join));
+        let flags = self.s.m.i32(site.flags);
+        let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let mask = self.s.m.i32(site.mask);
+        let mut args = vec![rq, handle, flags, mask];
+        args.extend(origin);
+        args.push(tmin);
+        args.extend(direction);
+        args.push(tmax);
+        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        self.s.m.terminate(trace, Term::Br(walk));
+        // Every candidate is an opaque triangle: nothing to decide between the steps.
+        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        // (COMMITTED_TRIANGLE_HIT)
+        let one = self.s.m.i32(1);
+        let hit = self.s.m.cmp(done, pred::EQ, status, one);
+        // (CommittedRayT)
+        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+        self.s.m.terminate(done, Term::Br(join));
+        self.cur = join;
+        let phi = self.s.m.phi(join, i1);
+        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        let mut values = vec![(phi, fls)];
+        if let Some(t) = t {
+            let phi_t = self.s.m.phi(join, f32t);
+            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            values.push((phi_t, no_t));
+        }
+        let out = self.end_guarded(gate, &values);
+        Ok(Traced { hit: out[0], t: t.map(|_| out[1]) })
+    }
+
+    /// The structure site `s` traces against and its ray, as `inst` (at E) reads them.
+    fn site_ray(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site) -> Result<Ray, Why> {
+        let k = sites::view_slot(s.site).ok_or("a ray-query site not in the table")?;
+        if k >= u32::from(RTAS_VIEWS) {
+            return Err("more structure views in a program than structure slots");
+        }
+        // The structure the site's view names: the host's, bound at `t<SLOT_RTAS + k>`; the
+        // user-data dword tells the host which view that is.
+        let (slot, dword) = self.rtas_view(site.view)?;
+        self.host_word(RootType::Other(USER_RTAS + k), slot, dword);
+        let handle = self.s.rtas_handle(SLOT_RTAS + k as u8);
+        let mut bits = Vec::with_capacity(8);
+        for &r in &site.ray {
+            let v = inst.read(Reg::V(u16::from(r))).ok_or("an unread ray register")?;
+            bits.push(self.i32_of(v)?);
+        }
+        let tmin_bits = match site.tmin {
+            Tmin::Const(f) => self.s.m.i32(f.to_bits()),
+            Tmin::Reg { reg, .. } => {
+                let v = inst.read(Reg::V(u16::from(reg))).ok_or("an unread t min register")?;
+                self.i32_of(v)?
+            }
+        };
+        bits.push(tmin_bits);
+        let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
+        Ok(Ray {
+            handle,
+            tmax: x[0],
+            origin: [x[1], x[2], x[3]],
+            direction: [x[4], x[5], x[6]],
+            tmin: x[7],
+            // (as samples keep it: origin, direction, t min, t max)
+            ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
+        })
+    }
+
+    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
+    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
+        let c = self.cur;
+        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
+        for &v in origin.iter().chain(&direction) {
+            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
+            valid = self.s.m.bin(c, Bin::And, valid, ordered);
+        }
+        valid
+    }
+
+    /// The root parameter slot and table dword of the structure view the scalar load at
+    /// `offset` reads (as `Self::view_address` takes it).
+    fn rtas_view(&mut self, offset: usize) -> Result<(u8, u32), Why> {
+        let at = self
+            .x
+            .p
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| block.insts.iter().position(|i| i.machine.offset == offset).map(|i| (b, i)))
+            .ok_or("a ray-query site's structure view load is gone")?;
+        let a = self.scalar.get(&at).copied().ok_or("an untracked structure view load")?;
+        let rp = *self.x.native.layout.get(a.param).ok_or("a structure view not in a table")?;
+        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
+            return Err("a structure view not at a fixed place of a table");
+        }
+        Ok((rp.slot, a.offset / 4))
+    }
+
+    /// A site with a candidate body, at E: allocates its query and traces the ray in the
+    /// lanes of the guard whose ray is valid; diagnostics builds count them.
+    fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        let guard = self.guard(b, i)?;
+        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let c = self.cur;
+        let flags = self.s.m.i32(site.flags);
+        let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let traced = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, valid),
+            None => valid,
+        };
+        let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(traced, trace, join));
+        let mask = self.s.m.i32(site.mask);
+        let mut args = vec![rq, handle, flags, mask];
+        args.extend(origin);
+        args.push(tmin);
+        args.extend(direction);
+        args.push(tmax);
+        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        if sites::counted() {
+            self.body_count(trace, s, 0);
+        }
+        self.s.m.terminate(trace, Term::Br(join));
+        self.cur = join;
+        self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray });
+        Ok(())
+    }
+
+    /// The query of a site with a candidate body (its [`Kind::Trace`] came first: E
+    /// dominates the loop).
+    fn open_query(&self, s: Synthetic) -> Result<(V, V, [V; 8]), Why> {
+        let q = self.ray_queries.get(&s.site).ok_or("a ray query used before its trace")?;
+        Ok((q.rq, q.traced, q.ray))
+    }
+
+    /// At the loop head: the proceed flag, 1 where the query has a candidate (in the lanes
+    /// that traced), else 0, in every lane; diagnostics builds count the candidates.
+    fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
+        let (rq, traced, _) = self.open_query(s)?;
+        let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
+        let c = self.cur;
+        let (step, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(traced, step, join));
+        let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        let fls = self.s.m.bool(false);
+        let mut into = vec![(fls, c), (more, step)];
+        if sites::counted() {
+            let count = self.s.m.new_block();
+            self.s.m.terminate(step, Term::CondBr(more, count, join));
+            self.body_count(count, s, 1);
+            self.s.m.terminate(count, Term::Br(join));
+            into.push((more, count));
+        } else {
+            self.s.m.terminate(step, Term::Br(join));
+        }
+        self.cur = join;
+        let phi = self.s.m.phi(join, i1);
+        self.s.m.set_phi(phi, into);
+        let flag = self.s.m.cast(join, Cast::ZExt, phi, i32t);
+        self.write_placed(inst, s.proceed(), flag, None);
+        Ok(())
+    }
+
+    /// The field registers' values from the query's getters (`committed`: the committed
+    /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
+    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
+        let i32t = self.s.t.i32;
+        // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
+        // InstanceIndex, GeometryIndex, PrimitiveIndex)
+        let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
+        let mut out = Vec::with_capacity(ops.len());
+        for (slot, &(candidate, commit)) in ops.iter().enumerate() {
+            let op = if committed { commit } else { candidate };
+            let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
+            if slot == 3 {
+                // (the geometry's word holds its index from bit 8)
+                let eight = self.s.m.i32(8);
+                v = self.s.m.bin(c, Bin::Shl, v, eight);
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    /// The triangle's barycentrics (`committed`: the committed hit's), in block `c`.
+    fn query_barycentrics(&mut self, c: usize, rq: V, committed: bool) -> [V; 2] {
+        let f32t = self.s.t.f32;
+        let op = if committed { 194 } else { 193 };
+        let (i, j) = (self.s.m.i8(0), self.s.m.i8(1));
+        let bi = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, i]);
+        let bj = self.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, op, &[rq, j]);
+        [bi, bj]
+    }
+
+    /// The hit kind of a triangle hit: 0xFE front face, 0xFF back face.
+    fn hit_kind(&mut self, c: usize, front: V) -> V {
+        let (f, k) = (self.s.m.i32(0xFE), self.s.m.i32(0xFF));
+        self.s.m.select(c, front, f, k)
+    }
+
+    /// At P', under the guard: the candidate registers and the candidate's field registers.
+    fn ray_candidate(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
+        let (rq, _, _) = self.open_query(s)?;
+        let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
+        let guard = self.guard(b, i)?;
+        let gate = self.begin_guarded(guard);
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
+        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]);
+        let bary = body
+            .candidates
+            .iter()
+            .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ))
+            .then(|| self.query_barycentrics(c, rq, false));
+        let mut regs = Vec::new();
+        let mut values = Vec::new();
+        for &(reg, meaning) in body.candidates {
+            let v = match meaning {
+                Meaning::T => self.as_int(t),
+                Meaning::HitKind => self.hit_kind(c, front),
+                Meaning::Hit | Meaning::Instance => self.s.m.i32(1),
+                Meaning::BaryI | Meaning::BaryJ => {
+                    let [bi, bj] = bary.ok_or("barycentrics not read")?;
+                    self.as_int(if meaning == Meaning::BaryI { bi } else { bj })
+                }
+                Meaning::Zero => zero,
+                Meaning::CommittedTOrEntry => return Err("a candidate register the query cannot give"),
+            };
+            regs.push(Reg::V(u16::from(reg)));
+            values.push((v, zero));
+        }
+        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false)) {
+            regs.push(reg);
+            values.push((v, zero));
+        }
+        let out = self.end_guarded(gate, &values);
+        for (reg, v) in regs.into_iter().zip(out) {
+            self.write_placed(inst, reg, v, guard);
+        }
+        Ok(())
+    }
+
+    /// At J: `CommitNonOpaqueTriangleHit` where the decision register holds the commit
+    /// value, under J's guard; diagnostics builds count the commits.
+    fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
+        let (rq, _, _) = self.open_query(s)?;
+        let void = self.s.t.void;
+        let guard = self.guard(b, i)?;
+        let d = inst.read(Reg::V(u16::from(body.decision))).ok_or("an unread decision register")?;
+        let d = self.i32_of(d)?;
+        let c = self.cur;
+        let (p, value) = match body.commit {
+            sites::Commit::Eq(k) => (pred::EQ, k),
+            sites::Commit::Ne(k) => (pred::NE, k),
+        };
+        let want = self.s.m.i32(value);
+        let yes = self.s.m.cmp(c, p, d, want);
+        let yes = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, yes),
+            None => yes,
+        };
+        let (commit, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(yes, commit, join));
+        self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
+        if sites::counted() {
+            self.body_count(commit, s, 2);
+        }
+        self.s.m.terminate(commit, Term::Br(join));
+        self.cur = join;
+        Ok(())
+    }
+
+    /// At X', under the guard: the outputs and the committed field registers from the
+    /// committed hit, in lanes that traced; a miss elsewhere. Diagnostics builds count the
+    /// hits and keep samples of them.
+    fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        let (rq, traced, ray) = self.open_query(s)?;
+        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
+        let guard = self.guard(b, i)?;
+        let c = self.cur;
+        let run = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, traced),
+            None => traced,
+        };
+        let gate = self.begin_guarded(Some(run));
+        let d = self.cur;
+        let status = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        // (COMMITTED_TRIANGLE_HIT)
+        let one = self.s.m.i32(1);
+        let hit = self.s.m.cmp(d, pred::EQ, status, one);
+        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+        let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
+        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
+        let fields = self.query_fields(d, rq, true);
+        // (for the samples: the geometry index itself)
+        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
+        values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
+        values.extend(fields.iter().map(|&v| (v, zero)));
+        let out = self.end_guarded(gate, &values);
+        let j = self.cur;
+        let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
+        let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
+        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let kind = self.hit_kind(j, front);
+        let (mut regs, mut vals) = (Vec::new(), Vec::new());
+        for &(reg, meaning) in site.outputs {
+            let at_e = |l: &mut Self| -> Result<V, Why> {
+                let v = inst.read(Reg::V(u16::from(reg))).ok_or("an unread output register")?;
+                l.i32_of(v)
+            };
+            let v = match meaning {
+                Meaning::Hit | Meaning::Instance => self.s.m.select(j, hit, one, zero),
+                Meaning::Zero => zero,
+                Meaning::CommittedTOrEntry => {
+                    let e = at_e(self)?;
+                    self.s.m.select(j, hit, t, e)
+                }
+                Meaning::HitKind => {
+                    let e = at_e(self)?;
+                    self.s.m.select(j, hit, kind, e)
+                }
+                Meaning::BaryI | Meaning::BaryJ => {
+                    let e = at_e(self)?;
+                    let v = bary[usize::from(meaning == Meaning::BaryJ)];
+                    self.s.m.select(j, hit, v, e)
+                }
+                Meaning::T => return Err("an output the committed hit cannot give"),
+            };
+            regs.push(Reg::V(u16::from(reg)));
+            vals.push(v);
+        }
+        regs.extend(s.committed_fields());
+        vals.extend(fields.iter().copied());
+        if sites::counted() {
+            let (count, after) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(j, Term::CondBr(hit, count, after));
+            self.body_count(count, s, 3);
+            self.s.m.terminate(count, Term::Br(after));
+            self.cur = after;
+            if s.site < SAMPLE_SITES {
+                let front = self.s.m.cast(after, Cast::ZExt, front, i32t);
+                let [index, id, primitive] = [fields[2], fields[0], fields[4]];
+                let geometry = self.s.m.select(after, hit, geometry, zero);
+                let none = self.s.m.i32(0);
+                let record: Vec<V> =
+                    ray.iter().copied().chain([t, index, id, geometry, primitive, front, none, none]).collect();
+                self.body_sample(s, hit, &record);
+            }
+        }
+        for (reg, v) in regs.into_iter().zip(vals) {
+            self.write_placed(inst, reg, v, guard);
+        }
+        Ok(())
+    }
+
+    /// Adds 1 to cell `cell` of site `s`'s counts, in block `block`.
+    fn body_count(&mut self, block: usize, s: Synthetic, cell: u32) {
+        let i32t = self.s.t.i32;
+        let h = self.s.root_uav_handle(SLOT_RT_COUNTS);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let byte = self.s.m.i32((s.site * 4 + cell) * 4);
+        let iu = self.s.m.undef(i32t);
+        self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, byte, iu, iu, one]);
+    }
+
+    /// A site with a candidate body, at X': where it hit, the lane's sample ([`SAMPLES_AT`])
+    /// if it is among the first: `record` (the ray, the committed hit's t, instance index,
+    /// instance ID, geometry, primitive and front face, two dwords 0).
+    fn body_sample(&mut self, s: Synthetic, hit: V, record: &[V]) {
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let c = self.cur;
+        let area = SAMPLES_AT + s.site * SITE_SAMPLES;
+        let (take, store, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(hit, take, join));
+        let h = self.s.root_uav_handle(SLOT_RT_COUNTS);
+        let (iu, zero, one, four) = (self.s.m.undef(i32t), self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(4));
+        let counter = self.s.m.i32(area * 4);
+        let n = self.s.op(take, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, counter, iu, iu, one]);
+        let limit = self.s.m.i32(SAMPLES_KEPT);
+        let room = self.s.m.cmp(take, pred::IULT, n, limit);
+        self.s.m.terminate(take, Term::CondBr(room, store, join));
+        let stride = self.s.m.i32(SAMPLE_DWORDS);
+        let first = self.s.m.i32(area + 1);
+        let at = self.s.m.bin(store, Bin::Mul, n, stride);
+        let at = self.s.m.bin(store, Bin::Add, first, at);
+        let at = self.s.m.bin(store, Bin::Mul, at, four);
+        let (mask, align) = (self.s.m.i8(0xF), self.s.m.i32(4));
+        for (q, quad) in record.chunks(4).enumerate() {
+            let off = self.s.m.i32(16 * q as u32);
+            let byte = self.s.m.bin(store, Bin::Add, at, off);
+            let mut args = vec![h, byte, iu];
+            args.extend(quad);
+            args.extend([mask, align]);
+            self.s.op(store, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+        }
+        self.s.m.terminate(store, Term::Br(join));
+        self.cur = join;
+    }
+}
+
+/// `DARNER_HW_RT_CAP=1`: the host query's loop with its steps counted
+/// ([`bounded_proceed`]).
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Steps {
+    /// `Proceed` calls that returned true before this pass of the loop
+    /// (a PHI of its head): at the loop's end, the steps it took.
+    pub steps: V,
+    /// The block that calls `Proceed`, after the head.
+    pub go: usize,
+    /// `steps + 1`, in `go`: the count the next pass starts with.
+    next: V,
+}
+
+impl Steps {
+    /// The loop's edges into its head are known: from `entry` (no step yet)
+    /// and the back edge from `back` (one more).
+    pub(in crate::emit) fn close(self, s: &mut Shader, entry: usize, back: usize) {
+        let zero = s.m.i32(0);
+        s.m.set_phi(self.steps, vec![(zero, entry), (self.next, back)]);
+    }
+}
+
+/// `DARNER_HW_RT_CAP=1`: the head `hdr` of the host query's loop counts the
+/// steps and, with `cap` (the counter's value at the loop's entry, the count
+/// at which the walk stops), goes to `done` once the counter's value plus the
+/// steps reaches it, before the next `Proceed`, which the caller emits in
+/// [`Steps::go`]. A step is one candidate the host's traversal stops at; the
+/// console's walk counts a pass for every node test, and a candidate is a
+/// leaf test of it, so the host's count is never above the walk's for the
+/// same candidates: the query ends no sooner than the walk would.
+pub(in crate::emit) fn bounded_proceed(s: &mut Shader, hdr: usize, done: usize, cap: Option<(V, u32)>) -> Steps {
+    let steps = s.m.phi(hdr, s.t.i32);
+    let go = s.m.new_block();
+    match cap {
+        Some((init, limit)) => {
+            let count = s.m.bin(hdr, Bin::Add, init, steps);
+            let limit = s.m.i32(limit);
+            let at_cap = s.m.cmp(hdr, pred::IUGE, count, limit);
+            s.m.terminate(hdr, Term::CondBr(at_cap, done, go));
+        }
+        None => s.m.terminate(hdr, Term::Br(go)),
+    }
+    let one = s.m.i32(1);
+    let next = s.m.bin(go, Bin::Add, steps, one);
+    Steps { steps, go, next }
+}
+
+/// The walk's overflow flag for a pass count `count`: -1 where `test` holds.
+pub(in crate::emit) fn pass_flag(s: &mut Shader, block: usize, count: V, test: PassTest) -> V {
+    let k = s.m.i32(test.k);
+    let (a, b) = if test.const_first { (k, count) } else { (count, k) };
+    let holds = s.m.cmp(block, if test.less { pred::IULT } else { pred::IUGT }, a, b);
+    let (all, none) = (s.m.i32(u32::MAX), s.m.i32(0));
+    s.m.select(block, holds, all, none)
+}
+
+/// `DARNER_HW_RT_POSITIONS=1`: vertex `role` (0 to 2) of a hit triangle as
+/// the host's pool of positions holds it ([`SLOT_HIT_POOL`]), as `i32` words,
+/// from `block` on. `ids` are the hit's instance, geometry and primitive
+/// indices, `size` the pool's bytes ([`USER_HIT_POSITIONS`]), `array` the root
+/// UAV of the instance array of the structure traced. Where there is no copy
+/// (no pool bound, an instance's dword of `u32::MAX`, a copy's header or
+/// triangle not inside the pool, a geometry or triangle past the copy's
+/// counts) the words are `made` (the made-up vertex, as without the switch).
+/// Nothing is read where `size` is 0; every pool read is clamped into the
+/// pool, so a wrong offset gives a wrong vertex, never a read past it. Returns
+/// the block after the read and the words.
+///
+/// The pool's layout and the way to a triangle are CNF-Larp's (`larp-gpu`'s
+/// `rt`, GPL-3.0, which its replacement programs read); written for this tree.
+pub(in crate::emit) fn pool_vertex(
+    s: &mut Shader,
+    block: usize,
+    size: V,
+    array: u8,
+    ids: [V; 3],
+    role: u8,
+    made: [V; 3],
+) -> (usize, [V; 3]) {
+    /// `n` dwords at byte `at` of `h` (raw), as `i32`; with `size`, an `at`
+    /// past `size - 4n` reads at 0.
+    fn load(s: &mut Shader, c: usize, h: V, at: V, n: u8, size: Option<V>) -> [V; 3] {
+        let at = match size {
+            Some(size) => {
+                let room = s.m.i32(4 * u32::from(n));
+                let last = s.m.bin(c, Bin::Sub, size, room);
+                let inside = s.m.cmp(c, pred::IULE, at, last);
+                let zero = s.m.i32(0);
+                s.m.select(c, inside, at, zero)
+            }
+            None => at,
+        };
+        let (res, i32t) = (s.t.res_ret, s.t.i32);
+        let (iu, mask, align) = (s.m.undef(i32t), s.m.i8((1 << n) - 1), s.m.i32(4));
+        let r = s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align]);
+        let mut w = [iu; 3];
+        for (k, w) in w.iter_mut().enumerate().take(usize::from(n)) {
+            let f = s.m.extract(c, r, k as u32);
+            *w = s.m.cast(c, Cast::Bitcast, f, i32t);
+        }
+        w
+    }
+    let zero = s.m.i32(0);
+    let bound = s.m.cmp(block, pred::NE, size, zero);
+    let (c, join) = (s.m.new_block(), s.m.new_block());
+    s.m.terminate(block, Term::CondBr(bound, c, join));
+    let pool = s.root_uav_handle(SLOT_HIT_POOL);
+    let array = s.root_uav_handle(array);
+    let [instance, geometry, primitive] = ids;
+    let (k2, k4, k8, k36) = (s.m.i32(2), s.m.i32(4), s.m.i32(8), s.m.i32(36));
+    // The copy of the instance's bottom level (an index DXR keeps inside the
+    // array): its header inside the pool (`u32::MAX` is not, the pool being
+    // under 4 GiB).
+    let at = s.m.bin(c, Bin::Shl, instance, k2);
+    let [offset, ..] = load(s, c, array, at, 1, None);
+    let last = s.m.bin(c, Bin::Sub, size, k8);
+    let copy = s.m.cmp(c, pred::IULE, offset, last);
+    let base = s.m.select(c, copy, offset, zero);
+    // dword 0: G, the geometries; dword 1 + g: geometry g's first triangle;
+    // dword G + 1: the triangles.
+    let [geometries, ..] = load(s, c, pool, base, 1, Some(size));
+    let has_geometry = s.m.cmp(c, pred::IULT, geometry, geometries);
+    let g = s.m.select(c, has_geometry, geometry, zero);
+    let g4 = s.m.bin(c, Bin::Shl, g, k2);
+    let at = s.m.bin(c, Bin::Add, base, k4);
+    let at = s.m.bin(c, Bin::Add, at, g4);
+    let [first, ..] = load(s, c, pool, at, 1, Some(size));
+    let header = s.m.bin(c, Bin::Shl, geometries, k2);
+    let header = s.m.bin(c, Bin::Add, base, header);
+    let at = s.m.bin(c, Bin::Add, header, k4);
+    let [triangles, ..] = load(s, c, pool, at, 1, Some(size));
+    let n = s.m.bin(c, Bin::Add, first, primitive);
+    let in_copy = s.m.cmp(c, pred::IULT, n, triangles);
+    let no_wrap = s.m.cmp(c, pred::IUGE, n, first);
+    // Triangle n at 4 * (G + 2) + 36 * n of the copy: three float3.
+    let tri = s.m.bin(c, Bin::Mul, n, k36);
+    let at = s.m.bin(c, Bin::Add, header, k8);
+    let at = s.m.bin(c, Bin::Add, at, tri);
+    let vertex = s.m.i32(12 * u32::from(role));
+    let at = s.m.bin(c, Bin::Add, at, vertex);
+    let k12 = s.m.i32(12);
+    let last = s.m.bin(c, Bin::Sub, size, k12);
+    let in_pool = s.m.cmp(c, pred::IULE, at, last);
+    let ok = s.m.bin(c, Bin::And, copy, has_geometry);
+    let ok = s.m.bin(c, Bin::And, ok, in_copy);
+    let ok = s.m.bin(c, Bin::And, ok, no_wrap);
+    let ok = s.m.bin(c, Bin::And, ok, in_pool);
+    let read = load(s, c, pool, at, 3, Some(size));
+    let words: [V; 3] = std::array::from_fn(|k| s.m.select(c, ok, read[k], made[k]));
+    s.m.terminate(c, Term::Br(join));
+    let i32t = s.t.i32;
+    let out = std::array::from_fn(|k| {
+        let phi = s.m.phi(join, i32t);
+        s.m.set_phi(phi, vec![(words[k], c), (made[k], block)]);
+        phi
+    });
+    (join, out)
 }

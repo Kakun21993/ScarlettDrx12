@@ -1,6 +1,6 @@
 //! Indirect executions run where the title's record is, in its host copy,
 //! with no clamp pass (`DARNER_INDIRECT_DIRECT`, off by default). Ported
-//! from CNF's crates/larp-gpu/src/indirect.rs (its `bounded` and `OVER`).
+//! from the port source's crates/*-gpu/src/indirect.rs (its `bounded` and `OVER`).
 //!
 //! With the switch every indirect draw, mesh dispatch and dispatch is
 //! recorded as one `ExecuteIndirect` that reads the title's argument (and
@@ -9,7 +9,7 @@
 //! be bound again after. By the title's ordering a record holds what its
 //! writer put there when it is executed (its barrier before the execution,
 //! which a barrier on a buffer turns into a wait for every shader write,
-//! `crate::list`); CNF measured that a clamp pass per such record changed
+//! `crate::list`); the port source measured that a clamp pass per such record changed
 //! the counts of none.
 //!
 //! Kept clamped (the batches, windows and single clamps as before): the
@@ -19,10 +19,10 @@
 //! `crate::indirect`'s `widest`, and cuts them to 65,535 on others), and
 //! records or counts that are not 4-byte aligned (the host refuses those).
 //! The hashes are the first 16 hex digits of the container's BLAKE3, which
-//! `crate::pipeline`'s `Shader::hash` makes as CNF does.
+//! `crate::pipeline`'s `Shader::hash` makes as the port source does.
 //!
 //! Modes:
-//! - `1`: as CNF: no wait of ours.
+//! - `1`: as the port source: no wait of ours.
 //! - `2`: as 1, and before each direct execution the wait the clamp had
 //!   (unordered access barriers on the argument and count copies) when
 //!   something was written since the last full wait
@@ -57,6 +57,32 @@ pub(crate) fn mode() -> u8 {
     })
 }
 
+/// Set once a dispatch of a compute program the host refused was dropped ([`guard`]).
+static GUARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A dispatch of a compute program the host refused (`shaders`, as named) was dropped:
+/// what it would have written (indirect arguments and counts among them) holds another
+/// frame's values or whatever the memory held, and the title's later indirect executions
+/// read it as made. From now on no execution is direct: every record is clamped before the
+/// GPU reads it (`crate::draw` takes [`mode`] as 0), so a record nothing wrote cannot run the
+/// card until the display driver resets. With the switch off (the default) every record is
+/// clamped already. Ported from CNF-Larp 2026-12-06e (`indirect.rs`, `guard`).
+pub(crate) fn guard(shaders: &str) {
+    if !GUARDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::error!(
+            shaders,
+            direct = mode(),
+            "indirect execution: a dispatch of a program the host refused was dropped; every indirect \
+             execution's records are clamped from now on (DARNER_INDIRECT_DIRECT no longer applies)"
+        );
+    }
+}
+
+/// Whether [`guard`] has been called.
+pub(crate) fn guarded() -> bool {
+    GUARDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`mode`] from the switch's value.
 fn parse(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
@@ -69,7 +95,7 @@ fn parse(value: Option<&str>) -> u8 {
 
 /// The programs whose indirect dispatches stay clamped: by their writer's
 /// arithmetic the record can ask for more than 65,535 groups in x at a
-/// render size the title is given (CNF's `OVER`, the names its census gave).
+/// render size the title is given (the port source's `OVER`, the names its census gave).
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content

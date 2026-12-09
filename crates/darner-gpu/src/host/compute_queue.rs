@@ -1,5 +1,5 @@
 //! A second direct queue for the title's compute queues
-//! (`DARNER_COMPUTE_QUEUE=1`; off by default). Ported from CNF's
+//! (`DARNER_COMPUTE_QUEUE=1`; off by default). Ported from the port source's
 //! `queues.rs` (its host graphics and compute queues), cut down to what a
 //! host with one fence for every submission can carry.
 //!
@@ -17,13 +17,13 @@
 //! submission up to it has run, on either queue. Every CPU wait, landing,
 //! copy-back, retirement and settle of flights reads that fence and needs
 //! nothing new. The cost: the direct queue's work sent after a compute
-//! submission waits for it (CNF's graphics queue waits only where a hazard
+//! submission waits for it (the port source's graphics queue waits only where a hazard
 //! asks). The overlap is a compute submission against the direct queue's
 //! work sent before it.
 //!
 //! When the second queue waits for the direct queue (a wait for everything
 //! sent there so far: a signal of a fence of ours on the direct queue, and a
-//! GPU wait for it on the second), for one of three reasons, each of CNF's
+//! GPU wait for it on the second), for one of three reasons, each of the port source's
 //! six where it applies here:
 //! - [`WHY_MAIN`]: anything other than a plain title submission went to the
 //!   direct queue since the last such wait: a submission with work of the
@@ -31,14 +31,14 @@
 //!   the card, fills beside, blocks left on the card, texture uploads,
 //!   detiles, read-backs, depth twins), a submission of ours or of the
 //!   title's copy queues, or any other list, tile mapping or wait the layer
-//!   put on the direct queue ([`to_queue`], at every such call). CNF's
+//!   put on the direct queue ([`to_queue`], at every such call). the port source's
 //!   `WHY_SEND`, `WHY_UNTOLD`, `WHY_SETUP` and `WHY_FETCH` all fall here:
 //!   the layer's sends, which a compute submission may read, wherever they
 //!   were made.
 //! - [`WHY_VALUE`]: the submission passed a wait for a memory value that a
-//!   flight in the air will write (CNF's `WHY_TITLE`).
+//!   flight in the air will write (the port source's `WHY_TITLE`).
 //! - [`WHY_TEXTURE`]: it names a texture that a plain submission of the
-//!   direct queue not yet finished names (CNF's `WHY_SHARED`, for textures:
+//!   direct queue not yet finished names (the port source's `WHY_SHARED`, for textures:
 //!   their states are moved per texture in submission order).
 //!
 //! Nothing is proven about the rest, so a compute submission with work of
@@ -196,6 +196,11 @@ struct State {
 }
 
 static QUEUES: OnceLock<Option<Queues>> = OnceLock::new();
+
+/// The second queue, if it was made (`crate::cardzones` reads its clock).
+pub(crate) fn queue() -> Option<ID3D12CommandQueue> {
+    QUEUES.get()?.as_ref().map(|q| q.compute.clone())
+}
 
 /// Something other than a plain title submission went to the direct queue
 /// since the second last waited for everything (set before it is sent).

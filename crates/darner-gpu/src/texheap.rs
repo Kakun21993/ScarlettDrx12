@@ -5,7 +5,7 @@
 //! value, textures larger than `crate::pool`'s blocks take, or all title
 //! textures with `DARNER_TEXTURE_POOL=0`).
 //!
-//! Ported from CNF's texheap.rs and d3d12ma/shim.cpp. A committed texture is
+//! Ported from the port source's texheap.rs and d3d12ma/shim.cpp. A committed texture is
 //! an allocation of the graphics kernel's (some 0.3 ms each on the render
 //! thread); a texture placed in a heap that is there already asks it for
 //! nothing. The heaps and their pieces are D3D12 Memory Allocator's
@@ -21,6 +21,13 @@
 //! Unordered-access textures are never placed here: their pieces would
 //! hold what the texture before held, and Darner never leaves those
 //! unzeroed (`DARNER_NOT_ZEROED`).
+//!
+//! `DARNER_PORTED_TEXHEAP_GROW=1` (off by default, the port source's rule): whether a
+//! heap may be made for a texture is the card budget's word
+//! (`crate::cardmem::may_grow`: the use with one more heap stays at or
+//! under the target) instead of the residency monitor's pressure. The
+//! placements are counted with the budget's line (`crate::cardmem`) and
+//! `crate::made` as well as here.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -55,6 +62,14 @@ pub(crate) const BLOCK: u64 = 64 << 20;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DARNER_TEXHEAP"))
+}
+
+/// Whether a heap may be made by the card budget's rule
+/// (`DARNER_PORTED_TEXHEAP_GROW=1`, the ported way) instead of the residency
+/// monitor's pressure.
+fn ported_grow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DARNER_PORTED_TEXHEAP_GROW"))
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -114,7 +129,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = !crate::residency::pressured();
+    let grow = if ported_grow() { crate::cardmem::may_grow(BLOCK) } else { !crate::residency::pressured() };
     // SAFETY: the allocator and the device are live; `desc` and `clear` are
     // whole descriptions the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -144,15 +159,25 @@ pub(crate) fn texture(
         return None;
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 4 != 0 {
         COUNTS[1].fetch_add(1, Ordering::Relaxed);
         COUNTS[2].fetch_add(saved, Ordering::Relaxed);
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     match how & 3 {
-        1 => _ = COUNTS[3].fetch_add(1, Ordering::Relaxed),
-        2 => _ = COUNTS[4].fetch_add(1, Ordering::Relaxed),
+        1 => {
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
+        }
+        2 => {
+            COUNTS[4].fetch_add(1, Ordering::Relaxed);
+            crate::cardmem::add(crate::cardmem::OWN_HEAP, 1);
+        }
         _ => {}
     }
+    crate::made::at("texture placed in a heap", bytes);
     let n = COUNTS[0].load(Ordering::Relaxed);
     if n.is_power_of_two() && n >= 64 {
         line();
@@ -169,6 +194,20 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { darner_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+/// The pools' heaps, their count and bytes, and the bytes of all the
+/// allocator's heaps (the rest are heaps of one texture); `None` before
+/// the first texture. A pass over the heaps: for a line, not a frame.
+pub(crate) fn blocks() -> Option<[u64; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe {
+        darner_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
+        darner_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+    }
+    Some([count, pooled, all])
 }
 
 /// A line of the counts and the heaps (said at powers of two of textures

@@ -30,6 +30,20 @@ const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
 
+/// What a refused write of the driver's settings says: NvAPI answers
+/// [`INVALID_USER_PRIVILEGE`] outside an administrator prompt, and depending
+/// on the driver already at the first write (setting, profile, application),
+/// not only when the session is saved (larpcity 4b5b77a).
+fn write_failed(call: &str, status: i32) -> anyhow::Error {
+    if status == INVALID_USER_PRIVILEGE {
+        anyhow::anyhow!(
+            "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
+        )
+    } else {
+        anyhow::anyhow!("{call} failed ({status})")
+    }
+}
+
 const fn version<T>(v: u32) -> u32 {
     size_of::<T>() as u32 | (v << 16)
 }
@@ -256,7 +270,7 @@ impl Drs {
         // SAFETY: a handle from this session and the setting.
         let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
         if status != OK {
-            bail!("NvAPI_DRS_SetSetting failed ({status})");
+            return Err(write_failed("NvAPI_DRS_SetSetting", status));
         }
         Ok(())
     }
@@ -269,7 +283,7 @@ impl Drs {
         // SAFETY: the profile description and an out-parameter.
         let status = unsafe { (self.api.create_profile)(self.session, &mut *profile, &mut handle) };
         if status != OK {
-            bail!("NvAPI_DRS_CreateProfile failed ({status})");
+            return Err(write_failed("NvAPI_DRS_CreateProfile", status));
         }
         Ok(handle)
     }
@@ -282,7 +296,7 @@ impl Drs {
         // SAFETY: a handle from this session and the application.
         let status = unsafe { (self.api.create_application)(self.session, profile, &mut *app) };
         if status != OK {
-            bail!("NvAPI_DRS_CreateApplication({exe}) failed ({status})");
+            return Err(write_failed(&format!("NvAPI_DRS_CreateApplication({exe})"), status));
         }
         Ok(())
     }
@@ -291,7 +305,7 @@ impl Drs {
         // SAFETY: a handle from this session.
         let status = unsafe { (self.api.delete_profile)(self.session, profile) };
         if status != OK {
-            bail!("NvAPI_DRS_DeleteProfile failed ({status})");
+            return Err(write_failed("NvAPI_DRS_DeleteProfile", status));
         }
         Ok(())
     }
@@ -300,10 +314,7 @@ impl Drs {
         // SAFETY: the session.
         match unsafe { (self.api.save_settings)(self.session) } {
             OK => Ok(()),
-            INVALID_USER_PRIVILEGE => {
-                bail!("the driver refused to save: run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)")
-            }
-            status => bail!("NvAPI_DRS_SaveSettings failed ({status})"),
+            status => Err(write_failed("NvAPI_DRS_SaveSettings", status)),
         }
     }
 }
@@ -332,6 +343,18 @@ pub fn status(exes: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Read-only query for the startup advisor (from the port source; `advisor::check`, `run::menu_choices`):
+/// `Some(Some(mb))` if an NVIDIA driver is present and the shader heap is set, `Some(None)` if
+/// it is present and the heap is still at the default 512 MiB, `None` without an NVIDIA driver.
+pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
+    let drs = Drs::open().ok()?;
+    let bytes = match drs.profile_of(exe).ok()? {
+        Some((handle, _)) => drs.heap(handle).ok()?,
+        None => None,
+    };
+    Some(bytes.map(|b| b >> 20))
 }
 
 /// Sets the heap to `mb` MiB for `exes`: in [`PROFILE`] (made if missing), or, for an exe
@@ -398,9 +421,19 @@ mod tests {
 
     #[test]
     fn exe_names_are_file_names_once_each() {
-        let extra = vec![r"C:\Games\x\Victory.EXE".to_owned(), "scarlett".to_owned(), "DARNER.exe".to_owned(), " ".to_owned()];
-        assert_eq!(exe_names(Some("darner-test.exe"), &extra), ["darner.exe", "darner-test.exe", "Victory.EXE", "scarlett.exe"]);
+        let extra = vec![r"C:\Games\x\Other.EXE".to_owned(), "custom".to_owned(), "DARNER.exe".to_owned(), " ".to_owned()];
+        assert_eq!(exe_names(Some("darner-test.exe"), &extra), ["darner.exe", "darner-test.exe", "Other.EXE", "custom.exe"]);
         assert_eq!(exe_names(Some("darner.exe"), &[]), ["darner.exe"]);
+    }
+
+    /// From larpcity 4b5b77a.
+    #[test]
+    fn a_refused_write_asks_for_an_administrator_prompt() {
+        let refused = write_failed("NvAPI_DRS_SetSetting", INVALID_USER_PRIVILEGE).to_string();
+        assert!(refused.contains("administrator prompt"), "{refused}");
+        assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
+        let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
+        assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
     }
 
     #[test]

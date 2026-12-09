@@ -60,7 +60,7 @@ fn copies_on() -> bool {
     crate::asked_for!("DARNER_COPY_BESIDE")
 }
 
-fn stores_on() -> bool {
+pub(crate) fn stores_on() -> bool {
     #[cfg(test)]
     if ON_IN_TEST.get() {
         return true;

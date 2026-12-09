@@ -346,6 +346,27 @@ impl Wave<'_> {
             _ => self.scalar(op, k, f16),
         }
     }
+
+    /// A double source of lane `l`: two registers, an inline constant as a double, or a
+    /// literal as its high dword.
+    fn src64(&self, op: &Operand, l: usize) -> R<f64> {
+        Ok(match *op {
+            Operand::Const(c @ 240..=248) => match c {
+                240 => 0.5,
+                241 => -0.5,
+                242 => 1.0,
+                243 => -1.0,
+                244 => 2.0,
+                245 => -2.0,
+                246 => 4.0,
+                247 => -4.0,
+                _ => 0.159_154_943_091_895_35,
+            },
+            Operand::Const(c @ 128..=208) => f64::from(inline(c, false) as i32),
+            Operand::Literal(x) => f64::from_bits(u64::from(x) << 32),
+            _ => f64::from_bits(u64::from(self.lane_src(op, l, 0, false)?) | u64::from(self.lane_src(op, l, 1, false)?) << 32),
+        })
+    }
 }
 
 fn lane_mask_of(v: &Valu, i: usize, w: &Wave, l: usize) -> R<bool> {
@@ -684,6 +705,10 @@ impl<'a> Wave<'a> {
             }
         };
         let simm = imm.map(|i| i32::from(i as i16) as u32);
+        // (the SOPK waits, `s_waitcnt_vscnt` and the rest: this model's memory has no delay)
+        if name.starts_with("s_waitcnt") {
+            return Ok(());
+        }
         // saveexec family
         if let Some(op) = name.strip_suffix("_saveexec_b64").or_else(|| name.strip_suffix("_saveexec_b32")) {
             let wide = name.ends_with("b64");
@@ -1272,6 +1297,10 @@ impl<'a> Wave<'a> {
                     let old = rd(lds, at);
                     let x = self.vr(vreg(data.first())?, l);
                     let r = match op {
+                        // (DATA the value compared, DATA2 the one stored)
+                        "cmpst" => {
+                            if old == x { self.vr(vreg(data.get(1))?, l) } else { old }
+                        }
                         "add" => old.wrapping_add(x),
                         "sub" => old.wrapping_sub(x),
                         "or" => old | x,
@@ -1464,6 +1493,43 @@ impl Wave<'_> {
                         (1u32 << (l - 32)) - 1
                     };
                     self.vw(d, l, (m & below).count_ones().wrapping_add(add));
+                }
+                return Ok(());
+            }
+            // Doubles: two dwords a source (the water's wave sums, `v_add_f64`, and their
+            // results made single)
+            "v_add_f64" | "v_mul_f64" | "v_cvt_f32_f64" | "v_cvt_f64_f32" => {
+                let Some(Operand::Vector { reg: d, .. }) = v.dst else { return Err(format!("{name} without a vector destination")) };
+                if v.dpp.is_some() || v.sdwa.is_some() || v.omod != 0 {
+                    return Err(format!("{name} with DPP, SDWA or an output modifier"));
+                }
+                let mut results = Vec::new();
+                for l in (0..lanes).filter(|&l| self.on(l)) {
+                    let x = |i: usize| -> R<f64> {
+                        let mut x = self.src64(&v.src[i], l)?;
+                        if v.abs >> i & 1 != 0 {
+                            x = x.abs();
+                        }
+                        Ok(if v.neg >> i & 1 != 0 { -x } else { x })
+                    };
+                    let clamp = |r: f64| if !v.clamp { r } else if r.is_nan() { 0.0 } else { r.clamp(0.0, 1.0) };
+                    // (a single result: its high dword `None`)
+                    let r = match name {
+                        "v_add_f64" => clamp(x(0)? + x(1)?).to_bits(),
+                        "v_mul_f64" => clamp(x(0)? * x(1)?).to_bits(),
+                        "v_cvt_f64_f32" => clamp(f64::from(mods32(self.lane_src(&v.src[0], l, 0, false)?, 0, v))).to_bits(),
+                        _ => {
+                            results.push((l, out32(x(0)? as f32, v), None));
+                            continue;
+                        }
+                    };
+                    results.push((l, r as u32, Some((r >> 32) as u32)));
+                }
+                for (l, lo, hi) in results {
+                    self.vw(d, l, lo);
+                    if let Some(hi) = hi {
+                        self.vw(d + 1, l, hi);
+                    }
                 }
                 return Ok(());
             }
@@ -1864,7 +1930,7 @@ const REFUSED: [&str; 3] = ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a
 fn console(hash: &str) -> Option<crate::native::NativeProgram> {
     let dir = std::env::var_os("DARNER_EXACT64_SHADERS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Darner\target\bench\shaders"));
+        .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/bench/shaders")));
     let bytes = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))).ok()?;
     let c = crate::dxbc::Container::parse(&bytes).ok()?;
     let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC))?;

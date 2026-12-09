@@ -3,122 +3,37 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-/// Asks NVIDIA's driver for the discrete card on a hybrid (Optimus) laptop: the
-/// driver looks for this export in the process's executable when it loads.
-/// build.rs exports it (an executable exports nothing by itself), as it does
-/// `D3D12SDKVersion`.
+// (the port source's `agility` is left out: Darner's `match_d3d12_core` below picks the runtime and exports
+// the same two symbols.)
 #[cfg(windows)]
-// SAFETY: Exported symbol read by the NVIDIA graphics driver loader at process startup to select the discrete GPU.
-#[unsafe(no_mangle)]
-#[used]
-#[allow(non_upper_case_globals)]
-pub static NvOptimusEnablement: u32 = 1;
-
-/// AMD's (PowerXpress / switchable graphics) equivalent of [`NvOptimusEnablement`].
+mod advisor;
+mod build_stamp;
 #[cfg(windows)]
-// SAFETY: Exported symbol read by the AMD graphics driver loader at process startup to select the discrete GPU.
-#[unsafe(no_mangle)]
-#[used]
-#[allow(non_upper_case_globals)]
-pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
-
-/// The process-wide settings every command but a look at the help gets: the 1 ms
-/// timer for as long as `main` runs, the scheduling boost, and a working-set trim
-/// for after shader work. `darner_hle::runtime::use_console_timers` makes the same
-/// timer and throttling requests again when a title starts (each request is
-/// counted by Windows, so asking twice is harmless).
+mod audio_lock;
 #[cfg(windows)]
-mod win_runtime {
-    use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-    use windows_sys::Win32::System::Threading::{
-        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
-        SetPriorityClass, SetProcessInformation,
-    };
-
-    /// Holds a 1 ms system timer resolution until dropped.
-    pub(super) struct TimerResolutionGuard;
-
-    impl TimerResolutionGuard {
-        pub(super) fn lock_1ms() -> Self {
-            // SAFETY: timeBeginPeriod(1) takes a scalar period value with no pointers.
-            unsafe {
-                timeBeginPeriod(1);
-            }
-            Self
-        }
-    }
-
-    impl Drop for TimerResolutionGuard {
-        fn drop(&mut self) {
-            // SAFETY: Restores the 1 ms timer resolution acquired in lock_1ms.
-            unsafe {
-                timeEndPeriod(1);
-            }
-        }
-    }
-
-    /// Above-normal priority class and no execution-speed throttling, honouring the
-    /// same opt-outs as `darner_hle::runtime::use_console_timers`:
-    /// `DARNER_PROCESS_PRIORITY=normal` (or `0`) keeps the priority it was started
-    /// with, and `DARNER_EFFICIENCY_MODE=1` leaves execution speed to Windows.
-    pub(super) fn boost_process_scheduling() {
-        let priority_normal = std::env::var_os("DARNER_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0");
-        let efficiency = std::env::var_os("DARNER_EFFICIENCY_MODE").is_some_and(|v| v == "1");
-        // SAFETY: GetCurrentProcess() returns a valid pseudo-handle for the current process
-        // that never needs closing; SetPriorityClass only takes it and a scalar class.
-        unsafe {
-            let process = GetCurrentProcess();
-            if !priority_normal {
-                SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS);
-            }
-        }
-        if efficiency {
-            return;
-        }
-        let state = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: 0,
-        };
-        // SAFETY: GetCurrentProcess() returns a valid pseudo-handle for the current process,
-        // and `state` is a live PROCESS_POWER_THROTTLING_STATE whose exact size is passed;
-        // Windows only reads it during the call.
-        unsafe {
-            SetProcessInformation(
-                GetCurrentProcess(),
-                ProcessPowerThrottling,
-                (&raw const state).cast(),
-                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-            );
-        }
-    }
-
-    /// Hands the pages the shader work touched back to Windows (they come back on
-    /// the next touch). Not with `DARNER_KEEP_RAM_GB`, whose hard working-set
-    /// minimum the user asked for (`play::keep_ram`).
-    pub(crate) fn trim_working_set() {
-        if std::env::var_os("DARNER_KEEP_RAM_GB").is_some_and(|v| !v.is_empty()) {
-            return;
-        }
-        // SAFETY: GetCurrentProcess() returns the current process pseudo-handle, and passing
-        // usize::MAX for both min and max working set sizes instructs Windows to trim unused
-        // physical pages without altering virtual allocations or raising exceptions on failure.
-        unsafe {
-            let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
-        }
-    }
-}
-
-// Global mimalloc allocator is registered once in `darner-gpu` so the binary
-// and all workspace crates share it without a duplicate `#[global_allocator]` symbol.
+mod bvh_memory;
 mod census;
+#[cfg(windows)]
+mod copyback;
+#[cfg(windows)]
+mod heap_events;
+#[cfg(windows)]
+mod hooks;
+#[cfg(windows)]
+mod host_name;
+#[cfg(windows)]
+mod hud_virtual;
 mod inspect;
+#[cfg(windows)]
+mod mods;
 #[cfg(windows)]
 mod nvprofile;
 #[cfg(windows)]
+mod pieces;
+#[cfg(windows)]
 mod play;
+#[cfg(windows)]
+mod port_profile;
 mod preload_gate;
 #[cfg(windows)]
 mod preload_resume;
@@ -126,17 +41,34 @@ mod preload_resume;
 mod preload_scope;
 #[cfg(windows)]
 mod preload_ui;
+#[cfg(windows)]
+mod rain_range;
+#[cfg(windows)]
+mod range_allocator;
+#[cfg(windows)]
+mod record_guard;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
+#[cfg(windows)]
+mod repack;
 #[cfg(windows)]
 mod rig;
 mod run;
 mod shader;
+mod stream_pager;
 #[cfg(windows)]
 mod subrender;
+#[cfg(windows)]
+mod subrender_up;
 mod translate;
 #[cfg(windows)]
 mod warm;
+// From the port source (`apps/*`): title hooks and replaced title functions (`DARNER_PORTED_HOOKS=1`),
+// the mods' host name, the startup advisor and the port source's log zip (`pieces` is in the list above).
+#[cfg(windows)]
+mod mips;
+#[cfg(windows)]
+mod ziplogs;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -458,7 +390,7 @@ fn check_d3d12_beside() {
     about = i18n::text("cli.about")
 )]
 struct Cli {
-    #[arg(long = "language", global = true, value_name = "LANG", help = i18n::text("cli.arg.language"))]
+    #[arg(long = "language", alias = "lang", global = true, value_name = "LANG", help = i18n::text("cli.arg.language"))]
     _language: Option<String>,
 
     #[command(subcommand)]
@@ -585,6 +517,33 @@ enum Command {
         #[arg(long = "exe", value_name = "NAME")]
         exes: Vec<String>,
     },
+    /// Re-encode the game's compressed streaming ranges (from texture packs' tables,
+    /// an entry table, a streaming log) as GDeflate side stores in another folder;
+    /// the input is only read.
+    #[cfg(windows)]
+    Repack {
+        /// The game's folder.
+        #[arg(long)]
+        input: PathBuf,
+        /// Where the side stores go (`<archive>.gdeflate` folders).
+        #[arg(long)]
+        output: PathBuf,
+        /// A streaming log of the game's requests (DARNER_DSTORAGE_LOG; else requests.log in or beside the output).
+        #[arg(long)]
+        requests: Option<PathBuf>,
+        /// An entry table of the archives' chunks (else entries.tsv in or beside the output).
+        #[arg(long)]
+        entries: Option<PathBuf>,
+        /// Stop after this many GB of GDeflate streams written in this run.
+        #[arg(long)]
+        limit_gb: Option<f64>,
+        /// The folder of dstorage.dll and dstoragecore.dll (else DARNER_DSTORAGE_RUNTIME, else this program's).
+        #[arg(long)]
+        runtime: Option<PathBuf>,
+        /// Threads that decode, encode and check ranges (0: the logical processors less two, 1 to 16).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+    },
     #[cfg(windows)]
     #[command(about = i18n::text("cli.command.pads"))]
     Pads {
@@ -639,6 +598,18 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// The title's budget for streamed memory (texture levels and
+        /// geometry) in MB, in place of the one it sets for the console it
+        /// sees: for a card with less memory than that console. Lower
+        /// only; the title drops levels to fit. (From the port source: placed with
+        /// `DARNER_PORTED_HOOKS=1`; Darner's own is `DARNER_STREAM_BUDGET_MB`.)
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        stream_budget: Option<u64>,
+        /// The budget of the card's memory the layer goes by, in MB, in
+        /// place of the system's where it is lower: for a card other
+        /// programs share, or to run as a smaller card. (From the port source.)
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -700,7 +671,7 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
@@ -713,8 +684,8 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let mut next = 1.min(args.len());
     while let Some(arg) = args.get(next).and_then(|a| a.to_str()) {
         match arg {
-            "--language" if next + 1 < args.len() => next += 2,
-            arg if arg.starts_with("--language=") => next += 1,
+            "--language" | "--lang" if next + 1 < args.len() => next += 2,
+            arg if arg.starts_with("--language=") || arg.starts_with("--lang=") => next += 1,
             _ => break,
         }
     }
@@ -730,10 +701,45 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     args
 }
 
+/// The most a budget option takes, in MB (1 TiB): more would overflow `<< 20` on the way
+/// to bytes (from the port source).
+const MAX_BUDGET_MB: u64 = 1_048_576;
+
+/// `--stream-budget` and `--card-budget` (from the port source): 1 to [`MAX_BUDGET_MB`].
+fn parse_budget_mb(value: &str) -> Result<u64, String> {
+    let mb = value
+        .parse::<u64>()
+        .map_err(|_| format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))?;
+    if (1..=MAX_BUDGET_MB).contains(&mb) {
+        Ok(mb)
+    } else {
+        Err(format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))
+    }
+}
+
+/// The port source's start, before anything that can load a mod: the main module shown under
+/// `DARNER_HOST_NAME` while mods load (`host_name`), the port source's advisor
+/// (`DARNER_PORTED_ADVISOR=1`), Darner's MFG Unlocker and mods folder unless the port source's loaders are
+/// asked for, then the port source's (`mods::load_all`: `DARNER_PORTED_MFG=1`, `DARNER_PORTED_MODS=1`).
+#[cfg(windows)]
+fn load_mods_and_mfg(darner_mfg: impl FnOnce()) {
+    let host = host_name::apply();
+    if std::env::var("DARNER_PORTED_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+        advisor::check();
+    }
+    if !mods::ported_mfg_wanted() {
+        darner_mfg();
+    }
+    // The mods folder (off unless DARNER_MODS=1).
+    mods::load();
+    mods::load_all(host);
+}
+
 fn main() -> Result<()> {
+    build_stamp::install();
     let command_line: Vec<_> = std::env::args_os().collect();
     // Settings, saves and caches kept under the project's earlier name are found under this one.
-    // Not for a look at the help or the version (codeberg #171): those moved the old folder.
+    // Not for a look at the help or the version (old tracker #171): those moved the old folder.
     let only_looking = command_line.iter().skip(1).filter_map(|arg| arg.to_str())
         .any(|arg| matches!(arg, "-h" | "--help" | "-V" | "--version" | "help"));
     darner_core::renamed::carry_over_with(!only_looking);
@@ -767,14 +773,17 @@ fn main() -> Result<()> {
     let mut options = command_line.iter().skip(1).take_while(|arg| *arg != "--").filter_map(|arg| arg.to_str());
     let explicit = loop {
         let Some(arg) = options.next() else { break None };
-        if arg == "--language" {
+        if arg == "--language" || arg == "--lang" {
             break options.next();
         }
-        if let Some(tag) = arg.strip_prefix("--language=") {
+        if let Some(tag) = arg.strip_prefix("--language=").or_else(|| arg.strip_prefix("--lang=")) {
             break Some(tag);
         }
     };
     i18n::initialize(explicit);
+    // The Tracy profiler (from the port source; nothing without the `tracy` feature).
+    darner_tracy::thread_name("darner-main");
+    darner_tracy::wait_for_profiler();
     if let Some(language) = explicit.filter(|tag| !tag.trim().is_empty()) {
         // SAFETY: only the main thread is running; children inherit this CLI override.
         unsafe { std::env::set_var(i18n::LANGUAGE, language) };
@@ -844,9 +853,9 @@ fn main() -> Result<()> {
             }
             darner_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
-            play::load_mfg();
-            // Other mods, each in its own place: after MFG's slot, before the title runs.
-            play::load_mods();
+            // The mods folder (off unless DARNER_MODS=1): after MFG's slot, before the title runs.
+            // (the port source's host name, advisor and loaders around them: `load_mods_and_mfg`.)
+            load_mods_and_mfg(play::load_mfg);
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             // Every question is asked and answered: the console goes out of the way.
             play::minimise_console(own_console);
@@ -905,7 +914,7 @@ fn main() -> Result<()> {
             warm,
         } => {
             // `DARNER_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("DARNER_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+            if let Some(n) = view_limit_from_env(std::env::var("DARNER_VIEW_LIMIT").ok().as_deref()) {
                 darner_shader::emit::set_view_heap_limit(n);
             }
             // `DARNER_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
@@ -1006,6 +1015,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
+        Command::Repack { input, output, requests, entries, limit_gb, runtime, threads } => {
+            repack::run(&input, &output, requests.as_deref(), entries.as_deref(), limit_gb, runtime.as_deref(), threads)
+        }
+        #[cfg(windows)]
         Command::PlayDefaults => {
             play::print_defaults();
             Ok(())
@@ -1048,9 +1061,20 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            stream_budget,
+            card_budget,
             title_args,
         } => {
             darner_hle::runtime::set_title_args(title_args);
+            // The port source's start options chosen in its settings menu, where the environment and the
+            // command line leave them, and its two budgets (`run::ported_start`).
+            #[cfg(windows)]
+            {
+                let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+                run::ported_budgets(stream_budget, card_budget);
+            }
+            #[cfg(not(windows))]
+            let _ = (stream_budget, card_budget);
             // MFG Unlocker named by the script launcher (`build-darner.ps1 -ForceMfg` sets
             // DARNER_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
             // MFG Unlocker when the F1 menu (or darner-settings.txt) turned it on: `darner play`
@@ -1062,22 +1086,30 @@ fn main() -> Result<()> {
             // (A DLL the launcher names wins: one MFG Unlocker, not two.)
             #[cfg(windows)]
             if execute {
-                if std::env::var_os("DARNER_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
-                    play::load_mfg();
-                } else {
-                    play::load_mfg_from_menu();
-                }
+                // The mods folder (off unless DARNER_MODS=1), only when the title is executed:
+                // `darner run` without `--execute` binds the image and loads no third-party code.
+                load_mods_and_mfg(|| {
+                    if std::env::var_os("DARNER_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+                        play::load_mfg();
+                    } else {
+                        play::load_mfg_from_menu();
+                    }
+                });
             }
-            // The mods folder is every path's, not only play's: a script that runs the
-            // title directly loads the same DLLs.
-            play::load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         #[cfg(windows)]
-        Command::ZipLogs => zip_logs(),
+        // The port source's zip (the Windows user name taken out of the logs) with DARNER_PORTED_ZIP_LOGS=1.
+        Command::ZipLogs => {
+            if std::env::var("DARNER_PORTED_ZIP_LOGS").is_ok_and(|v| v.trim() == "1") {
+                ziplogs::run()
+            } else {
+                zip_logs()
+            }
+        }
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present, validate, iterations, validate_framegen, lifecycle, frames, focus_wait, combined } => {
             let size = output
@@ -1136,6 +1168,10 @@ fn show_config() -> Result<()> {
             .as_ref()
             .map_or("(none)".into(), |p| p.display().to_string())
     );
+    // The display language (from the port source).
+    let tag = darner_core::i18n::language();
+    let lang_name = darner_core::i18n::language_name(tag).unwrap_or(tag);
+    println!("language    : {tag} ({lang_name})");
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
@@ -1183,6 +1219,30 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see darner.example.toml)"
     );
     Ok(all)
+}
+
+/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other DARNER switches do.
+fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::view_limit_from_env;
+
+    #[test]
+    fn view_limit_accepts_shell_whitespace() {
+        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    }
+
+    #[test]
+    fn view_limit_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(view_limit_from_env(value), None, "{value:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1431,4 +1491,32 @@ mod tests {
         assert!(super::Cli::try_parse_from(["darner", "preload", "--used", "--all"]).is_err());
     }
 
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{Cli, parse_budget_mb};
+    use clap::Parser;
+
+    #[test]
+    fn budget_parser_accepts_positive_values_without_shift_overflow() {
+        assert_eq!(parse_budget_mb("1").unwrap(), 1);
+        assert_eq!(parse_budget_mb("1048576").unwrap(), 1_048_576);
+        assert!(parse_budget_mb("0").is_err());
+        assert!(parse_budget_mb("1048577").is_err());
+        assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn run_budgets_reject_zero_and_values_above_one_tib() {
+        for option in ["--stream-budget", "--card-budget"] {
+            for value in ["0", "1048577"] {
+                let parsed = Cli::try_parse_from(["darner", "run", "game.exe", option, value]);
+                assert!(parsed.is_err(), "{option} {value} should be rejected");
+            }
+        }
+        assert!(
+            Cli::try_parse_from(["darner", "run", "game.exe", "--stream-budget", "1048576", "--card-budget", "1"]).is_ok()
+        );
+    }
 }

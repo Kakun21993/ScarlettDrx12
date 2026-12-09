@@ -54,10 +54,10 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 /// The AMD PC upscaler DLL (FidelityFX SDK 2.x, used for FSR 4 / FSR 3.1).
 const FSR_UPSCALER_FILE: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
-/// `DARNER_EXACT64` without ray tracing: the two programs CodeFloe issue 267 found right with it off.
+/// `DARNER_EXACT64` without ray tracing: the two programs old tracker #267 found right with it off.
 const EXACT64_NO_RT: &str = "71883e40620a567a+7168dd781ca7efb9";
 /// `DARNER_EXACT64` with ray tracing (F1 RAY TRACING software or hardware): all three. Left out,
-/// 34992f2b65a789a5 (the census names it CS_TemporalResolve1_Alpha) takes the ray-traced
+/// 34992f2b65a789a5 (the temporal resolve of the see-through layer) takes the ray-traced
 /// reflections off windows and other see-through surfaces (RTX 2080 Ti, hardware ray tracing,
 /// 2026-12-03: none on the house's windows without it, there again with it).
 const EXACT64_RT: &str = "1";
@@ -135,11 +135,14 @@ const SETTINGS: &[(&str, &str)] = &[
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),
-    // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (readmet3xt-lab's build 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
-    ("DARNER_TEXSPK_PASS_MS", "8"),
+    // A frame's texture passes within a budget together; helpers woken at each submission's start
+    // (the base, from its PR #13; its launcher sets 8 and 1). Since 2026-12-07 the
+    // budget is `auto`: it follows the frame's slack between 8 and 16 ms, the flat cap
+    // (DARNER_TEXSPK_AUTO_FLAT) on. Route at 2560x1440: frame mean 2.2 ms lower, frames over
+    // 40 ms 12 per 1000 against 31 under the doubled and tripled cap. `=8` restores the old one.
+    ("DARNER_TEXSPK_PASS_MS", "auto"),
     ("DARNER_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (readmet3xt-lab's build: cutscene worst second 74.8 -> 63.8 ms)
+    // The layer's threads a frame waits for, above normal priority (the base: cutscene worst second 74.8 -> 63.8 ms)
     ("DARNER_HELPER_PRIORITY", "1"),
     // The title's "highest" job threads held at normal, below the submitting thread and those
     // helpers; time critical (audio) kept: frame time in the heavy part of the Series S bench
@@ -191,12 +194,23 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_ANISO", "16"),
     // Pixel programs keep the console's early depth test
     ("DARNER_EARLY_DEPTH", "1"),
-    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
-    // Left out: the face-relocation compute and the heat-haze pass
-    ("DARNER_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // Nothing left out. The triangle clip's heap defragmentation (02384a60fda6f2d0,
+    // `vfx_triangleClip:CS_DefragHeap_ComputeRelocations`, which earlier notes call face
+    // relocation) was left out for its cost, 11.85 ms of the card a frame (2026-11-26) in the form
+    // whose host waves met by spinning; it is folded now (two console waves of a group of 128 as
+    // two host waves), which the CPU model finds exact (darner-shader `folded_tests`), at a cost
+    // not measured yet. The heat-haze and in-scattering pass (731a39171b568298) runs again too:
+    // it was left out for smeared blocks on character outlines (2026-11-26), whose cause was the
+    // glass's depth and motion written behind characters without the early depth test
+    // (DARNER_EARLY_DEPTH, on above since 2026-11-27); its own code needs no wave of 64 (three
+    // first-lane reads of values the same in every lane, no LDS).
+    // 2026-12-07: the heat-haze pass is left out again by default: route passes with it running
+    // showed flickering shadows here and there (the user; with it left out, and with all three
+    // restored passes left out, none; with only the defragmentation left out, still there).
+    ("DARNER_LEAVE_OUT", "731a39171b568298"),
     // Pipelines the title makes are written down, for `darner warm`
     ("DARNER_PIPELINE_BOOK", "1"),
-    // Memory stack (skornuta): texture slots left unused are given back, old command allocators
+    // Memory-stack patches: texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("DARNER_SLOT_EVICT", "1"),
     // Off (2026-11-30): the marks are a read of their buffer, a branch and an atomic write
@@ -235,7 +249,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // to a point on every card, Series S and X, RT on and off (#4028 #4055
     // #4012 #4024 #4038 #4058; none on .29.05), the fault the UNIFIED_ALIAS
     // note in shadow.rs describes. Their gain was 1 fps.
-    // A contributor's performance settings (CREDITS.md, the "scarlett" branch): the graphics-heap
+    // A contributor's performance settings (CREDITS.md): the graphics-heap
     // twin, 256-byte constant buffers at level 1, the watched write sites and shared texture copies.
     // Native 1440p DLAA city flights, RTX 5070, 2026-12-02: 16.3 fps against 14.1 (+15 %), the
     // same flicker counts, no deaths in 8 runs. Level 2 of CBV_ALIGN stays off (two deaths: the
@@ -244,14 +258,14 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_CBV_ALIGN", "1"),
     ("DARNER_WRITE_SITES", "auto"),
     // DARNER_ALIAS_SHARE is not a default any more: it removed the device (0x887A0001) at load on
-    // Windows 11 23H2 and on a 4080 SUPER on Windows 11 (CodeFloe #226, #230, #242; =0 reached the
+    // Windows 11 23H2 and on a 4080 SUPER on Windows 11 (old tracker #226, #230, #242; =0 reached the
     // world every time) for about 2 ms of card time a frame. Set it to 1 to try it.
-    // The rest of the Scarlett tree's defaults, the build the player played (2026-12-02): split
+    // The rest of a contributor's tree's defaults, the build the player played (2026-12-02): split
     // sending (mode 1), the present queue, the title's threads left to Windows' scheduler (its
     // `fast` mapping measured 4.7 ms a frame slower on an i9-13900K), and GPU writes into
     // non-coherent graphics memory not copied back. Flights 2026-12-02 (city route, two each):
     // 15.39/15.32 fps against 13.40/14.66 without them, flicker 11/29 against 23/27, no deaths.
-    // A player's report (Codeberg, 2026-12-02): SUBMIT_SPLIT=1 alone took submit-thread prep from
+    // A player's report (2026-12-02): SUBMIT_SPLIT=1 alone took submit-thread prep from
     // 43.4 to 27.3 ms over 32 minutes in the world, frames over 50 ms from 8.5/s to 2.2/s.
     // Split sending and the present queue are off again (user's play of the 79548f7e test build,
     // 2026-12-02): with them, distant trees flickered out now and then; `--set
@@ -265,7 +279,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // smeared and ghosting (#74, #41). City flights 2026-12-02: 15.22/14.31 fps against 15.29, no
     // deaths, recordings clean (no garbage on glass or cars). Part of the shader cache key.
     // Without ray tracing 34992f2b65a789a5 is left out: folded, it washed out the phone's screen and
-    // glass (CodeFloe issue 267, ray tracing off; the reporter's per-hash runs: the other two alone look right, it
+    // glass (old tracker #267, ray tracing off; the reporter's per-hash runs: the other two alone look right, it
     // alone does not). With ray tracing it stays ([`EXACT64_RT`]). `--set DARNER_EXACT64=1` folds
     // all three again.
     ("DARNER_EXACT64", EXACT64_NO_RT),
@@ -305,7 +319,7 @@ fn pc_ram_gb() -> Option<u64> {
 }
 
 /// Linux (Proton/Wine): the CPU mirrors (`DARNER_CARD_CPU_FILE`) go to tmpfs, `/dev/shm`, when
-/// the PC has more than [`LOW_RAM_GB`] of RAM and tmpfs has [`TMPFS_ROOM_GB`] free. Codeberg #144
+/// the PC has more than [`LOW_RAM_GB`] of RAM and tmpfs has [`TMPFS_ROOM_GB`] free. old tracker #144
 /// (RTX 5070 Ti, 32 GB, btrfs with zstd): ~3,800 mapped-shared mirror files on btrfs put 28-31% of
 /// the game's CPU in the kernel (btrfs_page_mkwrite spin locks, TLB-flush interrupts); on
 /// /dev/shm 12-15%, prep median/p90 32/105 -> 20/31 ms, fps p10 9.8 -> 21.7. Pages of a shared
@@ -386,6 +400,8 @@ const KEPT: &[&str] = &[
     "DARNER_VEHICLE_AUTO_CENTER",
     "DARNER_PROMPTS",
     "DARNER_VIEW_START_REMAINDER",
+    // (A profile, not a switch: `crate::port_profile` reads it from here too.)
+    crate::port_profile::PORT_PROFILE,
 ];
 
 /// The switch that turns [`auto_switches`] on (`DARNER_AUTO_SWITCHES=1`, in the settings file or
@@ -944,7 +960,7 @@ fn without_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// One game per Darner folder (CodeFloe #263): a second start while one runs ran a whole second
+/// One game per Darner folder (old tracker #263): a second start while one runs ran a whole second
 /// game on the same saves, settings and shader cache, and rewrote the cache's pipeline lists
 /// under the first. The first start holds a named mutex for its folder; another is refused with
 /// a line saying so. A restart (F1's, or the title starting itself again) waits for the run
@@ -1111,22 +1127,37 @@ const PRESETS: [&str; 7] = ["custom", "ultra", "low", "medium", "high", "veryhig
 /// (`DARNER_HW_RT=1`; the two never run together, crate `darner-gpu`, hwrt.rs). Not saved,
 /// those two lines of an older file stand.
 const RT: &str = "DARNER_MENU_RT";
-/// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the water light, the light,
-/// reflection and fog estimates, repainted textures, the gray shadow lift.
+/// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the light, reflection and fog
+/// estimates, repainted textures, the gray shadow lift ([`ULTRA_SET`]: the water light too).
 const ULTRA_OFF: &[&str] = &[
     "DARNER_BVH_BUILDER",
     "DARNER_HW_RT",
-    "DARNER_WATER_LIGHT",
     "DARNER_AMBIENT",
     "DARNER_AMBIENT_SPECULAR",
     "DARNER_AMBIENT_AIR",
     "DARNER_PAINTED_EVERY",
     "DARNER_SHADOW_LIFT",
 ];
+/// ... the switches it turns off that run when unset: the water light (crate `darner-gpu`,
+/// pipeline/make.rs) ...
+const ULTRA_SET: &[(&str, &str)] = &[("DARNER_WATER_LIGHT", "0")];
 /// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
 /// memory arenas, which go to the PC's memory past that) ...
+/// Under Wine, the default `DARNER_VRAM_BUDGET_MB`: the card's memory less 3 GB, never under 2048
+/// (what the host accepts). `None`: not on Wine, card unknown, a card of 2048 MB or less (no room
+/// to leave), or a value already set (settings file, `--set`, F1, a preset: those win); an
+/// empty value is AUTO and gets the default. NVIDIA's Linux driver does not move memory to system RAM.
+fn wine_vram_default(on_wine: bool, card_mb: Option<u64>, set: Option<&str>) -> Option<u64> {
+    let card = card_mb.filter(|&c| on_wine && c > 2048)?;
+    if set.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    Some(card.saturating_sub(3072).max(2048))
+}
+
 const ULTRA_MEMORY: &[(&str, &str)] = &[("DARNER_VRAM_BUDGET_MB", "6144"), ("DARNER_MEMORY_CARD_MB", "1536")];
-/// ... and the passes it leaves out: face relocation and heat haze (as the default does).
+/// ... and the passes it leaves out: the triangle heap's defragmentation and the heat haze
+/// (both run by default).
 const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
 
 /// The saved choices a safe start leaves out ([`safe_start`]).
@@ -1162,7 +1193,7 @@ fn safe_start() -> bool {
 }
 
 /// The version of the settings file this build writes (`SETTINGS_VERSION_KEY`).
-const SETTINGS_VERSION: u32 = 2;
+const SETTINGS_VERSION: u32 = 3;
 /// A `DARNER_MENU_` name: kept in the file by the menu, never a switch of the run.
 const SETTINGS_VERSION_KEY: &str = "DARNER_MENU_SETTINGS_VERSION";
 const UPDATE_CHECK: &str = "DARNER_UPDATE_CHECK";
@@ -1219,7 +1250,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_WATER_LIGHT",
         "DARNER_SHADOW_LIFT",
         "DARNER_PROBE_NEUTRAL",
-        // (Saved by F1 rows too: the v2 question took them away, codeberg #80.)
+        // (Saved by F1 rows too: the v2 question took them away, old tracker #80.)
         "DARNER_TEARING",
         "DARNER_SHARPEN",
         "DARNER_REFLEX",
@@ -1233,8 +1264,47 @@ fn players_own(key: &str) -> bool {
         "DARNER_NO_SCREEN_OVERLAY",
         "DARNER_NO_LENS_FLARE",
         "DARNER_NO_DOF",
+        "DARNER_WEATHER",
+        // (The player's rows of F1 for switches that had none: display, sound, controls, light.)
+        "DARNER_PACE",
+        "DARNER_KEEP_AWAKE",
+        "DARNER_PAUSE_IDLE_SECS",
+        "DARNER_DARK_TITLE",
+        "DARNER_DSP_GAIN",
+        "DARNER_DS_TRIGGERS",
+        "DARNER_DS_TRIGGER_STRENGTH",
+        "DARNER_DS_HAPTICS",
+        "DARNER_HID_PADS",
+        "DARNER_AMBIENT_CHROMA_SCRUB",
+        "DARNER_MIRROR_AMBIENT",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
+}
+
+/// What the reset of settings version 3 keeps: how the player plays (controls, pads, mouse and
+/// keys, sound, language of prompts), which card, and the housekeeping choices. The picture,
+/// the look, the stats panel and every engine switch go: this build's defaults replace them.
+fn kept_at_reset(key: &str) -> bool {
+    const PREFIXES: &[&str] = &["DARNER_MNK", "DARNER_MOUSE_", "DARNER_WHEEL_", "DARNER_MAP_DRAG_", "DARNER_PAD_", "DARNER_DS_"];
+    const NAMES: &[&str] = &[
+        "DARNER_ADAPTER",
+        UPDATE_CHECK,
+        "DARNER_CONTROLS",
+        "DARNER_NATIVE_MOUSE",
+        "DARNER_VEHICLE_AUTO_CENTER",
+        "DARNER_IME_ENGLISH",
+        "DARNER_PROMPTS",
+        "DARNER_GENERIC_PADS",
+        "DARNER_DUALSENSE",
+        "DARNER_HID_PADS",
+        "DARNER_KEY_STICK_MENU",
+        "DARNER_DSP_GAIN",
+        "DARNER_HUD_SIDE",
+        "DARNER_SHOW_CONSOLE",
+        "DARNER_KEEP_AWAKE",
+        "DARNER_PAUSE_IDLE_SECS",
+    ];
+    players_own(key) && (PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key))
 }
 
 /// What a settings file of `text` becomes for this build, and the lines taken
@@ -1256,7 +1326,7 @@ pub(crate) fn migrated(text: &str) -> Option<(String, Vec<String>)> {
     for line in text.lines() {
         match key_of(line) {
             Some(k) if k == SETTINGS_VERSION_KEY => {}
-            Some(k) if k.starts_with("DARNER_") && !players_own(&k) => gone.push(line.trim().to_owned()),
+            Some(k) if k.starts_with("DARNER_") && !kept_at_reset(&k) => gone.push(line.trim().to_owned()),
             _ => {
                 kept.push_str(line);
                 kept.push_str("\r\n");
@@ -1293,7 +1363,9 @@ fn migrate_settings(file: &Path) -> Vec<String> {
     let Some((new, gone)) = migrated(&text) else { return Vec::new() };
     // The player decides: asked once, with the lines named. "No" keeps every
     // line and only notes the version, so the question does not come again.
-    if !gone.is_empty() && !ask_reset(&gone) {
+    // Version 3 asks nothing: so much changed under the picture rows that every start of this
+    // build begins from its tested defaults (`DARNER_SETTINGS_ASK=1` brings the question back).
+    if !gone.is_empty() && std::env::var("DARNER_SETTINGS_ASK").as_deref() == Ok("1") && !ask_reset(&gone) {
         let mut same = text.clone();
         if !same.is_empty() && !same.ends_with('\n') {
             same.push_str("\r\n");
@@ -1315,7 +1387,7 @@ fn migrate_settings(file: &Path) -> Vec<String> {
         return Vec::new();
     }
     let mut said = vec![format!(
-        "Settings updated for this version: {} engine switch line(s) were removed so the tested defaults apply (your file as it was: darner-settings.txt.before-v{SETTINGS_VERSION}):",
+        "Settings reset for this version: {} line(s) were removed so the tested defaults apply; controls and input choices are kept (your file as it was: darner-settings.txt.before-v{SETTINGS_VERSION}):",
         gone.len()
     )];
     said.extend(gone.iter().map(|l| format!("  {l}")));
@@ -1360,7 +1432,7 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         // Quote marks around a value, or one left at its end, are not part of it: lines copied
         // from a chat came as `DARNER_X="1"`, and `DARNER_HEAP_TWIN=0'` turned the switch to
         // an unknown value with nothing said (linze07, 2026-12-03).
-        .map(|(k, v)| (k.trim().to_owned(), v.trim().trim_matches(['"', '\'', '`']).trim().to_owned()))
+        .map(|(k, v)| (darner_core::renamed::new_name(k.trim()), v.trim().trim_matches(['"', '\'', '`']).trim().to_owned()))
         .filter(|(k, _)| {
             k.starts_with("DARNER_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         })
@@ -1538,13 +1610,35 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             _ => {}
         }
     }
-    // (`--set VICTORY_X=1`, the name from before the rename, sets `DARNER_X`: scripts keep working.)
+    // The test build's defaults (`DARNER_TEST_PROFILE=0`: none): the switches under test, under what
+    // the player saved, the environment and `--set`, so that the bare exe runs as the test runs do.
+    if !cfg!(test) && std::env::var("DARNER_TEST_PROFILE").as_deref() != Ok("0") {
+        for (k, v) in TEST_PROFILE {
+            // A start from the menu's restart inherits what the start before it set: a value that is
+            // the profile's own is not the player's, or every other start would run without the profile.
+            let own = std::env::var(k).map_or(true, |had| had == *v);
+            if saved(k).is_none() && own {
+                s.insert((*k).to_owned(), (*v).to_owned());
+            }
+        }
+        println!("settings       test profile: {} switches of the test build on by default (DARNER_TEST_PROFILE=0: off)", TEST_PROFILE.len());
+    }
+    // (`--set` with a name from before a rename sets the new name: scripts keep working.)
     let more: Vec<String> = o.more.iter().map(|m| darner_core::renamed::new_names(m)).collect();
     for (k, v) in more.iter().filter_map(|m| m.split_once('=')) {
         if k.trim() == "DARNER_TEXTURE_ROOM_PERCENT" {
             s.remove("DARNER_FRAMEGEN_ROOM_RESERVE");
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
+    }
+    // `DARNER_PORT_PROFILE=1`: the port source's default switches, over the built-in defaults,
+    // under what the player set (`crate::port_profile`, docs/port-profile.md).
+    if crate::port_profile::wanted(menu, &more, std::env::var(crate::port_profile::PORT_PROFILE).ok().as_deref()) {
+        let reflex_theirs = saved("DARNER_REFLEX").is_some()
+            || o.reflex != "off"
+            || more.iter().filter_map(|m| m.split_once('=')).any(|(k, _)| k.trim() == "DARNER_REFLEX");
+        let machine = crate::port_profile::Machine::this();
+        crate::port_profile::apply(&mut s, menu, &more, series_s, reflex_theirs, streamline, &machine);
     }
     if s.get("DARNER_REFLEX").is_some_and(|v| matches!(v.as_str(), "" | "off")) {
         s.remove("DARNER_REFLEX");
@@ -1554,10 +1648,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         for k in ULTRA_OFF {
             s.remove(*k);
         }
+        for (k, v) in ULTRA_SET {
+            s.insert((*k).to_owned(), (*v).to_owned());
+        }
         s.insert("DARNER_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
         // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
         // (A limit the player saved stays theirs: on a card of 32 GB ULTRA's 6 GB read as
-        // "VIDEO MEMORY FULL 6.0 OF 6.0" with nothing to change it, codeberg #10.)
+        // "VIDEO MEMORY FULL 6.0 OF 6.0" with nothing to change it, old tracker #10.)
         for (k, v) in ULTRA_MEMORY {
             // F1 writes AUTO as an empty value, distinct from an unsaved row.
             if *k == "DARNER_VRAM_BUDGET_MB" && saved(k) == Some("") {
@@ -1676,10 +1773,10 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 const LOG_PREFIX: &str = "darner-play-";
 
 /// The stamp of a log name of ours, or of one from before: `play-` until
-/// 2026-11-27, then `victory-nvidia-play-` until the name was Darner (the
-/// folder carried over keeps them). `None` for other files.
+/// 2026-11-27, then the old name's (`darner_core::renamed::old::LOG_PREFIX`) until the name was
+/// Darner (the folder carried over keeps them). `None` for other files.
 fn log_stamp(name: &str) -> Option<&str> {
-    [LOG_PREFIX, "victory-nvidia-play-", "play-"].iter().find_map(|prefix| name.strip_prefix(prefix))
+    [LOG_PREFIX, darner_core::renamed::old::LOG_PREFIX, "play-"].iter().find_map(|prefix| name.strip_prefix(prefix))
 }
 
 /// Preparation can fail before the tracing subscriber has a log file.
@@ -1926,12 +2023,78 @@ fn amd_loss_guard(guard: Option<&str>, upload_heaps: impl FnOnce() -> bool) -> V
     }
 }
 
+/// The switches a test build starts with (`settings`): the bench configuration and what is under test.
+/// The picture and comfort choices a start has when the player saved none of their own: what
+/// the build was play-tested with (native 2560x1440 through DLAA, hardware ray tracing, high
+/// textures, no frame generation). Under the saved file, see `play`.
+const PLAY_DEFAULTS: &[(&str, &str)] = &[
+    ("DARNER_MENU_CONSOLE", "series-x"),
+    ("DARNER_MENU_PRESET", "custom"),
+    ("DARNER_MENU_RES", "1080to1440"),
+    ("DARNER_MENU_DLSS", "dlaa"),
+    ("DARNER_MENU_FRAMEGEN", "0"),
+    ("DARNER_MENU_FG_TYPE", "auto"),
+    ("DARNER_MENU_RT", "hardware"),
+    ("DARNER_TEXTURE_QUALITY", "high"),
+    ("DARNER_REFLEX", "boost"),
+    ("DARNER_GPU_UPLOAD", "0"),
+    ("DARNER_AMBIENT", "0.8"),
+    ("DARNER_AMBIENT_AIR", "1"),
+    ("DARNER_WATER_LIGHT", "1"),
+    ("DARNER_NO_VIGNETTE", "1"),
+    ("DARNER_NO_AIM_VIGNETTE", "1"),
+    ("DARNER_NO_SCREEN_GRADIENT", "1"),
+    ("DARNER_NO_SCREEN_OVERLAY", "1"),
+    ("DARNER_NO_LENS_FLARE", "1"),
+    ("DARNER_NO_DOF", "1"),
+];
+
+const TEST_PROFILE: &[(&str, &str)] = &[
+    ("DARNER_PORTED_CORE_UPLOAD", "1"),
+    ("DARNER_PORTED_CORE_TRACK", "1"),
+    ("DARNER_PORTED_CORE_READBACK", "1"),
+    ("DARNER_PORTED_CORE_RECORD", "1"),
+    ("DARNER_PORTED_CORE_CONST", "1"),
+    ("DARNER_PORTED_CORE_DESC", "1"),
+    ("DARNER_HEAP_TWIN", "0"),
+    ("DARNER_LEAVE_OUT", "a1b20bc47e3c9597,e8c962358d862e3f,17829ac71aab4e8d,afeea48bbb9913ad"),
+    ("DARNER_MEMORY_REPORT", "1"),
+    ("DARNER_PORTED_OWNED_MEMORY", "1"),
+    ("DARNER_PORTED_CORE_OWNED_READS", "1"),
+    ("DARNER_PORTED_CORE_HOOKS", "heap+wcheap+const+phases"),
+    ("DARNER_PORTED_CORE_SUBMIT", "1"),
+    ("DARNER_PORTED_CORE_RTMEM", "1"),
+    ("DARNER_PORTED_CORE_FINDCACHE", "1"),
+    ("DARNER_PORTED_STALL_S", "10"),
+    ("DARNER_PORTED_BY_HASH", "1"),
+    ("DARNER_PORTED_COUNTED_LOOPS", "1"),
+    ("DARNER_PORTED_FIXED", "1"),
+    ("DARNER_INDIRECT_DIRECT", "1"),
+    ("DARNER_PORTED_SPLIT", "1"),
+    ("DARNER_VIEW_START_FAST", "1"),
+    ("DARNER_PORTED_USE_POOL", "1"),
+    ("DARNER_HW_RT_RESERVED", "1"),
+    ("DARNER_AHEAD_CLASSES", "1"),
+    ("DARNER_DENORMALS", "flush"),
+    ("DARNER_WC_KEEP", "1"),
+    ("DARNER_PHOTO_WAIT", "1"),
+    ("DARNER_PREMAKE_DRAWN", "1"),
+    ("DARNER_HEAP_ONE", "1"),
+    ("DARNER_STALL_SAMPLE_MS", "250"),
+];
+
 /// Whether the game's card has GPU upload heaps, asked by a process of our own (`darner
-/// hardware-rt`, as [`card_has_hardware_rt`]). `false` when it cannot tell.
+/// hardware-rt`, as [`card_has_hardware_rt`]). `false` when it cannot tell. `gpu_upload` is
+/// `DARNER_GPU_UPLOAD` from the settings (`0`: taken away for testing), passed on so that the
+/// question is answered as the game's host will answer it.
 #[cfg(windows)]
-fn card_has_upload_heaps() -> bool {
+fn card_has_upload_heaps(gpu_upload: Option<&str>) -> bool {
     let Ok(program) = std::env::current_exe() else { return false };
-    std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    if let Some(v) = gpu_upload {
+        command.env("DARNER_GPU_UPLOAD", v);
+    }
+    command
         .arg("hardware-rt")
         .env_remove("DARNER_LOG_FILE")
         .stdin(std::process::Stdio::null())
@@ -1941,7 +2104,7 @@ fn card_has_upload_heaps() -> bool {
 }
 
 #[cfg(not(windows))]
-fn card_has_upload_heaps() -> bool {
+fn card_has_upload_heaps(_gpu_upload: Option<&str>) -> bool {
     false
 }
 
@@ -2132,31 +2295,6 @@ pub(crate) fn load_mfg_from_menu() {
     }
     if let Some(dll) = mfg_dll() {
         load_mfg_dll(&dll);
-    }
-}
-
-/// Loads every mod DLL of `%LOCALAPPDATA%\darner\mods`, by name, after MFG Unlocker's own
-/// slot: mods that are not it, in their own place, each named in the log. A DLL that does not
-/// load says so and costs the run nothing.
-pub(crate) fn load_mods() {
-    let Some(dir) = home().ok().map(|h| h.join("mods")) else {
-        return;
-    };
-    let Ok(listed) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    let mut dlls: Vec<PathBuf> = listed
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
-        .collect();
-    dlls.sort();
-    for dll in dlls {
-        let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match darner_hle::streamline::load_mod(&format!("mod {name} (darner\\mods)"), &dll) {
-            Ok(()) => println!("Mod {name} loaded ({}).", dll.display()),
-            Err(code) => println!("Mod {name} did not load (Windows error {code}): running without it."),
-        }
     }
 }
 
@@ -2400,7 +2538,7 @@ fn mod_dlls(here: &Path) -> Vec<String> {
 }
 
 /// RAM and page file together, in GB, that the game needs at least: while it runs
-/// readmet3xt-lab's test PC commits about 48 GB in all (31 GB of RAM, the rest in its page
+/// the base's test PC commits about 48 GB in all (31 GB of RAM, the rest in its page
 /// file), and past Windows' limit allocations fail and the title stops ("Failed to
 /// allocate ...").
 const MEMORY_NEEDED_GB: u64 = 52;
@@ -2430,7 +2568,7 @@ fn page_files_most_mb(files: &[String]) -> Option<u64> {
 /// The warning before a start where Windows can give programs less memory than
 /// [`MEMORY_NEEDED_GB`] (`ram` bytes, the page files as [`page_files_most_mb`]
 /// reads them); `None` where there is enough or Windows manages the page file's size.
-/// (readmet3xt-lab's build 0.2.0-pre.4's launcher asks before Play; this one says so and starts,
+/// (the base's launcher asks before Play; this one says so and starts,
 /// since its restarts open a console of their own where a question would wait.)
 fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
     let most_mb = page_files_most_mb(files)?;
@@ -2672,6 +2810,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     #[cfg(windows)]
     offer_auto_detect(&home);
     let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // The build's own picture defaults stand under what the player saved: a line of the file
+    // (an empty one too: F1's "unset") wins, as does `DARNER_PLAY_DEFAULTS=0`.
+    if !cfg!(test) && std::env::var("DARNER_PLAY_DEFAULTS").as_deref() != Ok("0") {
+        let own: Vec<(String, String)> = PLAY_DEFAULTS
+            .iter()
+            .filter(|(k, _)| !menu.iter().any(|(had, _)| had == k))
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        menu.splice(0..0, own);
+    }
     // After the settings file is read: its `DARNER_UPDATE_CHECK=0` (and `--set`'s) count too.
     let update_check = std::env::var(UPDATE_CHECK).ok();
     check_for_update(update_check_off(&menu, &o.more, update_check.as_deref()));
@@ -2721,7 +2869,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     for line in auto_switches(&mut s, &menu, o) {
         println!("{line}");
     }
-    // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1 and contributors, GPL-3.0): the
+    // Mouse and keyboard (F1, MOUSE AND KEYBOARD; a contributor's fork, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
     // DARNER_MNK_BINDINGS already set (--set) names another file.
     if s.get("DARNER_MNK").is_some_and(|v| v == "1") && !s.contains_key("DARNER_MNK_BINDINGS") {
@@ -2730,6 +2878,23 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         if file.is_file() {
             println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
             s.insert("DARNER_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
+        }
+    }
+    // Under Wine a default video memory budget (L8), unless the settings hold one (a preset, the
+    // settings file or `--set`). The environment is not asked: `prepare` clears every DARNER_* that
+    // is not in the settings, so a value there never reaches the title, and after a restart from
+    // F1 it is the last start's own default.
+    // The card is `hardware_adapter()`'s: it honours DARNER_ADAPTER from the environment only, not
+    // one set in the settings file or `--set` (then the largest card with a monitor may be read).
+    if crate::on_wine() {
+        let card_mb = darner_shader::emit::host::hardware_adapter().map(|(_, _, bytes)| bytes >> 20);
+        let set = s.get("DARNER_VRAM_BUDGET_MB").map(String::as_str);
+        if let Some(budget) = wine_vram_default(true, card_mb, set) {
+            println!(
+                "Wine: video memory budget {budget} MB on a card of {} MB (set it with --set DARNER_VRAM_BUDGET_MB=<MB>, or that line in darner-settings.txt): NVIDIA's Linux driver does not move memory out to system RAM, and Darner has used up to 3 GB past its budget under Proton.",
+                card_mb.unwrap_or(0)
+            );
+            s.insert("DARNER_VRAM_BUDGET_MB".to_owned(), budget.to_string());
         }
     }
     // FSR 3 / PC FSR 4: AMD's files, asked for only where they would be used.
@@ -2782,7 +2947,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && darner_hle::streamline::adapter_name().is_some_and(|c| amd_card(&c))
     {
         let guard = s.get("DARNER_AMD_LOSS_GUARD").cloned().or_else(|| std::env::var("DARNER_AMD_LOSS_GUARD").ok());
-        for (k, v) in amd_loss_guard(guard.as_deref(), card_has_upload_heaps) {
+        // (`DARNER_GPU_UPLOAD=0`, for testing: the guard sees the card as the game will.)
+        let gpu_upload = s.get("DARNER_GPU_UPLOAD").cloned().or_else(|| std::env::var("DARNER_GPU_UPLOAD").ok());
+        for (k, v) in amd_loss_guard(guard.as_deref(), || card_has_upload_heaps(gpu_upload.as_deref())) {
             s.insert(k.to_owned(), v.to_owned());
             println!("{}", tr_format("play.amd_loss_guard", &[&k, &v]));
         }
@@ -2858,16 +3025,33 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside darner.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
+    // `DARNER_...` variables set before this start are cleared below, so a launcher that passes
+    // switches that way would be ignored without a word (#298): one line names them. Not on a
+    // restart, whose variables are the start before it's.
+    let (leftover, lost) = leftovers(
+        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned()))),
+        &s,
+    );
+    let lost_line = if lost.is_empty() || relaunched() {
+        String::new()
+    } else {
+        let line = format!(
+            "Not passed to the game, set in the environment before this start: {}. Give switches with --set NAME=VALUE or in {}.",
+            lost.join(", "),
+            menu_file.display()
+        );
+        println!("{line}");
+        format!("# {line}\n")
+    };
     let note_lines: String = no_dlss_note.lines().map(|l| format!("# {l}\n")).collect();
     for l in no_dlss_note.lines() {
         println!("{l}");
     }
-    std::fs::write(&log, format!("# console={console} build=release version={} switches: {}\n{mods_line}{note_lines}", darner_hle::start_notice::BUILD, line.join(" ")))
+    std::fs::write(&log, format!("# console={console} build=release version={} switches: {}\n{mods_line}{lost_line}{note_lines}", darner_hle::start_notice::BUILD, line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("DARNER_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
-    let leftover = leftovers(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
     // SAFETY: the first thing this process does: no other thread of ours runs yet.
     unsafe {
         for k in leftover {
@@ -2983,9 +3167,21 @@ fn restart_args(o: &Play) -> String {
 /// The `DARNER_...` variables to clear: every one but the kept paths.
 /// Names compare without case, as Windows reads them: a differently cased
 /// leftover would survive the clearing and still answer the settings'
-/// lookups.
-fn leftovers(names: impl Iterator<Item = String>) -> Vec<String> {
-    names.filter(|k| stale_switch(k)).collect()
+/// lookups. With them, the ones the game will not see as they were given
+/// (#298): not among `settings` (this start's switches, `--set` and
+/// darner-settings.txt included), or set there to another value, which is
+/// named.
+fn leftovers(vars: impl Iterator<Item = (String, String)>, settings: &BTreeMap<String, String>) -> (Vec<String>, Vec<String>) {
+    let (mut clear, mut lost) = (Vec::new(), Vec::new());
+    for (name, value) in vars.filter(|(k, _)| stale_switch(k)) {
+        match settings.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+            None => lost.push(name.clone()),
+            Some((_, v)) if *v != value => lost.push(format!("{name} (this start sets {v})")),
+            Some(_) => {}
+        }
+        clear.push(name);
+    }
+    (clear, lost)
 }
 
 /// Whether the console window is this start's own: no other process is in it (a double
@@ -3109,7 +3305,8 @@ mod tests {
         assert!(off("DARNER_UPDATE_CHECK=1\r\nDARNER_UPDATE_CHECK=\r\n", &[], Some("0")));
         assert!(!off("DARNER_UPDATE_CHECK=1\r\n", &[], Some("0")));
         assert!(off("DARNER_UPDATE_CHECK=0\r\n", &[], Some("1")));
-        assert!(off("", &["VICTORY_UPDATE_CHECK=0"], None));
+        let old_name = format!("{}UPDATE_CHECK=0", darner_core::renamed::old::PREFIXES[0].0);
+        assert!(off("", &[old_name.as_str()], None));
         assert!(!off("DARNER_UPDATE_CHECK=0\r\n", &["DARNER_UPDATE_CHECK=1"], None));
         assert!(off("DARNER_UPDATE_CHECK=1\r\nDARNER_UPDATE_CHECK=0\r\n", &[], None));
     }
@@ -3124,7 +3321,7 @@ mod tests {
             names.push(format!("play-202611{day}-120000-1.log"));
         }
         for day in 27..30 {
-            names.push(format!("victory-nvidia-play-202611{day}-120000-1.log"));
+            names.push(format!("{}202611{day}-120000-1.log", darner_core::renamed::old::LOG_PREFIX));
         }
         for hour in 10..13 {
             names.push(format!("{LOG_PREFIX}20261202-{hour}0000-1.log"));
@@ -3196,26 +3393,17 @@ mod tests {
     }
 
     #[test]
-    fn an_older_settings_file_loses_its_engine_switches_once() {
-        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_TEX_PARK=\r\nDARNER_AMBIENT=0.8\r\nDARNER_RELAY=2\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\n";
+    fn an_older_settings_file_is_reset_once_and_keeps_the_controls() {
+        let old = "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\nDARNER_AMBIENT=0.8\r\nDARNER_CONTROLS=gamepad\r\nDARNER_PAD_BUTTONS=a\r\nDARNER_UPDATE_CHECK=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n";
         let (new, gone) = migrated(old).unwrap();
-        assert_eq!(
-            new,
-            "# Saved\r\nDARNER_MENU_RES=1440\r\nDARNER_AMBIENT=0.8\r\nDARNER_TEXTURE_QUALITY=half\r\nDARNER_PANEL_SEE=25\r\nDARNER_UPDATE_CHECK=0\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
-        );
-        assert_eq!(gone, ["DARNER_ALIAS_TARGETS=0", "DARNER_TEX_PARK=", "DARNER_RELAY=2"]);
+        assert_eq!(new, "# Saved\r\nDARNER_CONTROLS=gamepad\r\nDARNER_PAD_BUTTONS=a\r\nDARNER_UPDATE_CHECK=0\r\nDARNER_MENU_SETTINGS_VERSION=3\r\n");
+        assert_eq!(gone, ["DARNER_MENU_RES=1440", "DARNER_ALIAS_TARGETS=0", "DARNER_AMBIENT=0.8"]);
         assert!(migrated(&new).is_none());
-        // Set by hand again afterwards: the player's line stays.
-        assert!(migrated(&format!("{new}DARNER_ALIAS_TARGETS=0\r\n")).is_none());
-        // A file of version 1 (the test build's question) is asked once more: the rule is wider now.
-        let (again, more) = migrated("DARNER_MENU_SETTINGS_VERSION=1\r\nDARNER_THIN=1\r\nDARNER_MENU_RT=off\r\n").unwrap();
-        assert_eq!((again.as_str(), more), ("DARNER_MENU_RT=off\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n", vec!["DARNER_THIN=1".to_owned()]));
+        // Chosen again afterwards: the player's lines stay.
+        assert!(migrated(&format!("{new}DARNER_MENU_RES=1440\r\nDARNER_ALIAS_TARGETS=0\r\n")).is_none());
         // Nothing to take out: only the version is added.
-        let (plain, none) = migrated("DARNER_MENU_RES=1440\r\nDARNER_LOG=warn,darner_gpu::streamline=info\r\n").unwrap();
-        assert_eq!(
-            plain,
-            "DARNER_MENU_RES=1440\r\nDARNER_LOG=warn,darner_gpu::streamline=info\r\nDARNER_MENU_SETTINGS_VERSION=2\r\n"
-        );
+        let (plain, none) = migrated("DARNER_CONTROLS=gamepad\r\n").unwrap();
+        assert_eq!(plain, "DARNER_CONTROLS=gamepad\r\nDARNER_MENU_SETTINGS_VERSION=3\r\n");
         assert!(none.is_empty());
     }
 
@@ -3578,11 +3766,31 @@ mod tests {
             "OTHER_DARNER",
             "darner_lowercase",
         ];
-        let gone = leftovers(names.into_iter().map(String::from));
+        let (gone, _) = leftovers(names.into_iter().map(|n| (n.to_owned(), "1".to_owned())), &BTreeMap::new());
         assert_eq!(
             gone,
             ["darner_framegen", "Darner_Fps", "darner_lowercase"]
         );
+    }
+
+    /// #298: a switch set in the environment that this start does not set, or sets to
+    /// another value, is named; one it sets alike, a kept path and other names are not.
+    #[test]
+    fn switches_from_the_environment_the_game_will_not_see_are_named() {
+        let vars = [
+            ("DARNER_HW_RT", "1"),
+            ("darner_fps", "60"),
+            ("DARNER_DLSS", "quality"),
+            ("DARNER_GAME_DIR", r"D:\game"),
+            ("PATH", "x"),
+        ];
+        let settings = BTreeMap::from([
+            ("DARNER_FPS".to_owned(), "0".to_owned()),
+            ("DARNER_DLSS".to_owned(), "quality".to_owned()),
+        ]);
+        let (clear, lost) = leftovers(vars.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())), &settings);
+        assert_eq!(clear, ["DARNER_HW_RT", "darner_fps", "DARNER_DLSS"]);
+        assert_eq!(lost, ["DARNER_HW_RT", "darner_fps (this start sets 0)"]);
     }
 
     #[test]
@@ -3763,6 +3971,7 @@ DARNER_MENU_ULTRA=1
             assert!(!s.contains_key(*k), "{k} still set");
         }
         assert_eq!(get("DARNER_LEAVE_OUT"), Some(ULTRA_LEAVE_OUT));
+        assert_eq!(get("DARNER_WATER_LIGHT"), Some("0"));
         assert_eq!((get("DARNER_VRAM_BUDGET_MB"), get("DARNER_MEMORY_CARD_MB")), (Some("6144"), Some("1536")));
         assert_eq!(get("DARNER_MENU_ULTRA"), Some("1"));
         // Off, the rows count again.
@@ -3792,6 +4001,21 @@ DARNER_MENU_ULTRA=1
         assert_eq!(saved.get(limit).map(String::as_str), Some("8192"));
         let cli = run("DARNER_VRAM_BUDGET_MB=\n", Some("10240"));
         assert_eq!(cli.get(limit).map(String::as_str), Some("10240"));
+    }
+
+    #[test]
+    fn wine_vram_budget_default() {
+        assert_eq!(wine_vram_default(false, Some(16384), None), None);
+        assert_eq!(wine_vram_default(true, None, None), None);
+        assert_eq!(wine_vram_default(true, Some(16384), None), Some(13312));
+        assert_eq!(wine_vram_default(true, Some(16384), Some("12000")), None);
+        assert_eq!(wine_vram_default(true, Some(16384), Some("")), Some(13312));
+        assert_eq!(wine_vram_default(true, Some(4096), None), Some(2048));
+        assert_eq!(wine_vram_default(true, Some(2048), None), None);
+        // A preset's value stays in the map: it is "set", so the default is not taken.
+        let menu = parse_menu("DARNER_MENU_PRESET=ultra\n");
+        let s = settings(&options(), &menu, Some(Path::new("sdk"))).0;
+        assert_eq!(wine_vram_default(true, Some(16384), s.get("DARNER_VRAM_BUDGET_MB").map(String::as_str)), None);
     }
 
     #[test]
@@ -3864,6 +4088,28 @@ DARNER_MENU_ULTRA=1
         o.framegen_ready = true;
         let (s, _) = settings(&o, &[], None);
         assert!(!s.contains_key("DARNER_FSR_FRAMEGEN") && !s.contains_key("DARNER_FRAMEGEN_X"));
+    }
+
+    #[test]
+    fn the_port_profile_sets_its_switches_under_the_players() {
+        let mut o = options();
+        o.more = vec!["DARNER_PORT_PROFILE=1".to_owned(), "DARNER_PORTED_INPUT=0".to_owned()];
+        let menu = vec![("DARNER_WINDOWS_BAR_MB".to_owned(), "0".to_owned())];
+        let (s, _) = settings(&o, &menu, Some(Path::new("sl")));
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("DARNER_PORTED_SHADERS"), Some("1"));
+        assert_eq!(get("DARNER_SCENE_POOL_MB"), Some("2048"));
+        assert_eq!(get("DARNER_REFLEX"), Some("on"));
+        assert_eq!(get("DARNER_PORTED_INPUT"), Some("0"));
+        assert_eq!(get("DARNER_WINDOWS_BAR_MB"), Some("0"));
+        // Built-in defaults the profile does not touch stay.
+        // (the built-in value itself, whatever it is: `SETTINGS`)
+        let built_in = SETTINGS.iter().find(|(k, _)| *k == "DARNER_LEAVE_OUT").map(|&(_, v)| v);
+        assert!(built_in.is_some());
+        assert_eq!(get("DARNER_LEAVE_OUT"), built_in);
+        // Off: nothing of it.
+        let (s, _) = settings(&options(), &[], None);
+        assert!(!s.contains_key("DARNER_PORTED_SHADERS") && !s.contains_key("DARNER_PORT_PROFILE"));
     }
 
     #[test]
@@ -3986,7 +4232,8 @@ DARNER_MENU_ULTRA=1
             assert_eq!(settings["DARNER_FRAMEGEN_X"], expected);
         }
         let menu = parse_menu("DARNER_MENU_FRAMEGEN=2\nDARNER_FRAMEGEN_X=4\n");
-        for key in ["DARNER_FRAMEGEN_X", "VICTORY_FRAMEGEN_X"] {
+        let old_key = format!("{}FRAMEGEN_X", darner_core::renamed::old::PREFIXES[0].0);
+        for key in ["DARNER_FRAMEGEN_X", old_key.as_str()] {
             opts.more = vec![format!("{key}=5")];
             let (settings, _) = settings(&opts, &menu, sdk);
             assert_eq!(settings["DARNER_FRAMEGEN_X"], "5");
@@ -4163,7 +4410,7 @@ DARNER_MENU_S_RES=360
     #[test]
     fn an_explicit_texture_room_limit_is_not_marked_as_a_frame_generation_reserve() {
         let mut o = options();
-        o.more = vec!["VICTORY_TEXTURE_ROOM_PERCENT=92".to_owned()];
+        o.more = vec![format!("{}TEXTURE_ROOM_PERCENT=92", darner_core::renamed::old::PREFIXES[0].0)];
         let (s, _) = settings(&o, &[], Some(Path::new(r"C:\nvidia")));
         assert_eq!(s.get("DARNER_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("92"));
         assert!(!s.contains_key("DARNER_FRAMEGEN_ROOM_RESERVE"));

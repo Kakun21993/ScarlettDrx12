@@ -373,7 +373,7 @@ fn modules_in_window(lowest: usize, highest: usize) -> Vec<String> {
 /// `MiFindEmptyAddressRange`) holding the process's address-space lock; the
 /// graphics kernel's memory manager (`dxgmms2`), waiting for that lock under
 /// its own, held up every program's GPU allocations behind it, and the PC
-/// needed its power button (a kernel dump, TrustNo1-Coder's project #3765,
+/// needed its power button (a kernel dump, old tracker #3765,
 /// also #2737). A walk of the regions (`VirtualQueryEx`, a few hundred) holds
 /// no lock that long, and an address given to the system is not searched for:
 /// with it, the same saved library started twice on the reporter's PC.
@@ -552,10 +552,23 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
-    let asked_kind = kind;
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
+        // A commit in views left uncommitted (`DARNER_PLACEHOLDER_LAZY`):
+        // all in them, recorded and left to the first touches; else through
+        // us, so that the section's record has it.
+        if kind & MEM_COMMIT != 0 {
+            if uncommitted::defer_commit(base as usize, size, kind & !PAGES_64K, protect & HOST_PROTECTION) {
+                return base;
+            }
+            uncommitted::commit_range(base as usize, size, darner_gpu::alias_pool::By::TitleCommit);
+        }
         materialize_for(base as usize, size, Touch::TitleCall);
+    }
+    // A pool that may become card memory needs the host device: made here, before the window's
+    // gate below is taken (making it takes that gate alone; `darner_gpu::rebar_pool::warm`).
+    if base.is_null() {
+        darner_gpu::rebar_pool::warm(size, protect);
     }
     // A reservation that picks its place waits while the window is held for NVIDIA's
     // libraries (`DARNER_DLSS_WINDOW_HOLD=1`, #238).
@@ -570,11 +583,13 @@ pub extern "system" fn XMemVirtualAlloc(
         && let Some(at) = private_heap(size)
     {
         note_protection(protect, kind, flags, at, size);
+        census_allocated(at, size, darner_gpu::poolcensus::How::GraphicsHeap, kind, flags, protect, false);
         return at as *mut c_void;
     }
     // One of its parts made: already there (its protection is noted).
     if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
         note_gpu_protection(base as usize, size, protect);
+        darner_gpu::poolcensus::part(base as usize, size, protect);
         return base;
     }
     let (lowest, highest) = address_range(flags);
@@ -607,9 +622,14 @@ pub extern "system" fn XMemVirtualAlloc(
             note_gpu_protection(base as usize, size, asked);
             // (The 32-bit heap's parts are given their protection here.)
             noncoherent_no_back(asked as u64, flags, base as usize, size);
+            // The part's own labels, beside the reservation's (the port source's
+            // `darner_gpu::regions`).
+            darner_gpu::regions::reserved(base as usize, size, kind, flags, asked, true);
+            darner_gpu::poolcensus::part(base as usize, size, asked);
         }
         return base;
     }
+    let asked_kind = kind;
     // The write-combined heap only reserved, committed as the title
     // allocates from it (`DARNER_WC_ON_DEMAND=1`, `crate::wcdemand`).
     let on_demand = crate::wcdemand::on_demand(base.is_null(), kind, flags, asked);
@@ -672,12 +692,37 @@ pub extern "system" fn XMemVirtualAlloc(
             )
         }
     };
-    let mut at = if constrained && refuse_for_test(size) { std::ptr::null_mut() } else { allocate(kind) };
+    // The title's large write-combined pool that is reserved and committed at once, as card
+    // memory the CPU maps (`DARNER_REBAR_POOLS=1`, `darner_gpu::rebar_pool`): its address is ours
+    // to choose, nothing watches its writes and no copy of it is made. A miss reserves it as
+    // before.
+    let rebar_at = (constrained
+        && darner_gpu::rebar_pool::asked()
+        && asked_kind & MEM_RESERVE != 0
+        && asked_kind & MEM_COMMIT != 0
+        && asked_kind & (MEM_RESERVE_PLACEHOLDER | MEM_REPLACE_PLACEHOLDER) == 0
+        && !placeholder
+        && asked & 0x400 != 0
+        && (darner_gpu::rebar_pool::LEAST..=darner_gpu::rebar_pool::MOST).contains(&size))
+    .then(|| darner_gpu::rebar_pool::make(lowest, highest, size, align))
+    .flatten();
+    let mut at = if let Some(pool) = rebar_at {
+        pool as *mut c_void
+    } else if constrained && refuse_for_test(size) {
+        std::ptr::null_mut()
+    } else {
+        allocate(kind)
+    };
     if at.is_null() && constrained {
         let error = std::io::Error::last_os_error();
         let (gap, runs) = largest_free_gap(lowest, highest);
         let spare = release_title_spare();
         if spare {
+            at = allocate(kind);
+        }
+        // The port source's low-4 GiB cushion (`DARNER_PORTED_LOW4G_CUSHION=1`), given
+        // back for a 32-bit request that still does not fit.
+        if at.is_null() && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
             at = allocate(kind);
         }
         tracing::warn!(
@@ -720,7 +765,7 @@ pub extern "system" fn XMemVirtualAlloc(
             );
         }
     }
-    if !at.is_null() && kind & MEM_WRITE_WATCH == 0 && size >= 1 << 20 {
+    if !at.is_null() && rebar_at.is_none() && kind & MEM_WRITE_WATCH == 0 && size >= 1 << 20 {
         // Copies of such memory on the GPU side are taken whole at every
         // refresh: said for the first ones, to tell who makes them.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -747,6 +792,9 @@ pub extern "system" fn XMemVirtualAlloc(
                 %error,
                 "XMemVirtualAlloc refused"
             );
+        }
+        if base.is_null() && flags & ADDRESS_32BIT != 0 {
+            log_low4g_map();
         }
     }
     if base.is_null() {
@@ -794,14 +842,164 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // (Noted as the commit the title asked for, as without on-demand.)
     note_protection(asked, if on_demand { kind | MEM_COMMIT } else { kind }, flags, at as usize, size);
-    // The alias pool's reservation (`DARNER_ALIAS_ON_CARD`).
+    // The title's alias pool, by its three arguments (`DARNER_POOL_OWNED`, `darner_gpu::poolheap`).
+    if !at.is_null() && kind & MEM_RESERVE != 0 {
+        darner_gpu::poolheap::reserved_by_title(at as usize, size, asked_kind, flags, asked, !base.is_null());
+    }
+    // The alias pool's reservation (`DARNER_ALIAS_ON_CARD`; nothing while
+    // `DARNER_POOL_OWNED` owns the pool).
     if !at.is_null() && constrained {
         darner_gpu::alias_pool::reserved(at as usize, size, asked_kind, flags, asked);
+    }
+    // The title's labels for the reservation, by address (the port source's
+    // `darner_gpu::regions`).
+    if !at.is_null() {
+        darner_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked, !base.is_null());
+    }
+    // The pool census (`DARNER_POOL_CENSUS`): a reservation is a pool; a
+    // commit or a replaced placeholder is a part of one.
+    if !at.is_null() && darner_gpu::poolcensus::registering() {
+        if asked_kind & MEM_REPLACE_PLACEHOLDER != 0 || !base.is_null() && asked_kind & MEM_RESERVE == 0 {
+            darner_gpu::poolcensus::part(at as usize, size, asked);
+        } else {
+            use darner_gpu::poolcensus::How;
+            let how = if placeholder && flags & ADDRESS_32BIT == 0 {
+                How::Placeholder
+            } else if flags & ADDRESS_32BIT != 0 && asked_kind & MEM_COMMIT == 0 {
+                How::Graphics32
+            } else if asked_kind & MEM_COMMIT != 0 {
+                How::Committed
+            } else {
+                How::Reserved
+            };
+            census_allocated(at as usize, size, how, asked_kind, flags, asked, !base.is_null());
+        }
     }
     at
 }
 
-/// `DARNER_NONCOHERENT_NO_BACK=1` (ported from the Scarlett tree, where it is on by default;
+/// The port source's low-4 GiB cushion (`DARNER_PORTED_LOW4G_CUSHION=1`; off by default:
+/// [`LOW_SPARE`], reserved at the start, does the same job): address space
+/// reserved below 4 GiB before the host D3D12 device is created, so the
+/// driver cannot exhaust the low 4 GiB before the title's `ADDRESS_32BIT`
+/// `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
+static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+
+fn ported_low4g_cushion() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("DARNER_PORTED_LOW4G_CUSHION").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Reserves a 512 MiB (else 384, else 256) virtual-only (`MEM_RESERVE`, zero
+/// commit) cushion below 4 GiB ([`LOW4G_CUSHION`]); released if a 32-bit
+/// `XMemVirtualAlloc` needs the space. Does nothing without
+/// `DARNER_PORTED_LOW4G_CUSHION=1`.
+pub fn reserve_low4g_cushion() {
+    if !ported_low4g_cushion() {
+        return;
+    }
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    for mb in [512usize, 384, 256] {
+        // SAFETY: reserves virtual address space only (no commit); the
+        // parameter points at `requirements`, which outlives the call.
+        let at = unsafe {
+            VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), mb * MIB, MEM_RESERVE, PAGE_NOACCESS, &mut parameter, 1)
+        };
+        if !at.is_null() {
+            *slot = Some(at as usize);
+            tracing::info!(
+                at = format_args!("{at:p}"),
+                size_mb = mb,
+                "xmem: reserved low-4GiB cushion for 32-bit title allocations (DARNER_PORTED_LOW4G_CUSHION)"
+            );
+            return;
+        }
+    }
+}
+
+/// Gives [`LOW4G_CUSHION`] back: whether there was one.
+fn release_low4g_cushion() -> bool {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = slot.take() else {
+        return false;
+    };
+    // SAFETY: address returned by `VirtualAlloc2(..., MEM_RESERVE, ...)` above.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        "xmem: released low-4GiB cushion for 32-bit title allocation"
+    );
+    true
+}
+
+/// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
+/// when a 32-bit `XMemVirtualAlloc` fails (the port source's).
+fn log_low4g_map() {
+    const MEM_FREE: u32 = 0x1_0000;
+    let mut addr: usize = 0;
+    let limit: usize = 1usize << 32;
+    let mut max_free: usize = 0;
+    let mut total_free: usize = 0;
+    let mut busy = Vec::new();
+    while addr < limit {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: querying our own process.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                addr as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let end = addr.saturating_add(info.RegionSize).min(limit);
+        let span = end.saturating_sub(addr);
+        if span == 0 {
+            break;
+        }
+        if info.State == MEM_FREE {
+            max_free = max_free.max(span);
+            total_free += span;
+        } else if span >= 32 * MIB {
+            busy.push(format!(
+                "{addr:#x}..{end:#x} ({} MiB, state={:#x}, type={:#x})",
+                span / MIB,
+                info.State,
+                info.Type
+            ));
+        }
+        addr = end;
+    }
+    tracing::warn!(
+        max_free_mb = max_free / MIB,
+        total_free_mb = total_free / MIB,
+        large_regions = ?busy,
+        "XMemVirtualAlloc: low 4 GiB address space map"
+    );
+}
+
+/// Tells the pool census (`DARNER_POOL_CENSUS`) of a pool made.
+fn census_allocated(at: usize, size: usize, how: darner_gpu::poolcensus::How, kind: u32, flags: u64, protect: u32, title_address: bool) {
+    darner_gpu::poolcensus::allocated(at, size, darner_gpu::poolcensus::Origin { how, kind, flags, protect, title_address });
+}
+
+/// `DARNER_NONCOHERENT_NO_BACK=1` (ported from a contributor's tree, where it is on by default;
 /// `darner play` sets it): graphics memory (GPU read-only, or written by the GPU but not asked
 /// to be kept coherent with the CPU's caches: no `PAGE_GRAPHICS_COHERENT`, 0x20000, per the
 /// GDK's XMemVirtualAlloc) is treated as write-combined memory is (`DARNER_WC_NO_BACK`): what
@@ -880,7 +1078,9 @@ pub extern "system" fn XMemVirtualQuery(
     out: *mut BasicInformation,
 ) -> BOOL {
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
-    // A lazy view is committed memory to the title.
+    // A lazy view is committed memory to the title; so is one left
+    // uncommitted (`DARNER_PLACEHOLDER_LAZY`): its page is committed first.
+    uncommitted::commit_range(address as usize, 1, darner_gpu::alias_pool::By::TitleQuery);
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
@@ -1068,6 +1268,7 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
     if !at.is_null() {
         virtual_blocks().insert(at as usize);
+        darner_gpu::poolcensus::tag_xalloc(at as usize, attributes);
     }
     at
 }
@@ -1094,6 +1295,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         unsafe { alloc(layout) }
     } else {
         darner_gpu::title_memory_allocated(reservation as usize, layout.size());
+        census_allocated(reservation as usize, layout.size(), darner_gpu::poolcensus::How::HostBlock, 0, attributes, PAGE_READWRITE, false);
         reservation.cast()
     };
     if block.is_null() {
@@ -1134,6 +1336,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
             dealloc(user.sub(header.layout.align()), header.layout);
         } else {
             darner_gpu::title_memory_freed(header.reservation as usize, header.layout.size());
+            darner_gpu::poolcensus::freed(header.reservation as usize, 0);
             VirtualFree(header.reservation, 0, MEM_RELEASE);
         }
     }
@@ -1213,9 +1416,109 @@ fn trace_sections() -> bool {
     *ON
 }
 
+/// The count of pages the title asks for its alias pool, 0 when not known
+/// ([`alias_pool_pages`]).
+static ALIAS_POOL_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// Pages of the alias pool committed for an access of title memory there.
+static ALIAS_POOL_TOUCHED: AtomicU64 = AtomicU64::new(0);
+
+/// The port source's alias pool (`DARNER_PORTED_ALIAS_POOL=1`; off by default: Darner's
+/// is `DARNER_ALIAS_ON_CARD`, `darner_gpu::alias_pool`, which finds the pool
+/// by its reservation): the pool is found by its allocation's page count
+/// ([`alias_pool_pages`]), and views of it are not committed when mapped.
+fn ported_alias_pool() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("DARNER_PORTED_ALIAS_POOL").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Whether `section` is the alias pool's as the port source finds it
+/// ([`ported_alias_pool`]): a reserved section of exactly the pool's count of
+/// pages. Its views are left uncommitted.
+fn ported_pool(section: &Section) -> bool {
+    ported_alias_pool() && section.reserved && {
+        let n = ALIAS_POOL_PAGES.load(Ordering::Relaxed);
+        n != 0 && section.pages == n
+    }
+}
+
+/// The title's alias pool is the allocation of `count` physical pages (the
+/// count the build's hooks gave the title in place of the console's). The
+/// pool's targets and buffers live on the card only and neither the title
+/// nor the layer reads or writes their bytes in title memory
+/// (`darner_gpu::regions`). With `DARNER_PORTED_ALIAS_POOL=1` its pages are a
+/// reserved section whose views stay uncommitted: addresses for the title to
+/// place resources at, and no memory. An access there all the same commits
+/// its page, with a warning that counts them. Call before the title runs.
+/// Without the switch the count is only kept.
+pub fn alias_pool_pages(count: usize) {
+    ALIAS_POOL_PAGES.store(count, Ordering::Relaxed);
+    if !ported_alias_pool() {
+        tracing::debug!(count, "alias pool page count known (DARNER_PORTED_ALIAS_POOL=1 leaves its views uncommitted)");
+        return;
+    }
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+    unsafe extern "system" fn touched(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes the exception being dispatched.
+        let r = unsafe { &*(*info).ExceptionRecord };
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 || r.ExceptionInformation[0] > 1 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let at = r.ExceptionInformation[1];
+        // Whether the page is the pool's is read from the host's own record
+        // of it, with no lock (a fault passed on while the mapping table is
+        // held is one no later handler serves). A reserved page of a mapped
+        // view, outside a change of mapping, is taken as a page of the pool;
+        // during a change, a fault inside it is waited out by
+        // `darner_gpu::title_memory_remapping`'s handler. The state test also
+        // keeps a committed page, whatever protection another part of the
+        // layer set on it, from being committed again read-write.
+        // The host's own calls, not the metered ones (`darner_gpu::memcalls`):
+        // a fault handler takes no lock it can help.
+        use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualAlloc, VirtualQuery};
+        let page = at & !0xFFF;
+        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+        let mut info: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries the process's own address space into `info`.
+        let known = unsafe {
+            VirtualQuery(page as *const c_void, &mut info, size_of::<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>())
+        } != 0;
+        if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // SAFETY: a reserved page of a view of a reserved section.
+        if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let n = ALIAS_POOL_TOUCHED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                at = format_args!("{at:#x}"),
+                code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                write = r.ExceptionInformation[0] == 1,
+                "alias pool: the title accessed its memory, the page committed (DARNER_PORTED_ALIAS_POOL)"
+            );
+        }
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: a handler that reads the record it is given and commits
+    // memory of a view of ours.
+    ONCE.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, Some(touched));
+    });
+    tracing::info!(count, "alias pool: its views stay uncommitted (DARNER_PORTED_ALIAS_POOL)");
+}
+
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// Stable across snapshots, including when a later section reuses this allocation's address.
+    snapshot_id: OnceLock<usize>,
     /// Kept until the final page token or view owner goes. Dropping it
     /// requests deletion only after the section handle and views are gone.
     backing: Option<File>,
@@ -1227,7 +1530,15 @@ struct Section {
     window: OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    texture_tags: OnceLock<Mutex<texture_trim::Tags>>,
+    /// A view of it is left uncommitted (`DARNER_PLACEHOLDER_LAZY`): 0 none,
+    /// else 1 + its `darner_gpu::alias_pool::Lazy`; what commits its pages
+    /// otherwise is counted ([`uncommitted::counted`]).
+    lazy: std::sync::atomic::AtomicU8,
 }
+
+mod texture_trim;
+mod uncommitted;
 
 impl Section {
     fn new(size: usize, pages: usize, dir: Option<&Path>) -> io::Result<Self> {
@@ -1298,12 +1609,15 @@ impl Section {
         Ok(Self {
             handle,
             pages,
+            snapshot_id: OnceLock::new(),
             backing,
             reserved: flags == SEC_RESERVE,
             window: OnceLock::new(),
+            texture_tags: OnceLock::new(),
             committed: (0..pages.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            lazy: Default::default(),
         })
     }
 
@@ -1322,11 +1636,19 @@ impl Section {
         Self {
             handle: k.handle,
             pages: k.pages,
+            snapshot_id: OnceLock::new(),
             backing: None,
             reserved: true,
             window: OnceLock::from(k.window),
             committed: k.committed,
+            texture_tags: OnceLock::new(),
+            lazy: Default::default(),
         }
+    }
+
+    fn snapshot_id(&self) -> usize {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        *self.snapshot_id.get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
     /// File-backed sections are deliberately not eligible for native GPU
@@ -1345,6 +1667,14 @@ impl Section {
 
     fn commit_view(&self, base: usize, len: usize) -> bool {
         !self.reserved || commit(base, len)
+    }
+
+    /// Sets the bits of pages `[first, first + n)`; how many were not set.
+    fn mark(&self, first: usize, n: usize) -> usize {
+        use std::sync::atomic::Ordering;
+        (first..first + n)
+            .filter(|&p| self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel) & 1 << (p % 64) == 0)
+            .count()
     }
 
     /// Where bytes of `n` pages from page `index` on can be written,
@@ -1386,9 +1716,8 @@ impl Section {
             if !self.commit_view(base + page * PAGE, run * PAGE) {
                 return None;
             }
-            for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
-            }
+            let fresh = self.mark(page, run);
+            uncommitted::counted(self, darner_gpu::alias_pool::By::SectionWindow, fresh * PAGE);
             page += run;
         }
         Some(base + index * PAGE)
@@ -1412,10 +1741,8 @@ impl Section {
         if self.reserved && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
-        for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
-        }
+        let fresh = self.mark(pages.start, pages.len());
+        uncommitted::counted(self, darner_gpu::alias_pool::By::OtherView, fresh * PAGE);
         true
     }
 }
@@ -1978,6 +2305,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     darner_gpu::procmem::section_made(size as u64);
     texgive::register();
+    texgive::register_ported();
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
@@ -2023,6 +2351,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    if darner_gpu::stream_texture_trim::enabled() {
+        for slice in &gone {
+            texture_trim::invalidate(&slice.section, slice.index * PAGE, PAGE);
+        }
+    }
     if trace_sections() {
         let mut by_section = BTreeMap::new();
         for slice in &gone {
@@ -2043,7 +2376,6 @@ struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
     /// Keeps the section and its delete-on-close file alive for the view.
-    #[expect(dead_code, reason = "held for the mapped view")]
     owner: Arc<Section>,
 }
 
@@ -2075,6 +2407,8 @@ impl View {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
+        // (Not marked, as before: counted as committed whatever was.)
+        uncommitted::counted(&slice.section, darner_gpu::alias_pool::By::WriteView, len);
         Some(view)
     }
 
@@ -2156,6 +2490,9 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
+        if darner_gpu::stream_texture_trim::enabled() {
+            texture_trim::invalidate(&slice.section, slice.index * PAGE + within, k);
+        }
         if let Some(at) = slice.section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
@@ -2168,6 +2505,11 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         }
         (within, done) = (0, done + k);
     }
+    if darner_gpu::page_backing::capture_writes() {
+        for (slice, count) in runs {
+            darner_gpu::page_backing::physical_written(slice.section.snapshot_id(), slice.index, count);
+        }
+    }
     true
 }
 
@@ -2178,17 +2520,39 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
+    index: usize,
 }
 
 enum Window {
     /// In the section's own view, which the section holds.
-    Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
+    Kept(usize, Arc<Section>),
     Own(View),
 }
 
 impl PageWindow {
+    fn section(&self) -> &Section {
+        match &self.view {
+            Window::Kept(_, owner) => owner,
+            Window::Own(view) => &view.owner,
+        }
+    }
+
+    pub(crate) fn note_texture(&self, len: usize) {
+        texture_trim::streamed(self.section(), self.index * PAGE + self.within, len.min(self.len));
+    }
+
+    pub(crate) fn note_page_backing_write(&self, len: usize) {
+        if len != 0 && darner_gpu::page_backing::capture_writes() {
+            let count = (self.within + len.min(self.len)).div_ceil(PAGE);
+            darner_gpu::page_backing::physical_written(self.section().snapshot_id(), self.index, count);
+        }
+    }
+
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
+        if darner_gpu::stream_texture_trim::enabled() {
+            texture_trim::invalidate(self.section(), self.index * PAGE + within, len);
+        }
         match &mut self.view {
             // SAFETY: committed bytes of the section's view, ours alone as
             // far as the runtime goes (other views alias them, as the
@@ -2217,7 +2581,18 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         view,
         within: offset % PAGE,
         len,
+        index: slice.index,
     })
+}
+
+pub(crate) fn note_streamed_texture(pages: &[usize], offset: usize, len: usize) {
+    let Some(runs) = runs(pages, offset, len) else { return };
+    let (mut within, mut done) = (offset % PAGE, 0);
+    for (slice, n) in runs {
+        let bytes = (n * PAGE - within).min(len - done);
+        texture_trim::streamed(&slice.section, slice.index * PAGE + within, bytes);
+        (within, done) = (0, done + bytes);
+    }
 }
 
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
@@ -2272,12 +2647,61 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
-    for (at, bytes) in shown_at(pages, offset, len) {
+    let shown = shown_at(pages, offset, len);
+    for &(at, bytes) in &shown {
         if stream_notice() {
             darner_gpu::stream_memory_written(at, bytes, true);
         } else {
             darner_gpu::title_memory_written(at, bytes, true);
         }
+        // Counted by the pool census (`DARNER_POOL_CENSUS`), for each
+        // address that shows the bytes.
+        darner_gpu::poolcensus::directstorage(at, bytes);
+    }
+    // Shown nowhere: the bytes are counted outside every pool.
+    if shown.is_empty() {
+        darner_gpu::poolcensus::directstorage(0, len);
+    }
+}
+
+
+/// Audit each physical granule once, with the exact bytes that landed.
+/// A soft view uses the runtime's existing materialization fault instead
+/// of changing protection on a placeholder.
+pub(crate) fn audit_streamed_pages(pages: &[usize], offset: usize, len: usize, stream: darner_gpu::touch_audit::Stream<'_>) {
+    use darner_gpu::touch_audit;
+    if len == 0 { return; }
+    let _mapped = darner_gpu::title_memory_reading();
+    let end = offset.saturating_add(len);
+    let slices: Vec<_> = {
+        let table = page_table();
+        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    };
+    let mut at = offset;
+    while at < end {
+        let until = end.min((at / PAGE + 1) * PAGE);
+        let bytes = until - at;
+        let Some(slice) = slices.get(at / PAGE).and_then(Option::as_ref) else {
+            touch_audit::unobserved(bytes, stream);
+            at = until;
+            continue;
+        };
+        let (key, views) = {
+            let key = (slice.section.handle as usize, (slice.index * PAGE) as u64);
+            touch_audit::physical_overwrite(key);
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            (key, shown.at(slice))
+        };
+        let start = at % PAGE;
+        let aliases: Vec<_> = {
+            let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+            views.into_iter().map(|(base, _)| {
+                let pending = lazy.range(..=base).next_back().is_some_and(|(&start, entry)| base < start + entry.0);
+                (base, pending)
+            }).collect()
+        };
+        touch_audit::landed_physical(key, &aliases, start..start + bytes, stream);
+        at = until;
     }
 }
 
@@ -2586,6 +3010,8 @@ static REMAP_SAVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn remap_saved(pages: usize) {
     let calls = REMAP_SAVED[0].fetch_add(1, Ordering::Relaxed) + 1;
     let all = REMAP_SAVED[1].fetch_add(pages as u64, Ordering::Relaxed) + pages as u64;
+    // Diagnostics (the port source's): pages mapped where they are shown already.
+    darner_gpu::mapping_note(3, pages as u64);
     if calls == 1 || calls.is_multiple_of(4096) {
         tracing::info!(calls, pages = all, "page mappings that showed the same pages already were left alone (DARNER_REMAP_SAME=0 maps them again)");
     }
@@ -2605,6 +3031,17 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    #[cfg(feature = "diagnostics")]
+    count_change(n, !pages.is_null());
+    // Told to the pool census (`DARNER_POOL_CENSUS`) as asked; the pages of
+    // a scatter are told by it once ([`map_pages_asked`]).
+    darner_gpu::poolcensus::mapping(address as usize, n, pages.is_null());
+    map_pages_asked(address, n, pages)
+}
+
+/// [`XMemMapPhysicalPages`] as the title's call does it, not told to the
+/// pool census.
+fn map_pages_asked(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
     map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
 }
 
@@ -2732,6 +3169,15 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    // Told to the pool census (`DARNER_POOL_CENSUS`) as asked, each address
+    // for the pool it is in.
+    if darner_gpu::poolcensus::on() {
+        let entries: Vec<(usize, bool)> = (0..n)
+            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+            .map(|i| unsafe { (*addresses.add(i) as usize, !pages.is_null() && *pages.add(i) != 0) })
+            .collect();
+        darner_gpu::poolcensus::scattered(&entries);
+    }
     // All in the private graphics heap ([`private_heap`]): nothing to map.
     if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 {
         // SAFETY: the title passes `n` addresses.
@@ -2741,10 +3187,94 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
     }
     lift_thread();
+    // Diagnostics (the port source's): the scattered mapping, its pages and its runs of
+    // addresses that follow one another; the `XMemMapPhysicalPages` calls
+    // below are counted as its own ([`count_change`]).
+    #[cfg(feature = "diagnostics")]
+    let _scattering = {
+        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+        let (list, pages) = unsafe {
+            (std::slice::from_raw_parts(addresses, n), (!pages.is_null()).then(|| std::slice::from_raw_parts(pages, n)))
+        };
+        let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
+        let runs = (0..n)
+            .filter(|&i| i == 0 || list[i] as usize != list[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
+            .count();
+        darner_gpu::mapping_note(0, 1);
+        darner_gpu::mapping_note(1, n as u64);
+        darner_gpu::mapping_note(2, runs as u64);
+        struct Scattering;
+        impl Drop for Scattering {
+            fn drop(&mut self) {
+                IN_SCATTER.set(false);
+            }
+        }
+        IN_SCATTER.set(true);
+        Scattering
+    };
     // What is unmapped leaves the ray tracing's tables once, at the end, not
     // once a page: in a load the title's streaming thread spent a third of
     // its time walking them (xperf, RTX 4080, 4 Dec 2026), as `map_aliases`.
     darner_gpu::title_memory_freed_gathered(|| scatter_pages(addresses, n, pages))
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// Whether the thread is in `XMemMapPhysicalPagesScatter`.
+    static IN_SCATTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Diagnostics (the port source's): an `XMemMapPhysicalPages` call of `n` pages,
+/// mapping them (`map`) or clearing them, counted by who called: the
+/// scattered mapping, or the title from where it returns to (taken from the
+/// stack; first frame skipped is this function, the second
+/// `XMemMapPhysicalPages`).
+#[cfg(feature = "diagnostics")]
+#[inline(never)]
+fn count_change(n: usize, map: bool) {
+    let origin = if IN_SCATTER.get() {
+        darner_gpu::MappingOrigin::Scatter
+    } else {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        let mut frame = std::ptr::null_mut();
+        // SAFETY: room for one frame.
+        let found = unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1;
+        darner_gpu::MappingOrigin::Title {
+            at: if found { frame as usize } else { 0 },
+            image: crate::runtime::main_image().unwrap_or(0),
+        }
+    };
+    darner_gpu::mapping_change(origin, map, n as u64);
+}
+
+/// For the alias pool's layout on the host and its diagnostics line
+/// (the port source's `darner_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page
+/// of `[from, to)` a view shows now, as its address and the physical page it
+/// shows, named by its section and its place there. `false`, with nothing
+/// listed, while a mapping call holds the table: the askers hold locks of
+/// `darner_gpu`'s and do not wait for one. (Views kept in the books alone,
+/// `DARNER_LAZY_VIEWS` / `DARNER_SOFT_VIEWS`, are not listed until mapped.)
+fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+    let physical = match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let first = physical
+        .views
+        .range(..=from)
+        .next_back()
+        .filter(|(base, (len, _))| **base + len > from)
+        .map_or(from, |(&base, _)| base);
+    for (&base, (len, slice)) in physical.views.range(first..to.max(first)) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        let mut at = if base < from { base + (from - base).next_multiple_of(PAGE) } else { base };
+        while at < (base + len).min(to) {
+            out.push((at, [section, slice.index + (at - base) / PAGE]));
+            at += PAGE;
+        }
+    }
+    true
 }
 
 /// [`XMemMapPhysicalPagesScatter`], within `darner_gpu::title_memory_freed_gathered`.
@@ -2771,7 +3301,7 @@ fn scatter_pages(addresses: *const *mut c_void, n: usize, pages: *const usize) -
                 },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        if map_pages_asked(address, 1, page).is_null() {
             return 0;
         }
     }
@@ -2786,7 +3316,12 @@ fn scatter_pages(addresses: *const *mut c_void, n: usize, pages: *const usize) -
 /// with the destination left as it was.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _costed = Costed::begin(None);
-    alias(to, from, len)
+    darner_gpu::poolcensus::copy_mapped_pages(to as usize, (len as usize).div_ceil(PAGE), from == 0);
+    let mapped = alias(to, from, len);
+    if mapped {
+        darner_gpu::page_backing::alias_completed(to as usize, len as usize);
+    }
+    mapped
 }
 
 /// [`map_alias`], not counted as a call of its own.
@@ -2979,9 +3514,21 @@ fn alias_runs() -> bool {
 /// leaves the destination as it showed it.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
+    if darner_gpu::poolcensus::on() {
+        for &(to, from, len) in ranges {
+            darner_gpu::poolcensus::copy_mapped_pages(to as usize, (len as usize).div_ceil(PAGE), from == 0);
+        }
+    }
     lift_thread();
     // What is unmapped leaves the ray tracing's tables once, at the end.
-    darner_gpu::title_memory_freed_gathered(|| map_aliases_gathered(ranges))
+    let mapped = darner_gpu::title_memory_freed_gathered(|| map_aliases_gathered(ranges));
+    // (Roadmap 5's probe, `DARNER_PAGE_BACKING_PLAN`: the ranges remapped.)
+    if mapped && darner_gpu::page_backing::on() {
+        for &(to, _, len) in ranges {
+            darner_gpu::page_backing::alias_completed(to as usize, len as usize);
+        }
+    }
+    mapped
 }
 
 /// [`map_aliases`], within `darner_gpu::title_memory_freed_gathered`.
@@ -3463,6 +4010,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 real_gone(op.at);
+                uncommitted::gone(op.at);
+                darner_gpu::poolcensus::dropped(op.at, PAGE);
                 darner_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 if unlazy(op.at) {
@@ -3728,9 +4277,20 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         );
         return false;
     }
+    // The alias pool's views and the stream pool's placeholder view stay
+    // uncommitted (`DARNER_PLACEHOLDER_LAZY`): an access commits its page
+    // and marks it in the section's record ([`uncommitted`]).
+    if let Some(kind) = uncommitted::kind(base, len, slice) {
+        uncommitted::noted(base, len, slice, kind);
+        return true;
+    }
     // A view of the alias pool stays uncommitted (`DARNER_ALIAS_ON_CARD`):
     // an access commits its page (`darner_gpu::alias_pool::fault`).
-    if !darner_gpu::alias_pool::leave_uncommitted(base, len) && !slice.section.commit_shown(slice.index, base, len) {
+    // So does the port source's (`DARNER_PORTED_ALIAS_POOL`, [`alias_pool_pages`]).
+    if !darner_gpu::alias_pool::leave_uncommitted(base, len)
+        && !ported_pool(&slice.section)
+        && !slice.section.commit_shown(slice.index, base, len)
+    {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
@@ -3881,6 +4441,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         real_gone(at);
+        uncommitted::gone(at);
+        // Told to the pool census (`DARNER_POOL_CENSUS`): the part of the view taken away.
+        darner_gpu::poolcensus::dropped(at.max(base), (at + size).min(end).saturating_sub(at.max(base)));
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
@@ -3969,7 +4532,9 @@ fn lazy_views() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
         let on = std::env::var_os("DARNER_LAZY_VIEWS").is_some_and(|v| v == "1");
         if on {
-            darner_gpu::use_lazy_views(materialize);
+            // (With [`uncommitted`]'s commit ahead, which does nothing
+            // without its switch: whichever registers first stands.)
+            darner_gpu::use_lazy_views(uncommitted::touch_ahead);
             tracing::info!("title pages are mapped on the host when first touched (DARNER_LAZY_VIEWS=1)");
         }
         on
@@ -4072,7 +4637,10 @@ fn soft_views() -> u8 {
 /// and made real ([`soft_views`]).
 fn use_soft_views() {
     darner_gpu::use_soft_views(darner_gpu::SoftViews {
-        materialize: |at, len| materialize_for(at, len, Touch::Asked),
+        materialize: |at, len| {
+            uncommitted::commit_range(at, len, darner_gpu::alias_pool::By::GpuAhead);
+            materialize_for(at, len, Touch::Asked)
+        },
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
         runs: soft_runs,
@@ -4331,6 +4899,7 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
         materialize_for(at, n, Touch::Asked);
         return (false, n);
     };
+    texture_trim::read(&slice.section, (slice.index + first) * PAGE + within, n);
     // SAFETY: `n` committed bytes of the section's view; the caller's `to`
     // holds as many. The title's writes to the pages race as on the console.
     unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
@@ -4650,7 +5219,7 @@ fn title_memory_own() -> bool {
 /// title's limit of 13.8 GB within minutes, so the title was told nothing was
 /// available and a load of 100. Logs of v2026.12.01.02 and before end right
 /// after that answer with the title's own breakpoint and a minidump, on PCs
-/// with 96 GB of RAM as on ones with 32 (codeberg #11, #37, #38, #63, #100).
+/// with 96 GB of RAM as on ones with 32 (old tracker #11, #37, #38, #63, #100).
 /// What the title holds itself is not known without a walk of the process's
 /// memory, which is too slow to run while playing; a console never reports
 /// itself past its limit, so neither do we.
@@ -4822,6 +5391,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    const MEM_DECOMMIT: u32 = 0x4000;
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
@@ -4833,9 +5403,27 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         darner_gpu::title_memory_freed(address as usize, size);
+        // The pool census forgets a released reservation (`DARNER_POOL_CENSUS`).
+        if kind & MEM_RELEASE != 0 {
+            darner_gpu::poolcensus::freed(address as usize, size);
+            darner_gpu::poolheap::freed(address as usize);
+        }
     }
-    // SAFETY: the title's own arguments.
-    let ok = unsafe { VirtualFree(address, size, kind) };
+    // A pool of card memory the CPU maps (`DARNER_REBAR_POOLS`): its release unmaps and lets go
+    // of the heap; a decommit of part of it is answered without doing anything (the memory is
+    // not the system's to decommit).
+    let ok = if kind & MEM_RELEASE != 0 && size == 0 && darner_gpu::rebar_pool::is_base(address as usize) {
+        BOOL::from(darner_gpu::rebar_pool::free(address as usize))
+    } else if kind & MEM_DECOMMIT != 0 && darner_gpu::rebar_pool::contains(address as u64, size.max(1) as u64) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(address = format_args!("{address:p}"), size, "the title decommits part of a pool in card memory: left as it is (DARNER_REBAR_POOLS)");
+        });
+        1
+    } else {
+        // SAFETY: the title's own arguments.
+        unsafe { VirtualFree(address, size, kind) }
+    };
     if ok != 0 && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         darner_gpu::stream_retire::record_unmapped(address as usize, size);
     }
@@ -4848,11 +5436,26 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     ok
 }
 
+/// The title's own `VirtualAlloc`, with `DARNER_PLACEHOLDER_LAZY=1` only: a
+/// commit in views left uncommitted is recorded or made through us
+/// ([`uncommitted`]), as in [`XMemVirtualAlloc`]; the call as asked after.
+extern "system" fn title_virtual_alloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    if !address.is_null() && kind & MEM_COMMIT != 0 {
+        if uncommitted::defer_commit(address as usize, size, kind, protect) {
+            return address.cast_mut();
+        }
+        uncommitted::commit_range(address as usize, size, darner_gpu::alias_pool::By::TitleCommit);
+    }
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualAlloc(address, size, kind, protect) }
+}
+
 /// The title's own `VirtualQuery`, while views are kept in the books alone
 /// ([`soft_views`]): such a view at the address is a view to the title, not
 /// the placeholder the host has.
 extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
     use darner_gpu::memcalls::sys::VirtualQuery;
+    uncommitted::commit_range(address as usize, 1, darner_gpu::alias_pool::By::TitleQuery);
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     unsafe { VirtualQuery(address, out, size) }
@@ -4863,7 +5466,16 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// let go first, through the same path a mapping change uses.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use darner_gpu::memcalls::sys::{MEMORY_BASIC_INFORMATION, VirtualProtect, VirtualQuery};
-    darner_gpu::title_memory_freeing(address as usize, size.max(1));
+    // (A pool of card memory the CPU maps, `DARNER_REBAR_POOLS`, is no heap opened on the pages:
+    // nothing is pinned, so what is placed in it stays.)
+    let pool = darner_gpu::rebar_pool::contains(address as u64, size.max(1) as u64);
+    if !pool {
+        darner_gpu::title_memory_protecting(address as usize, size.max(1));
+    }
+    // (Windows refuses to protect pages that are not committed.)
+    // Not deferred as a commit is ([`uncommitted::defer_commit`]): the
+    // protection would have to wait for each page's first touch.
+    uncommitted::commit_range(address as usize, size, darner_gpu::alias_pool::By::TitleProtect);
     materialize_for(address as usize, size, Touch::TitleCall);
     // The console's GPU bits are no host CPU protection: forward the CPU part
     // only (Windows refuses a value with them, and then the GPU change was
@@ -4871,7 +5483,28 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     let cpu = protect & HOST_PROTECTION;
     let ok = if cpu != 0 {
         // SAFETY: the title's own arguments, without the console's bits.
-        unsafe { VirtualProtect(address, size, cpu, old) }
+        let done = unsafe { VirtualProtect(address, size, cpu, old) };
+        if done == 0 && pool {
+            // The driver's mapping may not take a protection: the title is told it did (the
+            // card does not read through the CPU's protection).
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    address = format_args!("{address:p}"),
+                    size,
+                    protect = format_args!("{protect:#x}"),
+                    error = %std::io::Error::last_os_error(),
+                    "VirtualProtect on a pool in card memory refused: answered as done (DARNER_REBAR_POOLS)"
+                );
+            });
+            if !old.is_null() {
+                // SAFETY: the title's own out parameter.
+                unsafe { *old = PAGE_READWRITE };
+            }
+            1
+        } else {
+            done
+        }
     } else {
         if !old.is_null() {
             // SAFETY: plain data the query fills in.
@@ -5009,7 +5642,7 @@ pub extern "system" fn XMemGetWriteWatch(
     granularity: *mut u32,
 ) -> u32 {
     // SAFETY: the title's own arguments.
-    unsafe {
+    let rc = unsafe {
         darner_gpu::memcalls::sys::GetWriteWatch(
             flags,
             base,
@@ -5018,7 +5651,13 @@ pub extern "system" fn XMemGetWriteWatch(
             count,
             granularity,
         )
+    };
+    // Counted by the pool census (`DARNER_POOL_CENSUS`).
+    if rc == 0 && !count.is_null() && darner_gpu::poolcensus::on() {
+        // SAFETY: the call answered through `count`, which the title gave.
+        darner_gpu::poolcensus::title_write_watch(base as usize, unsafe { *count });
     }
+    rc
 }
 
 pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u32 {
@@ -5026,7 +5665,17 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
     unsafe { darner_gpu::memcalls::sys::ResetWriteWatch(base, size) }
 }
 
+/// The views as the pool census asks for them: address, bytes, section and
+/// first page in it. [`PHYSICAL`] is held for the copy only.
+fn census_views() -> darner_gpu::poolcensus::Views {
+    let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    physical.views.iter().map(|(&at, (len, slice))| (at, *len, slice.section.snapshot_id(), slice.index)).collect()
+}
+
 pub(crate) fn module() -> HleModule {
+    // What physical pages are mapped where, for the port source's alias-pool layout
+    // (`darner_gpu::regions::pool_pages`).
+    darner_gpu::regions::mapped_pages_from(mapped_pages);
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("DARNER_SOFT_VIEWS").is_some_and(|v| v != "0");
@@ -5034,6 +5683,11 @@ pub(crate) fn module() -> HleModule {
     // opened on title pages must let go before the title protects them
     // (DARNER_INPLACE / DARNER_INPLACE_VIEW runs).
     let asks = [crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize }];
+    // How the pool census lists the views, to find pages shown twice
+    // (`DARNER_POOL_CENSUS`).
+    if darner_gpu::poolcensus::registering() || darner_gpu::page_backing::on() {
+        darner_gpu::poolcensus::set_views(census_views);
+    }
     HleModule {
         name: "xmem",
         dlls: &[
@@ -5051,6 +5705,11 @@ pub(crate) fn module() -> HleModule {
         ]
         .into_iter()
         .chain(soft.then_some(asks).into_iter().flatten())
+        // (`DARNER_PLACEHOLDER_LAZY` only: the title's commits there.)
+        .chain(
+            darner_gpu::alias_pool::placeholder_lazy()
+                .then_some(crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize }),
+        )
         .chain([
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -5636,6 +6295,7 @@ mod tests {
             view: Window::Kept(base, section.clone()),
             within: PAGE - 4,
             len: 8,
+            index: 0,
         };
         let mut alias = View::map(&slice, 2).unwrap();
         drop(slice);
@@ -5834,6 +6494,64 @@ mod tests {
         let shown = unsafe { (a.cast::<u8>().read(), at(a, 1).cast::<u8>().read(), at(a, 2).cast::<u8>().read()) };
         assert_eq!(shown, (11, 11, 22));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// `DARNER_PLACEHOLDER_LAZY`: the view of a whole large section is left
+    /// uncommitted; a touched page is committed by the fault, holds what was
+    /// written, is marked in the section's record and shows through another
+    /// view; a page nothing touched stays uncommitted.
+    #[test]
+    fn a_lazily_shown_view_is_committed_when_touched() {
+        use darner_gpu::memcalls::sys::VirtualQuery;
+        uncommitted::ON_IN_TEST.set(true);
+        let state = |at: usize| {
+            // SAFETY: plain data filled in by the query of our own memory.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            assert_ne!(unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) }, 0);
+            info.State
+        };
+        const N: usize = uncommitted::LARGE / PAGE;
+        let mut pages = vec![0usize; N];
+        let mut n = N;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let pool = XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let other = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!pool.is_null() && !other.is_null());
+        assert_eq!(XMemMapPhysicalPages(pool, N, pages.as_ptr()), pool);
+        let (touched, untouched) = (pool as usize + 5 * PAGE, pool as usize + 7 * PAGE);
+        assert_eq!(state(touched), MEM_RESERVE);
+        let slice = page_table().pages.get(&pages[5]).cloned().unwrap();
+        let marked = || slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64) & 1 == 1;
+        assert!(!marked());
+        // SAFETY: a page of the view: the fault commits it, the write runs again.
+        unsafe { std::ptr::write_volatile((touched + 8) as *mut u32, 0x1234_5678) };
+        // SAFETY: committed now.
+        assert_eq!(unsafe { std::ptr::read_volatile((touched + 8) as *const u32) }, 0x1234_5678);
+        assert_eq!(state(touched), MEM_COMMIT);
+        assert!(marked());
+        assert_eq!(state(untouched), MEM_RESERVE);
+        // The title's commits all inside the view: answered, recorded, and
+        // left to the first touch.
+        let asked = pool.wrapping_byte_add(9 * PAGE);
+        assert_eq!(XMemVirtualAlloc(asked, 2 * PAGE, MEM_COMMIT, 0, PAGE_READWRITE), asked);
+        let own = pool.wrapping_byte_add(11 * PAGE);
+        assert_eq!(title_virtual_alloc(own, PAGE, MEM_COMMIT, PAGE_READWRITE), own);
+        for at in [asked as usize, asked as usize + PAGE, own as usize] {
+            assert_eq!(state(at), MEM_RESERVE);
+        }
+        // SAFETY: a page of the view, committed by the fault.
+        unsafe { std::ptr::write_volatile((own as usize + 16) as *mut u64, 7) };
+        assert_eq!(state(own as usize), MEM_COMMIT);
+        assert_eq!(state(asked as usize), MEM_RESERVE);
+        // The page through a view of its own, committed as marked: the same bytes.
+        assert_eq!(XMemMapPhysicalPages(other, 1, pages[5..].as_ptr()), other);
+        assert_eq!(state(other as usize), MEM_COMMIT);
+        // SAFETY: mapped and committed.
+        assert_eq!(unsafe { std::ptr::read_volatile((other as usize + 8) as *const u32) }, 0x1234_5678);
+        assert_eq!(XMemMapPhysicalPages(other, 1, std::ptr::null()), other);
+        assert_eq!(XMemMapPhysicalPages(pool, N, std::ptr::null()), pool);
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+        uncommitted::ON_IN_TEST.set(false);
     }
 
     /// A source is there when its turn comes if it is mapped now or an

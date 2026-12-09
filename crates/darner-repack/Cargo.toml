@@ -1,0 +1,25 @@
+[package]
+name = "darner-repack"
+description = "GDeflate side stores of the game's compressed streaming ranges: finding, sizing, converting."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The CPU decoders the stores are checked against (`dstorage::decode_on_cpu`).
+darner-hle.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+walkdir.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Free space of the output's volume (`space`).
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

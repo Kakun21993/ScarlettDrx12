@@ -182,24 +182,34 @@ pub struct NativeProgram {
 impl NativeProgram {
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
-    /// the console does at pipeline creation for that format).
+    /// the console does at pipeline creation for that format). A program
+    /// with a rule of its own that replaces code gets that code here too,
+    /// on the hosts the rule is for ([`crate::emit::by_hash`]; the port source).
     pub fn patched_code(&self) -> Vec<u8> {
         self.code_for_ir().into_owned()
     }
 
-    /// Borrows the stored code when there are no export words to replace.
+    /// Borrows the stored code when there are no export words to replace
+    /// and no rule by hash replaces any of it.
     pub(crate) fn code_for_ir(&self) -> Cow<'_, [u8]> {
-        let StageIo::Ps { patches, .. } = &self.io else {
-            return Cow::Borrowed(&self.code);
+        let replaced = replaced_by_rule(&self.code);
+        let patches: &[ExportPatch] = match &self.io {
+            StageIo::Ps { patches, .. } => patches,
+            _ => &[],
         };
-        if patches.iter().all(|patch| {
-            // Keep the original checked offset arithmetic even for empty patches.
-            let _ = patch.offset as usize * 4;
-            patch.code.is_empty()
-        }) {
+        if !replaced
+            && patches.iter().all(|patch| {
+                // Keep the original checked offset arithmetic even for empty patches.
+                let _ = patch.offset as usize * 4;
+                patch.code.is_empty()
+            })
+        {
             return Cow::Borrowed(&self.code);
         }
         let mut code = self.code.clone();
+        if replaced {
+            crate::emit::by_hash::replace_code(&mut code);
+        }
         for p in patches {
             let at = p.offset as usize * 4;
             for (i, word) in p.code.iter().enumerate() {
@@ -208,6 +218,21 @@ impl NativeProgram {
         }
         Cow::Owned(code)
     }
+}
+
+/// (ported) Whether a rule of [`crate::emit::by_hash`] replaces some of `code`
+/// (a program's GFX10 code as stored) on this host: the length is checked
+/// first, so the hash is only taken for a program a rule may be for.
+fn replaced_by_rule(code: &[u8]) -> bool {
+    let rules = crate::emit::by_hash::CODE
+        .iter()
+        .filter(|r| r.len == code.len() && (r.every_host || crate::emit::host_uses_wave32()));
+    let mut rules = rules.peekable();
+    if rules.peek().is_none() {
+        return false;
+    }
+    let fnv = crate::emit::by_hash::code_key(code);
+    rules.any(|r| r.fnv == fnv)
 }
 
 /// What a semantic is, as the stage data names it.
@@ -440,6 +465,7 @@ pub struct UsedResource {
 /// The native programs in a `DXIL` part's data, or in an `ACCC` part's
 /// ([`fspx_program`]); empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+    let _zone = darner_tracy::zone!("shader: decode");
     if part.starts_with(b"FSPX") {
         return Ok(vec![fspx_program(part)?]);
     }

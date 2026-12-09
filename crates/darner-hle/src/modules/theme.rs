@@ -11,6 +11,15 @@
 //!
 //! `DARNER_DARK_TITLE`: unset or `auto` follows the system, `1` is always
 //! dark, `0` leaves the window alone.
+//!
+//! The port source's `modules/theme.rs` (roadmap F9b) says it is ported from this
+//! file, and it is the same code: the same registry value, the same attribute
+//! (and 19 before 20H1), the same frame change and the same "ImmersiveColorSet"
+//! re-apply, called from the same two places in `lifecycle.rs`. It differs
+//! only in being shorter: no tests, no warning when the window manager refuses
+//! the attribute, a scan of up to 64 characters of the setting's name instead
+//! of 32 (the name is 17), and its switch named `*_DARK_TITLE` (falling
+//! back to `DARNER_DARK_TITLE`). Nothing to port.
 
 /// What `DARNER_DARK_TITLE` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

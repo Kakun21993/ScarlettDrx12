@@ -366,6 +366,36 @@ impl LoadedImage {
         Ok(report)
     }
 
+    /// The IAT slot (RVA) of the import of a DLL whose name holds `dll`
+    /// (any case) and whose symbol name holds `symbol`, and the address it
+    /// was bound to; None if the image has no such import. (From the port source.)
+    pub fn bound_import(&self, dll: &str, symbol: &str) -> Option<(u32, usize)> {
+        let dll = dll.to_ascii_lowercase();
+        let entry = self
+            .info
+            .imports
+            .iter()
+            .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
+            .flat_map(|m| &m.entries)
+            .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
+        let slot = (self.base() + entry.iat_slot_rva as usize) as *const u64;
+        // SAFETY: the parser only yields slots inside the image, which are
+        // readable once mapped.
+        Some((entry.iat_slot_rva, unsafe { slot.read_volatile() } as usize))
+    }
+
+    /// Puts `hook` in the IAT slot [`Self::bound_import`] finds, once
+    /// imports are bound; returns what the slot held (the function to call
+    /// on). None if the image has no such import. The title must not run
+    /// yet. (From the port source.)
+    pub fn hook_import(&self, dll: &str, symbol: &str, hook: usize) -> Result<Option<usize>> {
+        let Some((rva, original)) = self.bound_import(dll, symbol) else {
+            return Ok(None);
+        };
+        self.write_slots(&[(rva, hook)])?;
+        Ok(Some(original))
+    }
+
     /// Whether the `len` bytes at `rva` lie in one section whose code flag
     /// is `code`; `None` when no section holds them.
     fn in_code(&self, rva: u32, len: u32) -> Option<bool> {
@@ -535,13 +565,15 @@ impl LoadedImage {
     /// Starts the title: on a new thread with the stack size from the image
     /// header, attaches `dlls` in order (see [`Self::attach`]), runs the
     /// image's TLS callbacks (`DLL_PROCESS_ATTACH`), then its original entry
-    /// point. Returns the thread so the caller can join it.
+    /// point. `on_start` runs in the new thread before any title code.
+    /// Returns the thread so the caller can join it.
     ///
     /// # Safety
     /// Runs title code. Imports of the image and of `dlls` must be bound.
     pub unsafe fn spawn_main(
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
+        on_start: fn(),
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
@@ -553,6 +585,9 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                on_start();
+                #[cfg(feature = "diagnostics")]
+                crate::tls_watch::arm_this_thread();
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;

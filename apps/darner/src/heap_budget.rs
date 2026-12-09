@@ -43,11 +43,25 @@
 //!    +0x24796bc) and fills it as a cache; all title memory is pinned RAM
 //!    here, so on 16 GB of RAM little stays free. The size in that
 //!    instruction is replaced. Below 1,024 MiB the title stops in System
-//!    Init. The offset and bytes are from lobomfz and contributors PR #264
+//!    Init. The offset and bytes are from an upstream report
 //!    (author Simo). Their numbers (RX 9070 16 GB, Ryzen 7 5700X3D, 16 GB
 //!    RAM, not ours): stock 6,236 MiB was OOM-killed, 127-151 MB free; 3,977
 //!    (the Series S size) ran through, least free RAM 1,808 MB, p99 80 ms
 //!    against 150-238 ms.
+//!
+//! 4. The transient view pool (`DARNER_TRANSIENT_PAGES=<N>`), smaller. The
+//!    title's view heap is one reservation of 32-byte records: 0x20000 +
+//!    0x30000 views, 0x8000 lasting tables, then the transient pool of 216
+//!    pages of 0x20000 bytes (4,096 records each), 1,245,184 slots in all.
+//!    One `movabs rcx, imm64` (+0x43a485e) gives the pool's page size (low
+//!    dword) and page count (high dword) to the title's startup settings;
+//!    the reservation (+0x5c5ff00), the view heap and the pool
+//!    (`transient_pool_init`, +0x247ac20) are all made from those settings
+//!    (no other immediate holds the count or the total). With N pages the
+//!    heap is 360,448 + 4,096 x N slots; with N <= 60 all of it fits beside
+//!    the host heap's dynamic slots. A pool too small stalls the title (it
+//!    waits for a page whose fence has passed), it does not stop it. The
+//!    count is replaced; the page size is not.
 
 use anyhow::{Context, Result, ensure};
 use darner_loader::PreparedImage;
@@ -143,6 +157,84 @@ pub(super) fn prepare_tile_heap(image: &mut PreparedImage, mb: u64) -> Result<()
     ensure!(*at == STOCK_TILE_HEAP_CODE, "unexpected bytes at the streaming heap size (+{TILE_HEAP_SITE:#x}); another build?");
     *at = tile_heap_code(mb);
     Ok(())
+}
+
+/// The transient pool's stock page count and the fewest and most pages
+/// `DARNER_TRANSIENT_PAGES` takes.
+pub(super) const STOCK_TRANSIENT_PAGES: u32 = 0xd8;
+const MIN_TRANSIENT_PAGES: u32 = 16;
+/// The view heap's slots before the transient pool (0x20000 + 0x30000 views,
+/// 0x8000 lasting tables) and a page's (0x20000 bytes of 32-byte records).
+const LASTING_VIEW_SLOTS: u32 = 0x20000 + 0x30000 + 0x8000;
+const TRANSIENT_PAGE_SLOTS: u32 = 0x20000 / 32;
+/// `movabs rcx, 0x000000d8_00020000`: the pool's page size and page count,
+/// the count in the last four bytes.
+const TRANSIENT_PAGES_SITE: u32 = 0x043a_485e;
+const STOCK_TRANSIENT_PAGES_CODE: [u8; 10] = [0x48, 0xb9, 0x00, 0x00, 0x02, 0x00, 0xd8, 0x00, 0x00, 0x00];
+
+/// `DARNER_TRANSIENT_PAGES=<N>`, 16 to 216; `None` if unset or out of
+/// range (said why on standard error).
+pub(super) fn transient_pages_asked() -> Option<u32> {
+    let spec = std::env::var("DARNER_TRANSIENT_PAGES").ok()?;
+    let pages = parse_transient_pages(&spec);
+    if pages.is_none() {
+        eprintln!("DARNER_TRANSIENT_PAGES={spec}: expected pages from {MIN_TRANSIENT_PAGES} to {STOCK_TRANSIENT_PAGES}; ignored");
+    }
+    pages
+}
+
+fn parse_transient_pages(spec: &str) -> Option<u32> {
+    spec.trim().parse::<u32>().ok().filter(|n| (MIN_TRANSIENT_PAGES..=STOCK_TRANSIENT_PAGES).contains(n))
+}
+
+/// The title's view heap slots with a pool of `pages` pages.
+pub(super) const fn title_view_slots(pages: u32) -> u32 {
+    LASTING_VIEW_SLOTS + TRANSIENT_PAGE_SLOTS * pages
+}
+
+/// Patches `image`: the transient pool has `pages` pages. Refused unless the
+/// build is the retail one and the instruction is the stock one.
+pub(super) fn prepare_transient_pages(image: &mut PreparedImage, pages: u32) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the transient pool is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!((MIN_TRANSIENT_PAGES..=STOCK_TRANSIENT_PAGES).contains(&pages), "the page count asked for is out of range");
+    let at = field::<10>(image, TRANSIENT_PAGES_SITE)?;
+    ensure!(
+        *at == STOCK_TRANSIENT_PAGES_CODE,
+        "unexpected bytes at the transient pool's size (+{TRANSIENT_PAGES_SITE:#x}: {at:02x?}); another build?"
+    );
+    at[6..].copy_from_slice(&pages.to_le_bytes());
+    Ok(())
+}
+
+/// Tells, once `transient_pool_init` has written the title's page count
+/// (the u32 at `count_at`) and page size (at `size_at`), whether the pool
+/// has the `pages` asked for: a thread looks every half second, for at most
+/// ten minutes.
+#[cfg(windows)]
+pub(super) fn check_transient_pages(count_at: usize, size_at: usize, pages: u32) {
+    let looked = std::thread::Builder::new().name("darner-transient-check".into()).spawn(move || {
+        for _ in 0..1200 {
+            // SAFETY: two aligned u32 globals of the title's mapped image,
+            // which stays mapped for the run; written once by the title.
+            let (count, size) = unsafe { ((count_at as *const u32).read_volatile(), (size_at as *const u32).read_volatile()) };
+            if count != 0 {
+                if count == pages && size == 0x20000 {
+                    println!("transient pool: {pages} pages as asked ({} title view slots)", title_view_slots(pages));
+                } else {
+                    println!("transient pool: {count} pages of {size:#x} bytes found, {pages} pages of 0x20000 asked (DARNER_TRANSIENT_PAGES)");
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        println!("transient pool: not set up after ten minutes; {pages} pages not checked (DARNER_TRANSIENT_PAGES)");
+    });
+    if let Err(e) = looked {
+        println!("transient pool: no thread to check the page count: {e}");
+    }
 }
 
 /// The two loads of the pool's unit count (`mov eax, <Series S>; mov esi,
@@ -335,6 +427,19 @@ mod tests {
         assert_eq!(parse_tile_heap_mb("6237"), None);
         assert_eq!(parse_tile_heap_mb("big"), None);
         assert_eq!(parse_tile_heap_mb(""), None);
+    }
+
+    #[test]
+    fn transient_pages_parse_and_total() {
+        assert_eq!(parse_transient_pages(" 60 "), Some(60));
+        assert_eq!(parse_transient_pages("16"), Some(16));
+        assert_eq!(parse_transient_pages("216"), Some(216));
+        assert_eq!(parse_transient_pages("15"), None);
+        assert_eq!(parse_transient_pages("217"), None);
+        assert_eq!(parse_transient_pages("many"), None);
+        assert_eq!(title_view_slots(STOCK_TRANSIENT_PAGES), 1_245_184);
+        assert_eq!(title_view_slots(60), 606_208);
+        assert_eq!(u32::from_le_bytes(STOCK_TRANSIENT_PAGES_CODE[6..].try_into().unwrap()), STOCK_TRANSIENT_PAGES);
     }
 
     #[test]

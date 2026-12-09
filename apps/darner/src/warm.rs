@@ -123,8 +123,8 @@ fn to_make(candidates: &[usize], names: &[Option<String>], done: &HashSet<&str>,
 /// `<key> fp=<fingerprint> <why>` (the key first, as the older readers of the
 /// journal take it), `<fingerprint> <key>` from builds that put it first, or
 /// `<key> <why>` without one from builds before: those stay out whatever
-/// the fingerprint. From TaynanGT's Vice-Tay#316, adapting BlueCatsz's
-/// Belobug#294.
+/// the fingerprint. From an upstream report, adapting a contributor's
+/// an upstream report.
 fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
     let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
     text.lines()
@@ -310,7 +310,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 drop(state);
                                 // One with no host pipeline was left out (a
                                 // pipeline the run's switches leave out, such as
-                                // `CS_RaytracingResolve` without the structure
+                                // the programs that shade what rays hit, without the structure
                                 // builder) or refused: not done, so that a warm
                                 // with other switches still makes it.
                                 // Shared: marked once the library has it (`fill_library`).

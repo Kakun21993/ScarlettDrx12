@@ -276,10 +276,13 @@ mod tests {
     #[test]
     fn the_host_font_outlines_every_label_character_within_its_advance() {
         let fonts = Fonts::open();
+        // The stand-in pad's keys, and every other key a binding can name.
         let characters: Vec<char> = ICONS
             .iter()
             .flat_map(|(_, controls)| controls.iter())
-            .filter_map(|&control| key_label(fallback_key(control)))
+            .map(|&control| fallback_key(control))
+            .chain(0..=u8::MAX)
+            .filter_map(key_label)
             .flat_map(str::chars)
             .collect();
 

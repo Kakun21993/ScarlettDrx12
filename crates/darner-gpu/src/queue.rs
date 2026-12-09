@@ -95,6 +95,9 @@ fn register(this: This) {
     if !waiting.iter().any(|(_, other)| Arc::ptr_eq(other, line)) {
         waiting.push((this as usize, line.clone()));
     }
+    drop(waiting);
+    // (the port source, `DARNER_PORTED_VALUE_WATCH=1`) It may stand at a memory value now.
+    value_watch_poke();
 }
 
 #[cfg(windows)]
@@ -254,7 +257,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false);
+    release_held_or_leave();
 }
 
 /// A submission to a queue that honours waits, list by list ([`split`]).
@@ -340,7 +343,7 @@ fn submit_split(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
-    release_held(false);
+    release_held_or_leave();
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -365,7 +368,217 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    release_where(&|_| all);
+    release_where(&|_| all, false);
+}
+
+/// [`release_held`]`(false)` for a queue's own calls (a submission, a
+/// queue's wait): with `DARNER_RELEASE_HELD=1` (off by default; the port source's
+/// `*_OPT_RELEASE_HELD`), a caller that finds another thread running
+/// what queues hold leaves it to that thread instead of waiting for it.
+/// Only on the path without [`behind`]'s line, which takes no lock here.
+/// Fences, presents, `SuspendX` and forced passes still wait.
+#[cfg(windows)]
+fn release_held_or_leave() {
+    release_where(&|_| false, crate::asked_for!("DARNER_RELEASE_HELD"));
+}
+
+/// (ported) Who waits to take [`RELEASING`] ([`RELEASE_WAITED`]'s places).
+/// A call of [`release_held`] or a queue's own call counts as
+/// [`Releaser::Queue`]; others say who they are with [`release_held_by`].
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) enum Releaser {
+    /// The title's queue calls: a submission, a wait, the release of a
+    /// queue.
+    Queue = 0,
+    /// The title's present.
+    Present = 1,
+    /// A fence set at once by a signal (`crate::fence`).
+    Fence = 2,
+    /// A thread of ours that looks at the queues after a landing
+    /// (`crate::host`).
+    Helper = 3,
+    /// The thread that watches the memory value a queue stands at
+    /// ([`watch_values`]).
+    Watcher = 4,
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// Who this thread's look at the queues is for ([`release_held_by`]).
+    static RELEASER: std::cell::Cell<Releaser> = const { std::cell::Cell::new(Releaser::Queue) };
+}
+
+/// (ported) Since the last frame-rate line: microseconds spent waiting to take
+/// [`RELEASING`], by [`Releaser`].
+#[cfg(windows)]
+static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// (ported) For the frame-rate line: [`RELEASE_WAITED`] since the last one,
+/// and zeroed.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn release_waited() -> [u64; 5] {
+    RELEASE_WAITED.each_ref().map(|w| w.swap(0, Ordering::Relaxed))
+}
+
+/// (ported) [`release_held`] with the wait to take [`RELEASING`] counted for
+/// `by` (the port source's `release_held(all, by)`).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn release_held_by(all: bool, by: Releaser) {
+    let before = RELEASER.replace(by);
+    release_held(all);
+    RELEASER.set(before);
+}
+
+/// (ported) `DARNER_PORTED_VALUE_WATCH=1` (off by default): a thread of ours
+/// reads the memory value a queue stands at every [`VALUE_WATCH`] while one
+/// does, and has the queues looked at once it is met.
+///
+/// A queue's wait for a memory value is the card's on the console: the card
+/// goes on when the value is there, whoever stored it. The title stores one
+/// such value with its CPU, with no call of ours behind the store (its CPU
+/// gate word); its render thread, in a synchronous texture read-back,
+/// submits and then spins on its fence's memory, the signal of which the
+/// queue holds behind the gate's wait. In the port source's runs, with the store after
+/// the last look no frame followed. Without the switch what a present
+/// forces ([`release_at_present`]) moves such a queue on, as before.
+#[cfg(windows)]
+fn value_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_VALUE_WATCH").is_some_and(|v| v == "1"))
+}
+
+/// How often the memory of a value wait a queue stands at is read.
+#[cfg(windows)]
+const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// Set when a queue may have come to stand at a memory value; the watcher
+/// sleeps on it while none does.
+#[cfg(windows)]
+static VALUE_POKED: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// Tells the watcher ([`watch_values`]) a queue may stand at a memory value
+/// now, and starts it the first time. Nothing without
+/// `DARNER_PORTED_VALUE_WATCH=1`.
+#[cfg(windows)]
+fn value_watch_poke() {
+    if !value_watch() {
+        return;
+    }
+    static WATCHER: std::sync::Once = std::sync::Once::new();
+    WATCHER.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("darner-value-wait".into()).spawn(watch_values) {
+            tracing::warn!(error = %e, "queues: no thread to watch the memory values they wait for");
+        }
+    });
+    *lock(&VALUE_POKED.0) = true;
+    VALUE_POKED.1.notify_one();
+}
+
+/// The thread of [`value_watch`]. It looks without waiting for a lock a
+/// looker holds: a line found locked is being looked at already.
+#[cfg(windows)]
+fn watch_values() {
+    loop {
+        {
+            let mut poked = lock(&VALUE_POKED.0);
+            while !*poked {
+                poked = VALUE_POKED.1.wait(poked).unwrap_or_else(|e| e.into_inner());
+            }
+            *poked = false;
+        }
+        loop {
+            std::thread::sleep(VALUE_WATCH);
+            let lines: Vec<Arc<QueueLine>> = match WAITING.try_lock() {
+                Ok(waiting) => waiting.iter().map(|(_, line)| line.clone()).collect(),
+                Err(_) => continue,
+            };
+            let (mut stands, mut met) = (false, false);
+            for line in &lines {
+                match line.commands.try_lock() {
+                    Ok(held) => {
+                        if let Some(Held::Value(wait)) = held.first() {
+                            if wait.met() {
+                                met = true;
+                            } else {
+                                stands = true;
+                            }
+                        }
+                    }
+                    Err(_) => stands = true,
+                }
+            }
+            if met {
+                static SEEN: AtomicU64 = AtomicU64::new(0);
+                let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+                if seen <= 4 || seen.is_power_of_two() {
+                    tracing::debug!(
+                        times = seen,
+                        "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
+                    );
+                }
+                release_held_by(false, Releaser::Watcher);
+                continue;
+            }
+            if !stands {
+                break;
+            }
+        }
+    }
+}
+
+/// (ported) What each waiting queue holds, for the stall report
+/// (`crate::stall`): what it stands at with the value there now, and what
+/// is behind that. A title thread that waits for a fence a queue holds a
+/// signal of, before the present that would run the queue on, waits for
+/// good. Looks without waiting: a lock found held is said.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn held_report() -> Vec<String> {
+    let Ok(waiting) = WAITING.try_lock() else {
+        return vec!["queues: the list of waiting queues is locked".into()];
+    };
+    let mut lines = Vec::new();
+    for (q, line) in waiting.iter() {
+        let Ok(held) = line.commands.try_lock() else {
+            lines.push(format!("queue {q:#x}: what it holds is locked"));
+            continue;
+        };
+        let retired = if line.retired.load(Ordering::Acquire) { " (released)" } else { "" };
+        let stands = match held.first() {
+            None => "nothing".to_string(),
+            Some(Held::Wait(fence, value)) => {
+                let fence = fence.as_this();
+                format!("a wait for the fence {fence:?} to reach {value} (now {})", crate::fence::completed(fence))
+            }
+            Some(Held::Value(wait)) => format!("{wait:?} (met: {})", wait.met()),
+            Some(Held::Run(_, order)) => format!("a submission of {} lists", order.len()),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {:?} to {value}", fence.as_this()),
+        };
+        let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
+        let signals: Vec<String> = held
+            .iter()
+            .filter_map(|h| match h {
+                Held::Signal(fence, value) => {
+                    let fence = fence.as_this();
+                    Some(format!("{fence:?} to {value} (now {})", crate::fence::completed(fence)))
+                }
+                _ => None,
+            })
+            .take(4)
+            .collect();
+        lines.push(format!(
+            "queue {q:#x}{retired} stands at {stands}; behind it {} fence waits, {} value waits, {} submissions, {} signals {signals:?}",
+            count(|h| matches!(h, Held::Wait(..))),
+            count(|h| matches!(h, Held::Value(_))),
+            count(|h| matches!(h, Held::Run(..))),
+            count(|h| matches!(h, Held::Signal(..))),
+        ));
+    }
+    lines
 }
 
 /// How many entries each queue's line has given up so far: a queue whose
@@ -408,7 +621,7 @@ fn release_at_present(this: This) {
                     "a present runs what queues held since the present before (their waits were not met)"
                 );
             }
-            release_where(&|q| stuck.contains(&q));
+            release_where(&|q| stuck.contains(&q), false);
         }
     }
     let now = lock(&WAITING).iter().map(|&(q, _)| (q, progress(q))).collect();
@@ -425,21 +638,61 @@ fn stuck_since(
     waiting.iter().copied().filter(|&q| before.get(&q) == Some(&progress(q))).collect()
 }
 
-/// [`release_held`], running all that queue `q` holds where `force(q)`.
+/// One caller at a time runs what queues hold, so a queue's submissions
+/// keep their order.
 #[cfg(windows)]
-fn release_where(force: &dyn Fn(usize) -> bool) {
+static RELEASING: Mutex<()> = Mutex::new(());
+/// Set by a caller that left the run to whoever holds [`RELEASING`]
+/// ([`release_held_or_leave`]): the holder looks once more after letting go.
+#[cfg(windows)]
+static RECHECK: AtomicBool = AtomicBool::new(false);
+
+/// [`release_held`], running all that queue `q` holds where `force(q)`.
+/// `try_only`: if another thread holds [`RELEASING`], leave the run to it
+/// ([`RECHECK`]) instead of waiting. Whoever holds it looks again after
+/// letting go while [`RECHECK`] is set (whatever its own `try_only`), and
+/// that look forces nothing: what was left to it was not asked to be forced.
+/// (the port source's recheck after a forced pass forces again.)
+#[cfg(windows)]
+fn release_where(force: &dyn Fn(usize) -> bool, try_only: bool) {
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
         return;
     }
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
-    let _looking = crate::timeline::span("looking at what queues hold");
-    let _one = lock(&RELEASING);
+    // Set before trying, so a holder that lets go after the try failed
+    // still sees it.
+    let try_one = || {
+        RECHECK.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(one) => Some(one),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    };
+    // A caller that leaves the run records no look; one that waits counts
+    // its wait, as before.
+    let _looking;
+    let mut one = if try_only {
+        let Some(one) = try_one() else {
+            return;
+        };
+        _looking = crate::timeline::span("looking at what queues hold");
+        one
+    } else {
+        _looking = crate::timeline::span("looking at what queues hold");
+        // (ported) The wait to take it, counted by who waits ([`release_waited`]).
+        let waiting = std::time::Instant::now();
+        let one = lock(&RELEASING);
+        RELEASE_WAITED[RELEASER.get() as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+        one
+    };
+    RECHECK.store(false, Ordering::SeqCst);
+    let never = |_: usize| false;
+    let mut force = force;
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
@@ -554,7 +807,17 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
             }
         }
         if !moved {
-            break;
+            drop(one);
+            if !RECHECK.load(Ordering::SeqCst) {
+                break;
+            }
+            // Busy again: the new holder looks.
+            one = match try_one() {
+                Some(one) => one,
+                None => break,
+            };
+            RECHECK.store(false, Ordering::SeqCst);
+            force = &never;
         }
     }
 }
@@ -620,6 +883,12 @@ pub(crate) fn no_drain_here() {
 #[cfg(windows)]
 pub(crate) fn waiting_ranges(after: u64, most: usize) -> Vec<(u64, Vec<(usize, usize)>)> {
     behind::waiting_ranges(after, most)
+}
+
+/// As [`waiting_ranges`], with `DARNER_ASK_LINE=2`: those not in `asked`.
+#[cfg(windows)]
+pub(crate) fn waiting_wide(asked: &std::collections::BTreeSet<u64>, most: usize) -> Vec<(u64, Vec<(usize, usize)>)> {
+    behind::waiting_wide(asked, most)
 }
 
 /// Submissions the title made that the host has not begun ([`behind`]).
@@ -891,7 +1160,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
-        release_held(false);
+        release_held_or_leave();
         return;
     }
     let _ = this;
@@ -1137,7 +1406,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         if behind && waits() {
             register(this);
             // The fence may have got there meanwhile.
-            release_held(false);
+            release_held_or_leave();
         }
     }
     let _ = (this, value);
@@ -1185,7 +1454,7 @@ extern "system" fn suspend_x(_: This, flags: u32) -> HRESULT {
     {
         before_sync();
         if crate::host::late() {
-            crate::host::settle_for_fence();
+            crate::host::settle_for_fence(crate::host::Settler::Other);
         }
         release_held(false);
     }
@@ -1219,13 +1488,64 @@ pub(crate) enum Written {
     /// The bytes title memory holds at this address then (a buffer copy put
     /// behind the list, `crate::host::place::late_size_copy`).
     From(u64),
+    /// The qword at this address of a mapped host buffer the list keeps,
+    /// as the list's work left it (a host structure's compacted size). From
+    /// The port source.
+    Mapped(usize),
+    /// The answer of a title query at this address (`crate::query`'s the port source
+    /// path, `DARNER_PORTED_QUERIES=1`), as the lists that counted it left it.
+    Answer(usize),
+    /// Into the layer's own memory, not the title's (`crate::query`'s the port source
+    /// answers): this value.
+    Own(u64),
+    /// Into the layer's own memory: the qword there plus the one at this
+    /// address of a mapped host buffer the list keeps (a host query's count).
+    Add(usize),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at` (for
     /// [`Written::From`], `bytes` bytes from there).
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        // The port source's own words: an aligned qword held while the list that writes
+        // it is; not title memory, so no wake and no fence.
+        // SAFETY: as above.
+        let own = || unsafe { &*at.cast::<std::sync::atomic::AtomicU64>() };
+        match self {
+            Written::Own(v) => {
+                own().store(v, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            Written::Add(from) => {
+                // SAFETY: a qword of a mapping the list keeps.
+                let n = unsafe { std::ptr::read_volatile(from as *const u64) };
+                own().fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            _ => {}
+        }
+        // A piece's address (`crate::pieces`) has no memory behind it: refused (as the port
+        // source's list writes are); one into a live piece's system copy is counted.
+        #[cfg(windows)]
+        if crate::pieces::holds(at as u64, bytes as u64) {
+            crate::pieces::refused(crate::pieces::Refused::ListWrite, at as u64, bytes as u64);
+            return;
+        }
+        // (Into the graphics heap's twin's range: as if the title announced it,
+        // `DARNER_HEAP_ANNOUNCE`; a copy's through `copy_mapped`.)
+        #[cfg(windows)]
+        if !matches!(self, Written::From(_)) {
+            crate::heap_announce::layer_wrote(at as usize, bytes);
+            crate::pieces::ours(at as usize, bytes, crate::pieces::Ours::BottomOfPipe);
+        }
         let value = match self {
+            Written::Own(_) | Written::Add(_) => return,
+            // SAFETY: a mapped buffer the list keeps until its reset.
+            Written::Mapped(from) => unsafe { std::ptr::read_volatile(from as *const u64) },
+            #[cfg(windows)]
+            Written::Answer(from) => crate::query::landed(from),
+            #[cfg(not(windows))]
+            Written::Answer(_) => 0,
             Written::From(src) => {
                 // As a copy at submission is done (`Step::Copy`): pages that
                 // are not there are skipped, written pages are told.
@@ -1342,6 +1662,23 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// (ported) What runs after each present, on the presenting thread, once the
+/// present has been handed on (`darner-hle` gameinput: the time from a
+/// change of pad state to the presents after it).
+static ON_PRESENT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// (ported) Sets what runs after each present (the first call's hook stays).
+pub fn on_present(hook: fn()) {
+    let _ = ON_PRESENT.set(hook);
+}
+
+/// Runs [`ON_PRESENT`]'s hook, if one was set.
+fn run_on_present() {
+    if let Some(hook) = ON_PRESENT.get() {
+        hook();
+    }
+}
+
 /// The frame a list recorded now will be presented with. Used to lease movie
 /// frame generation off in presents, not wall-clock milliseconds.
 pub(crate) fn frame_count() -> u64 {
@@ -1397,6 +1734,7 @@ extern "system" fn present(
     {
         crate::streamline::simulation_end(frame as u32);
         crate::texture::ahead::presented();
+        crate::stagetimes::frame();
         crate::chain::present_called(frame);
     }
     // An outside tool's pins, patches to the title's code (put in and taken
@@ -1431,6 +1769,10 @@ extern "system" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
+        let masked = crate::list::take_partial_masks();
+        if masked > 0 {
+            tracing::info!(masked, "32-bit waits for a memory value with a partial mask since the last line (the mask applies to the word read)");
+        }
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
@@ -1508,6 +1850,8 @@ extern "system" fn present(
         frame_ends();
         #[cfg(all(feature = "ab", not(feature = "diagnostics")))]
         ab_frame_ends();
+        run_on_present();
+        crate::gpuskip::presented();
         crate::frame::pace_pause_idle();
         return S_OK;
     }
@@ -1558,6 +1902,9 @@ extern "system" fn present(
     frame_ends();
     #[cfg(all(windows, feature = "ab", not(feature = "diagnostics")))]
     ab_frame_ends();
+    run_on_present();
+    #[cfg(windows)]
+    crate::gpuskip::presented();
     #[cfg(windows)]
     crate::frame::pace_pause_idle();
     S_OK
@@ -1805,7 +2152,7 @@ fn remapped_spans(destination: u64, ranges: &[PageRange]) -> Vec<(u64, u64)> {
 /// just before such a copy may still stand in the line ([`behind`], with
 /// `DARNER_ASYNC_SUBMIT=1` or `DARNER_THIN=1`) when the pages are mapped.
 ///
-/// Ported from Steenax6 and contributors 9e7edae, df2c40c and b63c115, where it
+/// Ported from a contributor's fork, where it
 /// was a stop-gap for a day for the host device lost at the open world's
 /// entry, where the title maps pages by the thousand (removal reason: hung):
 /// 34 of 115 entries lost without it, 1 of about 65 with it. Why it helped is
@@ -1826,8 +2173,7 @@ fn remapped_spans(destination: u64, ranges: &[PageRange]) -> Vec<(u64, u64)> {
 ///
 /// That fork, after the line, also lands the flights in the air whose
 /// shaders may write the pages before it maps them, and every count above
-/// was taken with that. Here too ([`crate::host::land_before_remap`], from
-/// Steenax6 and contributors 20315a5), with or without this switch, unless
+/// was taken with that. Here too ([`crate::host::land_before_remap`], from a contributor's fork), with or without this switch, unless
 /// `DARNER_LAND_BEFORE_REMAP=0`: so what the line sends here lands before
 /// the remap if its shaders may write the pages. Neither is run in the game
 /// here; what the switch does here is not measured.
@@ -1848,7 +2194,7 @@ fn remap_sync() -> bool {
 /// first).
 /// shortcut: a submission a queue still holds behind a wait that is not
 /// met runs after the remap, where the console runs it before when it was
-/// sent first (fxceless's project #1131).
+/// sent first (a contributor's fork #1131).
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,
@@ -2397,6 +2743,76 @@ mod tests {
         let _also = none.clone();
         drop(none);
         title_release(f);
+    }
+
+    /// `DARNER_RELEASE_HELD`: a call that may leave the run returns at once
+    /// when another thread holds it, and asks that thread to look again; a
+    /// call that waits still waits, then runs what is free.
+    #[cfg(windows)]
+    #[test]
+    fn a_caller_finding_the_run_busy_leaves_it_or_waits() {
+        let _one = crate::watch::one_view_test();
+        let (q, gate) = (new_queue(), new_fence());
+        assert_eq!(wait(q, gate, 1), S_OK);
+        crate::fence::set(gate, 1);
+        RECHECK.store(false, Ordering::SeqCst);
+        let busy = lock(&RELEASING);
+        std::thread::scope(|s| s.spawn(|| release_where(&|_| false, true)).join().unwrap());
+        assert!(RECHECK.load(Ordering::SeqCst), "left to the holder");
+        assert_eq!(lock(&queue(q).held.commands).len(), 1, "not run");
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| release_held(false));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!waiting.is_finished(), "waits for the holder");
+            drop(busy);
+            waiting.join().unwrap();
+        });
+        assert!(lock(&queue(q).held.commands).is_empty(), "run once it had the lock");
+        assert!(!RECHECK.load(Ordering::SeqCst));
+        title_release(q);
+        title_release(gate);
+    }
+
+    /// The holder looks again after letting go when a caller left the run to
+    /// it, and runs what that caller found free, in the order its queue was
+    /// given it. Without the second look `first` stays held when the
+    /// holder's pass was past it before its wait was met. Nothing here
+    /// asserts that it was past it (a slow holder, or another test's
+    /// release taking the lock first, runs `first` in its own pass), so the
+    /// test cannot fail by timing; it catches a missing second look whenever
+    /// the holder got there within the sleep, as it does on an idle machine.
+    #[cfg(windows)]
+    #[test]
+    fn the_holder_runs_what_a_caller_left_to_it() {
+        let _one = crate::watch::one_view_test();
+        let (first, second) = (new_queue(), new_queue());
+        let (gate, never, done) = (new_fence(), new_fence(), new_fence());
+        assert_eq!(wait(first, gate, 1), S_OK);
+        assert_eq!(signal(first, done, 5), S_OK);
+        assert_eq!(signal(first, done, 6), S_OK);
+        assert_eq!(wait(second, never, 1), S_OK);
+        RECHECK.store(false, Ordering::SeqCst);
+        // The holder stops at `second`'s line, after finding `first`'s wait unmet.
+        let stall = lock(&queue(second).held.commands);
+        std::thread::scope(|s| {
+            let holder = s.spawn(|| release_held(false));
+            while RELEASING.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            crate::fence::set(gate, 1);
+            release_where(&|_| false, true);
+            drop(stall);
+            holder.join().unwrap();
+        });
+        assert_eq!(crate::fence::completed(done), 6, "run by the second look, in order");
+        assert!(lock(&queue(first).held.commands).is_empty());
+        assert!(!RECHECK.load(Ordering::SeqCst));
+        title_release(first);
+        title_release(second);
+        for f in [gate, never, done] {
+            title_release(f);
+        }
     }
 
     #[test]

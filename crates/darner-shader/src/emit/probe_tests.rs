@@ -24,6 +24,13 @@ fn probe() {
         let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let shader = HostShader {
             ray_queries: Default::default(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            table_cbvs: Vec::new(),
+            table_reads: Vec::new(),
             stage: HwStage::Cs,
             dxil: std::fs::read(&file).expect("the file"),
             user_data: (0..4)

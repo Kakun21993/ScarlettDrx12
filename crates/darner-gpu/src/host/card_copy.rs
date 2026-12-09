@@ -279,11 +279,13 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, ring: &ID3D12Resource, co
     // SAFETY: an open list; the ring and the host buffers are live (held by
     // the plan), and each copy fits in both.
     unsafe {
-        list.ResourceBarrier(&first[..first_len]);
+        crate::barstat::rb(&list,&first);
         for (from, offset, at, len) in copies {
-            list.CopyBufferRegion(ring, *at, from, *offset, *len);
+            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                list.CopyBufferRegion(ring, *at, from, *offset, *len);
+            }
         }
-        list.ResourceBarrier(&[transition(ring, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)]);
+        crate::barstat::rb(&list,&[transition(ring, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)]);
     }
 }
 

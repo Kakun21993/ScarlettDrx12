@@ -1,5 +1,4 @@
-//! Cube samples with gradients select their level by the footprint (after
-//! DexNom and contributors 921d8d3b).
+//! Cube samples with gradients select their level by the footprint (after a contributor's fork).
 
 use super::host::{Dispatch, Host, Root, View};
 use super::intersect_tests::build_compute_shader;

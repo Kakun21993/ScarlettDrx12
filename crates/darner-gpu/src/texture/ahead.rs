@@ -280,6 +280,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if !contained {
         BYTES.fetch_add(bytes, Relaxed);
     }
+    crate::stagetimes::ahead_handed(bytes);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
@@ -425,9 +426,11 @@ impl Worker {
     }
 
     fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
+        let trim = crate::stream_texture_trim::collect(|| {
+            for job in jobs {
+                job.staging.refresh();
+            }
+        });
         let list = self.record_batch(jobs).or_else(|error| {
             // Nothing was submitted. A list that failed Close cannot be reset.
             let host = crate::host::host().ok_or_else(|| error.clone())?;
@@ -470,6 +473,7 @@ impl Worker {
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
             verify_copy_fence(value, self.fence.GetCompletedValue())?;
         }
+        crate::stream_texture_trim::completed(trim);
         Ok(())
     }
 }
@@ -508,7 +512,7 @@ impl Job {
                 },
             };
             // SAFETY: the caller's.
-            { let _m = crate::marks::copy(list, "ours: texture ahead upload"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
+            if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { crate::texcopy::region(crate::texcopy::Cause::Upload, &to, &from, None); let _m = crate::marks::copy(list, "ours: texture ahead upload"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
         }
     }
 }
@@ -533,6 +537,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         BYTES.fetch_sub(staging.read as u64, Relaxed);
     }
     for job in &jobs {
+        crate::stagetimes::ahead_ran(job.asked, job.staging.read as u64);
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;

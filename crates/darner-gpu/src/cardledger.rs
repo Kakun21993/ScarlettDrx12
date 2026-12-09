@@ -39,6 +39,26 @@
 //! turns it off (`counting()` returns false at once).
 //! `DARNER_CARD_LEDGER=1` turns on the full 600-frame report ([`report`],
 //! waste line, largest/unused objects, and targets census).
+//!
+//! `DARNER_CARD_CLASSES=1` (off by default) adds larp v1.1.0's card-budget
+//! line, written by `crate::residency` every 30 s and at once when the use
+//! passes the system's budget ([`class_line`]). For it the kinds are summed
+//! into larp's four classes ([`Class`];
+//! `reference/larp/crates/larp-gpu/src/cardmem.rs:49-90`): what is held to
+//! save work, what has a place in the PC's memory instead, what the title
+//! streams, and what is required; what no kind names ("unaccounted") goes
+//! with the required, as in larp's line (`cardmem.rs:324-325`). So with
+//! `DARNER_TEXHEAP=1` the textures placed in `crate::texheap`'s heaps
+//! (targets and title-filled textures alike), which are not told here, show
+//! as required (unaccounted), where larp counts its texheap's pieces as the
+//! title's streaming (`cardmem.rs:78`). Card objects that refuse the
+//! ledger's private data are counted too, switch on or off ([`UNTAGGED`]):
+//! the refused notice takes their bytes out at once, so until now they were
+//! in "unaccounted" with nothing to say so; larp counts them and says so
+//! once (`hostmem.rs:168-169, 236-241`). It is still told only: nothing
+//! decides from it. Ported from larp v1.1.0
+//! (`reference/larp/crates/larp-gpu/src/cardmem.rs` and `hostmem.rs`;
+//! GPL-3.0-or-later).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -87,6 +107,12 @@ pub(crate) enum Kind {
     PagedTiles,
     /// What no such tile holds of the heaps on the card they come from.
     PagedSpare,
+    /// Card memory streamed buffers' pieces hold (`crate::pieces`): chunks
+    /// of their reserved buffers and buffers of their own.
+    PieceChunks,
+    /// What no chunk holds of the heaps the pieces' chunks come from
+    /// (`crate::sparse`).
+    PieceSpare,
     /// Acceleration structures of hardware ray tracing.
     AccelStructure,
     /// Scratch, instance and sanitised-copy pieces that a list holds.
@@ -109,6 +135,9 @@ pub(crate) enum Kind {
     Streamline,
     /// What another library made on the device, where it says how much.
     External,
+    /// The heaps buffers and reserved buffers' tiles are cut from (`crate::heaps`), counted
+    /// whole: the streamed geometry pieces' memory, with the pieces path on.
+    PieceHeaps,
     /// Card memory the CPU maps that no caller named.
     OtherMapped,
     /// The card's own memory that no caller named.
@@ -117,7 +146,7 @@ pub(crate) enum Kind {
     Shared,
 }
 
-const KINDS: usize = 32;
+const KINDS: usize = 35;
 
 const NAMES: [(Kind, &str); KINDS] = [
     (Kind::BufferCopy, "buffer-copy"),
@@ -139,6 +168,8 @@ const NAMES: [(Kind, &str); KINDS] = [
     (Kind::AliasHeap, "alias-heaps"),
     (Kind::PagedTiles, "paged-tiles"),
     (Kind::PagedSpare, "paged-heap-spare"),
+    (Kind::PieceChunks, "piece-chunks"),
+    (Kind::PieceSpare, "piece-heap-spare"),
     (Kind::AccelStructure, "accel"),
     (Kind::RtScratch, "rt-scratch"),
     (Kind::RtLeaseSpare, "rt-lease-spare"),
@@ -149,6 +180,7 @@ const NAMES: [(Kind, &str); KINDS] = [
     (Kind::DescriptorHeap, "descriptor-heap"),
     (Kind::Streamline, "streamline"),
     (Kind::External, "external"),
+    (Kind::PieceHeaps, "piece-heaps"),
     (Kind::OtherMapped, "other-mapped"),
     (Kind::OtherLocal, "other-local"),
     (Kind::Shared, "shared"),
@@ -903,9 +935,23 @@ mod object {
         // SAFETY: a COM object of ours with one reference, which this drops
         // at the end; the object takes its own. Refused, the drop takes the
         // bytes out again.
-        unsafe {
+        let refused = unsafe {
             let notice = IUnknown::from_raw(notice.cast());
-            let _ = object.SetPrivateDataInterface(&KEY, &notice);
+            object.SetPrivateDataInterface(&KEY, &notice)
+        };
+        // (A card object's bytes are gone with the notice, so into
+        // "unaccounted": counted, and the first said with
+        // `DARNER_CARD_CLASSES=1`.)
+        if let Err(e) = refused
+            && super::note_untagged(&super::UNTAGGED, kind)
+            && crate::residency::card_classes_on()
+        {
+            tracing::warn!(
+                hr = format_args!("{:#010x}", e.code().0),
+                kind = super::NAMES[kind as usize].1,
+                bytes,
+                "card ledger: a card object takes no private data and is not counted (said once; the card-budget line counts them)"
+            );
         }
     }
 
@@ -1249,7 +1295,7 @@ pub(crate) fn summary_line() {
     if !counting() {
         return;
     }
-    let Some(memory) = crate::host::host().and_then(|h| h.video_memory()) else { return };
+    let Some(memory) = crate::host::host_made().and_then(|h| h.video_memory()) else { return };
     let mut samples = LEDGER.samples();
     let tex = crate::pool::texture_census();
     if let Some(tc) = tex {
@@ -1259,6 +1305,55 @@ pub(crate) fn summary_line() {
         tracing::info!("{line}");
     }
     log_pool_and_window_lines(tex);
+}
+
+/// For the pool census (`crate::poolcensus`): the card's memory by what it
+/// holds, in MB, from the same counts as the summary lines (nothing new is
+/// counted): texture copies, buffer copies, targets, scratch, and the rest,
+/// beside DXGI's figure and the heap twin (which the ledger does not count).
+#[cfg(windows)]
+pub(crate) fn census_lines() -> Vec<String> {
+    if !counting() {
+        return vec!["the card ledger is off (DARNER_CARD_LEDGER=0): no breakdown".to_owned()];
+    }
+    let samples = LEDGER.samples();
+    let sum = |kinds: &[Kind]| mb(kinds.iter().map(|&k| samples[k as usize].live).sum());
+    let dxgi = crate::host::host_made().and_then(|h| h.video_memory());
+    let mut line = format!(
+        "ledger sum {} MB (DXGI local used {}); texture copies {} (committed {}, in blocks {}, tiled heaps {}); buffer copies {} (in the card's memory {}, mapped {}, windows {}, paged tiles {}); \
+         targets {} (render {}, depth {}, shader-written textures {}, depth twins {}, aliased heaps {}); scratch {} (scratch {}, pool {}, indirect {}, ahead {}, ray tracing {}); \
+         hashes kept before shader writes {}; descriptor heaps {}; acceleration structures {}; other {}; heap twin (not in the ledger) {}",
+        mb(local(&samples)),
+        dxgi.map_or_else(|| "none".to_owned(), |m| mb(m[1]).to_string()),
+        sum(&[Kind::TextureCommitted, Kind::TextureBlockUsed, Kind::TextureBlockSpare, Kind::TextureBlockSlack, Kind::TiledTexture]),
+        sum(&[Kind::TextureCommitted]),
+        sum(&[Kind::TextureBlockUsed, Kind::TextureBlockSpare, Kind::TextureBlockSlack]),
+        sum(&[Kind::TiledTexture]),
+        sum(&[Kind::BufferCopy, Kind::BufferCopyMapped, Kind::Window, Kind::WindowMapped, Kind::PagedTiles, Kind::PagedSpare]),
+        sum(&[Kind::BufferCopy, Kind::Window]),
+        sum(&[Kind::BufferCopyMapped, Kind::WindowMapped]),
+        sum(&[Kind::Window, Kind::WindowMapped]),
+        sum(&[Kind::PagedTiles, Kind::PagedSpare]),
+        sum(&[Kind::RenderTarget, Kind::DepthTarget, Kind::UavTexture, Kind::TwinTexture, Kind::AliasHeap, Kind::SwapChain]),
+        sum(&[Kind::RenderTarget]),
+        sum(&[Kind::DepthTarget]),
+        sum(&[Kind::UavTexture]),
+        sum(&[Kind::TwinTexture]),
+        sum(&[Kind::AliasHeap]),
+        sum(&[Kind::Scratch, Kind::UavPool, Kind::RtScratch, Kind::RtLeaseSpare, Kind::Indirect, Kind::AheadStore, Kind::RtArena]),
+        sum(&[Kind::Scratch]),
+        sum(&[Kind::UavPool]),
+        sum(&[Kind::Indirect]),
+        sum(&[Kind::AheadStore]),
+        sum(&[Kind::RtScratch, Kind::RtLeaseSpare, Kind::RtArena]),
+        sum(&[Kind::BeforeTwin]),
+        sum(&[Kind::DescriptorHeap]),
+        sum(&[Kind::AccelStructure]),
+        sum(&[Kind::Streamline, Kind::External, Kind::OtherMapped, Kind::OtherLocal]),
+        crate::heap_twin::allocation_bytes() >> 20,
+    );
+    line.push_str("; versions kept for submissions in flight are not a kind of their own in the ledger");
+    vec![line]
 }
 
 #[cfg(windows)]
@@ -1388,6 +1483,171 @@ fn local(samples: &[Sample; KINDS]) -> u64 {
 
 fn mb(bytes: u64) -> u64 {
     bytes.saturating_add(1 << 19) >> 20
+}
+
+/// Card objects that refused the ledger's private data since the start, so
+/// are not counted: their bytes are in "unaccounted" (module comment).
+#[cfg(windows)]
+static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts in `untagged` an object of `kind` that refused the ledger's private
+/// data when it is the card's: a [`Kind::Shared`] one's bytes are missing from
+/// the PC's figure, not from the card's "unaccounted". True for the first so
+/// counted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn note_untagged(untagged: &AtomicU64, kind: Kind) -> bool {
+    kind != Kind::Shared && untagged.fetch_add(1, Relaxed) == 0
+}
+
+/// What may be done with a kind's memory when the use nears the budget, as
+/// larp v1.1.0 classes its pools, in the order larp gives it up
+/// (`reference/larp/crates/larp-gpu/src/cardmem.rs:49-63`). Told only here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+enum Class {
+    /// Held to save work: what pools and spares keep for later, and the free
+    /// space of our heaps (larp counts its heaps' free space here,
+    /// `cardmem.rs:321-323`).
+    Cache = 0,
+    /// On the card for speed, with a place in the PC's memory instead: title
+    /// buffers' copies, windows and arenas (`Use::CardRefused`,
+    /// `Use::SecondSide`, `Use::RtSpill` are their PC sides).
+    Placeable,
+    /// What the title streams: the host copies of its textures.
+    TitleDemand,
+    /// What the frame cannot do without, and what no kind names.
+    Required,
+}
+
+/// Every class, in [`Class`]'s order, with its name in the line (larp's).
+const CLASSES: [(Class, &str); 4] = [
+    (Class::Cache, "cache"),
+    (Class::Placeable, "placeable"),
+    (Class::TitleDemand, "the title's streaming"),
+    (Class::Required, "required"),
+];
+
+/// The class of `kind`'s memory; none for [`Kind::Shared`], which is not the
+/// card's own. Every kind is named, so a new kind has to be given a class.
+///
+/// Judgment calls: [`Kind::BeforeTwin`] is made only beside a card copy
+/// (`shadow`'s `card_make_before` returns at once without one), so it goes
+/// where the copy goes; [`Kind::Indirect`] and [`Kind::Scratch`] come from
+/// the card's own pools with no PC variant, so they are required, where
+/// larp's `Bind` pool is placeable; [`Kind::TiledTexture`] heaps are counted
+/// whole, their free tiles with them, so they are all the title's streaming;
+/// [`Kind::TextureCommitted`] is the title's streaming, where larp's committed
+/// host textures (`Pool::Textures`, `hostmem.rs:62-66`) are required
+/// (`cardmem.rs:80-88`): larp places the title's streamed textures in its
+/// texheap's pieces, Darner (`DARNER_TEXHEAP` off by default) in texture
+/// blocks or, where a block does not take them, committed, so these are of
+/// the same sort as [`Kind::TextureBlockUsed`]'s. The streamed geometry
+/// pieces ([`Kind::PieceChunks`], and [`Kind::PieceHeaps`] counted whole)
+/// are the title's streaming too, and the free space of the pieces' heaps
+/// ([`Kind::PieceSpare`]) is held as the paged heaps' is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn class(kind: Kind) -> Option<Class> {
+    match kind {
+        Kind::TextureBlockSpare
+        | Kind::TextureBlockSlack
+        | Kind::PagedSpare
+        | Kind::PieceSpare
+        | Kind::RtLeaseSpare
+        | Kind::UavPool
+        | Kind::AheadStore => Some(Class::Cache),
+        Kind::BufferCopy
+        | Kind::BufferCopyMapped
+        | Kind::BeforeTwin
+        | Kind::Window
+        | Kind::WindowMapped
+        | Kind::RtArena
+        | Kind::PagedTiles => Some(Class::Placeable),
+        Kind::TextureBlockUsed
+        | Kind::TextureCommitted
+        | Kind::TiledTexture
+        | Kind::PieceChunks
+        | Kind::PieceHeaps => Some(Class::TitleDemand),
+        Kind::RenderTarget
+        | Kind::DepthTarget
+        | Kind::UavTexture
+        | Kind::TwinTexture
+        | Kind::AliasHeap
+        | Kind::AccelStructure
+        | Kind::RtScratch
+        | Kind::Scratch
+        | Kind::Indirect
+        | Kind::SwapChain
+        | Kind::DescriptorHeap
+        | Kind::Streamline
+        | Kind::External
+        | Kind::OtherMapped
+        | Kind::OtherLocal => Some(Class::Required),
+        Kind::Shared => None,
+    }
+}
+
+/// The live bytes of `samples` by class, with what of the card's use `used`
+/// no kind names (the report's "unaccounted", none when the kinds hold more)
+/// in [`Class::Required`]; and that part alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn by_class(samples: &[Sample; KINDS], used: u64) -> ([u64; 4], u64) {
+    let mut by = [0u64; CLASSES.len()];
+    for &(kind, _) in &NAMES {
+        if let Some(class) = class(kind) {
+            by[class as usize] += samples[kind as usize].live;
+        }
+    }
+    let unnamed = used.saturating_sub(local(samples));
+    by[Class::Required as usize] += unnamed;
+    (by, unnamed)
+}
+
+/// The card-budget line: `figures` are the planned budget, the system's
+/// budget, the card's use and the target (`crate::residency`), in bytes;
+/// `looks` the looks since the last line and those over the target;
+/// `passed` when the use has just passed the system's budget; `by` the
+/// classes and what no kind names ([`by_class`]; none while the ledger
+/// counts nothing; with `DARNER_TEXHEAP=1` texheap's textures are in what no
+/// kind names, module comment); `untagged` the card objects not counted
+/// ([`UNTAGGED`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn class_text(figures: [u64; 4], looks: [u64; 2], passed: bool, by: Option<([u64; 4], u64)>, untagged: u64) -> String {
+    let [budget, system, used, target] = figures;
+    // (What no kind names is the report's "unaccounted" when that is not below zero.)
+    let classes = match by {
+        Some((by, unnamed)) => format!(
+            "{} (unaccounted {})",
+            CLASSES.iter().map(|&(c, name)| format!("{name} {}", mb(by[c as usize]))).collect::<Vec<_>>().join(", "),
+            mb(unnamed)
+        ),
+        None => "none (DARNER_CARD_LEDGER=0)".to_owned(),
+    };
+    let mut line = format!(
+        "card budget (DARNER_CARD_CLASSES), MB{}: target {} of {} (the system's {}), use {}, {} {} the target; by class: \
+         {classes}; since the last line {} of {} looks over the target",
+        if passed { ", as the use passes the system's budget" } else { "" },
+        mb(target),
+        mb(budget),
+        mb(system),
+        mb(used),
+        mb(used.abs_diff(target)),
+        if used > target { "over" } else { "under" },
+        looks[1],
+        looks[0]
+    );
+    if untagged > 0 {
+        line.push_str(&format!("; {untagged} card objects not counted (no private data)"));
+    }
+    line.truncate(LINE - 1);
+    line
+}
+
+/// [`class_text`] of the ledger as it stands, for `crate::residency`'s
+/// card-budget line (`DARNER_CARD_CLASSES=1`): `figures` and `looks` as there.
+#[cfg(windows)]
+pub(crate) fn class_line(figures: [u64; 4], looks: [u64; 2], passed: bool) -> String {
+    let by = counting().then(|| by_class(&LEDGER.samples(), figures[2]));
+    class_text(figures, looks, passed, by, UNTAGGED.load(Relaxed))
 }
 
 /// The report: the sums beside DXGI's figures, then the kinds that hold
@@ -1906,6 +2166,94 @@ mod tests {
         assert_eq!(parse_mode(Some(OsStr::new("1"))), Mode::Full);
         assert_eq!(parse_mode(Some(OsStr::new("summary"))), Mode::Summary);
         assert_eq!(parse_mode(Some(OsStr::new(""))), Mode::Summary);
+    }
+
+    #[test]
+    fn every_kind_of_the_card_has_a_class_and_shared_none() {
+        for &(kind, name) in &NAMES {
+            assert_eq!(class(kind).is_none(), kind == Kind::Shared, "{name}");
+        }
+        // What the waste line says is held for later, asked for by no one, is a cache.
+        for (kind, asked) in WASTE {
+            if !asked {
+                assert_eq!(class(kind), Some(Class::Cache), "{}", NAMES[kind as usize].1);
+            }
+        }
+        for (i, (c, name)) in CLASSES.iter().enumerate() {
+            assert_eq!(*c as usize, i, "{name}");
+        }
+        // The judgment calls of `class`'s comment.
+        assert_eq!(class(Kind::TextureCommitted), class(Kind::TextureBlockUsed));
+        assert_eq!(class(Kind::TextureCommitted), Some(Class::TitleDemand));
+        assert_eq!(class(Kind::BeforeTwin), class(Kind::BufferCopy));
+        assert_eq!(class(Kind::Indirect), Some(Class::Required));
+    }
+
+    #[test]
+    fn only_card_objects_that_refuse_private_data_are_counted_and_the_first_said() {
+        let untagged = AtomicU64::new(0);
+        // A shared object's bytes are not the card's: not in the card-budget line's count.
+        assert!(!note_untagged(&untagged, Kind::Shared));
+        assert_eq!(untagged.load(Relaxed), 0);
+        assert!(note_untagged(&untagged, Kind::TextureCommitted));
+        assert!(!note_untagged(&untagged, Kind::RenderTarget));
+        assert!(!note_untagged(&untagged, Kind::Shared));
+        assert_eq!(untagged.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn the_classes_add_up_to_the_use_with_what_no_kind_names_required() {
+        let l = Ledger::new();
+        l.add(Kind::TextureBlockUsed, 3000 * MIB);
+        l.add(Kind::TextureBlockSpare, 200 * MIB);
+        l.add(Kind::BufferCopy, 1000 * MIB);
+        l.add(Kind::RenderTarget, 2000 * MIB);
+        l.add(Kind::UavPool, 100 * MIB);
+        l.add(Kind::Shared, 5000 * MIB);
+        let s = l.samples();
+        let (by, unnamed) = by_class(&s, 7000 * MIB);
+        assert_eq!(by, [300 * MIB, 1000 * MIB, 3000 * MIB, 2700 * MIB]);
+        assert_eq!(unnamed, 700 * MIB);
+        // The shared kind is in no class: the classes are the card's use.
+        assert_eq!(by.iter().sum::<u64>(), 7000 * MIB);
+        // The kinds hold more than the use: nothing is added, and the sum is theirs.
+        let (by, unnamed) = by_class(&s, 1000 * MIB);
+        assert_eq!(unnamed, 0);
+        assert_eq!(by.iter().sum::<u64>(), local(&s));
+    }
+
+    #[test]
+    fn the_card_budget_line_tells_the_target_the_classes_and_the_looks() {
+        let by = Some(([300 * MIB, 1000 * MIB, 3000 * MIB, 2700 * MIB], 700 * MIB));
+        let line = class_text([16_384 * MIB, 16_384 * MIB, 7000 * MIB, 15_360 * MIB], [61, 0], false, by, 0);
+        assert_eq!(
+            line,
+            "card budget (DARNER_CARD_CLASSES), MB: target 15360 of 16384 (the system's 16384), use 7000, 8360 under the target; \
+             by class: cache 300, placeable 1000, the title's streaming 3000, required 2700 (unaccounted 700); since the last line \
+             0 of 61 looks over the target"
+        );
+        // Over the target, as the use passes the system's budget, with card objects not counted.
+        let line = class_text([5116 * MIB, 5628 * MIB, 5700 * MIB, 4796 * MIB], [2, 2], true, by, 3);
+        assert!(
+            line.starts_with("card budget (DARNER_CARD_CLASSES), MB, as the use passes the system's budget: target 4796 of 5116 (the system's 5628),"),
+            "{line}"
+        );
+        assert!(line.contains(", use 5700, 904 over the target;"), "{line}");
+        assert!(line.contains("; since the last line 2 of 2 looks over the target;"), "{line}");
+        assert!(line.ends_with("; 3 card objects not counted (no private data)"), "{line}");
+        // The ledger off: the figures alone.
+        let line = class_text([16_384 * MIB, 16_384 * MIB, 7000 * MIB, 15_360 * MIB], [1, 0], false, None, 0);
+        assert!(line.contains("; by class: none (DARNER_CARD_LEDGER=0);"), "{line}");
+        assert!(line.ends_with(" looks over the target"), "{line}");
+    }
+
+    #[test]
+    fn the_card_budget_line_is_under_400_characters_at_its_widest() {
+        let big = 9_999_999 * MIB;
+        let line = class_text([big; 4], [9_999_999_999; 2], true, Some(([big; 4], big)), 9_999_999_999);
+        assert!(line.len() < LINE, "{} characters: {line}", line.len());
+        // Nothing cut off.
+        assert!(line.ends_with("; 9999999999 card objects not counted (no private data)"), "{line}");
     }
 
     #[cfg(windows)]

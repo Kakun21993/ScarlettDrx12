@@ -330,7 +330,7 @@ fn heap_walk() -> Option<String> {
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // (`DARNER_TITLE_MEMORY=own` reads the title's own memory from this walk: without it the
-    // title was told 0 MB were available and stopped after 77 minutes, codeberg #63.)
+    // title was told 0 MB were available and stopped after 77 minutes, old tracker #63.)
     *ON.get_or_init(|| {
         std::env::var_os("DARNER_PROCESS_MEMORY").is_some_and(|v| v == "1")
             || std::env::var("DARNER_TITLE_MEMORY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("own"))
@@ -414,7 +414,9 @@ fn log() {
     TITLE_PRIVATE.store(census.private[0], Relaxed);
     WALKED.store(true, Relaxed);
     let walked = started.elapsed();
-    let card = crate::host::host().and_then(|h| h.video_memory_groups()).map_or(0, |[own, _]| own[1]);
+    // Telemetry never makes the host (D3D12) to read its counters: only a host made already
+    // is asked. Ported from larp (larpcity), commit cddf5b8.
+    let card = crate::host::made_host().and_then(|h| h.video_memory_groups()).map_or(0, |[own, _]| own[1]);
     CARD_MAPPED.store(census.write_combined + 1, Relaxed);
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();

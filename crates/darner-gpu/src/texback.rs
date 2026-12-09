@@ -317,13 +317,16 @@ struct Ticket {
     at: usize,
     end: usize,
     valid: AtomicBool,
+    /// The predicates of this allocation's landings on the card not run yet ([`arm`]): the
+    /// addresses of their values, set to skip when the ticket is invalidated.
+    skips: Mutex<Vec<usize>>,
 }
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), skips: Mutex::new(Vec::new()) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
@@ -339,9 +342,51 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
+            let skips = ticket.skips.lock().unwrap_or_else(|e| e.into_inner());
+            for &value in skips.iter() {
+                // SAFETY: a predicate's value in the mapped ring ([`arm`]), held until its list
+                // has run ([`CardLand`]'s drop takes it out).
+                unsafe { (value as *mut u64).write_volatile(1) };
+            }
+            if !skips.is_empty() {
+                crate::rebar_pool::back_called_off(skips.len() as u64);
+            }
         }
         true
     });
+}
+
+/// Whether a texture read-back landed by the card into a pool is predicated on its ticket
+/// (`DARNER_REBAR_BACK_SKIP=0`: not, as before).
+///
+/// Why: the card retiles the texels into the pool when the list runs ([`record_on_card`]). A
+/// ticket invalidated after the list was recorded (the texture released, its memory remapped or
+/// given to another resource) stops a CPU landing ([`land`]), but did not stop the card, which
+/// then wrote old texels over memory that is no longer the texture's: a reused pool texture showed
+/// an old result (the roadmap's open problem 3, `docs/roadmap-plan.md`). The retile is now
+/// predicated on a value in upload memory that the invalidation sets to skip: a list that has not
+/// reached the retile when the title changes the memory leaves it alone. Not covered: a retile
+/// already running when the CPU writes the value, which the title's own fences order on the
+/// console (the GPU writes the texture before the title is told its fence passed).
+fn back_skip() -> bool {
+    crate::toggled!("DARNER_REBAR_BACK_SKIP")
+}
+
+/// A predicate for one landing of `ticket` on the card, set to run, or at once to skip if the ticket
+/// is invalid already: its buffer, offset and value's address. `None`: no predicate (the landing
+/// runs whatever happens, as before).
+fn arm(ticket: &Ticket) -> Option<(&'static ID3D12Resource, u64, usize)> {
+    if !back_skip() {
+        return None;
+    }
+    let (buffer, offset, value) = crate::texture::predicate_slot()?;
+    // (Registered before the check: an invalidation either finds it, or comes before the check.)
+    ticket.skips.lock().unwrap_or_else(|e| e.into_inner()).push(value);
+    if !ticket.valid.load(Ordering::Acquire) {
+        // SAFETY: the slot just taken, in the mapped ring.
+        unsafe { (value as *mut u64).write_volatile(1) };
+    }
+    Some((buffer, offset, value))
 }
 
 pub(crate) fn released(owner: usize) {
@@ -357,6 +402,19 @@ pub(crate) fn remapped(at: usize, len: usize) {
     invalidate(|ticket| at < ticket.end && ticket.at < end);
 }
 
+/// The last target of each texture ([`Target::new`] with `DARNER_TEXBACK_CACHE=1`): its host
+/// copy, layout and ticket. Each list that writes a texture read back took the global
+/// lock of title memory, read the texture's place and registered a ticket of its own;
+/// about 4.5 % of the list threads' time, much of it waiting for that lock.
+#[allow(clippy::type_complexity)]
+static TARGETS: std::sync::LazyLock<Mutex<HashMap<usize, (Arc<crate::resource::HostTexture>, darner_formats::texture::Layout, Arc<Ticket>)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_TEXBACK_CACHE").is_none_or(|v| v != "0"))
+}
+
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: darner_formats::texture::Layout,
@@ -367,10 +425,26 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
+        // The texture's last target, while its ticket holds and its host copy is the same:
+        // what a new one would find (`DARNER_TEXBACK_CACHE=1`).
+        if cache_on()
+            && let Some((layout, ticket)) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get(&(resource as usize)).and_then(|(c, l, t)| {
+                (t.valid.load(Ordering::Acquire) && Arc::ptr_eq(c, &copy)).then(|| (l.clone(), t.clone()))
+            })
+        {
+            return Some(Self { copy, layout, ticket });
+        }
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
+        if cache_on() {
+            let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+            if targets.len() >= 4096 {
+                targets.retain(|_, (_, _, t)| t.valid.load(Ordering::Relaxed));
+            }
+            targets.insert(resource as usize, (copy.clone(), layout.clone(), ticket.clone()));
+        }
         Some(Self { copy, layout, ticket })
     }
 
@@ -480,12 +554,58 @@ fn footprints_of(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<Ar
     Some(cache.entry(key).or_insert_with(|| built).clone())
 }
 
+/// A read-back the card lands itself (`DARNER_REBAR_POOLS=1`): the title allocation lies in a pool
+/// of card memory the CPU maps, and the list that writes the texture copies it into a device-local
+/// buffer and retiles it into the pool ([`crate::gpudetile::TILE_SOURCE`]), so the flight's fence
+/// covers the landing. Holds what the list uses until it has run.
+struct CardLand {
+    /// The device-local buffer of the texels, and its pool size (given back to the texture pool
+    /// of such buffers when the flight has run).
+    linear: Option<(ID3D12Resource, u64)>,
+    /// The pool the allocation lies in: its buffer stays alive while the list may run.
+    _pool: crate::rebar_pool::Source,
+    /// The ticket and the value of the predicate the retile runs under ([`arm`]): taken out of
+    /// the ticket's skips when the list has run, before the slot can come round again.
+    skip: Option<(Arc<Ticket>, usize)>,
+}
+
+/// The linear buffer of a [`CardLand`] dropped without [`Back::recycle`] (a list that is dropped
+/// unreset): given back once every submission running now has finished.
+struct RetiredLinear(Option<(ID3D12Resource, u64)>);
+
+impl Drop for RetiredLinear {
+    fn drop(&mut self) {
+        if let Some((buffer, pooled)) = self.0.take() {
+            crate::texture::give_linear(buffer, pooled);
+        }
+    }
+}
+
+impl Drop for CardLand {
+    fn drop(&mut self) {
+        if let Some((ticket, value)) = self.skip.take() {
+            ticket.skips.lock().unwrap_or_else(|e| e.into_inner()).retain(|&v| v != value);
+        }
+        if let Some(linear) = self.linear.take() {
+            crate::host::retire(RetiredLinear(Some(linear)));
+        }
+    }
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ReadBack,
     footprints: Arc<Footprints>,
     layout: darner_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// Landed by the card: `buffer` holds nothing and [`land`] does nothing.
+    card: Option<CardLand>,
+    /// With [`last_only`]: the address of the value of the predicate the copy runs under ([`arm`]'s
+    /// ring), set at submission ([`submitted`]).
+    last: Option<usize>,
+    /// Left out at its submission: a later list of it copies the same texture, so the copy did
+    /// not run and [`land`] does nothing.
+    left_out: bool,
 }
 
 impl Back {
@@ -493,7 +613,28 @@ impl Back {
         (self.ticket.at, self.ticket.end)
     }
 
-    pub(crate) fn recycle(self) {
+    /// The texture and the title memory its texels go to: copies with the same key land the
+    /// same bytes in the same place.
+    pub(crate) fn key(&self) -> Key {
+        (self.ticket.owner, self.ticket.at, self.ticket.end)
+    }
+
+    /// The texels the copy takes, over all its subresources.
+    fn texels(&self) -> u64 {
+        self.footprints
+            .subresources
+            .iter()
+            .map(|(f, _)| u64::from(f.Footprint.Width) * u64::from(f.Footprint.Height) * u64::from(f.Footprint.Depth))
+            .sum()
+    }
+
+    pub(crate) fn recycle(mut self) {
+        if let Some(card) = &mut self.card
+            && let Some((buffer, pooled)) = card.linear.take()
+        {
+            // (Every submission of the list has finished: the buffer is free.)
+            crate::texture::give_linear(buffer, pooled);
+        }
         self.buffer.recycle();
     }
 
@@ -516,6 +657,9 @@ impl Back {
             footprints: Arc::new(Footprints { subresources: Vec::new(), mips: 1, total: 0 }),
             layout: tex.planes.into_iter().next().expect("single plane").layout,
             ticket: track(0, at, end),
+            card: None,
+            last: None,
+            left_out: false,
         }
     }
 }
@@ -530,8 +674,31 @@ fn record_texture(
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
     let footprints = footprints_of(&host.device, &desc)?;
+    // Into a pool of card memory the CPU maps (`DARNER_REBAR_POOLS`): the card lands it itself.
+    // Otherwise (a layout the shader cannot take, no memory for it): the CPU, as before, counted.
+    let bytes = (ticket.end - ticket.at) as u64;
+    if crate::rebar_pool::contains(ticket.at as u64, bytes) {
+        match record_on_card(host, list, texture, &layout, &ticket, &footprints) {
+            Some(card) => {
+                crate::rebar_pool::back_card(bytes);
+                let back = Back { buffer: ReadBack(None), footprints, layout, ticket, card: Some(card), last: None, left_out: false };
+                count(RECORDED, back.texels());
+                return Some(back);
+            }
+            None => crate::rebar_pool::back_left(bytes),
+        }
+    }
     let buffer = host.read_back(footprints.total)?;
     let raw_dst = buffer.resource();
+    // `DARNER_TEXBACK_LAST=1`: under a predicate of its own, set to run; the submission sets it to
+    // skip if a later list of it copies the same texture ([`submitted`]).
+    let last = if last_only() { crate::texture::predicate_slot() } else { None };
+    if let Some((predicate, offset, _)) = last {
+        crate::barstat::work(list, crate::barstat::Work::Other);
+        // SAFETY: an open list; a live upload buffer (GENERIC_READ holds PREDICATION). The title's
+        // lists set no predicate (the engine does not pass SetPredication on), so none is undone.
+        unsafe { list.SetPredication(predicate, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
+    }
     for (i, (footprint, _)) in footprints.subresources.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -546,9 +713,102 @@ fn record_texture(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         // SAFETY: an open list; the texture is in the copy-source state.
-        { let _m = crate::marks::copy(list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
+        if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) { crate::texcopy::region(crate::texcopy::Cause::ReadBack, &to, &from, None); let _m = crate::marks::copy(list, "ours: texture back to title memory"); unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) }; }
     }
-    Some(Back { buffer, footprints, layout, ticket })
+    if last.is_some() {
+        crate::barstat::work(list, crate::barstat::Work::Other);
+        // SAFETY: as above.
+        unsafe { list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+    }
+    let back = Back { buffer, footprints, layout, ticket, card: None, last: last.map(|(_, _, value)| value), left_out: false };
+    count(RECORDED, back.texels());
+    Some(back)
+}
+
+/// The pattern tables of a layout, in a buffer of their own that stays (one for each kind of
+/// layout: [`crate::gpudetile::meta_layout`]).
+struct Meta {
+    buffer: ID3D12Resource,
+    raw: crate::gpudetile::Raw,
+}
+
+// SAFETY: a D3D12 buffer, free-threaded, never written after it is made.
+unsafe impl Send for Meta {}
+// SAFETY: as above.
+unsafe impl Sync for Meta {}
+
+fn meta_for(host: &crate::host::Host, layout: &darner_formats::texture::Layout) -> Option<Arc<Meta>> {
+    static METAS: Mutex<Option<HashMap<String, Arc<Meta>>>> = Mutex::new(None);
+    let key = format!("{:?}{:?}", layout.desc, layout.block);
+    if let Some(found) = METAS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return Some(found.clone());
+    }
+    let raw = crate::gpudetile::meta_layout(layout);
+    let (buffer, data) = host.upload_buffer_own(raw.bytes)?;
+    // SAFETY: a new mapped buffer of `raw.bytes` that nothing else holds yet.
+    unsafe { crate::gpudetile::write_tables(layout, &raw, data) };
+    let made = Arc::new(Meta { buffer, raw });
+    let mut all = METAS.lock().unwrap_or_else(|e| e.into_inner());
+    Some(all.get_or_insert_with(HashMap::new).entry(key).or_insert(made).clone())
+}
+
+/// Records, in `list` (open, the texture in the copy source state), the copy of the texture's
+/// subresources into a device-local buffer and their retiling into the pool that holds the title
+/// allocation `ticket` names; `None` if that cannot be done (an XOR layout, a subresource the
+/// shader does not take, no shader or buffer: nothing has been recorded then).
+fn record_on_card(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    layout: &darner_formats::texture::Layout,
+    ticket: &Arc<Ticket>,
+    footprints: &Footprints,
+) -> Option<CardLand> {
+    if layout.desc.swizzle.xor() {
+        return None;
+    }
+    let tiler = crate::gpudetile::tiler()?;
+    let pool = crate::rebar_pool::source(ticket.at, ticket.end - ticket.at)?;
+    let meta = meta_for(host, layout)?;
+    let places: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> = footprints.subresources.iter().map(|(f, _)| *f).collect();
+    let rows: Vec<u32> = footprints.subresources.iter().map(|&(_, r)| r).collect();
+    let jobs = crate::gpudetile::tile_jobs(layout, &places, &rows, footprints.mips, &meta.raw)?;
+    let (linear, pooled) = crate::texture::linear_buffer(host, footprints.total)?;
+    for (i, footprint) in places.iter().enumerate() {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(&linear) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+        };
+        // SAFETY: an open list; the texture is in the copy-source state; the buffer is in the
+        // common state (promoted to a copy destination by the first copy).
+        {
+            crate::texcopy::region(crate::texcopy::Cause::ReadBack, &to, &from, None);
+            let _m = crate::marks::copy(list, "ours: texture back to a pool");
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+    }
+    let skip = arm(ticket);
+    if let Some((buffer, offset, _)) = skip {
+        crate::barstat::work(list, crate::barstat::Work::Other);
+        // SAFETY: an open list; a live upload buffer (GENERIC_READ holds PREDICATION). The title's
+        // lists set no predicate (the engine does not pass SetPredication on), so none is undone.
+        unsafe { list.SetPredication(buffer, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
+    }
+    crate::gpudetile::record_tile(list, tiler, &linear, pool.gpu, &meta.buffer, &jobs);
+    if skip.is_some() {
+        crate::barstat::work(list, crate::barstat::Work::Other);
+        // SAFETY: as above.
+        unsafe { list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+    }
+    Some(CardLand { linear: Some((linear, pooled)), _pool: pool, skip: skip.map(|(_, _, value)| (ticket.clone(), value)) })
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.
@@ -611,6 +871,18 @@ fn full_overwrite(layout: &darner_formats::texture::Layout, subresources: usize,
 /// per page to retain the previous mapping check.
 fn read_previous(at: usize, tiled: &mut [u8], overwrite: bool) -> Option<usize> {
     let size = tiled.len();
+    // Title memory in a pool of card memory the CPU maps (`DARNER_REBAR_POOLS`) is not read by
+    // the CPU (a microsecond a load): a complete overwrite needs nothing of it (and its pages are
+    // all there), anything else gets its bytes through the card.
+    if size != 0 && crate::rebar_pool::contains(at as u64, size as u64) {
+        if overwrite {
+            return Some(size);
+        }
+        // SAFETY: `tiled` is ours, `size` bytes.
+        if unsafe { crate::rebar_pool::read_via_card(&[(at, size, tiled.as_mut_ptr())]) } {
+            return Some(0);
+        }
+    }
     if !overwrite || size == 0 || !crate::safecopy::on() || !crate::watch::soft_runs(at, size).is_empty() {
         return crate::host::read_into(at as *const u8, tiled).then_some(0);
     }
@@ -623,6 +895,7 @@ fn read_previous(at: usize, tiled: &mut [u8], overwrite: bool) -> Option<usize> 
     let mut byte = 0u8;
     let readable = pages.into_iter().all(|page| {
         let src = (page * PAGE_BYTES).max(at) as *const u8;
+        crate::rebar_pool::read(crate::rebar_pool::Read::Safecopy, src as usize, 1);
         // SAFETY: byte is writable and safecopy handles unreadable title pages.
         unsafe { crate::safecopy::copy(&mut byte, src, 1) }
     });
@@ -635,11 +908,29 @@ static OLD_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    // Only the texture's own range: with `DARNER_RANGE_LOCK=1` the title's
-    // mapping calls elsewhere (streaming maps hundreds of milliseconds a
-    // second of them) no longer hold up the thread that lands flights here.
+    // Landed by the card, in the list that wrote the texture (`record_on_card`): the bytes are in
+    // the pool when the flight's fence has passed, which is before the title is told. No read, no
+    // merge, no write, no lock of the mapping or the tickets (a ticket invalidated since the list
+    // was recorded does not stop a write the card does; the memory is the pool's, which the list's
+    // buffer keeps alive). What the guards and the write epochs need is the same as for a CPU
+    // landing: the range is declared written to the title's reads (`texture_back_ranges`), and the
+    // epoch is recorded.
+    // Left out ([`submitted`]): its copy did not run; a later list's copy lands the same place.
+    if back.left_out {
+        return;
+    }
+    if back.card.is_some() {
+        count(CARD_LANDED, 0);
+        if crate::watch::epochs_on() {
+            let (at, end) = back.range();
+            crate::watch::record_write_epoch(at, end - at);
+        }
+        return;
+    }
+    // (The range this reads and writes is the ticket's: with `DARNER_RANGE_LOCK=1`
+    // a change of mapping elsewhere is not waited for.)
     let (at, end) = back.range();
-    let _mapping = crate::watch::title_memory_reading_of(at, end - at);
+    let _mapping = crate::watch::title_memory_reading_of(at, end.saturating_sub(at));
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -705,6 +996,7 @@ pub(crate) fn land(back: &Back) {
     if !landed {
         return;
     }
+    count(LANDED, 0);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         if compare {
@@ -729,6 +1021,116 @@ static SAME: AtomicU64 = AtomicU64::new(0);
 fn same() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DARNER_TEXBACK_SAME"))
+}
+
+/// A copy's texture and title memory ([`Back::key`]): owner, first and end address.
+pub(crate) type Key = (usize, usize, usize);
+
+/// Since the last frame-rate line ([`line`]), each as a count and its texels: copies recorded,
+/// distinct textures copied in a frame (counted at submission), copies a later list of the same
+/// submission copied again ("superseded": their bytes are overwritten before the title can read
+/// them, which it does only once the submission has run), landings by the CPU and by the card
+/// (no texels), copies left out by [`last_only`].
+static STATS: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+const RECORDED: usize = 0;
+const DISTINCT: usize = 1;
+const SUPERSEDED: usize = 2;
+const LANDED: usize = 3;
+const CARD_LANDED: usize = 4;
+const LEFT_OUT: usize = 5;
+
+/// Whether, within one submission, only the last list that copies a texture back records its
+/// copy (`DARNER_TEXBACK_LAST=1`; off by default).
+///
+/// Why: every list that writes a texture of a kind copied back copies all of it at its close
+/// (23 copies a frame at a standstill, 2.06 megatexels, each with its state changes), and the
+/// title reads its memory only once the submission has run, so of the copies of one texture in a
+/// submission only the last one's bytes can ever be read. The lists close before the submission
+/// is known (on the title's recording threads), so each copy is recorded under a predicate of its
+/// own ([`crate::texture::predicate_slot`], set to run), and the submission, which sees its lists
+/// in their order before any is sent, sets the earlier ones to skip ([`submitted`]). Copies landed
+/// by the card (`DARNER_REBAR_POOLS`) are left as they are: their retile has a predicate already.
+fn last_only() -> bool {
+    crate::asked_for!("DARNER_TEXBACK_LAST")
+}
+
+fn count(what: usize, texels: u64) {
+    STATS[what][0].fetch_add(1, Ordering::Relaxed);
+    if texels != 0 {
+        STATS[what][1].fetch_add(texels, Ordering::Relaxed);
+    }
+}
+
+/// For the copies of one submission, list by list in the order the lists run (each copy by its
+/// [`Key`]): whether a later copy of the submission, in a later list or later in the same one,
+/// lands the same bytes in the same place.
+pub(crate) fn superseded(lists: &[Vec<Key>]) -> Vec<Vec<bool>> {
+    let mut later = std::collections::HashSet::new();
+    let mut out: Vec<Vec<bool>> = lists.iter().map(|keys| vec![false; keys.len()]).collect();
+    for (keys, gone) in lists.iter().zip(out.iter_mut()).rev() {
+        for (key, gone) in keys.iter().zip(gone.iter_mut()).rev() {
+            *gone = !later.insert(*key);
+        }
+    }
+    out
+}
+
+/// A copy of a list being submitted, `superseded` if a later one of the submission lands the same
+/// ([`superseded`]): counted, and, recorded under its predicate ([`last_only`]), left out if
+/// superseded (set to skip, and not landed), else set to run. Before any list of the submission is
+/// sent; the host list runs once (the title's list gets a new one at each submission).
+pub(crate) fn submitted(back: &mut Back, superseded: bool) {
+    if let Some(value) = back.last {
+        back.left_out = superseded;
+        // SAFETY: the predicate's value in the mapped ring, taken when the copy was recorded; the
+        // list naming it is being submitted, not run yet.
+        unsafe { (value as *mut u64).write_volatile(u64::from(superseded)) };
+        if superseded {
+            count(LEFT_OUT, back.texels());
+        }
+    }
+    static SEEN: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+    let texels = back.texels();
+    let frame = crate::frame::current();
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashMap::new);
+        if seen.len() >= 4096 {
+            seen.retain(|_, f| *f == frame);
+        }
+        if seen.insert(back.ticket.owner, frame) != Some(frame) {
+            count(DISTINCT, texels);
+        }
+    }
+    if superseded {
+        count(SUPERSEDED, texels);
+    }
+}
+
+/// For the frame-rate line: what the read-backs did per frame since the last one.
+pub(crate) fn line(frames: f64) {
+    let t: Vec<[f64; 2]> = STATS
+        .iter()
+        .map(|s| [s[0].swap(0, Ordering::Relaxed) as f64 / frames, s[1].swap(0, Ordering::Relaxed) as f64 / frames / 1e6])
+        .collect();
+    if t.iter().all(|s| s[0] == 0.0) {
+        return;
+    }
+    tracing::info!(
+        "textures back per frame (DARNER_TEXTURE_BACK): {:.1} copies recorded ({:.2} megatexels), {:.1} distinct textures ({:.2}), \
+         {:.1} copies superseded by a later one in the same submission ({:.2}); {:.1} landed by the CPU, {:.1} by the card; \
+         {:.1} left out (DARNER_TEXBACK_LAST=1) ({:.2})",
+        t[RECORDED][0],
+        t[RECORDED][1],
+        t[DISTINCT][0],
+        t[DISTINCT][1],
+        t[SUPERSEDED][0],
+        t[SUPERSEDED][1],
+        t[LANDED][0],
+        t[CARD_LANDED][0],
+        t[LEFT_OUT][0],
+        t[LEFT_OUT][1],
+    );
 }
 
 
@@ -772,6 +1174,17 @@ mod tests {
             let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             String::from_utf16_lossy(&desc.Description[..end])
         }
+    }
+
+    /// `DARNER_TEXBACK_LAST`: of the copies of one texture to one place in a submission, only the
+    /// last list's remains; a texture one list copies, or the same texture to another place, stays.
+    #[test]
+    fn only_the_last_copy_of_a_texture_in_a_submission_remains() {
+        let (a, b, c, a_moved) = ((1, 0x1000, 0x2000), (2, 0x2000, 0x3000), (3, 0x3000, 0x4000), (1, 0x8000, 0x9000));
+        let lists = vec![vec![a, b], vec![], vec![a, c], vec![b, a_moved]];
+        let gone = superseded(&lists);
+        assert_eq!(gone, vec![vec![true, true], vec![], vec![false, false], vec![false, false]]);
+        assert_eq!(superseded(&[vec![a, a]]), vec![vec![true, false]]);
     }
 
     #[test]
@@ -1255,5 +1668,146 @@ mod tests {
             med_us(&unpooled_cpu) / med_us(&pooled_cpu),
         );
         assert_eq!(host.log_messages(), None);
+    }
+    /// A texture the list writes that the title reads, in a pool of card memory the CPU maps
+    /// (ignored: it needs the card and a free PC): the list retiles it into the pool itself
+    /// (`record_texture` -> `record_on_card`), and after the run the pool holds what
+    /// [`darner_formats::texture::Layout::tile`] puts over the old bytes, byte for byte: 1-byte
+    /// elements (dword atomics in the card's memory), 4-byte and 8-byte ones, mips and a tail.
+    /// `land` does nothing for it. `cargo test --release --locked --offline -p darner-gpu --lib
+    /// texback -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "needs the card; the game must not be running"]
+    fn a_texture_read_back_into_a_pool_is_landed_by_the_card() {
+        use darner_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+
+        let _serial = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        const STRIDE: usize = 4 << 20;
+        let base = crate::rebar_pool::make_on(&host.device, 4usize << 30, (1usize << 37) - 1, 64 << 20, 0).expect("a pool");
+        let cases: [(DXGI_FORMAT, u32, u32, u32, Swizzle); 4] = [
+            (DXGI_FORMAT_R8_UNORM, 100, 60, 5, Swizzle::SW_64KB_S),
+            (DXGI_FORMAT_R8_UNORM, 33, 17, 6, Swizzle::SW_4KB_S),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, 70, 40, 5, Swizzle::SW_4KB_S),
+            (DXGI_FORMAT_R32G32_FLOAT, 64, 64, 4, Swizzle::SW_64KB_S),
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 24) as u8
+                })
+                .collect()
+        };
+        for (k, &(format, width, height, mips, swizzle)) in cases.iter().enumerate() {
+            let layout = Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth_or_array: 1,
+                mips,
+                format: format.0 as u32,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap()
+            .planes[0]
+                .layout
+                .clone();
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(width),
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: mips as u16,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let footprints = footprints_of(&host.device, &desc).expect("footprints");
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a texture of our own.
+            unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture) }.expect("texture");
+            let texture = texture.unwrap();
+            // The texels the shaders "wrote".
+            let texels = random(footprints.total as usize);
+            let (up, up_data) = host.upload_buffer(footprints.total).expect("an upload buffer");
+            let init = host.new_list().expect("a list");
+            // SAFETY: a mapping of `total` bytes; an open list; live resources.
+            unsafe {
+                std::ptr::copy_nonoverlapping(texels.as_ptr(), up_data, texels.len());
+                for (i, (footprint, _)) in footprints.subresources.iter().enumerate() {
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&up),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                    };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+                    };
+                    init.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+                crate::barstat::rb(&init.list, &[crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            init.close();
+            host.execute(&[&init]);
+            // The title's memory, with other bytes in it (the CPU writes the pool).
+            let at = base + (k + 1) * STRIDE;
+            let size = layout.size as usize;
+            let old = random(size);
+            // SAFETY: inside the pool's mapping; written, not read.
+            unsafe { std::ptr::copy_nonoverlapping(old.as_ptr(), at as *mut u8, size) };
+            let mut want = old.clone();
+            for (i, (footprint, rows)) in footprints.subresources.iter().enumerate() {
+                let (mip, slice) = (i as u32 % footprints.mips, i as u32 / footprints.mips);
+                let f = footprint.Footprint;
+                let pitch = f.RowPitch as usize;
+                let len = pitch * *rows as usize * f.Depth as usize;
+                layout.tile(&mut want, mip, slice, &texels[footprint.Offset as usize..][..len], pitch, pitch * *rows as usize).unwrap();
+            }
+            assert!(want != old);
+            // The list that writes the texture closes with the read-back.
+            let ticket = track(1, at, at + size);
+            let list = host.new_list().expect("a list");
+            let back = record_texture(host, &list.list, &texture, layout.clone(), ticket).expect("a back");
+            assert!(back.card.is_some(), "landed by the card: format {format:?}");
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(host.log_messages(), None);
+            // `land` leaves it alone; the pool holds the tiled texels.
+            land(&back);
+            let mut got = vec![0u8; size];
+            // SAFETY: inside the pool's mapping (read here only to check the test).
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, got.as_mut_ptr(), size) };
+            let first = got.iter().zip(&want).position(|(a, b)| a != b);
+            assert!(first.is_none(), "{format:?} {width}x{height}: the pool differs from the CPU's tiling, first at {first:?}");
+            back.recycle();
+            // Recorded again, and the allocation changes before the list runs: the card leaves
+            // the memory as the title has it (`arm`; `DARNER_REBAR_BACK_SKIP`).
+            // SAFETY: inside the pool's mapping; written, not read.
+            unsafe { std::ptr::copy_nonoverlapping(old.as_ptr(), at as *mut u8, size) };
+            let ticket = track(2, at, at + size);
+            let list = host.new_list().expect("a list");
+            let back = record_texture(host, &list.list, &texture, layout, ticket).expect("a back");
+            list.close();
+            remapped(at, size);
+            host.execute(&[&list]);
+            assert_eq!(host.log_messages(), None);
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(at as *const u8, got.as_mut_ptr(), size) };
+            assert!(got == old, "{format:?}: a landing called off before it ran wrote the pool");
+            back.recycle();
+        }
+        assert!(crate::rebar_pool::free(base));
     }
 }

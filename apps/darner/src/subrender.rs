@@ -1,8 +1,17 @@
-//! More render recording threads than the title's build has, behind
-//! `DARNER_RECORD_THREADS`: unset, empty or 5, the title keeps its own five
-//! and nothing here runs; 6 to 8, that many (8 is CNF's choice). Ported
-//! from CNF's larp `subrender.rs`; the loader side is
-//! `darner_loader::subthreads`, the build's table `darner_game::subrender`.
+//! More recording threads than the title's build has
+//! (`DARNER_RECORDING_THREADS=6|7|8`; unset, a rule from the machine decides:
+//! 8 from 8 work units, 6 from 6, else the title's own; `=5` or `=title`
+//! leaves the title as it is; unset while upstream's `DARNER_RECORD_THREADS`
+//! (or its other names, `DARNER_SUBRENDER_WORKERS` and
+//! `DARNER_PORTED_RECORD_THREADS=1`) is asked for, that port patches instead),
+//! and the title's own async-compute switch turned off alone
+//! (`DARNER_TITLE_ASYNC_COMPUTE=0`, with the count left at five where the
+//! count above is the title's own; more threads turn it off anyway).
+//!
+//! Ported from the port source (GPL-3.0-or-later), its `subrender.rs`;
+//! adapted: the switches (the port source's default is eight), the
+//! async-compute switch alone, and the log lines through
+//! `darner_hle::heap_announce`.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -14,14 +23,14 @@
 //!
 //! 1. Every such array is moved to memory near the image with room behind
 //!    it, and every instruction that addresses it is aimed there
-//!    (`darner_loader::subthreads::move_data`, which finds them itself and refuses on
+//!    (`darner_loader::move_data`, which finds them itself and refuses on
 //!    a count the build's table does not give). The first elements stay as
 //!    they are laid out, so the title's code for its own five is unchanged.
 //! 2. An added thread gets an index byte the build never used
 //!    (`darner_game::subrender`, `added`), so its elements lie in that
 //!    room, and the title's indexed code serves it as written.
 //! 3. The setters that change "all six" are detoured to a thunk that runs
-//!    each again for every added element (`darner_loader::subthreads`, `replay`), from
+//!    each again for every added element (`darner_loader`, `replay`), from
 //!    the first start of the recording threads on.
 //! 4. What the title counts or encodes by thread: the count itself, the
 //!    index byte a thread is given, the waiter's tag in a task's budget
@@ -35,7 +44,7 @@
 //!    longer and the added elements lie behind its end, or the array is
 //!    used at its end. Where the title builds or rewrites an array element
 //!    by element, with code written out for five, the added elements are
-//!    done right after its last (`darner_loader::subthreads::call_after`): the same
+//!    done right after its last (`darner_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
 //! Async compute is turned off by the title's own switch: each recording
@@ -47,16 +56,10 @@
 //! at five: the moved arrays alone change nothing it does.
 
 use std::sync::OnceLock;
-
-/// A line of the run's report, as `run.rs` prints its others.
-macro_rules! say {
-    ($($t:tt)*) => {
-        println!("record threads {}", format_args!($($t)*))
-    };
-}
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use darner_game::subrender::{Act, By, Fill, Subrender, Table};
+use darner_hle::heap_announce as log;
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -170,26 +173,26 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 }
 
 unsafe extern "C" {
-    fn darner_sub_shadow_view_r12();
-    fn darner_sub_shadow_view_r15();
-    fn darner_sub_track_load_first();
-    fn darner_sub_track_store_first();
-    fn darner_sub_track_clear_second();
-    fn darner_sub_track_load_second();
-    fn darner_sub_track_store_second();
-    fn darner_sub_track_clear_first();
+    fn darner_shadow_view_r12();
+    fn darner_shadow_view_r15();
+    fn darner_track_load_first();
+    fn darner_track_store_first();
+    fn darner_track_clear_second();
+    fn darner_track_load_second();
+    fn darner_track_store_second();
+    fn darner_track_clear_first();
 }
 
 // One routine for each of the six instructions (`track_slots`), called in
 // its place: the instruction itself for a slot below five, else the same
-// on the cell `track_cell` gives. `darner_sub_track_cell` takes the record,
+// on the cell `track_cell` gives. `darner_track_cell` takes the record,
 // the slot and the kind on the stack, returns the cell in rax and keeps
 // every other register and the flags; the two that clear keep the flags
 // themselves, the others stand before a `test` or a `cmp`.
 std::arch::global_asm!(
     "
-    .globl darner_sub_track_cell
-darner_sub_track_cell:
+    .globl darner_track_cell
+darner_track_cell:
     pushfq
     push rbp
     mov rbp, rsp
@@ -228,8 +231,8 @@ darner_sub_track_cell:
     popfq
     ret
 
-    .globl darner_sub_shadow_view
-darner_sub_shadow_view:
+    .globl darner_shadow_view
+darner_shadow_view:
     pushfq
     push rbp
     mov rbp, rsp
@@ -268,8 +271,8 @@ darner_sub_shadow_view:
     popfq
     ret
 
-    .globl darner_sub_shadow_view_r12
-darner_sub_shadow_view_r12:
+    .globl darner_shadow_view_r12
+darner_shadow_view_r12:
     pushfq
     cmp eax, 80
     jae 1f
@@ -280,14 +283,14 @@ darner_sub_shadow_view_r12:
 1:  push rdx
     push rax
     push rcx
-    call darner_sub_shadow_view
+    call darner_shadow_view
     lea rsp, [rsp + 24]
     mov r12, rax
     popfq
     ret
 
-    .globl darner_sub_shadow_view_r15
-darner_sub_shadow_view_r15:
+    .globl darner_shadow_view_r15
+darner_shadow_view_r15:
     pushfq
     cmp eax, 80
     jae 1f
@@ -298,14 +301,14 @@ darner_sub_shadow_view_r15:
 1:  push rdx
     push rax
     push rcx
-    call darner_sub_shadow_view
+    call darner_shadow_view
     lea rsp, [rsp + 24]
     mov r15, rax
     popfq
     ret
 
-    .globl darner_sub_track_load_first
-darner_sub_track_load_first:
+    .globl darner_track_load_first
+darner_track_load_first:
     cmp edi, 5
     jae 1f
     mov r12, [r13 + rdi*8]
@@ -314,14 +317,14 @@ darner_sub_track_load_first:
     push r13
     push rdi
     push 0
-    call darner_sub_track_cell
+    call darner_track_cell
     lea rsp, [rsp + 24]
     mov r12, [rax]
     pop rax
     ret
 
-    .globl darner_sub_track_store_first
-darner_sub_track_store_first:
+    .globl darner_track_store_first
+darner_track_store_first:
     cmp edi, 5
     jae 1f
     mov [r13 + rdi*8], r12
@@ -330,14 +333,14 @@ darner_sub_track_store_first:
     push r13
     push rdi
     push 0
-    call darner_sub_track_cell
+    call darner_track_cell
     lea rsp, [rsp + 24]
     mov [rax], r12
     pop rax
     ret
 
-    .globl darner_sub_track_clear_second
-darner_sub_track_clear_second:
+    .globl darner_track_clear_second
+darner_track_clear_second:
     pushfq
     cmp edi, 5
     jae 1f
@@ -348,15 +351,15 @@ darner_sub_track_clear_second:
     push r13
     push rdi
     push 1
-    call darner_sub_track_cell
+    call darner_track_cell
     lea rsp, [rsp + 24]
     mov qword ptr [rax], 0
     pop rax
     popfq
     ret
 
-    .globl darner_sub_track_load_second
-darner_sub_track_load_second:
+    .globl darner_track_load_second
+darner_track_load_second:
     cmp r12d, 5
     jae 1f
     mov rbx, [r14 + r12*8 + 0x28]
@@ -365,14 +368,14 @@ darner_sub_track_load_second:
     push r14
     push r12
     push 1
-    call darner_sub_track_cell
+    call darner_track_cell
     lea rsp, [rsp + 24]
     mov rbx, [rax]
     pop rax
     ret
 
-    .globl darner_sub_track_store_second
-darner_sub_track_store_second:
+    .globl darner_track_store_second
+darner_track_store_second:
     cmp r12d, 5
     jae 1f
     mov [r14 + r12*8 + 0x28], rbx
@@ -381,14 +384,14 @@ darner_sub_track_store_second:
     push r14
     push r12
     push 1
-    call darner_sub_track_cell
+    call darner_track_cell
     lea rsp, [rsp + 24]
     mov [rax], rbx
     pop rax
     ret
 
-    .globl darner_sub_track_clear_first
-darner_sub_track_clear_first:
+    .globl darner_track_clear_first
+darner_track_clear_first:
     pushfq
     cmp r12d, 5
     jae 1f
@@ -399,7 +402,7 @@ darner_sub_track_clear_first:
     push r14
     push r12
     push 0
-    call darner_sub_track_cell
+    call darner_track_cell
     lea rsp, [rsp + 24]
     mov qword ptr [rax], 0
     pop rax
@@ -442,7 +445,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         // thread; the table of handles is ours, 16 long.
         let create: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(live.base + s.semaphore_create) };
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
-        darner_loader::subthreads::replay_for(live.added);
+        darner_loader::replay_for(live.added);
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
@@ -629,64 +632,198 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `DARNER_RECORD_THREADS` asks for (6 to `most`); unset, empty or 5, the
-/// title keeps its own count and nothing is changed.
-fn asked(most: usize) -> Option<usize> {
-    let text = std::env::var("DARNER_RECORD_THREADS").unwrap_or_default();
-    if text.trim().is_empty() {
-        return None;
-    }
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            say!("DARNER_RECORD_THREADS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
+/// What decides the recording threads ([`decide`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decided {
+    /// `DARNER_RECORDING_THREADS=<n>`, 6 to `most`.
+    Asked(usize),
+    /// Unset: the machine's rule, no more than `most`.
+    Machine(usize),
+    /// `DARNER_RECORDING_THREADS=5` or `=title`: the title's own.
+    TitleAsked,
+    /// Unset, and the machine's rule gives the title's own (or the machine
+    /// is not known).
+    TitleByMachine,
+    /// Unset, and upstream's port (`DARNER_RECORD_THREADS`) is asked for: it
+    /// stays the one that patches, as before this default.
+    Upstream,
+    /// Not 5 to `most` nor `title`.
+    Bad,
+}
+
+impl Decided {
+    /// The count to run, if more than the build's.
+    fn threads(self) -> Option<usize> {
+        match self {
+            Decided::Asked(n) | Decided::Machine(n) => Some(n),
+            _ => None,
         }
     }
 }
 
+/// The recording threads from `DARNER_RECORDING_THREADS` (`text`), the
+/// machine's rule (`rule`, [`darner_hle::recording_threads_rule`]) and
+/// whether upstream's port is asked for: the variable set decides; unset,
+/// the machine's rule (capped at `most`, the most this build's table gives),
+/// unless upstream's port is asked for.
+fn decide(text: Option<&str>, rule: Option<usize>, upstream: bool, most: usize) -> Decided {
+    let Some(text) = text.map(str::trim) else {
+        return match rule.map(|n| n.min(most)) {
+            _ if upstream => Decided::Upstream,
+            Some(n) if n > BUILT => Decided::Machine(n),
+            _ => Decided::TitleByMachine,
+        };
+    };
+    if text.eq_ignore_ascii_case("title") {
+        return Decided::TitleAsked;
+    }
+    match text.parse::<usize>() {
+        Ok(n) if n == BUILT => Decided::TitleAsked,
+        Ok(n) if (BUILT + 1..=most).contains(&n) => Decided::Asked(n),
+        _ => Decided::Bad,
+    }
+}
+
+/// [`decide`] on this process's variables and machine.
+fn decided(most: usize) -> Decided {
+    let text = std::env::var("DARNER_RECORDING_THREADS").ok();
+    // Upstream's port asked for as it reads it (`subrender_up::asked`): its
+    // switch, or the port source's name for it (`DARNER_SUBRENDER_WORKERS`) where
+    // that is unset, or the port source's default (`DARNER_PORTED_RECORD_THREADS=1`).
+    let named = std::env::var("DARNER_RECORD_THREADS")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| std::env::var("DARNER_SUBRENDER_WORKERS").ok());
+    let upstream = named.is_some_and(|t| !t.trim().is_empty() && t.trim() != BUILT.to_string())
+        || std::env::var("DARNER_PORTED_RECORD_THREADS").is_ok_and(|v| v.trim() == "1");
+    decide(text.as_deref(), darner_hle::recording_threads_rule().and_then(|(n, _)| n), upstream, most)
+}
+
+/// Why [`Decided::Asked`] or [`Decided::Machine`] runs that count, for the
+/// log line.
+fn why(d: Decided) -> String {
+    match d {
+        Decided::Machine(_) => {
+            let units = darner_hle::recording_threads_rule().map_or(0, |(_, u)| u);
+            format!(
+                "from the machine ({units} work units: 8 from 8, 6 from 6, else the title's own; DARNER_RECORDING_THREADS=title keeps {BUILT})"
+            )
+        }
+        _ => format!("DARNER_RECORDING_THREADS={}", std::env::var("DARNER_RECORDING_THREADS").unwrap_or_default().trim()),
+    }
+}
+
+/// The one line for a decision that leaves the title its own count.
+fn say_kept(d: Decided, most: usize) {
+    match d {
+        Decided::TitleAsked => log::info(format_args!(
+            "recording threads: the title's {BUILT} (DARNER_RECORDING_THREADS={})",
+            std::env::var("DARNER_RECORDING_THREADS").unwrap_or_default().trim()
+        )),
+        Decided::TitleByMachine => match darner_hle::recording_threads_rule() {
+            Some((_, units)) => log::info(format_args!(
+                "recording threads: the title's {BUILT}: the machine has {units} work units (8 from 8, 6 from 6, else the title's own)"
+            )),
+            None => log::info(format_args!("recording threads: the title's {BUILT}: the machine's processors are not known")),
+        },
+        Decided::Upstream => log::info(format_args!("recording threads: left to upstream's port (DARNER_RECORD_THREADS is set)")),
+        Decided::Bad => log::say(
+            true,
+            format_args!(
+                "recording threads: DARNER_RECORDING_THREADS={} is not {BUILT} to {most} nor title; the title keeps its {BUILT}",
+                std::env::var("DARNER_RECORDING_THREADS").unwrap_or_default()
+            ),
+        ),
+        Decided::Asked(_) | Decided::Machine(_) => {}
+    }
+}
+
+/// `DARNER_TITLE_ASYNC_COMPUTE=0`: the title's own async-compute switch
+/// turned off, nothing else.
+fn async_compute_off_asked() -> bool {
+    std::env::var("DARNER_TITLE_ASYNC_COMPUTE").is_ok_and(|v| v.trim() == "0")
+}
+
+/// What the two switches and the machine ask, in the image at `base` of the
+/// build with this hash: the recording threads (with async compute off), or
+/// async compute off alone. The title's own count and async compute on:
+/// nothing is changed. Call before any other hook is placed and before the
+/// title runs.
+pub fn install(blake3_hex: &str, base: usize) {
+    let d = decided(8);
+    if d.threads().is_some() {
+        recording_threads(blake3_hex, base);
+        return;
+    }
+    let async_off = async_compute_off_asked();
+    if d == Decided::Bad || !async_off {
+        say_kept(d, 8);
+    }
+    if async_off {
+        async_compute_off(blake3_hex, base);
+    }
+}
+
+/// Only the patch of the title's async-compute switch, with the count left
+/// at five.
+fn async_compute_off(blake3_hex: &str, base: usize) {
+    let Some(s) = darner_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
+        log::say(true, format_args!("hook: none for this build (async compute's switch); the title keeps its async compute"));
+        return;
+    };
+    let site = &s.async_compute;
+    let mut new = site.old.to_vec();
+    let last = new.len() - 1;
+    new[last] = 0;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; the patch compares the bytes it replaces; no title code runs.
+    match unsafe { darner_loader::patch(base + site.rva, site.old, &new) } {
+        Ok(()) => log::info(format_args!("recording threads: the title's {BUILT}; async compute off (DARNER_TITLE_ASYNC_COMPUTE=0)")),
+        Err(e) => log::say(true, format_args!("async compute's switch at title+{:#x} not patched: {e}; the title keeps its async compute", site.rva)),
+    }
+}
+
 /// Gives the title in the image at `base` the recording threads
-/// [`asked`] says, if it is a build we have the table
+/// [`decide`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
-pub fn recording_threads(blake3_hex: &str, base: usize) {
-    // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked(8) else { return };
-    let Some(s) = darner_game::subrender::for_build(blake3_hex) else {
-        say!("none for this build; the title keeps its {BUILT}");
+fn recording_threads(blake3_hex: &str, base: usize) {
+    let Some(s) = darner_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
+        log::say(true, format_args!("hook: none for this build (recording threads); the title keeps its {BUILT}"));
         return;
     };
-    if threads - BUILT > s.added.len().min(darner_loader::subthreads::MAX_ADDED) {
-        say!("{threads} is more than this build's table allows; the title keeps its {BUILT}");
+    // Eight at most: a recording thread's context takes a bit of a byte.
+    let most = (BUILT + s.added.len().min(darner_loader::MAX_ADDED)).min(8);
+    let d = decided(most);
+    let Some(threads) = d.threads() else {
+        say_kept(d, most);
         return;
-    }
+    };
     let added = &s.added[..threads - BUILT];
-    let Some(tls) = darner_loader::subthreads::title_tls_index() else {
-        say!("the title's TLS index is not known; the title keeps its {BUILT}");
+    let Some(tls) = darner_loader::title_tls_index() else {
+        log::say(true, format_args!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}"));
         return;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
     // 1. The arrays.
-    let moved: Vec<darner_loader::subthreads::Moved> = s
+    let moved: Vec<darner_loader::Moved> = s
         .tables
         .iter()
-        .map(|t| darner_loader::subthreads::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .map(|t| darner_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
-    let homes = match unsafe { darner_loader::subthreads::move_data(base, &moved) } {
+    let homes = match unsafe { darner_loader::move_data(base, &moved) } {
         Ok(homes) => homes,
         Err(e) => {
-            say!("the title's arrays not moved: {e}; the title keeps its {BUILT}");
+            log::say(true, format_args!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}"));
             return;
         }
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
-    say!("{} arrays moved, {sites} instructions aimed at them", s.tables.len());
+    log::say(false, format_args!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len()));
     let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
@@ -696,10 +833,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => say!(
-            "{threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
-        Err(e) => say!("{e}; the title keeps its {BUILT}"),
+        Ok(replayed) => log::info(format_args!(
+            "recording threads: {threads} instead of the title's {BUILT}, {} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off",
+            why(d)
+        )),
+        Err(e) => log::say(true, format_args!("recording threads: {e}; the title keeps its {BUILT}")),
     }
 }
 
@@ -711,11 +849,11 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     // each detour decodes the function it is placed in, and no title code
     // runs yet.
     let patch = |what: &str, rva: usize, old: &[u8], new: &[u8]| unsafe {
-        darner_loader::subthreads::patch(base + rva, old, new).map_err(|e| format!("{what} at title+{rva:#x} not patched: {e}"))
+        darner_loader::patch(base + rva, old, new).map_err(|e| format!("{what} at title+{rva:#x} not patched: {e}"))
     };
     let ends = |starts: &[usize]| -> Result<Vec<(usize, usize)>, String> {
         let rvas: Vec<u32> = starts.iter().map(|&f| f as u32).collect();
-        unsafe { darner_loader::subthreads::function_ends(base, &rvas) }
+        unsafe { darner_loader::function_ends(base, &rvas) }
             .iter()
             .zip(starts)
             .map(|(end, &start)| end.map(|end| (base + start, base + end as usize)).ok_or(format!("title+{start:#x} is no function of the image")))
@@ -723,7 +861,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     };
     let detour = |what: &str, rva: usize, hook: usize, original: &AtomicUsize| -> Result<(), String> {
         let (start, end) = ends(&[rva])?[0];
-        unsafe { darner_loader::subthreads::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
+        unsafe { darner_loader::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
     };
     let with_last = |site: &darner_game::subrender::Site, last: &[u8]| -> Vec<u8> {
         let mut new = site.old.to_vec();
@@ -733,12 +871,12 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     };
 
     // 3. The setters.
-    darner_loader::subthreads::replay_bytes(tls, s.flag_at, s.index_at);
+    darner_loader::replay_bytes(tls, s.flag_at, s.index_at);
     let dirty = LIVE.get().map_or(0, |live| live.homes[s.dirty_words]);
-    darner_loader::subthreads::replay_dirty(std::array::from_fn(|row| dirty + s.tables[s.dirty_words].rows[row]));
+    darner_loader::replay_dirty(std::array::from_fn(|row| dirty + s.tables[s.dirty_words].rows[row]));
     let starts: Vec<usize> = s.replay.iter().map(|&(start, _)| start).collect();
     let functions: Vec<(usize, usize, u32)> = ends(&starts)?.iter().zip(s.replay).map(|(&(start, end), &(_, dirty))| (start, end, dirty)).collect();
-    let failed = unsafe { darner_loader::subthreads::replay_install(&functions) };
+    let failed = unsafe { darner_loader::replay_install(&functions) };
     if let Some((at, e)) = failed.first() {
         return Err(format!("{} of {} setters not detoured, the first at {at:#x}: {e}", failed.len(), s.replay.len()));
     }
@@ -756,10 +894,10 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     let size = (async_queue_size(s) as u32).to_le_bytes();
     patch("the async queue's size", q.alloc.rva, q.alloc.old, &with_last(&q.alloc, &size))?;
     patch("the async queue's size", q.free.rva, q.free.old, &with_last(&q.free, &size))?;
-    unsafe { darner_loader::subthreads::call_site(base + q.construct.rva, &q.construct.bytes, async_queue as *const () as usize) }
+    unsafe { darner_loader::call_site(base + q.construct.rva, &q.construct.bytes, async_queue as *const () as usize) }
         .map_err(|e| format!("the async queue's constructor call not replaced: {e}"))?;
     for (k, b) in s.built.iter().enumerate() {
-        unsafe { darner_loader::subthreads::call_after(base + b.call.rva, &b.call.bytes, built, k) }
+        unsafe { darner_loader::call_after(base + b.call.rva, &b.call.bytes, built, k) }
             .map_err(|e| format!("the call at title+{:#x} not replaced: {e}", b.call.rva))?;
     }
     for (site, size) in s.grown {
@@ -770,9 +908,9 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     detour("the reset of an array", s.reset.0, reset as *const () as usize, &RESET)?;
 
     // 4. Counted or encoded by thread.
-    unsafe { darner_loader::subthreads::call_stub(base + s.tag_index.rva, s.tag_index.old, &tag_stub(s)) }
+    unsafe { darner_loader::call_stub(base + s.tag_index.rva, s.tag_index.old, &tag_stub(s)) }
         .map_err(|e| format!("the waiter's tag at title+{:#x} not patched: {e}", s.tag_index.rva))?;
-    unsafe { darner_loader::subthreads::call_stub(base + s.index_store.rva, s.index_store.old, &index_store_stub(s)) }
+    unsafe { darner_loader::call_stub(base + s.index_store.rva, s.index_store.old, &index_store_stub(s)) }
         .map_err(|e| format!("the index byte's store at title+{:#x} not patched: {e}", s.index_store.rva))?;
     // Every rank the table of ours has an entry for; the title fills as
     // many as it has threads and the rest stay 0, which is what a rank
@@ -781,33 +919,69 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         patch("a rank bound", bound.rva, bound.old, &with_last(bound, &[(BUILT + s.added.len() - 1) as u8]))?;
     }
     let routines: [unsafe extern "C" fn(); 6] = [
-        darner_sub_track_load_first,
-        darner_sub_track_store_first,
-        darner_sub_track_clear_second,
-        darner_sub_track_load_second,
-        darner_sub_track_store_second,
-        darner_sub_track_clear_first,
+        darner_track_load_first,
+        darner_track_store_first,
+        darner_track_clear_second,
+        darner_track_load_second,
+        darner_track_store_second,
+        darner_track_clear_first,
     ];
     for (site, routine) in s.track_slots.iter().zip(routines) {
         // `jmp [rip]` and the routine's address: the title's call of the
         // stub goes on into the routine, which returns to the title.
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
-        unsafe { darner_loader::subthreads::call_stub(base + site.rva, site.old, &stub) }
+        unsafe { darner_loader::call_stub(base + site.rva, site.old, &stub) }
             .map_err(|e| format!("a state record's slot at title+{:#x} not patched: {e}", site.rva))?;
     }
-    let views: [unsafe extern "C" fn(); 2] = [darner_sub_shadow_view_r12, darner_sub_shadow_view_r15];
+    let views: [unsafe extern "C" fn(); 2] = [darner_shadow_view_r12, darner_shadow_view_r15];
     for (site, routine) in s.shadow_views.iter().zip(views) {
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
-        unsafe { darner_loader::subthreads::call_stub(base + site.rva, site.old, &stub) }
+        unsafe { darner_loader::call_stub(base + site.rva, site.old, &stub) }
             .map_err(|e| format!("a shadow map's view at title+{:#x} not patched: {e}", site.rva))?;
     }
-    unsafe { darner_loader::subthreads::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
+    unsafe { darner_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decided, decide};
+
+    /// The variable decides when set; unset, the machine's rule (8 from 8
+    /// work units, 6 from 6, else the title's own: `Some(8)`, `Some(6)`,
+    /// `None`), capped at what the build's table gives, unless upstream's
+    /// port is asked for.
+    #[test]
+    fn the_count_from_the_variable_or_the_machine() {
+        let (eight, six, four) = (Some(8), Some(6), None);
+        // Unset.
+        assert_eq!(decide(None, eight, false, 8), Decided::Machine(8));
+        assert_eq!(decide(None, six, false, 8), Decided::Machine(6));
+        assert_eq!(decide(None, four, false, 8), Decided::TitleByMachine);
+        assert_eq!(decide(None, eight, false, 7), Decided::Machine(7));
+        assert_eq!(decide(None, eight, false, 5), Decided::TitleByMachine);
+        assert_eq!(decide(None, eight, true, 8), Decided::Upstream);
+        // A number.
+        for rule in [eight, six, four] {
+            assert_eq!(decide(Some("8"), rule, false, 8), Decided::Asked(8));
+            assert_eq!(decide(Some(" 6 "), rule, true, 8), Decided::Asked(6));
+            assert_eq!(decide(Some("5"), rule, false, 8), Decided::TitleAsked);
+            assert_eq!(decide(Some("title"), rule, false, 8), Decided::TitleAsked);
+            assert_eq!(decide(Some("Title"), rule, true, 8), Decided::TitleAsked);
+            assert_eq!(decide(Some("9"), rule, false, 8), Decided::Bad);
+            assert_eq!(decide(Some("8"), rule, false, 7), Decided::Bad);
+            assert_eq!(decide(Some("4"), rule, false, 8), Decided::Bad);
+            assert_eq!(decide(Some("eight"), rule, false, 8), Decided::Bad);
+            assert_eq!(decide(Some(""), rule, false, 8), Decided::Bad);
+        }
+        assert_eq!(decide(None, eight, false, 8).threads(), Some(8));
+        assert_eq!(decide(Some("title"), eight, false, 8).threads(), None);
+    }
 }

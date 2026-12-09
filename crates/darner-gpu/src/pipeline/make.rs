@@ -18,8 +18,7 @@
 //! their own ([`screen_budget`]): the title fills its lighting tables with
 //! such draws once, at the world's first frame, and behind a world's worth of
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
-//! its end (run textures-d2, the first after a new translation; Belobug
-//! 18e57db8 found the same).
+//! its end (run textures-d2, the first after a new translation; 18e57db8 found the same).
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -30,6 +29,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::Shader;
+use crate::program_text::Text;
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -104,56 +104,91 @@ pub(crate) struct Pending {
     /// by a worker from [`Queue::siblings`].
     sibling: AtomicBool,
     was_sibling: AtomicBool,
+    /// Made ahead and let go before a draw asked for it ([`release_ahead`]).
+    was_released: AtomicBool,
 }
 
-fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
-    shaders
-        .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+/// A compute program whose container holds `text` ([`crate::program_text`]).
+fn named(shaders: &[Arc<Shader>], text: Text) -> bool {
+    shaders.iter().any(|s| s.stage == "compute" && text.is_in(&s.container))
 }
+
+/// The programs that shade what rays hit (some 58-79 KB each; ~1,000 of them).
+const HIT_SHADING: Text = Text::new(20, 0x901D_76A3_176C_F96D);
+/// The pass that gathers the ray-marched light of local lamps.
+const MARCHED_LAMP_LIGHT: Text = Text::new(30, 0x5031_1146_E29A_9246);
+/// The screen probes' ray activation.
+const PROBE_RAY_ACTIVATION: Text = Text::new(28, 0xED72_F412_E6DB_6AB1);
 
 /// The compute programs that take 7 to 30 s each to make on a cold cache,
 /// before the slow list knows any of them ([`compute_first`]).
 fn long_compute(shaders: &[Arc<Shader>]) -> bool {
-    named(shaders, b"CS_RaytracingResolve") || named(shaders, b"CS_GatherRaymarchedLocalLights")
+    named(shaders, HIT_SHADING) || named(shaders, MARCHED_LAMP_LIGHT)
 }
 
 /// Compute shader classes that only feed or walk ray-tracing structures and
 /// produce unused work when the structure builder is off and every ray misses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeadRtKind {
-    /// `CSComputeSkinning*`: poses animated meshes solely for BVH input.
-    /// Non-RT skinning (`CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*`,
-    /// `computeclothSkinning`) uses different names and never matches.
+    /// The skinning passes that pose animated meshes solely for BVH input.
+    /// The raster and cloth skinning passes hold other texts and never match.
     Skin,
-    /// `CSGenerateHairVB`: generates hair geometry for BVH input.
+    /// The pass that generates hair geometry for BVH input.
     Hair,
-    /// `CS_ScreenProbes_TraceRays*_BVH*`: traces screen probes against BVH
-    /// (voxel and fallback forms do not walk BVH and must keep running).
+    /// The screen probes' traces against BVH (their voxel and fallback forms
+    /// do not walk BVH and must keep running).
     ProbeTraceBvh,
-    /// `CS_RaytraceVBuffer*` (non-Voxels, non-Fallback): traces reflections
-    /// against BVH.
+    /// The reflections' traces against BVH (not the voxel or fallback forms).
     RaytraceVBuffer,
-    /// `CS_Primary_GatherCopy`: primary probe gather/copy (opt-in skip via
+    /// The primary probes' gather and copy (opt-in skip via
     /// `DARNER_RT_SKIP_GATHER_COPY=1`).
     PrimaryGatherCopy,
 }
 
+/// The texts [`dead_rt_kind`] looks for in a container, one per kind
+/// ([`crate::program_text`]); `voxels`, `fallback` and `_BVH` are plain words.
+struct DeadRtTexts {
+    skin: Text,
+    hair: Text,
+    probe_trace: Text,
+    reflection_trace: Text,
+    gather_copy: Text,
+}
+
+const DEAD_RT: DeadRtTexts = DeadRtTexts {
+    skin: Text::new(17, 0x53E0_D9FF_AE24_F480),
+    hair: Text::new(16, 0x4073_5B63_03FD_A4FF),
+    probe_trace: Text::new(25, 0x7784_407A_A78E_5175),
+    reflection_trace: Text::new(18, 0x6FE8_3DC4_9526_9E74),
+    gather_copy: Text::new(21, 0x2283_B1F3_1FA8_1770),
+};
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own texts for [`dead_rt_kind`], for its thread only.
+    static TEST_DEAD_RT: std::cell::Cell<Option<&'static DeadRtTexts>> = const { std::cell::Cell::new(None) };
+}
+
 fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
+    #[cfg(test)]
+    if let Some(texts) = TEST_DEAD_RT.get() {
+        return dead_rt_kind_in(container, texts);
+    }
+    dead_rt_kind_in(container, &DEAD_RT)
+}
+
+fn dead_rt_kind_in(container: &[u8], t: &DeadRtTexts) -> Option<DeadRtKind> {
     let has = |needle: &[u8]| container.windows(needle.len()).any(|w| w == needle);
-    if has(b"CSComputeSkinning") {
+    let holds = |text: Text| text.is_in(container);
+    if holds(t.skin) {
         Some(DeadRtKind::Skin)
-    } else if has(b"CSGenerateHairVB") {
+    } else if holds(t.hair) {
         Some(DeadRtKind::Hair)
-    } else if has(b"CS_ScreenProbes_TraceRays")
-        && has(b"_BVH")
-        && !has(b"Voxels")
-        && !has(b"Fallback")
-    {
+    } else if holds(t.probe_trace) && has(b"_BVH") && !has(b"Voxels") && !has(b"Fallback") {
         Some(DeadRtKind::ProbeTraceBvh)
-    } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback") {
+    } else if holds(t.reflection_trace) && !has(b"Voxels") && !has(b"Fallback") {
         Some(DeadRtKind::RaytraceVBuffer)
-    } else if has(b"CS_Primary_GatherCopy") {
+    } else if holds(t.gather_copy) {
         Some(DeadRtKind::PrimaryGatherCopy)
     } else {
         None
@@ -240,19 +275,42 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
 /// Shader hashes whose pipelines are left out in every build
 /// (`DARNER_LEAVE_OUT=<16 hex digits>[,..]`; `DARNER_SKIP_PIPELINES` does
 /// the same in diagnostics builds only). The decal heap's
-/// `CS_DefragHeap_ComputeRelocations` (02384a60fda6f2d0), translatable for
+/// relocation pass of its defragmentation (02384a60fda6f2d0), translatable for
 /// 32-lane hosts through host waves that meet by spinning, took 11.85 ms of
 /// the card a frame in the first gameplay area (timing run, 2026-11-26).
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        std::env::var("DARNER_LEAVE_OUT")
-            .unwrap_or_default()
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
+        let value = std::env::var("DARNER_LEAVE_OUT").ok();
+        let (hashes, invalid) = parse_leave_out(value.as_deref());
+        if !invalid.is_empty() {
+            tracing::warn!(invalid = ?invalid, valid = hashes.len(), "DARNER_LEAVE_OUT: entries that are not shader hashes are ignored");
+        }
+        hashes
     })
+}
+
+/// `DARNER_LEAVE_OUT`'s hashes (an `0x` in front allowed, any case, each
+/// once) and the entries that are not one (the port source, eb85fe3: a hash pasted
+/// with its `0x` was dropped without a word).
+fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut hashes = Vec::new();
+    let mut invalid = Vec::new();
+    for raw in value.unwrap_or_default().split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let hash = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")).unwrap_or(token).to_ascii_lowercase();
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !hashes.contains(&hash) {
+                hashes.push(hash);
+            }
+        } else {
+            invalid.push(token.to_owned());
+        }
+    }
+    (hashes, invalid)
 }
 
 /// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
@@ -261,24 +319,57 @@ fn leave_out() -> &'static [String] {
 /// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
 /// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
-/// fxceless's README of 2026-11-27 names the same two programs and form). Left
-/// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739);
-/// `DARNER_WATER_LIGHT=1` (or WATER LIGHT in the F1 menu) runs them again.
+/// a contributor's fork README of 2026-11-27 names the same two programs and form). Left
+/// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739).
+///
+/// That form is no longer theirs: both are folded first (`darner_shader::emit`'s
+/// `FOLDED_FIRST_BY_DEFAULT`), two console lanes to a host lane, one host wave to a console
+/// wave, which the CPU model finds word for word the console's (`oracle64`'s
+/// `left_out_programs_fold_exactly`). So they run by default now; `DARNER_WATER_LIGHT=0`
+/// (OFF in the F1 menu, and ULTRA PERFORMANCE) leaves them out as
+/// before. Their card time folded was not measured yet.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    !*ASKED.get_or_init(|| std::env::var_os("DARNER_WATER_LIGHT").is_some_and(|v| v == "1"))
+    *ASKED.get_or_init(|| std::env::var_os("DARNER_WATER_LIGHT").is_some_and(|v| v == "0"))
         && darner_shader::emit::host_settings()[0] == 32
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
+}
+
+/// The breakable glass's alpha prepass pixel shader, which crashes AMD's
+/// `amdxc64` shader compiler (RX 9060 XT / 9070 XT, RDNA 3/4). Left out on
+/// AMD cards only, unless `DARNER_AMD_GLASS_PREPASS=1` (from the port source,
+/// commit dfb445b). `DARNER_PORTED_AMD_GLASS_SKIP=1`, which asked for this
+/// before it was the default, still leaves it out.
+const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
+    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
+        return false;
+    }
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("DARNER_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    // Not cached before the host device is made.
+    static IS_AMD: OnceLock<bool> = OnceLock::new();
+    if let Some(&amd) = IS_AMD.get() {
+        return amd;
+    }
+    let Some(h) = crate::host::host() else { return false };
+    *IS_AMD.get_or_init(|| crate::indirect::amd(&h.device))
 }
 
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in DARNER_LEAVE_OUT, left out");
     }
+    if amd_glass_left_out(shaders) {
+        return Some("AMD amdxc64 breakable-glass prepass crash workaround (DARNER_AMD_GLASS_PREPASS=1 keeps it), left out");
+    }
     if water_light_left_out(shaders) {
-        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; DARNER_WATER_LIGHT=1 runs it), left out");
+        return Some("the water's tiled light on a host of 32-lane waves, left out (DARNER_WATER_LIGHT=0)");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -287,11 +378,11 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
         if builder {
             return false;
         }
-        // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
+        // Without BVH, ~1,000 hit-shading programs shade no hits while
         // clogging the cold compiler queue; skip unless DARNER_RT_RESOLVE=1.
         std::env::var_os("DARNER_RT_RESOLVE").is_none_or(|v| v == "0")
     });
-    if skip_rt && named(shaders, b"CS_RaytracingResolve") {
+    if skip_rt && named(shaders, HIT_SHADING) {
         return Some("shades ray-tracing hits without BVH, left out");
     }
     // The screen probes' ray activation runs without the structure builder
@@ -303,7 +394,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate =
         *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("DARNER_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
-    if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
+    if skip_activate && named(shaders, PROBE_RAY_ACTIVATION) {
         return Some("ray activation shader without BVH, left out");
     }
     if let Some(reason) = dead_rt_left_out(shaders, dead_rt) {
@@ -319,7 +410,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
 /// map, which the title dispatches once: a dispatch dropped while its pipeline
 /// was still being made left the faces without their skin, eyes and teeth
 /// floating (the pipeline was made 29.8 s after its first bind on an RTX 4090,
-/// TaynanGT/Vice-Tay#372; avatarmanz's project #166). Made at creation it
+/// an upstream report; an upstream report). Made at creation it
 /// was ready 48 s before that bind there.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
@@ -405,6 +496,7 @@ impl Pending {
             family,
             sibling: AtomicBool::new(false),
             was_sibling: AtomicBool::new(false),
+            was_released: AtomicBool::new(false),
         }
     }
 
@@ -419,12 +511,14 @@ impl Pending {
     }
 
     fn make(&self) {
+        MAKING_NOW.fetch_add(1, Ordering::Relaxed);
         self.make_with(|driver_oom| {
             let began = Instant::now();
             let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
+        MAKING_NOW.fetch_sub(1, Ordering::Relaxed);
     }
 
     fn make_with(&self, build: impl FnOnce(&mut bool) -> Option<HostPipeline>) {
@@ -437,9 +531,10 @@ impl Pending {
             } else if self.made.get().is_none() {
                 let mut driver_oom = false;
                 crate::memguard::take_deferred();
+                let began = Instant::now();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
+                let (mut built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
                     Ok(pipeline) => {
                         let guarded = crate::memguard::take_deferred();
                         if driver_oom && pipeline.is_none() {
@@ -453,15 +548,23 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if built.is_some() && self.releases_unasked() {
+                if let Some(made) = built.take_if(|_| self.releases_unasked()) {
                     // Made ahead and no draw asked for it: it is in the pipeline library
                     // now, and the first draw that asks makes it again from there
                     // ([`release_ahead`]). The queue lets it be asked for again.
-                    drop(built);
+                    // Whether the object is freed is counted (`super::held`).
+                    let HostPipeline { pso, .. } = made;
+                    super::held::let_go(pso);
                     RELEASED.fetch_add(1, Ordering::Relaxed);
+                    self.was_released.store(true, Ordering::Relaxed);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-                } else if !settle(&self.made, built, deferred) && self.made.get().is_none() {
-                    self.defer(driver_oom);
+                } else {
+                    let kept = built.is_some();
+                    if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                        self.defer(driver_oom);
+                    } else if kept && self.was_released.swap(false, Ordering::Relaxed) {
+                        super::held::made_again(began.elapsed().as_millis() as u64);
+                    }
                 }
             }
         }
@@ -498,20 +601,93 @@ fn reserve_driver_retry(next: &AtomicU64, now: u64) -> bool {
 /// for it makes it again from there (a library load, milliseconds). Each
 /// pipeline kept alive holds the driver's code for it in the PC's memory for
 /// the whole run, and a session draws with a few thousand of the tens of
-/// thousands made ahead (CNF's layer measured 11.7 GB resident with all of
+/// thousands made ahead (the port source's layer measured 11.7 GB resident with all of
 /// them kept). Compute pipelines are kept: the title creates each it uses,
 /// and they are the slowest to make again. Off by default until measured.
 fn release_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| release_ahead_from(std::env::var("DARNER_PIPELINE_RELEASE").ok().as_deref()))
+    *ON.get_or_init(|| {
+        !keep_graphics_pipelines() && release_ahead_from(std::env::var("DARNER_PIPELINE_RELEASE").ok().as_deref())
+    })
+}
+
+/// The port source's graphics pipeline residency, set at the start by the launcher
+/// (`DARNER_KEEP_GRAPHICS_PIPELINES=1` or `keep_graphics_pipelines = on`;
+/// off unless asked): kept, every graphics pipeline made ahead stays made
+/// for the run, as if `DARNER_PIPELINE_RELEASE=0`.
+static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
+
+/// Sets [`KEEP_GRAPHICS_PIPELINES`] before any host pipeline is made. From the port source.
+/// shortcut: the port source's commit-headroom report is not ported; its keeping of the
+/// pipelines drawn in earlier runs is `DARNER_PREMAKE_DRAWN=1` ([`Pending::kept_as_drawn`]).
+pub fn configure_graphics_pipeline_residency(keep: bool) {
+    if KEEP_GRAPHICS_PIPELINES.set(keep).is_ok() {
+        tracing::info!(keep_graphics_pipelines = keep, "pipelines: graphics pipeline residency");
+    }
+}
+
+fn keep_graphics_pipelines() -> bool {
+    KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
+}
+
+/// Host pipelines being made by the driver now ([`Pending::make`]).
+static MAKING_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// See [`MAKING_NOW`] (for the performance panel, `super::host_counts`).
+pub(crate) fn making_now() -> u64 {
+    MAKING_NOW.load(Ordering::Relaxed)
 }
 
 fn release_ahead_from(v: Option<&str>) -> bool {
     v.is_none_or(|v| v.trim() != "0")
 }
 
+/// `DARNER_PREMAKE_DRAWN=1` (off unless asked): the graphics pipelines draws
+/// of earlier runs asked for (the early list, `super::library`), made ahead
+/// at the start, are kept made instead of let go by [`release_ahead`], at
+/// most [`drawn_keep_max`] of them, so a draw in play does not make them
+/// again from the library on the title's thread. The price is the driver's
+/// code of each kept one in the PC's memory for the run.
+fn premake_drawn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DARNER_PREMAKE_DRAWN").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                keep_max = drawn_keep_max(),
+                "pipelines: graphics pipelines drawn in earlier runs kept made (DARNER_PREMAKE_DRAWN=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Graphics pipelines kept made for [`premake_drawn`] ([`Pending::kept_as_drawn`]).
+static DRAWN_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// `DARNER_DRAWN_KEEP_MAX=<n>`: at most this many drawn pipelines are kept
+/// made for `DARNER_PREMAKE_DRAWN=1` (default 6000).
+fn drawn_keep_max() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| drawn_keep_max_from(std::env::var("DARNER_DRAWN_KEEP_MAX").ok().as_deref()))
+}
+
+fn drawn_keep_max_from(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse().ok()).unwrap_or(6000)
+}
+
+/// Whether a pipeline made ahead is kept as one drawn before: it is
+/// `listed` and a place is left under `max` (taken from `kept` if so).
+fn keep_drawn(listed: bool, kept: &AtomicU64, max: u64) -> bool {
+    listed && kept.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < max).then_some(n + 1)).is_ok()
+}
+
 /// Graphics pipelines made ahead and let go ([`release_ahead`]) since the start.
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn released() -> u64 {
+    RELEASED.load(Ordering::Relaxed)
+}
 
 fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
     if deferred && built.is_none() {
@@ -529,6 +705,16 @@ impl Pending {
             && !self.used.load(Ordering::Relaxed)
             && self.waiters.load(Ordering::Relaxed) == 0
             && self.left_out.is_none()
+            && !self.kept_as_drawn()
+    }
+
+    /// [`premake_drawn`]: a graphics pipeline a draw of an earlier run asked
+    /// for (on the early list, `super::library::listed`) is kept made rather
+    /// than let go, while fewer than [`drawn_keep_max`] were kept. Asked
+    /// last, when it would otherwise be let go, so only a kept one takes a
+    /// place.
+    fn kept_as_drawn(&self) -> bool {
+        premake_drawn() && keep_drawn(super::library::listed(&self.key), &DRAWN_KEPT, drawn_keep_max())
     }
 
     fn queues_early_as_screen(&self) -> bool {
@@ -706,11 +892,164 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// The title's watchdog heartbeat (0: not known for this build).
+static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+
+/// `DARNER_PORTED_WATCHDOG_FEED=1` (off by default): the title's watchdog is
+/// fed while pipelines are queued, as the port source does ([`feeder`]). Darner keeps its
+/// waits under the watchdog's 30 s instead ([`held_limit`]).
+fn watchdog_feed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_WATCHDOG_FEED").is_some_and(|v| v == "1"))
+}
+
+/// The title's watchdog heartbeat is at `at` (`darner_loader::watchdog_heartbeat`). From the port source.
+pub(crate) fn feed_watchdog_at(at: usize) {
+    HEARTBEAT.store(at, Ordering::Relaxed);
+    if watchdog_feed_on() {
+        feeder();
+    }
+}
+
+/// Whether the watchdog is fed for the whole run and not only while
+/// pipelines are queued: with GPU-based validation on (`DARNER_D3D12_DEBUG`
+/// and `DARNER_D3D12_GBV`), which patches every shader and makes a
+/// pipeline's first use take up to a second. From the port source.
+fn feeds_always() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("DARNER_D3D12_DEBUG").is_some() && std::env::var_os("DARNER_D3D12_GBV").is_some()
+    })
+}
+
+/// Times the watchdog was fed ([`feeder`]).
+static FEEDS: AtomicU64 = AtomicU64::new(0);
+
+/// Starts the thread that feeds the title's watchdog every half second while
+/// pipelines are queued ([`WAITING`]), the title stands in
+/// [`wait_until_all_made`], or [`feeds_always`]. From the port source: at its start the
+/// title maps its memory pool for some hundred frames' worth of time without
+/// ending a frame, and that stretch grows with what the workers compile
+/// beside it.
+fn feeder() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("darner-watchdog-feed".into()).spawn(|| {
+            let mut fed = false;
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let at = HEARTBEAT.load(Ordering::Relaxed);
+                if at != 0
+                    && (WAITING.load(Ordering::Relaxed) != 0 || AT_PHASES.load(Ordering::Relaxed) || feeds_always())
+                {
+                    // SAFETY: the heartbeat of this build of the title
+                    // (`darner_loader::watchdog_heartbeat`), an aligned
+                    // 8-byte value in its mapped data; the title only
+                    // stores times there and compares them.
+                    unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+                    FEEDS.fetch_add(1, Ordering::Relaxed);
+                    if !fed {
+                        fed = true;
+                        tracing::info!(
+                            whole_run = feeds_always(),
+                            "title's watchdog: fed while pipelines are being made (DARNER_PORTED_WATCHDOG_FEED=1)"
+                        );
+                    }
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "title's watchdog: no thread to feed it");
+        }
+    });
+}
+
+/// `DARNER_PORTED_HOLD=1` (off by default): the title gets no input from its
+/// first pipeline creation until the workers' queue has been empty for
+/// [`HOLD_EMPTY`], as the port source holds it at its menu while its pipelines are made.
+fn hold_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_HOLD").is_some_and(|v| v == "1"))
+}
+
+/// A title pipeline has been created ([`adopt`]).
+static CREATED_ANY: AtomicBool = AtomicBool::new(false);
+
+/// The hold is over (it is held once).
+static HOLD_OVER: AtomicBool = AtomicBool::new(false);
+
+const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// Whether the title is kept at its menu ([`hold_on`]). From the port source.
+pub(crate) fn holding_input() -> bool {
+    static EMPTY_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    if !hold_on() || HOLD_OVER.load(Ordering::Relaxed) || !CREATED_ANY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut since = EMPTY_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if WAITING.load(Ordering::Relaxed) > 0 {
+        *since = None;
+        return true;
+    }
+    let began = *since.get_or_insert_with(Instant::now);
+    if began.elapsed() < HOLD_EMPTY {
+        return true;
+    }
+    if !HOLD_OVER.swap(true, Ordering::Relaxed) {
+        tracing::info!("pipelines: the queue is empty, the title gets its input (DARNER_PORTED_HOLD=1)");
+    }
+    false
+}
+
+/// Whether the title stands in [`wait_until_all_made`] (its watchdog is fed
+/// meanwhile with [`watchdog_feed_on`]).
+static AT_PHASES: AtomicBool = AtomicBool::new(false);
+
+/// `DARNER_PORTED_WAIT_ALL_MADE=1` (off by default): [`wait_until_all_made`]
+/// holds the title's thread until no pipeline is queued.
+fn wait_all_made_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_WAIT_ALL_MADE").is_some_and(|v| v == "1"))
+}
+
+/// Called on the title's thread at the end of the routine that builds its
+/// render phases, where the title itself waits for all its pipeline jobs
+/// (`frame_render_phases_create`): with [`wait_all_made_on`] it returns when no
+/// pipeline is queued, so the world does not start with its second batch
+/// still being made; otherwise at once. From the port source.
+pub(crate) fn wait_until_all_made() {
+    if !wait_all_made_on() {
+        return;
+    }
+    let began = Instant::now();
+    let waiting = WAITING.load(Ordering::Relaxed);
+    if watchdog_feed_on() {
+        feeder();
+    }
+    AT_PHASES.store(true, Ordering::Relaxed);
+    while WAITING.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    AT_PHASES.store(false, Ordering::Relaxed);
+    tracing::info!(
+        queued_at_its_start = waiting,
+        ms = began.elapsed().as_millis() as u64,
+        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+    );
+}
+
+/// Whether the host refused `p` for good (or a shader of it does not translate): it was made
+/// and has no host pipeline. (After the port source, 2026-12-06e.)
+pub(crate) fn refused(p: &Pending) -> bool {
+    matches!(p.made.get(), Some(None))
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        crate::indirect::ported_core::writer_dropped(|| format!("{} (left out)", hashes(p)));
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -727,6 +1066,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.retry_waits() {
             if big_aside(p) {
                 dropped(p, frame);
+            } else if crate::indirect::ported_core::on() {
+                // (ported, `DARNER_PORTED_CORE_INDIRECT`) Nothing is dropped
+                // for a pipeline that is being made: the draw or dispatch
+                // waits for it, however long.
+                wait_until_made(p);
+                if p.made.get().is_none() {
+                    dropped(p, frame);
+                }
             } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it: that
                 // worker runs at the title's priority meanwhile ([`boost`]).
@@ -761,7 +1108,47 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.screen && p.screen_dropped.load(Ordering::Relaxed) != u64::MAX {
         screen_drawn(p);
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get().and_then(Option::as_ref);
+    if made.is_none() {
+        // (`DARNER_PORTED_CORE_INDIRECT`: what it writes stays unwritten.)
+        crate::indirect::ported_core::writer_dropped(|| hashes(p));
+    }
+    made
+}
+
+/// (ported, `DARNER_PORTED_CORE_INDIRECT`) Makes `p` on this thread, or waits
+/// while a worker makes it, with no budget: the port source's wait for every
+/// pipeline being made (its `ready`, `waits_for_all`), under which no draw or
+/// dispatch is dropped for one, so that no pass that writes an indirect
+/// record is missing when the record is executed
+/// (`crate::indirect::ported_core`). The worker making it runs at the
+/// title's priority meanwhile ([`boost`]), and the title's watchdog is fed
+/// where its heartbeat is known ([`feeder`]). Returns without the pipeline
+/// only when the memory guard put its compile off, or it cannot be made.
+fn wait_until_made(p: &Pending) {
+    if HEARTBEAT.load(Ordering::Relaxed) != 0 {
+        feeder();
+    }
+    let began = Instant::now();
+    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        boost(p, true);
+    }
+    p.make();
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+        boost(p, false);
+    }
+    let waited = began.elapsed();
+    if crate::bench::on() {
+        crate::bench::PIPELINE_WAITS.record(waited, p.made.get().is_some_and(Option::is_some));
+    }
+    if waited >= Duration::from_secs(1) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            made = p.made.get().is_some_and(Option::is_some),
+            shaders = %hashes(p),
+            "a draw or dispatch waited for its pipeline until it was made (DARNER_PORTED_CORE_INDIRECT)"
+        );
+    }
 }
 
 /// A draw or dispatch asked for `p` for the first time: noted for the next
@@ -781,7 +1168,7 @@ fn first_use(p: &Arc<Pending>) {
 
 /// `DARNER_RT_BIG_ASIDE=<bytes>` (off unless given), with hardware ray tracing: dispatches of
 /// compute programs at least that big are dropped until their pipeline is made, the frames go on.
-/// The title's programs that shade what rays hit (`CS_RaytracingResolve`, some 58-79 KB each) took
+/// The title's programs that shade what rays hit ([`HIT_SHADING`], some 58-79 KB each) took
 /// the driver 2-5 s apiece, and a frame that met one stood as long: 8-11 times in runs of one to
 /// two minutes, none in three later ones with 40000 (RTX 4080, Ryzen 7 9800X3D, 30 Nov 2026; their
 /// caches were also warmer). Programs below the size are waited for as before, which a first
@@ -969,6 +1356,7 @@ static PREFETCHED: Mutex<Option<darner_core::FastHashMap<String, Arc<Pending>>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
+    CREATED_ANY.store(true, Ordering::Relaxed);
     let p = if !prefetch_on() || !super::library::wanted_early(&p.key) {
         Arc::new(p)
     } else {
@@ -1349,7 +1737,7 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
 /// in the whole run, passes over the screen included; past the cap its draws
 /// are dropped at once while the workers build it. The frame's budget is
 /// shared by what asks in a frame, so a slow pipeline bound every frame takes
-/// it again every frame (fxceless's project #1181: a median of 761 ms a
+/// it again every frame (an upstream report: a median of 761 ms a
 /// frame, 1.3 fps, under vkd3d-proton), and re-waits nearly never pay: every
 /// screen wait that ran out its 10 s once ran out again (55 waits, 550 s; 34
 /// of the 43 waits after such a one too), while every wait under 5 s got its
@@ -1997,7 +2385,7 @@ impl Queue {
 /// soonest first (in the order asked among equals). The long ray-tracing
 /// resolves ([`long_compute`]) keep their place in the order asked. With
 /// `DARNER_PIPELINE_COMPUTE_WAIT=0` a dispatch waits only within the frame's
-/// budget, and in a cold run CS_DepthCopy (a full-screen depth copy, 1 ms to
+/// budget, and in a cold run a full-screen depth copy (1 ms to
 /// make) waited 245 s behind 7 to 25 s ray-tracing creates while the world
 /// stayed black. Off by default.
 fn compute_first() -> bool {
@@ -2147,7 +2535,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// and slow ones) take all workers but N, so that a compute one a dispatch
 /// waits for finds a worker free; at least one stays open to them. In a cold
 /// run the world stayed black for 245 s: early compute creates of 7 to 25 s
-/// held every worker while CS_DepthCopy, a 1 ms create its dispatch asked
+/// held every worker while a full-screen depth copy, a 1 ms create its dispatch asked
 /// for, waited behind them. Off (0) by default.
 fn compute_kept() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
@@ -2380,6 +2768,8 @@ fn drained() {
             siblings_found_made = SIBLINGS_READY.load(Ordering::Relaxed),
             waited_out = WAITED_OUT.load(Ordering::Relaxed),
             released_ahead = RELEASED.load(Ordering::Relaxed),
+            translating_s = super::TRANSLATION_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
+            waiting_for_translations_s = super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines all made"
         );
     }
@@ -2394,6 +2784,28 @@ mod tests {
         assert!(super::release_ahead_from(None));
         assert!(!super::release_ahead_from(Some(" 0 ")));
         assert!(super::release_ahead_from(Some("1")));
+    }
+
+    #[test]
+    fn drawn_keep_max_defaults_to_6000() {
+        assert_eq!(super::drawn_keep_max_from(None), 6000);
+        assert_eq!(super::drawn_keep_max_from(Some(" 250 ")), 250);
+        assert_eq!(super::drawn_keep_max_from(Some("0")), 0);
+        assert_eq!(super::drawn_keep_max_from(Some("many")), 6000);
+    }
+
+    /// Only a listed pipeline is kept, and no more than the cap; one not
+    /// listed takes no place.
+    #[test]
+    fn drawn_pipelines_are_kept_up_to_the_cap() {
+        let kept = std::sync::atomic::AtomicU64::new(0);
+        assert!(!super::keep_drawn(false, &kept, 2));
+        assert_eq!(kept.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(super::keep_drawn(true, &kept, 2));
+        assert!(super::keep_drawn(true, &kept, 2));
+        assert!(!super::keep_drawn(true, &kept, 2));
+        assert_eq!(kept.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(!super::keep_drawn(true, &std::sync::atomic::AtomicU64::new(0), 0));
     }
 
     use super::*;
@@ -3144,70 +3556,91 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
     }
 
+    /// `DARNER_KNOWN_SHADERS=<a local known-shaders.bin> cargo test --release -p darner-gpu --lib
+    /// -- --ignored --nocapture local_cache`: a line per shader with what this file's labels find
+    /// in it, to compare with what the texts themselves found (a check kept outside the repository).
+    #[test]
+    #[ignore = "reads a local shader cache of the title (DARNER_KNOWN_SHADERS)"]
+    fn the_local_cache_by_label_in_make() {
+        crate::program_text::each_known(|hash, c| {
+            let (hit, lamps, activation) = (HIT_SHADING.is_in(c), MARCHED_LAMP_LIGHT.is_in(c), PROBE_RAY_ACTIVATION.is_in(c));
+            println!("make {hash} {:?} {hit} {lamps} {activation}", dead_rt_kind_in(c, &DEAD_RT));
+        });
+    }
+
+    /// The tests' own texts for [`dead_rt_kind`], in place of the title's.
+    const TEST_TEXTS: DeadRtTexts = DeadRtTexts {
+        skin: Text::of(b"ExSkinForRays"),
+        hair: Text::of(b"ExHairForRays"),
+        probe_trace: Text::of(b"ExProbeTrace"),
+        reflection_trace: Text::of(b"ExReflectionTrace"),
+        gather_copy: Text::of(b"ExGatherCopy"),
+    };
+
     #[test]
     fn dead_rt_container_matcher_skips_only_rt_passes_and_never_non_rt_skinning() {
         assert_eq!(
-            dead_rt_kind(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExSkinForRaysRigid_1c34db0a_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::Skin)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CSComputeSkinningTreeAnimVelocity_a1b2c3d4_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExSkinForRaysTree_a1b2c3d4_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::Skin)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CSComputeSkinningPedSecMotionVelocity_deadbeef_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExSkinForRaysPed_deadbeef_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::Skin)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExHairForRays_c88a8f19_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::Hair)
         );
 
         // Non-RT raster/cloth skinning passes must NEVER match.
         assert_eq!(
-            dead_rt_kind(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExPedSkinning_3_00aa11bb_Wrapped\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_PosOnlyLodSkinning_01234567_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExLodSkinning_01234567_Wrapped\0..", &TEST_TEXTS),
             None
         );
-        assert_eq!(dead_rt_kind(b"..\0computeclothSkinning\0.."), None);
-        assert_eq!(dead_rt_kind(b"..\0PS_PedSkin_0001\0.."), None);
+        assert_eq!(dead_rt_kind_in(b"..\0ExClothSkinning\0..", &TEST_TEXTS), None);
+        assert_eq!(dead_rt_kind_in(b"..\0ExPedSkinPixel_0001\0..", &TEST_TEXTS), None);
 
-        // BVH trace passes match, while Voxels / Fallback / TemporalResolve NEVER match.
+        // BVH trace passes match, while the voxel and fallback forms and the probes' resolve NEVER match.
         assert_eq!(
-            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."),
+            dead_rt_kind_in(b"..\0ExProbeTrace_RayBinning_BVH_Mixed\0..", &TEST_TEXTS),
             Some(DeadRtKind::ProbeTraceBvh)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."),
+            dead_rt_kind_in(b"..\0ExProbeTrace_Voxels\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_ScreenProbes_TraceRays_Fallback\0.."),
+            dead_rt_kind_in(b"..\0ExProbeTrace_Fallback\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExProbeResolve_a911b49c_Wrapped\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."),
+            dead_rt_kind_in(b"..\0ExReflectionTrace_ShaderBinning_WithFar\0..", &TEST_TEXTS),
             Some(DeadRtKind::RaytraceVBuffer)
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."),
+            dead_rt_kind_in(b"..\0ExReflectionTrace_Voxels_RayBinning\0..", &TEST_TEXTS),
             None
         );
         assert_eq!(
-            dead_rt_kind(b"..\0CS_RaytraceVBuffer_Fallback\0.."),
+            dead_rt_kind_in(b"..\0ExReflectionTrace_Fallback\0..", &TEST_TEXTS),
             None
         );
 
         // Primary gather-copy is classified separately (opt-in only).
         assert_eq!(
-            dead_rt_kind(b"..\0CS_Primary_GatherCopy_00112233_Wrapped\0.."),
+            dead_rt_kind_in(b"..\0ExGatherCopy_00112233_Wrapped\0..", &TEST_TEXTS),
             Some(DeadRtKind::PrimaryGatherCopy)
         );
     }
@@ -3263,6 +3696,7 @@ mod tests {
 
     #[test]
     fn dead_rt_policy_gates_pending_pipelines_by_stage_and_opt_in() {
+        TEST_DEAD_RT.set(Some(&TEST_TEXTS));
         let shader = |stage: &'static str, name: &[u8]| {
             Arc::new(Shader {
                 stage,
@@ -3289,49 +3723,49 @@ mod tests {
         };
 
         let rt_skin = Pending::new_with(
-            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            vec![shader("compute", b"ExSkinForRaysRigid_1")],
             None,
             skip_dead_only,
         );
         assert!(rt_skin.left_out.is_some());
 
         let non_compute = Pending::new_with(
-            vec![shader("vertex", b"CSComputeSkinningRigidVelocity_1")],
+            vec![shader("vertex", b"ExSkinForRaysRigid_1")],
             None,
             skip_dead_only,
         );
         assert_eq!(non_compute.left_out, None);
 
         let ped_skin = Pending::new_with(
-            vec![shader("compute", b"CS_PedStandardSkinning_3")],
+            vec![shader("compute", b"ExPedSkinning_3")],
             None,
             skip_dead_only,
         );
         assert_eq!(ped_skin.left_out, None);
 
         let gather_without_opt_in = Pending::new_with(
-            vec![shader("compute", b"CS_Primary_GatherCopy_1")],
+            vec![shader("compute", b"ExGatherCopy_1")],
             None,
             skip_dead_only,
         );
         assert_eq!(gather_without_opt_in.left_out, None);
 
         let gather_independent = Pending::new_with(
-            vec![shader("compute", b"CS_Primary_GatherCopy_1")],
+            vec![shader("compute", b"ExGatherCopy_1")],
             None,
             gather_only,
         );
         assert!(gather_independent.left_out.is_some());
 
         let rt_skin_under_gather_only = Pending::new_with(
-            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            vec![shader("compute", b"ExSkinForRaysRigid_1")],
             None,
             gather_only,
         );
         assert_eq!(rt_skin_under_gather_only.left_out, None);
 
         let rt_skin_default = Pending::new_with(
-            vec![shader("compute", b"CSComputeSkinningRigidVelocity_1")],
+            vec![shader("compute", b"ExSkinForRaysRigid_1")],
             None,
             default_off,
         );
@@ -3707,5 +4141,27 @@ mod tests {
         assert_ne!(sibling.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "queued ahead");
         assert!(sibling.sibling.load(Ordering::Relaxed));
         assert_eq!(other.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "another family");
+    }
+}
+
+/// From the port source, eb85fe3.
+#[cfg(test)]
+mod leave_out_tests {
+    use super::parse_leave_out;
+
+    #[test]
+    fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
+        let (hashes, invalid) = parse_leave_out(Some(" 0xC10E7D95D8266D2A, 0X43FC2AF1F70920F1, c10e7d95d8266d2a, "));
+        assert_eq!(hashes, ["c10e7d95d8266d2a", "43fc2af1f70920f1"]);
+        assert!(invalid.is_empty());
+    }
+
+    #[test]
+    fn reports_non_hash_tokens_and_ignores_empty_entries() {
+        let (hashes, invalid) = parse_leave_out(Some(" , all,not-a-hash,0x,1234, "));
+        assert!(hashes.is_empty());
+        assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
+        assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
+        assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
     }
 }

@@ -438,21 +438,32 @@ fn is_alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     }
 }
 
+/// The input method detached from the game window, on by default
+/// (`DARNER_IME_DETACH=0` leaves it attached; `DARNER_IME_ENGLISH=1` detaches
+/// it in any case). From CNF-Larp's `detach_ime`.
+fn ime_detached() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("DARNER_IME_DETACH").is_ok_and(|v| v.trim() == "0") || enabled("DARNER_IME_ENGLISH"))
+}
+
 fn english_input(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
-    if !enabled("DARNER_IME_ENGLISH") {
-        return;
-    }
     #[link(name = "imm32")]
     unsafe extern "system" {
         fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
     }
-    // SAFETY: detaches IME from the game window only (leaves other apps intact) so CJK IMEs
-    // (Sogou, MS Pinyin, etc.) never pop up candidate boxes during WASD/Shift gameplay.
-    unsafe {
-        if !hwnd.is_null() {
+    if ime_detached() && !hwnd.is_null() {
+        // SAFETY: detaches IME from the game window only (leaves other apps intact) so CJK IMEs
+        // (Sogou, MS Pinyin, etc.) never pop up candidate boxes during WASD/Shift gameplay.
+        unsafe {
             let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
         }
+    }
+    if !enabled("DARNER_IME_ENGLISH") {
+        return;
+    }
+    // SAFETY: the layout list read into room for it, and one of its layouts activated.
+    unsafe {
         static ENGLISH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let layout = *ENGLISH.get_or_init(|| {
             let mut layouts = vec![std::ptr::null_mut(); kb::GetKeyboardLayoutList(0, std::ptr::null_mut()).max(0) as usize];
@@ -623,7 +634,7 @@ pub extern "system" fn CreateWindowExA(
 /// thread, so no move from outside can lose a race with it). It is not
 /// minimized or hidden: the title renders and presents as on screen. The
 /// scripted keys (`DARNER_KEYS`) work without focus. Fullscreen and mouse
-/// capture are skipped for it. (Port of ScarlettPort 5831360.)
+/// capture are skipped for it. (Port of a contributor's tree 5831360.)
 fn offscreen() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_WINDOW_OFFSCREEN").is_some_and(|v| v == "1"))
@@ -824,6 +835,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             capture_mouse(hwnd, true);
         }
     }
+    detach_ime(hwnd);
     super::gameinput::register_raw_mouse(hwnd);
 }
 
@@ -874,6 +886,32 @@ fn release_drag_capture(hwnd: HWND) {
     }
 }
 
+/// The port source's IME handling (`DARNER_PORTED_IME_DETACH=1`, off by default; the port source has
+/// it on unless `*_IME_DETACH=0`): detaches the Windows IME from every
+/// hooked window, and again whenever one gets the focus, so CJK input methods
+/// (MS Pinyin, Sogou, etc.) never pop up candidate boxes or intercept
+/// WASD/Shift keys during gameplay. Darner's own `DARNER_IME_ENGLISH=1`
+/// ([`english_input`]) detaches it too, from the title's top-level window,
+/// and switches that window to the English layout.
+fn detach_ime(hwnd: HWND) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("DARNER_PORTED_IME_DETACH").ok().as_deref().map(str::trim) == Some("1")
+    });
+    if !enabled || hwnd.is_null() {
+        return;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // SAFETY: `hwnd` is a valid window handle on this thread; passing a null
+    // HIMC with flags=0 detaches the IME only from this window.
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -886,8 +924,9 @@ extern "system" fn window_proc(
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
         // Answer for controller play too so the launcher cursor clears.
-        // Show the system arrow only while the settings menu is open.
-        let menu = darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        // Show the system arrow only while the settings menu or a panel (F2, F3) is open.
+        let menu = darner_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+            || darner_gpu::panels_open();
         unsafe {
             wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
         };
@@ -895,6 +934,7 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input(hwnd);
+        detach_ime(hwnd);
     }
     // The title's own icon is let through; ours arrive the same way.
     if message == wm::WM_SETICON && !super::icon::is_ours(lparam) {
@@ -1211,6 +1251,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
+        darner_tracy::thread_name("darner: title suspend routines");
         // (The title's routines run here: `DARNER_CORES` binds it.)
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
@@ -1288,8 +1329,9 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // A pad left rumbling would run on until it is switched off.
-    crate::modules::gameinput::stop_rumble();
+    // A pad left rumbling, or with a stiff DualSense trigger, would stay so
+    // until it is switched off.
+    crate::modules::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     darner_gpu::pipeline::save_pipeline_cache();

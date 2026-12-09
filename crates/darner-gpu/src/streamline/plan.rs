@@ -230,7 +230,7 @@ pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Op
         // Of modes with the same size, the one whose own scale is nearest the render's:
         // with the NVIDIA App's DLSS override on, the library answers one size for every
         // mode, and the first of them, DLAA, was passed for a scene of Quality's size
-        // (codeberg #43).
+        // (old tracker #43).
         .min_by_key(|&(mode, size)| {
             let asked = render[0] as f32 / output[0] as f32;
             (u64::from(size[0]) * u64::from(size[1]), ((asked - nominal_scale(mode)).abs() * 1000.0) as u32)
@@ -260,7 +260,7 @@ pub const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 /// A FidelityFX resource state as the host resource state it means (as the
 /// PC backend reads it); `None` for generic read and indirect arguments,
-/// which a texture DLSS reads cannot be in. (From DexNom's `fidelityfx.rs`.)
+/// which a texture DLSS reads cannot be in. (From a contributor's `fidelityfx.rs`.)
 pub fn host_state(state: u32) -> Option<u32> {
     Some(match state {
         0x1 | 0x80 => 0,  // common, present
@@ -328,7 +328,7 @@ impl Camera {
     }
 
     /// The camera DLSS upscaling is told about: [`Self::planes_in_order`]
-    /// when `in_order` (`DARNER_DLSS_PLANES_ORDER=1`, from stasadance's
+    /// when `in_order` (`DARNER_DLSS_PLANES_ORDER=1`, from a contributor's
     /// PR #3743 on the old GitHub repo), else the planes as the title names
     /// them (as upscaling was told before). Frame generation always takes them in
     /// order.

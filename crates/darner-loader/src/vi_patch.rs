@@ -1,6 +1,4 @@
-//! Two of ZiZc3's VI-Patch effects for the PS5 build
-//! (github.com/ZiZc3/VI-Patch), ported from VIda (`victory-loader`'s
-//! `vi_patch`): no vignette when aiming or moving fast
+//! Two effects of a contributor's patch for the PS5 build: no vignette when aiming or moving fast
 //! (`DARNER_NO_AIM_VIGNETTE=1`) and no lens flare
 //! (`DARNER_NO_LENS_FLARE=1`). Each is off without its switch.
 //!

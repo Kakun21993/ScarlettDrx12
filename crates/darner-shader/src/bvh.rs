@@ -1,9 +1,9 @@
 //! The console GPU's ray-tracing node test, `image_bvh_intersect_ray` and
-//! `image_bvh64_intersect_ray`, on the CPU: the node formats, and what the
-//! instruction returns for one ray and one node. The emitter lowers the
-//! instruction to the same arithmetic in the same order
-//! (`emit/intersect.rs`), so its code can be compared against this dword
-//! for dword.
+//! `image_bvh64_intersect_ray`, on the CPU: the node formats, the
+//! descriptor's bits, and what the instruction returns for one ray and one
+//! node. The emitter lowers the instruction to the same arithmetic in the
+//! same order (`emit/intersect.rs`), so its code can be compared against
+//! this dword for dword.
 //!
 //! The instruction tests one ray against one 64-byte node of a bounding
 //! volume hierarchy and returns four dwords. Traversal (the stack, instance
@@ -202,7 +202,7 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
         // A box whose minimum x is NaN is switched off. A child that is not
         // there may have inverted infinite bounds, which every ray enters at
         // minus infinity: it would be first of the sorted children and end
-        // the walk before them (DexNom and contributors bc3cd4b0).
+        // the walk before them (a contributor's fork).
         if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
             ids[n] = children[n];
             distances[n] = enter;
@@ -294,7 +294,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// An empty slot's inverted infinite bounds do not come before the
-    /// children a ray enters (after DexNom and contributors bc3cd4b0).
+    /// children a ray enters (after a contributor's fork).
     #[test]
     fn an_empty_slot_is_never_entered() {
         let inside = |x: f32| [x - 1.0, -1.0, -1.0, x + 1.0, 1.0, 1.0];

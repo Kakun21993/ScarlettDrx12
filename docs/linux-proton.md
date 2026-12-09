@@ -45,6 +45,23 @@ env GAMEID=umu-default \
 Logs are in the prefix, under
 `drive_c/users/steamuser/AppData/Local/darner/logs`.
 
+`scripts/linux/darner.sh` wraps that line. It also sets what this page found
+useful: `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` (see "GPU hangs"
+below) and the two shader caches of "Compiled pipelines between runs", each
+left alone if you set it yourself:
+
+```sh
+scripts/linux/darner.sh --exe /path/to/darner.exe \
+    /path/to/dump/game_scarlett_master.exe DARNER_VRAM_BUDGET_MB=12000 --dlss off
+```
+
+`--prefix` and `--proton` (or `WINEPREFIX` and `PROTONPATH`) give the two
+folders, `--cache` the caches' folder, and `--dry-run` prints the command and
+starts nothing. Darner switches go after the game's exe as `NAME=VALUE`, or
+stay in the environment: the script hands both to `darner play` as `--set`,
+because `darner play` drops `DARNER_*` variables it did not set itself (#298).
+The script was checked with `--dry-run` only, not yet in a run under Proton.
+
 ### Recording memory during a systemd user service
 
 While the service is active, run the sampler from a separate terminal outside
@@ -139,6 +156,12 @@ into 32 bits as 0. With the cache, the second run had 237 pipelines still
 being made at 90 seconds where the first had 508 at two minutes, and none left
 a minute sooner (RTX 3080 Ti, driver 620.73.04).
 
+Keep `darner.exe` at a fixed path between runs. On NVIDIA under Proton,
+launching a build from a different directory or name can leave its driver
+cache cold even when `__GL_SHADER_DISK_CACHE_PATH` points to the same
+folder. If you keep builds in versioned directories, use one launch path
+for repeated runs so a path change does not skew the comparison.
+
 ## The picture is soft unless the window is borderless
 
 Without `DARNER_FULLSCREEN=1` the title's window is fitted to the work area
@@ -170,6 +193,17 @@ With the files there the launcher does not try to download them.
 ```sh
 scripts/get-nvidia-dlss.sh "$HOME/Games/darner-prefix"
 ```
+
+DLSS also needs `nvngx.dll` and `_nvngx.dll` from the Linux NVIDIA driver.
+NVIDIA lists their install location as `/usr/lib/nvidia/wine`. Distribution
+packages may place them in another library directory. Proton 11 looks
+for `nvidia/wine` beside the resolved `libGLX_nvidia.so.0` and makes the
+DLLs available in the prefix's `drive_c/windows/system32` when it finds
+them. If `upscaler-check --device` fails to load NGX, check that both
+DLLs are available in the driver installation and in the prefix you
+launched. [NVIDIA driver files](https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/README/installedcomponents.html)
+· [Proton detection](https://github.com/ValveSoftware/Proton/blob/e78e12322b45bb31e95420a98d41e9aa13c2c07f/proton#L413-L460)
+· [Proton prefix setup](https://github.com/ValveSoftware/Proton/blob/e78e12322b45bb31e95420a98d41e9aa13c2c07f/proton#L1247-L1255).
 
 Checked on 2026-11-28 with `darner upscaler-check --device`, which runs DLSS
 on stand-in textures and needs no game files:
@@ -263,7 +297,7 @@ runs and not in others.
 VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains
 ```
 
-stopped them here. Marvisak/VIctory#542 found that with this extension NVIDIA
+stopped them here. an upstream report found that with this extension NVIDIA
 and vkd3d-proton wrap a 32-bit buffer offset and read 4 GiB past a buffer
 (9 of 9 runs there). Since setting it: two runs of 16 minutes, six of
 9 to 10 minutes and some hours of play, without one Xid 13 or 109. The cost
@@ -321,7 +355,7 @@ The stock Wine server finds a memory view by walking a list of all of the
 process's views, on every map and unmap (Wine bug 60868, fixed upstream in
 `3217449b1f`, not in Proton Experimental 11.0-20261112). The title keeps
 tens of thousands. A server built from Proton's own Wine commit with
-BrayanOfficiel/VIctory-linux's `wineserver-view-tree.patch` (2 runs each, same
+a contributor's fork `wineserver-view-tree.patch` (2 runs each, same
 save, chase cutscene): 19.1 and 19.3 fps against 13.7 and 15.3, preparing
 30 ms a frame against 54 to 88, no frame under 8 fps against 5 and 12 lines.
 
@@ -397,7 +431,7 @@ can leave delete-on-close files behind. Do not delete backing files belonging
 to a live process.
 
 Two compiler corrections avoid increasing worker stacks: iterative ordered
-decision-diagram evaluation from [#1103](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1103),
+decision-diagram evaluation from #1103 (old tracker),
 and single-latch DXIL loop normalization from
 canonical #2309.
 The backing policy follows canonical #2519,
@@ -438,7 +472,7 @@ contained no GPU fault or reset. This does not establish a GPU execution hang,
 nor does it certify gameplay. The external resource guards must remain enabled.
 
 The `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` workaround described in
-[fork #1199](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1199) and
+fork #1199 (old tracker) and
 canonical #542 passed the focused
 stock-vkd3d GPU copy/scatter checks here, but did not prevent the loading-time
 telemetry stop. It is not a demonstrated fix for this laptop's remaining stall.

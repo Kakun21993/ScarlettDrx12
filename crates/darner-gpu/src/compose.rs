@@ -11,6 +11,8 @@ use windows::core::{PCSTR, s};
 
 use crate::host::Host;
 
+pub(crate) mod output_mode;
+
 /// Display-space lift of dark scene pixels, before the interface is blended.
 /// Zero preserves the title's output; the largest accepted lift is 0.3.
 /// `DARNER_MENU_SIDES`: on (the default) a full-screen menu (the map, the
@@ -183,7 +185,7 @@ float4 plane(Texture2D<float4> t, float4 source, float4 place, float2 uv) {
     return t.SampleLevel(smooth_, sample_uv, 0);
 }
 [RootSignature(RS)]
-// Bit-level NaN/Inf-safe saturate (from aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
+// Bit-level NaN/Inf-safe saturate:
 // plain saturate(NaN) evaluates to 0.0 (black specks / black sun).
 float clean1(float x) {
 #if CLEAN
@@ -653,7 +655,7 @@ impl Composer {
             }
             let rtv = host.rtv(Some(back), None);
             if let Some((target, pso)) = &ui {
-                list.ResourceBarrier(&[crate::host::transition(
+                crate::barstat::rb(&list, &[crate::host::transition(
                     target, UI_COLOR_STATE, D3D12_RESOURCE_STATE_RENDER_TARGET,
                 )]);
                 let rtvs = [rtv, host.rtv(Some(target), None)];
@@ -684,7 +686,7 @@ impl Composer {
             }]);
             list.DrawInstanced(3, 1, 0, 0);
             if let Some((target, _)) = &ui {
-                list.ResourceBarrier(&[crate::host::transition(
+                crate::barstat::rb(&list, &[crate::host::transition(
                     target, D3D12_RESOURCE_STATE_RENDER_TARGET, UI_COLOR_STATE,
                 )]);
             }

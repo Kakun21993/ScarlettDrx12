@@ -37,8 +37,8 @@ that.
   `appdata0.rpf` and no other archive.
 - **What it is:** the game sets up its package mounts (`packroot:/`,
   `packcache:/config`) and one step failed. This comes from a static reading of
-  the function in Marvisak/VIctory#8. Upstream reproduced it by removing
-  `appdata0.rpf` (Marvisak/VIctory#12). In #1102, an `appdata0.rpf` of the right
+  the function in an upstream report. Upstream reproduced it by removing
+  `appdata0.rpf` (an upstream report). In #1102, an `appdata0.rpf` of the right
   size but other contents stopped here, and a copy from another source got
   past it.
   At `+0x2237178`, the registers `rax = rbx = rcx = 0`, `rdx = 0x66` are the ones a missing
@@ -71,7 +71,7 @@ that.
   the loading screen is up. The stack is `+0x2225c03`, `+0x21b7851`,
   `+0x2afe5c3`.
 - **What it is:** a lookup table of the game's own is left almost empty. In
-  Marvisak/VIctory#3492, three files had the right sizes but zero-filled blocks,
+  an upstream report, three files had the right sizes but zero-filled blocks,
   written by a download that was paused and resumed. One of them was
   `pack\story000_restofworld\story000_restofworld.rpf`, with its first 16 MiB
   zeroed. Replacing them ended the stop.
@@ -103,10 +103,58 @@ that.
   screen. The stack has 21 frames, and some registers are the same on every PC:
   `rcx = 0x1f31873945e`, `rsi = 0xf98c39ca2f0cd62a`,
   `rdi = 0x29db39a8e9fc1f17`.
-- **What it is:** a check of the game's own; the cause is not known. In #345,
-  another player said a corrupted game file had caused the same stop for them.
-- **What to do:** check the archives as above, then add your logs to #421.
-- **Reports:** #345, #421, #595, #1234.
+- **What it is:** a check of the game's own. A key the game looks up while
+  loading is registered only from `data\ttdb\graphics\ttdb_graphics.ttpf`
+  (34,411,776 bytes). A package whose `data\ttdb` holds only `ttdb_peds.ttpf`,
+  `ttdb_props.ttpf` and `textures_loose.ttpf`, with no `graphics` folder, never
+  opens it, and the game stops here (#421, #595, #1622). The port source's troubleshooting
+  guide names the same file for the same registers. In #345, another player said
+  a corrupted game file had caused the same stop for them, so a damaged copy of
+  that file may do it too; that is not shown.
+- **What to do:** the start checks for the file and stops with a message naming
+  it when it is missing or of another size (`DARNER_SKIP_FILE_CHECK=1` turns
+  the check off). Take `ttdb_graphics.ttpf` from a complete copy of the
+  package, and check the other archives as above. If the file is there with its
+  size and the stop still comes, add your logs to #421.
+- **Reports:** #345, #421, #595, #1234, #1622.
+
+## `+0x4dcbc9d`: about 15 seconds after the start, no audio output
+
+- **What you see:** an `0x80000003` about 15 seconds after the start, around
+  frame 82. The port source's guide gives the registers `rax = 0x17fb0`, `rbx = 0x50`,
+  `rsi = r8 = 0x6c0`. This address is from the port source's guide for its build of the
+  game; it has not been seen in a Darner report, and Darner's own address for
+  it has not been looked up.
+- **What it is:** the game could not set up the default playback device (it uses
+  Windows' spatial audio, `ISpatialAudioClient`, on it) and went on with no
+  output. In that mode its audio mix takes the audio stream's lock and returns
+  without giving it back, so the audio thread waits forever, the effect command
+  buffers the game fills every tick are never emptied, and the game breaks when
+  one is full. Darner's #305 and #256 describe the same two causes: no playback
+  device at all, and a device whose spatial audio stream cannot be made.
+- **What to do:** Darner checks both before the game runs and says so at the
+  start (`NO AUDIO OUTPUT: THE GAME FREEZES WHEN LOADING`). Turn on a playback
+  device, even a virtual one, in Windows' sound settings. The port source's guide adds that
+  on the one PC where it saw this, the default device had never had spatial
+  sound set, and setting it once (Settings > System > Sound > your device >
+  Spatial sound > Windows Sonic for Headphones, then back to Off if you like)
+  made the setup succeed from then on. Which step failed there is not known.
+
+## `+0x247af2d`: at the start, after a changed picture size (from the port source, not seen in Darner)
+
+- **What you see:** an `0x80000003` at `System Init`, frame 0, at every start
+  after the picture size was set to something other than the console preset's
+  own output (3840x2160 for Series X, 1920x1080 for Series S), for example
+  2560x1440 on Series X, or an ultrawide size. This is from the port source's guide; no
+  Darner report has this address, and Darner patches the game itself for its
+  1440p picture (`DARNER_NATIVE_SIZE`), so whether the same stop is reachable
+  there has not been checked.
+- **What it is:** in the port source's guide, the game's check of its pool of interface
+  render targets fails when the output size is not the preset's.
+- **What to do:** if you see this address after changing the picture size in F1,
+  put the size back (the F1 menu's PICTURE SIZE / RESOLUTION at its first
+  value, or delete `%LOCALAPPDATA%\darner\darner-settings.txt`), start once,
+  and open an issue with both logs and the setting you changed.
 
 ## `+0x1dac734`: during Game Init
 

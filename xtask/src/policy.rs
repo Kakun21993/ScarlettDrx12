@@ -47,9 +47,14 @@ enum Rule {
 /// An entry ending in `/` covers every file under that folder.
 const EXCEPTIONS: &[(&str, &[Rule], &str)] = &[
     (
-        "reference/larp/",
+        "reference/port-source/",
         &[Rule::Type, Rule::Size, Rule::Encoded, Rule::HexLiterals],
-        "larp v1.1.0 kept as a read-only reference for the roadmap, its decompiled replacement shaders included (owner's decision, 2026-12-06; docs/asset-policy.md). Never built or run; binary files are still refused",
+        "the port source, an upstream copy kept read-only as a reference for the roadmap, its decompiled replacement shaders included (owner's decision, 2026-12-06; docs/asset-policy.md). Never built or run; binary files are still refused",
+    ),
+    (
+        "tools/bench-kit/save/bench-base/",
+        &[Rule::Type, Rule::Binary],
+        "the owner's own save that every bench-kit run starts from (plus its empty `seated` marker), unedited, checked for personal data (owner's decision, 2026-12-06; docs/asset-policy.md). Only save files; never game data",
     ),
     (
         "crates/darner-formats/src/bcpack-tables.bin",
@@ -74,7 +79,7 @@ const EXCEPTIONS: &[(&str, &[Rule], &str)] = &[
     (
         "crates/darner-gpu/src/host.rs",
         &[Rule::Size],
-        "our own source, grown past the size limit (1,064,212 bytes on 2026-12-02): every commit that staged it was refused, contributors' too (codeberg #96, #12). Entered until the file is split; no title bytes",
+        "our own source, grown past the size limit (1,064,212 bytes on 2026-12-02): every commit that staged it was refused, contributors' too (old tracker #96, #12). Entered until the file is split; no title bytes",
     ),
     (
         "tools/native-dstorage-bridge/bridge.cpp",
@@ -413,9 +418,9 @@ mod tests {
     #[test]
     fn a_folder_exception_covers_only_its_folder() {
         let big = b"a\n".repeat(super::MAX_FILE_SIZE);
-        assert!(super::unwaived("reference/larp/shaders/x.hlsl", &big).is_empty());
-        assert!(!super::unwaived("reference/larpx/x.hlsl", &big).is_empty());
-        assert!(!super::unwaived("reference/larp/x.dds", b"DDS \x7c\0\0\0").is_empty());
+        assert!(super::unwaived("reference/port-source/shaders/x.hlsl", &big).is_empty());
+        assert!(!super::unwaived("reference/port-sourcex/x.hlsl", &big).is_empty());
+        assert!(!super::unwaived("reference/port-source/x.dds", b"DDS \x7c\0\0\0").is_empty());
     }
 
     #[test]

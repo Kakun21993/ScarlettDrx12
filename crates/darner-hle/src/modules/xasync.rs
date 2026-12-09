@@ -126,6 +126,7 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
+                darner_tracy::thread_name("xasync: serialized port");
                 // (It runs the title's callbacks: `DARNER_CORES` binds it.)
                 #[cfg(windows)]
                 super::placement::title_thread();
@@ -267,6 +268,7 @@ impl Pool {
     fn start(&'static self, state: &mut PoolState) {
         state.workers += 1;
         std::thread::spawn(move || {
+            darner_tracy::thread_name("xasync: worker");
             // (It runs the title's callbacks: `DARNER_CORES` binds it.)
             #[cfg(windows)]
             super::placement::title_thread();
@@ -1497,6 +1499,7 @@ pub fn pending_with(
                 let work = state.lock().unwrap_or_else(|e| e.into_inner()).0.take();
                 let block = data.block as usize;
                 std::thread::spawn(move || {
+                    darner_tracy::thread_name("xasync: asynchronous work");
                     // (Its completion can run the title's callback here.)
                     #[cfg(windows)]
                     super::placement::title_thread();

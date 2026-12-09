@@ -201,6 +201,59 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
     Ok(jump)
 }
 
+/// Puts `hook` in place of the function at `target` for good: the
+/// function's entry jumps to the hook (directly, or through a relay in a
+/// page of ours when the hook is out of a 32-bit jump's reach) and nothing
+/// that can run the function as it was is kept. `entry` names the
+/// function's first bytes, compared with the image before anything is
+/// written, so another build is refused and not broken. On an error the
+/// function is as it was.
+///
+/// The bytes the jump covers are never run again, so unlike [`detour`]'s
+/// they may hold a relative call or branch, or a RIP-relative operand. What
+/// is still required: `entry` is whole instructions of five bytes or more
+/// (the jump's five, with traps over the rest of the last), no thread is
+/// inside them while they are written, and the function is at least as long
+/// as the jump.
+///
+/// # Safety
+/// `target` is the start of a function in mapped code, at least five bytes
+/// long, whose first bytes are `entry`; `hook` has the function's signature
+/// and does all the function did that its callers rely on, and lives as long
+/// as the process; no thread is executing those bytes (replacements go in
+/// before the title runs).
+pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), DetourError> {
+    let len = entry.len();
+    if !(5..=MAX_DISPLACED).contains(&len) {
+        return Err(DetourError::Length(len));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != entry {
+        return Err(DetourError::OtherCode(target));
+    }
+    let jump = reach(target, hook)?;
+    // SAFETY: the function's first bytes, by contract, made writable for the
+    // jump and given their protection back.
+    unsafe {
+        let mut old = 0u32;
+        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        let bytes = std::slice::from_raw_parts_mut(target as *mut u8, len);
+        bytes[0] = 0xE9;
+        bytes[1..5].copy_from_slice(&jump.to_le_bytes());
+        bytes[5..].fill(0xCC);
+        VirtualProtect(target as *const _, len, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+    }
+    tracing::trace!(
+        target = format_args!("{target:#x}"),
+        hook = format_args!("{hook:#x}"),
+        "replacement: placed"
+    );
+    Ok(())
+}
+
 /// Makes the call at `target` (the five bytes `old`: `E8` and a 32-bit
 /// displacement) call `hook` in place of the function it named; the
 /// arguments and the return are the instruction's own, so `hook` has the
@@ -226,6 +279,13 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     unsafe { patch(target, old, &new) }
 }
 
+/// `len` zeroed, writable bytes of ours that a 32-bit displacement in code
+/// near `target` reaches, for a table of the title's moved out of its
+/// image ([`patch`] then aims the instructions that address it). Never
+/// freed.
+pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
+    super::near_block(target, 0, len).map(|p| p as usize).map_err(|_| DetourError::NoRoom(target))
+}
 
 /// Writes `new` over the bytes `old` of title code at `target` (whole
 /// instructions of the same length). On an error the code is as it was.

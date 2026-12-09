@@ -1,4 +1,4 @@
-//! Host FidelityFX upscaling, adapted from Marvisak and contributors PR #2751
+//! Host FidelityFX upscaling, adapted from an upstream report
 //! (GPL-3.0-or-later). Enabled explicitly and independent of DLSS.
 
 use super::*;
@@ -263,7 +263,7 @@ pub(super) fn create(
             }),
         );
     // Which upscaler AMD's DLL chose for this card (FSR 4 on RDNA 4, FSR 3.1
-    // elsewhere): logged, and shown in the F3 panel (port of RB-404 and contributors 0061fa29).
+    // elsewhere): logged, and shown in the F3 panel (port of a contributor's fork).
     let provider = provider_version(api, context);
     tracing::info!(
         render = ?asked.max_render,
@@ -352,6 +352,14 @@ impl Dispatch {
         for (desc, texture) in self.0.resources.iter_mut().zip(&textures) {
             desc.resource = texture.as_ref().map_or(null_mut(), Interface::as_raw);
         }
+        // The layer's sharpening as FSR's own (RCAS), read at each upscaling: the title
+        // asks for none, so with `DARNER_SHARPEN` off the title's own value stays.
+        let sharpness = sharpness(std::env::var("DARNER_SHARPEN").ok().as_deref());
+        if sharpness > 0.0 {
+            self.0.enable_sharpening = 1;
+            self.0.sharpness = sharpness;
+            once!(info, sharpness, "PC FidelityFX: FSR's own sharpening (RCAS) at DARNER_SHARPEN's strength");
+        }
         let handle = context.handle.lock().unwrap_or_else(|e| e.into_inner());
         let mut handle = *handle as *mut c_void;
         // SAFETY: the descriptors contain live host resources, and the PC context is retained.
@@ -390,6 +398,18 @@ pub(super) fn dispatch(slot: *mut *mut c_void, desc: *mut Header) -> Option<u32>
     Some(if queued { OK } else { PARAMETER })
 }
 
+/// FSR's sharpness (RCAS, 0 to 1) from `DARNER_SHARPEN`'s text: the strength the
+/// layer's sharpening after DLSS takes (`darner_gpu`'s `sharpen`, 0 to 2, set live by
+/// the F1 menu's SHARPEN AMOUNT, which writes the variable), given to FSR as the port source
+/// v1.1.0 does (`reference/port-source/crates/*-gpu/src/fsr.rs:388-390`). Above 1, FSR's
+/// own most; anything that is not a number, 0 (off).
+fn sharpness(value: Option<&str>) -> f32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| v.clamp(0.0, 1.0))
+}
+
 /// Picks the newest FSR 4.x provider (such as 4.1.2 INT8 on RDNA 3.5 / Radeon
 /// 8060S, RDNA 3, and RDNA 2, or FP8 on RDNA 4), falling back to the newest
 /// 3.1.x provider when FSR 4 is not offered.
@@ -412,7 +432,25 @@ fn pick_provider(offered: &[(u64, String)]) -> Option<(u64, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::pick_provider;
+    use super::{pick_provider, sharpness};
+
+    #[test]
+    fn darner_sharpen_is_fsr_sharpness_up_to_its_most() {
+        for (text, want) in [
+            (None, 0.0),
+            (Some(""), 0.0),
+            (Some("off"), 0.0),
+            (Some("NaN"), 0.0),
+            (Some("0"), 0.0),
+            (Some("-1"), 0.0),
+            (Some(" 0.35 "), 0.35),
+            (Some("1"), 1.0),
+            (Some("2"), 1.0),
+            (Some("inf"), 0.0),
+        ] {
+            assert_eq!(sharpness(text), want, "{text:?}");
+        }
+    }
 
     #[test]
     fn picks_newest_fsr4_provider_then_fsr31() {

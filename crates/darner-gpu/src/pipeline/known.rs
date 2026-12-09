@@ -17,6 +17,16 @@
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
+//!
+//! `DARNER_BOOK_SHARED=1` (off by default; larp's list of creations,
+//! `reference/larp/crates/larp-gpu/src/pipeline/created.rs`): the title's
+//! creating thread only puts a pipeline aside with the shaders it already
+//! holds ([`Book::put_aside`]); the book's own thread takes them a slice at a
+//! time, hashes the containers with the book's lock let go and queues the new
+//! ones under it ([`flush`]). Without it both are done on the title's thread
+//! under the book's lock, and a pipeline whose copies would pass
+//! [`MAX_PENDING_BYTES`] is not written down that run.
+//! A first run with an empty book: 9,465 notes refused without it, none with it (A5).
 
 use std::collections::{HashSet, VecDeque};
 use darner_core::FastHashMap;
@@ -44,6 +54,37 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_PIPELINE_BOOK").is_some_and(|v| v == "1"))
 }
 
+/// `DARNER_BOOK_SHARED=1`: creations put aside (module docs). Asked at each
+/// note, so `DARNER_AB` can alternate it.
+fn shared() -> bool {
+    crate::asked_for!("DARNER_BOOK_SHARED")
+}
+
+/// Diagnostics: pipelines not written down this run because the pending
+/// bytes were full, the notes the title's threads made, the nanoseconds they
+/// spent in them, and the notes the log has told.
+#[cfg(feature = "diagnostics")]
+static COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "diagnostics")]
+fn refused() {
+    COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn refused() {}
+
+/// The bytes of a pipeline's record: length prefix, key, stage count,
+/// stage and hash pairs, state flag and state.
+fn record_bytes(shaders: usize, state: Option<&[u8]>) -> usize {
+    22usize.saturating_add(shaders.saturating_mul(33)).saturating_add(state.map_or(0, <[u8]>::len))
+}
+
+/// The containers [`Book::take_aside`] hands out at a time (one pipeline at
+/// least): what [`flush`] hashes with the lock let go, and at most what it
+/// copies under the lock before writing.
+const ASIDE_SLICE_BYTES: usize = 4 << 20;
+
 /// The bytes a pipeline still owes to the shader and pipeline files.
 struct Pending {
     shaders: Vec<u8>,
@@ -54,6 +95,9 @@ struct Noted {
     id: [u8; 16],
     shaders: Vec<Arc<Shader>>,
     state: Option<Vec<u8>>,
+    /// The containers' hashes, once [`flush`] has taken it from the aside
+    /// queue (empty until then).
+    hashes: Vec<[u8; 32]>,
 }
 
 struct Book {
@@ -62,6 +106,11 @@ struct Book {
     /// title creates waits in `waiting`.
     loaded: bool,
     waiting: Vec<Noted>,
+    /// Put aside by the title's threads once the files are read
+    /// ([`Book::put_aside`]), oldest first; their keys are in `keys`.
+    aside: VecDeque<Noted>,
+    /// Their record bytes, held to [`MAX_PENDING_BYTES`] apart from `pending_bytes`.
+    aside_bytes: usize,
     keys: HashSet<[u8; 16]>,
     shaders: HashSet<[u8; 32]>,
     /// Unwritten records, oldest first. The writer takes a batch out
@@ -85,6 +134,8 @@ impl Book {
             dir,
             loaded: false,
             waiting: Vec::new(),
+            aside: VecDeque::new(),
+            aside_bytes: 0,
             keys: HashSet::new(),
             shaders: HashSet::new(),
             pending: VecDeque::new(),
@@ -97,36 +148,133 @@ impl Book {
         if shaders.is_empty() || self.keys.contains(&id) {
             return;
         }
-        // Length prefix, key, stage count, stage/hash pairs, state flag and state.
-        let pipeline_bytes = 22usize.saturating_add(shaders.len().saturating_mul(33))
-            .saturating_add(state.map_or(0, <[u8]>::len));
+        let pipeline_bytes = record_bytes(shaders.len(), state);
         if !accepts_more(self, pipeline_bytes) {
+            refused();
             return;
         }
         if !self.loaded {
-            self.waiting.push(Noted { id, shaders: shaders.to_vec(), state: state.map(<[u8]>::to_vec) });
+            self.waiting.push(Noted { id, shaders: shaders.to_vec(), state: state.map(<[u8]>::to_vec), hashes: Vec::new() });
             self.pending_bytes += pipeline_bytes;
             return;
         }
+        if self.encode(id, shaders, state) {
+            self.keys.insert(id);
+        } else {
+            refused();
+        }
+    }
 
+    /// With `DARNER_BOOK_SHARED=1`, in place of [`Book::note`]: the pipeline is
+    /// kept with the shaders the title's call already holds, nothing hashed or
+    /// copied here. Its record bytes count against [`MAX_PENDING_BYTES`]
+    /// (`aside_bytes`), its containers do not: the shader cache holds them anyway.
+    fn put_aside(&mut self, id: [u8; 16], shaders: &[Arc<Shader>], state: Option<Vec<u8>>) {
+        if shaders.is_empty() || self.keys.contains(&id) {
+            return;
+        }
+        let record = record_bytes(shaders.len(), state.as_deref());
+        if !self.loaded {
+            // Before the files are read, as [`Book::note`] keeps it.
+            if !accepts_more(self, record) {
+                refused();
+                return;
+            }
+            self.pending_bytes += record;
+            self.waiting.push(Noted { id, shaders: shaders.to_vec(), state, hashes: Vec::new() });
+            return;
+        }
+        if record > MAX_PENDING_BYTES - self.aside_bytes {
+            refused();
+            return;
+        }
+        self.aside_bytes += record;
+        self.keys.insert(id);
+        self.aside.push_back(Noted { id, shaders: shaders.to_vec(), state, hashes: Vec::new() });
+    }
+
+    /// The oldest of what was put aside, up to [`ASIDE_SLICE_BYTES`] of
+    /// containers (one pipeline at least), for [`flush`] to hash with the
+    /// lock let go.
+    fn take_aside(&mut self) -> Vec<Noted> {
+        let mut taken = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(next) = self.aside.front() {
+            let size = next.shaders.iter().fold(0usize, |sum, s| sum.saturating_add(s.container.len()));
+            if !taken.is_empty() && bytes.saturating_add(size) > ASIDE_SLICE_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            taken.extend(self.aside.pop_front());
+        }
+        taken
+    }
+
+    /// Queues what [`Book::take_aside`] handed out, oldest first, its
+    /// containers hashed. One the queue has no room for now goes back to the
+    /// front of the aside queue with those after it; one too big for an empty
+    /// queue is dropped, as [`Book::note`] drops it. Whether any was queued or
+    /// dropped.
+    fn queue_taken(&mut self, taken: Vec<Noted>) -> bool {
+        let mut moved = false;
+        let mut rest = taken.into_iter();
+        while let Some(noted) = rest.next() {
+            let record = record_bytes(noted.shaders.len(), noted.state.as_deref());
+            // (A container [`flush`] did not hash is hashed here, under the lock.)
+            let hash_of =
+                |at: usize, shader: &Shader| noted.hashes.get(at).copied().unwrap_or_else(|| *blake3::hash(&shader.container).as_bytes());
+            let queued = self.encode_with(noted.id, &noted.shaders, hash_of, noted.state.as_deref());
+            if !queued && self.pending_bytes > 0 {
+                let back: Vec<Noted> = std::iter::once(noted).chain(rest).collect();
+                for noted in back.into_iter().rev() {
+                    self.aside.push_front(noted);
+                }
+                break;
+            }
+            if !queued {
+                self.keys.remove(&noted.id);
+                refused();
+            }
+            self.aside_bytes -= record;
+            moved = true;
+        }
+        moved
+    }
+
+    /// Hashes `shaders`' containers and queues the record, with those of its
+    /// containers neither the files nor the queue hold: false, with nothing
+    /// queued or marked, if that would pass [`MAX_PENDING_BYTES`].
+    fn encode(&mut self, id: [u8; 16], shaders: &[Arc<Shader>], state: Option<&[u8]>) -> bool {
+        self.encode_with(id, shaders, |_, shader| *blake3::hash(&shader.container).as_bytes(), state)
+    }
+
+    /// [`Book::encode`] with each container's hash from `hash_of` (its place
+    /// in `shaders`, the shader).
+    fn encode_with(
+        &mut self,
+        id: [u8; 16],
+        shaders: &[Arc<Shader>],
+        hash_of: impl Fn(usize, &Shader) -> [u8; 32],
+        state: Option<&[u8]>,
+    ) -> bool {
+        let pipeline_bytes = record_bytes(shaders.len(), state);
         let mut shader_bytes = 0usize;
         let mut prepared = Vec::with_capacity(shaders.len());
-        for shader in shaders {
-            let hash = *blake3::hash(&shader.container).as_bytes();
+        for (at, shader) in shaders.iter().enumerate() {
+            let hash = hash_of(at, shader);
             let stage = STAGES.iter().position(|&x| x == shader.stage).unwrap_or(0) as u8;
             let new = !self.shaders.contains(&hash) && !prepared.iter().any(|&(seen, _, _)| seen == hash);
             if new {
                 shader_bytes = shader_bytes.saturating_add(37).saturating_add(shader.container.len());
                 if !accepts_more(self, pipeline_bytes.saturating_add(shader_bytes)) {
-                    return;
+                    // Both deduplication sets stay untouched, so the same
+                    // pipeline can be noted again after the queue drains.
+                    return false;
                 }
             }
             prepared.push((hash, stage, new));
         }
 
-        // Budget rejection leaves both deduplication sets untouched so
-        // the same pipeline can be noted again after the queue drains.
-        self.keys.insert(id);
         let mut pending = Pending {
             shaders: Vec::with_capacity(shader_bytes),
             pipeline: Vec::with_capacity(pipeline_bytes),
@@ -149,14 +297,22 @@ impl Book {
         pending.pipeline.extend(state.unwrap_or_default());
         self.pending_bytes += shader_bytes + pipeline_bytes;
         self.pending.push_back(pending);
+        true
     }
 
-    /// The files were read: what waited is noted against them.
-    fn read(&mut self, keys: HashSet<[u8; 16]>, shaders: HashSet<[u8; 32]>) {
+    /// The files were read: what waited is noted against them (put aside
+    /// with `aside`, `DARNER_BOOK_SHARED=1`, for the book's thread to encode).
+    fn read(&mut self, keys: HashSet<[u8; 16]>, shaders: HashSet<[u8; 32]>, aside: bool) {
         self.keys.extend(keys);
         self.shaders.extend(shaders);
         self.loaded = true;
         self.pending_bytes = 0;
+        if aside {
+            for w in std::mem::take(&mut self.waiting) {
+                self.put_aside(w.id, &w.shaders, w.state);
+            }
+            return;
+        }
         for w in std::mem::take(&mut self.waiting) {
             self.note(w.id, &w.shaders, w.state.as_deref());
         }
@@ -179,7 +335,7 @@ fn book() -> Option<&'static Mutex<Book>> {
         let spawned = std::thread::Builder::new().name("darner-known".into()).spawn(move || {
             let (keys, shaders) = read(&dir);
             tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
-            book.lock().unwrap_or_else(|e| e.into_inner()).read(keys, shaders);
+            book.lock().unwrap_or_else(|e| e.into_inner()).read(keys, shaders, shared());
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 flush(book);
@@ -221,6 +377,18 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     if shaders.is_empty() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    note_in(book, key, shaders, graphics);
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        COUNTS[1].fetch_add(1, Relaxed);
+        COUNTS[2].fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Relaxed);
+    }
+}
+
+fn note_in(book: &Mutex<Book>, key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
         *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
@@ -230,7 +398,12 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
         g.put(&mut bytes);
         bytes
     });
-    book.lock().unwrap_or_else(|e| e.into_inner()).note(id, shaders, state.as_deref());
+    let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+    if shared() {
+        book.put_aside(id, shaders, state);
+    } else {
+        book.note(id, shaders, state.as_deref());
+    }
 }
 
 /// A write target whose length can be restored after a partial write.
@@ -295,25 +468,77 @@ fn append_file(path: &Path, records: &mut dyn Iterator<Item = &[u8]>) -> Result<
 
 /// Each flush handles the records queued when it began. Write the shader
 /// batch first, then the ordered pipeline batch. A failed file keeps its
-/// bytes for retry, ahead of anything noted while I/O was in progress.
+/// bytes for retry, ahead of anything noted while I/O was in progress. What
+/// was put aside (`DARNER_BOOK_SHARED=1`) is queued and written a slice at a
+/// time first, its containers hashed with the lock let go.
 fn flush(book: &Mutex<Book>) {
-    flush_with(book, append_file);
+    let mut written = 0;
+    loop {
+        // (Nothing aside without `DARNER_BOOK_SHARED=1`: one write, as before.)
+        let mut taken = book.lock().unwrap_or_else(|e| e.into_inner()).take_aside();
+        hash_taken(&mut taken);
+        let moved = !taken.is_empty() && book.lock().unwrap_or_else(|e| e.into_inner()).queue_taken(taken);
+        let wrote = flush_with(book, append_file);
+        written += wrote;
+        let locked = book.lock().unwrap_or_else(|e| e.into_inner());
+        if (!moved && wrote == 0) || locked.aside.is_empty() || !locked.pending.is_empty() {
+            break;
+        }
+    }
+    if written > 0 {
+        tracing::info!(pipelines = written, "title pipelines written down");
+    }
+    #[cfg(feature = "diagnostics")]
+    tell(book);
 }
 
+/// With the book's lock let go: the containers' hashes of what
+/// [`Book::take_aside`] handed out (those not hashed yet).
+fn hash_taken(taken: &mut [Noted]) {
+    for noted in taken.iter_mut().filter(|noted| noted.hashes.is_empty()) {
+        noted.hashes = noted.shaders.iter().map(|s| *blake3::hash(&s.container).as_bytes()).collect();
+    }
+}
+
+/// Diagnostics: the notes and refusals so far, after a flush that saw new
+/// notes or left some aside.
+#[cfg(feature = "diagnostics")]
+fn tell(book: &Mutex<Book>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (refused, notes, ns) = (COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed), COUNTS[2].load(Relaxed));
+    let (aside, pending, shared) = {
+        let locked = book.lock().unwrap_or_else(|e| e.into_inner());
+        (locked.aside.len(), locked.pending.len(), shared())
+    };
+    if COUNTS[3].swap(notes, Relaxed) != notes || aside > 0 {
+        tracing::info!(
+            notes,
+            note_ms = ns / 1_000_000,
+            refused,
+            aside,
+            pending,
+            shared,
+            "title pipelines: notes on the title's threads, and refused for a full queue (DARNER_BOOK_SHARED)"
+        );
+    }
+}
+
+/// The pipelines it wrote down (none when the queue was empty or a write
+/// failed).
 fn flush_with(
     book: &Mutex<Book>,
     mut append: impl FnMut(&Path, &mut dyn Iterator<Item = &[u8]>) -> Result<(), AppendFailure>,
-) {
+) -> usize {
     let (dir, mut batch) = {
         let mut locked = book.lock().unwrap_or_else(|e| e.into_inner());
         if locked.pending.is_empty() || locked.jammed[1] {
-            return;
+            return 0;
         }
         let batch = if locked.jammed[0] {
             // An already written shader batch may still owe pipelines.
             let count = locked.pending.iter().take_while(|entry| entry.shaders.is_empty()).count();
             if count == 0 {
-                return;
+                return 0;
             }
             locked.pending.drain(..count).collect()
         } else {
@@ -349,14 +574,14 @@ fn flush_with(
             let freed: usize = batch.iter().map(|entry| entry.pipeline.len()).sum();
             drop(batch);
             book.lock().unwrap_or_else(|e| e.into_inner()).pending_bytes -= freed;
-            tracing::info!(pipelines = done, "title pipelines written down");
-            return;
+            return done;
         }
     }
 
     let mut locked = book.lock().unwrap_or_else(|e| e.into_inner());
     batch.append(&mut locked.pending);
     locked.pending = batch;
+    0
 }
 
 /// Calls `f` with each container's stage, hash, place and length; where the
@@ -900,7 +1125,7 @@ mod tests {
         entry.push(0);
         std::fs::write(dir.join(PIPELINES), &entry).unwrap();
         let (keys, shaders) = read(&dir);
-        book.read(keys, shaders);
+        book.read(keys, shaders, false);
         assert!(book.waiting.is_empty());
         assert_eq!(book.pending.len(), 1, "id 1 was already on disk, the duplicate id 2 is ignored, id 3 had no shaders");
         let pending = book.pending.front().expect("one new pipeline");
@@ -924,7 +1149,7 @@ mod tests {
         let mut book = Book::new(dir.clone());
         book.note([9; 16], &[c], None);
         let (known, shaders) = read(&dir);
-        book.read(known, shaders);
+        book.read(known, shaders, false);
         flush(&Mutex::new(book));
         assert_eq!(count(&dir), 2);
         assert_eq!(keys(&dir)[1], "09".repeat(16));
@@ -960,6 +1185,8 @@ mod tests {
             dir,
             loaded: true,
             waiting: Vec::new(),
+            aside: VecDeque::new(),
+            aside_bytes: 0,
             keys: HashSet::new(),
             shaders: HashSet::new(),
             pending,
@@ -1038,7 +1265,7 @@ mod tests {
         assert_eq!(book.pending_bytes, MAX_PENDING_BYTES);
         assert!(book.keys.is_empty() && book.shaders.is_empty());
 
-        book.read(HashSet::new(), HashSet::new());
+        book.read(HashSet::new(), HashSet::new(), false);
         assert!(book.waiting.is_empty());
         assert_eq!(book.pending_bytes, book.pending[0].shaders.len() + book.pending[0].pipeline.len());
     }
@@ -1212,6 +1439,190 @@ mod tests {
         let locked = book.lock().unwrap_or_else(|e| e.into_inner());
         assert!(locked.pending.is_empty());
         assert_eq!(locked.pending_bytes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- DARNER_BOOK_SHARED: notes put aside ---
+
+    fn big_shader(n: u32, len: usize) -> Arc<Shader> {
+        let mut bytes = vec![0xA5u8; len];
+        bytes[..4].copy_from_slice(&n.to_le_bytes());
+        super::super::shader("pixel", &bytes)
+    }
+
+    fn id_of(n: usize) -> [u8; 16] {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        id
+    }
+
+    /// What [`flush`] does with one slice, without the write.
+    fn queue_a_slice(book: &mut Book) -> (usize, bool) {
+        let mut taken = book.take_aside();
+        let count = taken.len();
+        hash_taken(&mut taken);
+        (count, book.queue_taken(taken))
+    }
+
+    #[test]
+    fn a_first_runs_batch_is_written_down_whole_when_put_aside() {
+        // 80 pipelines with a 1 MiB container each, created before the files
+        // are read: 80 MiB of copies at the reading, over MAX_PENDING_BYTES.
+        let shaders: Vec<_> = (0..80).map(|n| big_shader(n, 1 << 20)).collect();
+
+        let mut copied = Book::new(PathBuf::new());
+        for (n, s) in shaders.iter().enumerate() {
+            copied.note(id_of(n), std::slice::from_ref(s), None);
+        }
+        copied.read(HashSet::new(), HashSet::new(), false);
+        // 64 MiB holds 63 records of 1 MiB + 37 + 55 bytes.
+        assert_eq!(copied.keys.len(), 63, "copied at the reading, the queue fills");
+        assert_eq!(copied.pending_bytes, 63 * ((1 << 20) + 37 + 55));
+
+        let dir = scratch("aside-whole");
+        let book = Mutex::new(Book::new(dir.clone()));
+        {
+            let mut b = book.lock().unwrap();
+            for (n, s) in shaders.iter().enumerate() {
+                b.put_aside(id_of(n), std::slice::from_ref(s), None);
+            }
+            b.read(HashSet::new(), HashSet::new(), true);
+            assert_eq!((b.keys.len(), b.aside.len()), (80, 80));
+            assert!(b.pending.is_empty(), "nothing hashed or copied yet");
+        }
+        flush(&book);
+        assert_eq!(count(&dir), 80, "every pipeline written down");
+        let mut containers = 0;
+        walk_shaders(&dir, |_, _, _, _| containers += 1);
+        assert_eq!(containers, 80);
+        {
+            let b = book.lock().unwrap();
+            assert!(b.aside.is_empty() && b.pending.is_empty());
+            assert_eq!((b.aside_bytes, b.pending_bytes), (0, 0));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_aside_shares_the_shaders_and_hashes_nothing() {
+        let a = super::super::shader("pixel", b"known aside a");
+        let b = super::super::shader("vertex", b"known aside b");
+        let mut book = Book::new(PathBuf::new());
+        book.read(HashSet::new(), HashSet::new(), true);
+        book.put_aside([4; 16], &[a.clone(), b.clone()], Some(vec![1, 2, 3]));
+        book.put_aside([4; 16], &[a.clone(), b.clone()], Some(vec![1, 2, 3]));
+        assert!(book.pending.is_empty() && book.shaders.is_empty(), "nothing hashed or queued for the files");
+        assert_eq!(book.aside.len(), 1, "a key is put aside once");
+        assert!(Arc::ptr_eq(&book.aside[0].shaders[0], &a) && Arc::ptr_eq(&book.aside[0].shaders[1], &b), "the title's own shaders, not copies");
+        assert!(book.aside[0].hashes.is_empty(), "not hashed on the title's thread");
+        assert_eq!((book.aside_bytes, book.pending_bytes), (record_bytes(2, Some(&[1, 2, 3])), 0));
+    }
+
+    #[test]
+    fn put_aside_refuses_past_the_aside_cap() {
+        let a = super::super::shader("pixel", b"known aside cap");
+        let mut book = Book::new(PathBuf::new());
+        book.read(HashSet::new(), HashSet::new(), true);
+        let record = record_bytes(1, None);
+        book.aside_bytes = MAX_PENDING_BYTES - record + 1;
+        book.put_aside([7; 16], std::slice::from_ref(&a), None);
+        assert!(book.aside.is_empty() && !book.keys.contains(&[7; 16]), "one byte over the cap: not kept, not marked seen");
+        book.aside_bytes -= 1;
+        book.put_aside([7; 16], std::slice::from_ref(&a), None);
+        assert_eq!((book.aside.len(), book.aside_bytes), (1, MAX_PENDING_BYTES));
+        assert!(book.keys.contains(&[7; 16]));
+    }
+
+    #[test]
+    fn what_is_put_aside_is_written_as_a_note_writes_it() {
+        let a = super::super::shader("pixel", b"known same a");
+        let b = super::super::shader("pixel", b"known same b");
+        let mut noted = Book::new(PathBuf::new());
+        noted.read(HashSet::new(), HashSet::new(), false);
+        noted.note([5; 16], &[a.clone(), b.clone()], Some(&[9]));
+        noted.note([6; 16], std::slice::from_ref(&b), None);
+        let mut aside = Book::new(PathBuf::new());
+        aside.read(HashSet::new(), HashSet::new(), true);
+        aside.put_aside([5; 16], &[a.clone(), b.clone()], Some(vec![9]));
+        aside.put_aside([6; 16], std::slice::from_ref(&b), None);
+        assert_eq!(queue_a_slice(&mut aside), (2, true), "both in one slice");
+        assert!(aside.aside.is_empty());
+        let bytes = |book: &Book| book.pending.iter().map(|p| (p.shaders.clone(), p.pipeline.clone())).collect::<Vec<_>>();
+        assert_eq!(bytes(&aside), bytes(&noted));
+        assert_eq!((aside.pending_bytes, aside.aside_bytes), (noted.pending_bytes, 0));
+        assert_eq!((&aside.keys, &aside.shaders), (&noted.keys, &noted.shaders));
+    }
+
+    #[test]
+    fn take_aside_hands_out_a_slice_and_leaves_the_rest() {
+        let shaders: Vec<_> = (0..10).map(|n| big_shader(100 + n, 1 << 20)).collect();
+        let mut book = Book::new(PathBuf::new());
+        book.read(HashSet::new(), HashSet::new(), true);
+        for (n, s) in shaders.iter().enumerate() {
+            book.put_aside(id_of(100 + n), std::slice::from_ref(s), None);
+        }
+        // 4 MiB of containers: four pipelines of 1 MiB.
+        assert_eq!(queue_a_slice(&mut book), (4, true));
+        assert_eq!((book.pending.len(), book.aside.len()), (4, 6));
+        assert_eq!(book.aside_bytes, 6 * record_bytes(1, None));
+        assert_eq!(book.aside.front().map(|n| n.id), Some(id_of(104)), "the oldest left first");
+    }
+
+    #[test]
+    fn a_slice_the_queue_has_no_room_for_goes_back_in_order() {
+        let shaders: Vec<_> = (0..3u8).map(|n| super::super::shader("pixel", &[b'q', n, 7, 7])).collect();
+        let mut book = Book::new(PathBuf::new());
+        book.read(HashSet::new(), HashSet::new(), true);
+        for (n, s) in shaders.iter().enumerate() {
+            book.put_aside(id_of(300 + n), std::slice::from_ref(s), None);
+        }
+        book.pending_bytes = MAX_PENDING_BYTES - 10;
+        assert_eq!(queue_a_slice(&mut book), (3, false), "nothing queued, nothing dropped");
+        assert_eq!(book.aside.iter().map(|n| n.id).collect::<Vec<_>>(), (300..303).map(id_of).collect::<Vec<_>>());
+        assert!(book.aside.iter().all(|n| n.hashes.len() == 1), "kept hashed for the next slice");
+        assert_eq!((book.aside_bytes, book.pending.len()), (3 * record_bytes(1, None), 0));
+        assert!((300..303).all(|n| book.keys.contains(&id_of(n))));
+    }
+
+    #[test]
+    fn a_pipeline_too_big_for_an_empty_queue_is_dropped_as_note_drops_it() {
+        // 65 containers of 1 MiB in one pipeline: more than MAX_PENDING_BYTES alone.
+        let shaders: Vec<_> = (0..65).map(|n| big_shader(n, 1 << 20)).collect();
+        let mut noted = Book::new(PathBuf::new());
+        noted.read(HashSet::new(), HashSet::new(), false);
+        noted.note([8; 16], &shaders, None);
+        assert!(noted.pending.is_empty() && !noted.keys.contains(&[8; 16]));
+
+        let mut book = Book::new(PathBuf::new());
+        book.read(HashSet::new(), HashSet::new(), true);
+        book.put_aside([8; 16], &shaders, None);
+        assert_eq!(book.aside.len(), 1, "its record alone fits the aside queue");
+        assert_eq!(queue_a_slice(&mut book), (1, true), "dropped, not kept at the head");
+        assert!(book.aside.is_empty() && book.pending.is_empty() && book.shaders.is_empty());
+        assert_eq!((book.aside_bytes, book.pending_bytes), (0, 0));
+        assert!(!book.keys.contains(&[8; 16]), "as `note`, it may be noted again");
+    }
+
+    #[test]
+    fn a_failed_write_stops_the_flush_and_keeps_the_rest_aside() {
+        let dir = flush_test_dir("aside-fail");
+        block_with_directory(&dir.join(SHADERS));
+        let shaders: Vec<_> = (0..6).map(|n| big_shader(200 + n, 1 << 20)).collect();
+        let book = Mutex::new(Book::new(dir.clone()));
+        {
+            let mut b = book.lock().unwrap();
+            b.read(HashSet::new(), HashSet::new(), true);
+            for (n, s) in shaders.iter().enumerate() {
+                b.put_aside(id_of(200 + n), std::slice::from_ref(s), None);
+            }
+        }
+        flush(&book);
+        {
+            let b = book.lock().unwrap();
+            assert_eq!((b.pending.len(), b.aside.len()), (4, 2), "one slice queued for a retry, the rest still aside");
+            assert_eq!(b.aside_bytes, 2 * record_bytes(1, None));
+        }
+        assert_eq!(count(&dir), 0, "no pipeline written without its containers");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,7 @@
-//! Port of MrToucann (PR 62, commit 2152e55b), size-query part only: AMD's shader
+//! Port of an upstream report, size-query part only: AMD's shader
 //! compiler (amdxc64, RX 9060 XT / 9070 XT, driver 32.0.32029.2010) reads a null pointer
 //! building a pipeline where a buffer's size is asked through the same uniform heap handle
-//! the buffer's loads use (fxceless's project #1213, IxMxAMAR). Here the size gets a heap
+//! the buffer's loads use (an upstream report). Here the size gets a heap
 //! handle of its own, marked non-uniform, so the compiler cannot merge the two.
 //!
 //! The shader cache keys on the translator's sources (`darner-gpu`'s `build.rs`), so
@@ -24,18 +24,23 @@ impl Lower<'_> {
         props: (u32, u32),
         buffer: bool,
     ) -> Result<V, Why> {
-        if !buffer || self.x.res.waterfall.loads.contains(&site) {
+        if !buffer || self.x.res.waterfall.loads.contains(&site) || self.own_lane.loads.contains(&site) {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;
         let h = self.source_heap_handle(src, index, false, true, props, None);
         self.s.nonuniform_handles -= 1;
+        #[cfg(test)]
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().pop());
         Ok(h)
     }
 
     pub(super) fn size_heap_handle(&mut self, index: V, props: (u32, u32), twin: bool) -> V {
         let h = self.s.heap_handle_at(self.cur, index, false, true, props, twin);
         self.s.nonuniform_handles -= 1;
+        // (Not a descriptor's handle for the tests' record: non-uniform by design.)
+        #[cfg(test)]
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().pop());
         h
     }
 }

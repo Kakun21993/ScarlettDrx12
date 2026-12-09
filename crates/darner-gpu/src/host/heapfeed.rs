@@ -2,7 +2,7 @@
 //! copy queue of their own (`DARNER_HEAP_FEED=1`; off by default, and
 //! nothing here is reached when it is off).
 //!
-//! Ported in part from CNF's heapfeed.rs (with its `Host::copy_send` and
+//! Ported in part from the port source's heapfeed.rs (with its `Host::copy_send` and
 //! `Host::behind_copies`): only the transport. There, hooks in the title say
 //! which ranges of its graphics heap it wrote, the bytes are taken on the
 //! caller's thread into upload memory, and the copy queue writes them into
@@ -15,7 +15,7 @@
 //! `DARNER_UPLOAD_QUEUE` does), and the sync list on the drawing queue keeps
 //! only the scatter pairs, the hot tiles and the hash passes.
 //!
-//! Order. CNF trusts the title's statements that nothing on the card still
+//! Order. the port source trusts the title's statements that nothing on the card still
 //! reads a range it announces; Darner has no such statements, and its own
 //! sends carry bytes of the title's buffer copies done at preparation, which
 //! an earlier submission's shaders may still read. So the copy queue first
@@ -147,9 +147,9 @@ pub(super) unsafe fn prepare<'a>(
             {
                 let _m = crate::marks::copy(&*kept.list, "ours: heap feed, buffer refresh");
                 for (to, at, from, offset, len) in copies {
-                    kept.held.push(to.clone());
-                    kept.held.push(from.clone());
-                    kept.list.CopyBufferRegion(to, at, from, offset, len);
+                    if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                        kept.list.CopyBufferRegion(to, at, from, offset, len);
+                    }
                     n += 1;
                     bytes += len;
                 }

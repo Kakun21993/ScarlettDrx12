@@ -27,6 +27,7 @@ const FIRST: u32 = 16;
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
 /// of a spilled user-data table rewritten ([`user_data`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
+    let _zone = darner_tracy::zone!("shader: build IR");
     let mut p = ir::build(&native.code_for_ir(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
     Ok(p)

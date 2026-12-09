@@ -251,10 +251,10 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
     unsafe {
         { let _m = crate::marks::copy(list, "ours: sampled marks"); list.CopyResource(&m.readback, &m.buffer); }
         let to_dest = barrier(&m.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-        list.ResourceBarrier(&[to_dest]);
+        crate::barstat::rb(&list,&[to_dest]);
         list.CopyResource(&m.buffer, &m.zero);
         let to_common = barrier(&m.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-        list.ResourceBarrier(&[to_common]);
+        crate::barstat::rb(&list,&[to_common]);
     }
     true
 }

@@ -227,7 +227,7 @@ mod tests {
         // unlisted empty launcher choice is left out, an empty switch is written.
         std::fs::write(
             &file,
-            "VICTORY_PANEL=1\r\nDARNER_MENU_DLSS=off\r\nDARNER_THIN=1\r\n",
+            format!("{}PANEL=1\r\nDARNER_MENU_DLSS=off\r\nDARNER_THIN=1\r\n", darner_core::renamed::old::PREFIXES[0].0),
         )
         .unwrap();
         write(

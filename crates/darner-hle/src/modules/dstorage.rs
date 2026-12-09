@@ -18,6 +18,11 @@
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
+//!
+//! A read into a mip handle's transient buffer (`darner_gpu::mips`, from
+//! The port source) is written into that buffer and told to it when it has run.
+//! Diagnostics builds count the requests and their time ([`stats`], from
+//! The port source).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -34,6 +39,11 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
 use darner_formats::bcpack::{self, Tables};
+
+/// Where an address destination lies (`darner_gpu::mips::Destination`, from the port source):
+/// title memory, unless the mip streaming replacements are placed and it lies in a mip handle's
+/// transient buffer or at a handle.
+use darner_gpu::mips::Destination;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -206,7 +216,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let id = store::global().and_then(|_| store::FileId::of(&kept, &file));
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone(), id };
+    // Only with `DARNER_GDEFLATE=count`; its index loads on a thread of its own.
+    let side = side::opened(&kept, &files.first);
+    let file = File { files, path, name: kept.clone(), id, side };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -364,22 +376,49 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(256)
     }) << 20;
-    tracing::info!(size, floor, "dstorage: staging buffer size");
+    // The port source's: the size set outright, whatever the title asks.
+    let effective = ported_staging_override().unwrap_or_else(|| u64::from(size).max(floor));
+    tracing::info!(size, floor, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size).max(floor);
+        scheduler.lock().staging = effective;
     }
     S_OK
 }
 
-/// `DARNER_DSTORAGE_STAGING_NEXT=1` (off by default): a head read that
-/// does not fit in staging lets the next lane by weight whose head fits
-/// start instead of holding every worker back, and a request gives its
+/// `DARNER_PORTED_STAGING_MB=<n>` (unset by default), the port source's
+/// `DSTORAGE_STAGING_MB`: the staging buffer is `n` MiB (16 to 512) from the
+/// start, in place of the title's size and of the floor of
+/// `DARNER_DSTORAGE_STAGING_MB` (which only raises the title's).
+fn ported_staging_override() -> Option<u64> {
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("DARNER_PORTED_STAGING_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|mb| mb.clamp(16, 512) << 20)
+    })
+}
+
+/// `DARNER_DSTORAGE_HOL_BYPASS=0` turns it off (on by default): a head read
+/// that does not fit in staging lets the next lane by weight whose head fits
+/// start instead of holding every worker back, at most [`MAX_HOL_BYPASS`]
+/// times before the head is waited for. From the port source.
+fn hol_bypass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("DARNER_DSTORAGE_HOL_BYPASS").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(on, "dstorage: other lanes past a full staging (DARNER_DSTORAGE_HOL_BYPASS)");
+        on
+    })
+}
+
+/// `DARNER_DSTORAGE_STAGING_NEXT=1` (off by default): a request gives its
 /// staging back once its source is read, not when it is done.
 fn staging_next() -> bool {
     static NEXT: OnceLock<bool> = OnceLock::new();
     *NEXT.get_or_init(|| {
         let on = std::env::var("DARNER_DSTORAGE_STAGING_NEXT").is_ok_and(|v| v.trim() == "1");
-        tracing::info!(on, "dstorage: other lanes past a full staging (DARNER_DSTORAGE_STAGING_NEXT)");
+        tracing::info!(on, "dstorage: staging back once the source is read (DARNER_DSTORAGE_STAGING_NEXT)");
         on
     })
 }
@@ -426,6 +465,27 @@ struct File {
     /// or the file's size and time could not be read; nothing of it is
     /// stored or served).
     id: Option<store::FileId>,
+    /// Its archive's GDeflate side store (`None`: `DARNER_GDEFLATE` is off).
+    side: Option<side::Side>,
+}
+
+/// The GDeflate side store of a request's file (none for a memory source).
+fn side_of(request: &Request) -> Option<&side::Side> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.side.as_ref()
+}
+
+pub mod side;
+
+/// `DARNER_GDEFLATE=count` (off by default): finds the GDeflate side stores
+/// of the game in `game` and counts which requests they would serve
+/// ([`side`]). Called once at start, after the game's drive is mounted.
+pub fn use_side_stores(game: &std::path::Path) {
+    side::use_stores(game);
 }
 
 /// The decoded-result store's name for a request's file (none for a memory
@@ -440,6 +500,10 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 }
 
 mod store;
+mod destinations;
+mod stats;
+
+use stats::{Phase, Served, Stamp};
 
 /// `DARNER_DSTORAGE_CACHE=1` (off by default): BCPack requests' decoded
 /// bytes are kept in the cache folder across runs and read back instead of
@@ -987,6 +1051,17 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// How many smaller heads may start past a head that does not fit in
+/// staging before starts stop until staging drains for it.
+const MAX_HOL_BYPASS: usize = 4;
+
+/// The head read passed over for want of staging, and how often.
+#[derive(Clone, Copy)]
+struct Blocked {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -998,8 +1073,9 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
-    /// [`staging_next`].
-    next: bool,
+    /// [`hol_bypass`], and the head it passes over.
+    bypass: bool,
+    blocked: Option<Blocked>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -1054,7 +1130,13 @@ struct Job {
     request: Request,
     note: Note,
     file: HeldFile,
+    destined: Destined,
     staging: u64,
+    /// Where its address destination lies ([`Read::into`]), taken when it
+    /// has run.
+    into: Option<Destination>,
+    /// When it was submitted ([`stats`]).
+    queued: Stamp,
 }
 
 // SAFETY: as for `Lane`.
@@ -1071,9 +1153,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             next_id: 0,
             next_seq: 0,
             staged: 0,
-            staging: STAGING,
+            staging: ported_staging_override().unwrap_or(STAGING),
             starved: false,
-            next: staging_next(),
+            bypass: hol_bypass(),
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1106,19 +1189,28 @@ fn scheduler() -> Option<&'static Scheduler> {
         let all = std::thread::available_parallelism().map_or(4, |n| n.get());
         let free = darner_gpu::off_the_frames_cores();
         let shared = free >= all;
+        let ported = ported_workers();
         let workers = match number("DARNER_DSTORAGE_WORKERS") {
+            Some(n) if n > 0 && ported => (n as usize).min(64),
             Some(n) if n > 0 => n as usize,
+            _ if ported => all,
             _ if shared => shared_workers(all),
             _ => free,
         };
-        let priority = number("DARNER_DSTORAGE_PRIORITY").map_or(if shared { 0 } else { -1 }, |p| p.clamp(-2, 2));
+        let priority = match number("DARNER_DSTORAGE_PRIORITY") {
+            Some(p) => p.clamp(-2, 2),
+            None if ported => 0,
+            None => if shared { 0 } else { -1 },
+        };
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
                         #[cfg(windows)]
-                        darner_gpu::keep_off_the_frames_cores("dstorage");
+                        if !ported {
+                            darner_gpu::keep_off_the_frames_cores("dstorage");
+                        }
                         #[cfg(windows)]
                         if priority != 0 {
                             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1134,8 +1226,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             tracing::warn!("dstorage: no worker thread could start");
             return false;
         }
-        tracing::info!(workers = started, priority, "dstorage: workers (DARNER_DSTORAGE_WORKERS, DARNER_DSTORAGE_PRIORITY)");
+        tracing::info!(workers = started, priority, ported, "dstorage: workers (DARNER_DSTORAGE_WORKERS, DARNER_DSTORAGE_PRIORITY, DARNER_PORTED_WORKERS)");
         stuck::watch(scheduler);
+        #[cfg(feature = "diagnostics")]
+        darner_gpu::on_report(stats::report);
         true
     });
     started.then_some(scheduler)
@@ -1375,7 +1469,9 @@ mod stuck {
 
 /// The streaming log (`DARNER_DSTORAGE_LOG=<file>`): a line for every
 /// request (`R`: queue, number, file, offset, source bytes, destination
-/// bytes, options, when enqueued, submitted, started, done, result), every
+/// bytes, options, when enqueued, submitted, started, done, result, zlib
+/// intermediate bytes: the last appended later, for `darner repack`'s store
+/// key; readers accept lines without it), every
 /// status entry written (`S`: array, number, when enqueued, when written),
 /// the title's first look at it after (`P`: array, when written, when
 /// seen), every file opened (`F`), and each second what the title's mapping
@@ -1434,7 +1530,7 @@ pub(crate) mod stream_log {
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
         let r = &job.request;
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
+            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{}",
             job.lane,
             job.seq,
             r.source as usize,
@@ -1445,7 +1541,8 @@ pub(crate) mod stream_log {
             ago(job.note.enqueued),
             ago(job.note.submitted),
             ago(Some(started)),
-            result.err().unwrap_or(0)
+            result.err().unwrap_or(0),
+            r.intermediate_size
         ));
     }
 }
@@ -1483,6 +1580,29 @@ fn shared_workers(processors: usize) -> usize {
     (processors / 4).clamp(2, 8)
 }
 
+/// `DARNER_PORTED_WORKERS=1` (off by default): the port source's workers, as many as the
+/// processors (`DARNER_DSTORAGE_WORKERS` at most 64), at normal priority
+/// unless `DARNER_DSTORAGE_PRIORITY` says, and not kept off the frame's
+/// cores.
+fn ported_workers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_PORTED_WORKERS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Requests waiting for a worker and running, over every queue (the port source's
+/// diagnostics report, [`stats`]).
+#[cfg(feature = "diagnostics")]
+fn depth_now() -> (usize, usize) {
+    let Some(scheduler) = scheduler() else {
+        return (0, 0);
+    };
+    let lanes = scheduler.lock();
+    lanes
+        .lanes
+        .values()
+        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
@@ -1492,13 +1612,17 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        stats::started(job.queued);
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = darner_gpu::timeline::span("streaming: a request");
+        // Decode and landing apart, by kind (`DARNER_STREAM_STAGES`).
+        let stages = darner_gpu::stagetimes::request(job.note.enqueued, started);
         // With `staging_next`, the staging goes back once the source is
         // read; the rest of the request still runs on this worker.
         let (staging, mut released) = (job.staging, false);
-        let result = execute(&job.request, || {
+        let into = job.into.take();
+        let served = execute_into(&job.request, into.as_ref(), || {
             if staging > 0 && staging_next() {
                 let mut lanes = scheduler.lock();
                 lanes.staged -= staging;
@@ -1511,7 +1635,22 @@ fn work(scheduler: &'static Scheduler) {
         if released {
             job.staging = 0;
         }
+        // From the port source: a read into a mip handle's transient buffer has its
+        // bytes in (or failed): the buffer it completes is detiled and its
+        // copy queued here, before the status entry after it is written, and
+        // its hold on the buffer's memory goes with it.
+        if let Some(into) = into {
+            darner_gpu::mips::landed(into, served.is_ok());
+        }
+        stats::finished(&job.request, *served.as_ref().unwrap_or(&Served::Failed));
+        let result = served.map(drop);
         reading.end();
+        if let Some(stages) = stages {
+            let r = &job.request;
+            let kind = darner_gpu::stagetimes::kind(r.options & BCPACK != 0, r.options & ZLIB != 0);
+            let out = if r.options & (ZLIB | BCPACK) == 0 { r.source_size } else { r.destination_size };
+            stages.end(kind, u64::from(out), result.is_ok());
+        }
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -1575,9 +1714,16 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                destinations = DESTINED_NOW.load(Ordering::Relaxed),
+                destinations_most = DESTINED_MOST.load(Ordering::Relaxed),
+                destinations_stray = DESTINED_STRAY.load(Ordering::Relaxed),
+                inflate_libdeflate_total = inflate_fast::DONE.load(Ordering::Relaxed),
+                inflate_fallbacks_total = inflate_fast::FELL_BACK.load(Ordering::Relaxed),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            side::report(elapsed.as_secs_f64());
+            inflate_fast::report(elapsed.as_secs_f64());
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1586,32 +1732,59 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). With [`hol_bypass`], a
+    /// head that has no room lets up to [`MAX_HOL_BYPASS`] heads of other
+    /// lanes that fit start before it, then starts wait until staging has
+    /// drained for it (ported from the port source).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, mut id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, _)| *seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
+        }
+        let (_, winner, winner_seq) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let seq = l.reads.front()?.0;
+                Some(((self.clock[l.class], l.class, l.clock, seq), id, seq))
+            })
             .min()?;
-        if self.next
-            && !self.fits(id)
-            && let Some(other) = self.fitting()
-        {
+        let id = if self.fits(winner) {
+            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                self.blocked = None;
+            }
+            winner
+        } else {
+            // Bypasses already counted carry over to a new blocked head while
+            // staging is held, so alternating heads cannot starve.
+            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                self.blocked = Some(Blocked { lane: winner, seq: winner_seq, bypasses });
+            }
+            let other = if self.bypass && bypasses < MAX_HOL_BYPASS { self.fitting() } else { None };
+            let Some(other) = other else {
+                self.starved = true;
+                self.refused += 1;
+                stats::refused();
+                return None;
+            };
+            if let Some(blocked) = &mut self.blocked {
+                blocked.bypasses += 1;
+            }
             // The head left behind is tried again at the next finish.
             self.starved = true;
-            id = other;
-        }
+            other
+        };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (_, read) = lane.reads.front()?;
-        let staging = staging_bytes(&read.request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
-        }
-        let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
+        let (seq, Read { request, note, file, destined, into, queued }) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
@@ -1628,7 +1801,10 @@ impl Lanes {
             request,
             note,
             file,
+            destined,
             staging,
+            into,
+            queued,
         })
     }
 
@@ -1656,15 +1832,20 @@ impl Lanes {
             seq,
             request,
             file,
+            destined,
             staging,
             ..
         } = job;
         let error = result
             .err()
             .map(|hr| (hr, Box::new(ErrorRecord::of(&request, hr))));
-        // Release the file before publishing completion, signalling the error
-        // event, or waking close.
+        // Release the file, and the destination's entry (landed or failed),
+        // before publishing completion, signalling the error event, or waking
+        // close.
         drop(file);
+        // And the destination, before a status can tell the title the bytes
+        // have landed.
+        drop(destined);
         self.running_since.remove(&(id, seq));
         self.staged -= staging;
         if let Some(lane) = self.lanes.get_mut(&id) {
@@ -1699,20 +1880,26 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+        let now = Stamp::now();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    read.queued = now;
                     lane.reads.push_back((seq, read));
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, Mark::Status(status))),
+                Command::Status(mut status) => {
+                    status.submitted = now;
+                    lane.statuses.push_back((seq, Mark::Status(status)));
+                }
                 Command::Signal(signal) => lane.statuses.push_back((seq, Mark::Signal(signal))),
                 Command::Event(event) => lane.statuses.push_back((seq, Mark::Event(event))),
             }
         }
         lane.flush();
+        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
 
@@ -1790,6 +1977,7 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            stats::status_written(status.submitted);
             if poll_wait() > 0 {
                 wake_pollers();
             }
@@ -1799,14 +1987,35 @@ impl Lane {
 
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// destination, memory sources need none (as on the console). zlib before
+/// BCPack also holds the inflated source beside the input, from a file or
+/// from memory. Ported from the port source (adapted: our
+/// plain file reads have no bounce buffer, so they still count nothing).
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
+    if ported_staging_charge() {
+        return ported_staging_bytes(request);
     }
+    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
+    let file = buffered && request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(file) * u64::from(request.source_size) + u64::from(two_stages) * u64::from(request.intermediate_size)
+}
+
+/// `DARNER_PORTED_STAGING_CHARGE=1` (off by default): staging charged the
+/// The port source way ([`ported_staging_bytes`]).
+fn ported_staging_charge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_PORTED_STAGING_CHARGE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The port source's staging charge: a plain file read holds its source too (the port source
+/// reads it beside its destination, [`ported_plain_beside`]), and zlib before
+/// BCPack also holds the inflated source alongside the input, whatever the
+/// source.
+fn ported_staging_bytes(request: &Request) -> u64 {
+    let file = request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(file) * u64::from(request.source_size) + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1980,20 +2189,43 @@ impl Drop for HeldFile {
 }
 
 /// An enqueued request, and what the trace knows of it. Owns a reference to
-/// its file until the read finishes or is dropped.
+/// its file, and its destination's entry in [`DESTINATIONS`], until the read
+/// finishes or is dropped.
 struct Read {
     request: Request,
     note: Note,
     file: HeldFile,
+    destined: Destined,
+    /// From the port source: where its address destination lies, asked at its enqueue
+    /// (`darner_gpu::mips::destination`; none for page destinations). One
+    /// in a mip handle's transient buffer holds the buffer's memory until
+    /// the request has run (`darner_gpu::mips::landed`) or is dropped unrun.
+    into: Option<Destination>,
+    /// When it was enqueued, then submitted ([`stats`]).
+    queued: Stamp,
 }
 
 impl Read {
     fn new(request: Request, note: Note) -> Self {
         let file = HeldFile::new(&request);
+        let destined = Destined::new(&request);
+        // Where an address destination lies (the port source's
+        // `darner_gpu::mips::destination`): title memory but with the mip
+        // streaming replacements placed.
+        let into = (request.options & PAGE_DESTINATION == 0).then(|| {
+            if darner_gpu::mips::installed() {
+                darner_gpu::mips::destination(request.destination as usize, request.destination_size as usize)
+            } else {
+                Destination::Title
+            }
+        });
         Self {
             request,
             note,
             file,
+            destined,
+            into,
+            queued: Stamp::now(),
         }
     }
 }
@@ -2025,7 +2257,7 @@ struct Note {
 impl Note {
     fn enqueued(request: &Request) -> Note {
         match trace() {
-            0 if stream_log::on() || stuck::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
+            0 if stream_log::on() || stuck::on() || darner_gpu::stagetimes::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
             _ => Note {
                 enqueued: Some(std::time::Instant::now()),
@@ -2196,6 +2428,8 @@ struct Status {
     index: u32,
     /// For the log.
     enqueued: u64,
+    /// When the title submitted it ([`stats`]).
+    submitted: Stamp,
 }
 
 impl Drop for Status {
@@ -2237,7 +2471,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    queue(this, Command::Status(Status { array, index, enqueued, submitted: Stamp::now() }));
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -2309,6 +2543,7 @@ fn queue(this: QueueRef, command: Command) {
 /// list (memory only the CPU sees).
 extern "system" fn submit(this: QueueRef) {
     let _called = darner_gpu::timeline::span("the title's DirectStorage Submit");
+    let _zone = darner_tracy::zone!("dstorage: the title submits");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -2476,7 +2711,16 @@ fn damaged_file(path: &str, offset: u64) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 /// `landed` is called once the source of a decoded read is read.
+#[cfg_attr(not(test), allow(dead_code))]
 fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
+    execute_into(request, None, landed).map(drop)
+}
+
+/// [`execute`], with where the destination lies ([`Read::into`]; `None`:
+/// title memory or physical pages, as before the port source's mip buffers), and how
+/// the request was served ([`stats`]).
+fn execute_into(request: &Request, into: Option<&Destination>, landed: impl FnOnce()) -> Result<Served, HRESULT> {
+    let _zone = darner_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -2509,8 +2753,26 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        // `DARNER_PORTED_PLAIN_BESIDE=1`: the ported way, a file read into title
+        // memory is read into a buffer of ours first and copied in, so the
+        // kernel never writes a guarded block.
+        if ported_plain_beside() && options & (MEMORY_SOURCE | PAGE_DESTINATION) == 0 {
+            let mut data = vec![0; size];
+            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            return stats::timed(Phase::Write, || {
+                into_destination_at(request, into, size, |out| {
+                    out.copy_from_slice(&data[..out.len()]);
+                    Ok(out.len())
+                })
+            })
+            .map(|()| Served::Plain)
             .map_err(|hr| fail(hr, "copying"));
+        }
+        return stats::timed(Phase::Write, || {
+            into_destination_at(request, into, size, |out| read_into(request, out).map(|()| size))
+        })
+        .map(|()| Served::Plain)
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The decoded-result store (`DARNER_DSTORAGE_CACHE=1`; `None` when off):
@@ -2518,7 +2780,7 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     // through the same destination path as a decode.
     let wanted = store::global().and_then(|store| store.wanted(request, file_id(request)));
     if let Some(wanted) = &wanted
-        && let Some(stored) = wanted.get()
+        && let Some(stored) = stats::timed(Phase::Store, || wanted.get())
     {
         landed();
         let bytes = stored.bytes();
@@ -2526,9 +2788,11 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             let decoded = tables.and_then(|tables| decode_for_check(request, bc, tables));
             wanted.checked(request, bytes, decoded.as_deref());
         }
-        into_destination(request, size, |out| {
-            out.copy_from_slice(&bytes[..out.len()]);
-            Ok(out.len())
+        stats::timed(Phase::Write, || {
+            into_destination_at(request, into, size, |out| {
+                out.copy_from_slice(&bytes[..out.len()]);
+                Ok(out.len())
+            })
         })
         .map_err(|hr| fail(hr, "writing a stored result"))?;
         tracing::trace!(
@@ -2537,12 +2801,15 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             size,
             "dstorage: request done from the cache"
         );
-        return Ok(());
+        return Ok(Served::Stored);
     }
+    // `DARNER_GDEFLATE=count`: which side store would serve it; only counted.
+    side::count(request, side_of(request));
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
+        let _decoding = darner_gpu::stagetimes::decoding();
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
@@ -2551,17 +2818,20 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         source
     };
     let mut kept = None;
-    into_destination(request, size, |out| match tables {
-        Some(tables) => {
-            bcpack::decode(bc, &source, out, tables).map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
-            if let Some(wanted) = &wanted
-                && kept.is_none()
-            {
-                kept = wanted.keep(out);
+    stats::timed(Phase::Write, || {
+        into_destination_at(request, into, size, |out| match tables {
+            Some(tables) => {
+                stats::timed(Phase::Unpack, || bcpack::decode(bc, &source, out, tables))
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+                if let Some(wanted) = &wanted
+                    && kept.is_none()
+                {
+                    kept = stats::timed(Phase::Store, || wanted.keep(out));
+                }
+                Ok(out.len())
             }
-            Ok(out.len())
-        }
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        })
     })?;
     // Only a request whose decode and destination both went through.
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
@@ -2573,7 +2843,16 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         size,
         "dstorage: request done"
     );
-    Ok(())
+    Ok(Served::Decoded)
+}
+
+/// `DARNER_PORTED_PLAIN_BESIDE=1` (off by default): a plain read of a file
+/// into title memory is read into a buffer of ours and copied in, as the port source
+/// does, instead of read into the destination with the guard opened and
+/// tried again when the host refuses ([`READ_RETRIES`]).
+fn ported_plain_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_PORTED_PLAIN_BESIDE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A BCPack request decoded as without the store, into a buffer of its own
@@ -2591,6 +2870,28 @@ fn decode_for_check(request: &Request, bc: u8, tables: &Tables) -> Option<Vec<u8
     let mut out = vec![0; request.destination_size as usize];
     bcpack::decode(bc, source, &mut out, tables).ok()?;
     Some(out)
+}
+
+/// A request's source decoded on the CPU as `execute` decodes it (zlib, then
+/// BCPack), for `darner repack`. `options` as in the request; `intermediate`
+/// is the room for the zlib stage before BCPack. Returns the decoded length
+/// and, with zlib before BCPack, the inflated length between the stages.
+pub fn decode_on_cpu(options: u64, intermediate: usize, source: &[u8], out: &mut [u8]) -> Result<(usize, usize), String> {
+    let bc = ((options & BCPACK) >> 1) as u8;
+    if bc == 0 {
+        return inflate(source, out).map(|n| (n, 0)).map_err(|_| "zlib".into());
+    }
+    let tables = bcpack_tables().map_err(|_| "no BCPack tables".to_string())?;
+    let mut packed = Vec::new();
+    let source = if options & ZLIB != 0 {
+        packed.resize(intermediate, 0);
+        let n = inflate(source, &mut packed).map_err(|_| "zlib".to_string())?;
+        &packed[..n]
+    } else {
+        source
+    };
+    bcpack::decode(bc, source, out, tables).map_err(|e| e.to_string())?;
+    Ok((out.len(), if options & ZLIB != 0 { source.len() } else { 0 }))
 }
 
 /// A request into physical pages kept to be run again
@@ -2621,6 +2922,18 @@ impl Replay {
             return None;
         }
         Some(Replay { request: *request, _file: HeldFile::new(request) })
+    }
+
+    /// What names the bytes it makes for the whole run
+    /// (`DARNER_PORTED_CARD_ONLY_MIPS`, `xmem::texgive::content_name`): its
+    /// file's path, where in the file, its sizes and its decoding.
+    pub(crate) fn identity(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let r = &self.request;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        source_path(r).hash(&mut h);
+        (r.offset, r.source_size, r.destination_size, r.options & (ZLIB | BCPACK)).hash(&mut h);
+        h.finish()
     }
 
     /// The bytes it puts in its destination ([`execute`]).
@@ -2666,10 +2979,43 @@ impl Replay {
     }
 }
 
+mod inflate_fast;
+
+/// A raw deflate stream (no zlib header or check) inflated into `out` by
+/// libdeflate: the bytes written. For the tools only (`darner-repack`'s
+/// `.rpf` reader, whose unmapped entries are stored this way); nothing on
+/// the game's path calls it.
+pub fn inflate_raw(source: &[u8], out: &mut [u8]) -> Result<usize, String> {
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    DECOMPRESSOR.with_borrow_mut(|d| d.deflate_decompress(source, out)).map_err(|e| format!("deflate: {e:?}"))
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
+/// nothing says that is required. `DARNER_INFLATE=libdeflate` tries
+/// libdeflate first ([`inflate_fast`]); anything it does not take whole goes
+/// through zlib-rs as before.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let _zone = darner_tracy::zone!("dstorage: inflate");
+    stats::timed(Phase::Inflate, || inflate_into(source, out))
+}
+
+/// [`inflate`], untimed.
+fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if inflate_fast::on()
+        && let Some(n) = inflate_fast::inflate(source, out)
+    {
+        return Ok(n);
+    }
+    inflate_zlib_rs(source, out)
+}
+
+/// [`inflate`] through zlib-rs: the decoder every chunk ends in when
+/// libdeflate is off or does not take it.
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -2756,6 +3102,7 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Held, HRESULT> {
+    let _zone = darner_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
@@ -2981,10 +3328,11 @@ impl ReadBuffer<'_> {
     }
 }
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    read_into_buffer(request, ReadBuffer::Guest(out))
+    let _zone = darner_tracy::zone!("dstorage: read");
+    stats::timed(Phase::Read, || read_into_buffer(request, ReadBuffer::Guest(out)))
 }
 fn read_into_owned(request: &Request, out: &mut Vec<u8>) -> Result<(), HRESULT> {
-    read_into_buffer(request, ReadBuffer::Owned(out))
+    stats::timed(Phase::Read, || read_into_buffer(request, ReadBuffer::Owned(out)))
 }
 fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HRESULT> {
     if request.source.is_null() {
@@ -3026,33 +3374,56 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
     result
 }
 
-/// Plain-address destinations being written now (`[at, at + len)`), for
-/// the stream arena (`crate::pager`), which keeps a released block from
-/// being handed out again while a read still writes it.
-static IN_FLIGHT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// Address destinations of every read from enqueue until it has landed or
+/// is dropped ([`destinations`]); a leaf lock, taken under the scheduler's
+/// and under the stream arena's.
+static DESTINATIONS: Mutex<destinations::Destinations> = Mutex::new(destinations::Destinations::new());
+/// [`DESTINATIONS`]' ranges now, the most at once, and removals of a range
+/// not indexed, for the periodic line.
+static DESTINED_NOW: AtomicU64 = AtomicU64::new(0);
+static DESTINED_MOST: AtomicU64 = AtomicU64::new(0);
+static DESTINED_STRAY: AtomicU64 = AtomicU64::new(0);
 
-/// One destination in [`IN_FLIGHT`] while this lives.
-struct InFlight(usize, usize);
-
-impl InFlight {
-    fn new(at: usize, len: usize) -> InFlight {
-        IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
-        InFlight(at, len)
-    }
+fn destinations() -> MutexGuard<'static, destinations::Destinations> {
+    DESTINATIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        let mut v = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = v.iter().position(|&x| x == (self.0, self.1)) {
-            v.swap_remove(i);
+/// A read's address destination in [`DESTINATIONS`] while this lives: it
+/// goes with the read from the queue to the worker and drops when the read
+/// finishes or is dropped, whatever the way out. `None` for physical-page
+/// and null destinations.
+struct Destined(Option<(usize, u32)>);
+
+impl Destined {
+    fn new(request: &Request) -> Destined {
+        if request.options & PAGE_DESTINATION != 0 || request.destination.is_null() {
+            return Destined(None);
         }
+        let (at, len) = (request.destination as usize, request.destination_size);
+        let mut index = destinations();
+        index.add(at, len);
+        DESTINED_NOW.store(index.entries, Ordering::Relaxed);
+        DESTINED_MOST.store(index.most, Ordering::Relaxed);
+        Destined(Some((at, len)))
     }
 }
 
-/// Whether a storage read being written now meets `[at, at + len)`.
+impl Drop for Destined {
+    fn drop(&mut self) {
+        let Some((at, len)) = self.0 else {
+            return;
+        };
+        let mut index = destinations();
+        index.remove(at, len);
+        DESTINED_NOW.store(index.entries, Ordering::Relaxed);
+        DESTINED_STRAY.store(index.stray, Ordering::Relaxed);
+    }
+}
+
+/// Whether a storage read being written now, or enqueued and not yet
+/// landed, meets `[at, at + len)`.
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
-    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, n)| a < at + len && at < a + n)
+    destinations().writes_into(at, len)
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -3060,21 +3431,75 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
 /// rest (GPU address = CPU address), so an address is written in place;
 /// physical pages are too when they are consecutive pages of one
 /// allocation, and otherwise go through a buffer.
+#[cfg_attr(not(test), allow(dead_code))]
 fn into_destination(
     request: &Request,
     len: usize,
-    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    into_destination_at(request, None, len, fill)
+}
+
+/// [`into_destination`], with where an address destination lies, asked at
+/// the request's enqueue ([`Read::into`], from the port source). One inside a mip
+/// handle's transient buffer (`darner_gpu::mips::read_into`) is the layer's
+/// own memory: written there, with nothing announced. One that is a handle,
+/// or that runs past such a buffer, is no memory to write: the request
+/// fails. Title memory (or `None`) is written as [`into_destination`] did.
+fn into_destination_at(
+    request: &Request,
+    into: Option<&Destination>,
+    len: usize,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let _zone = darner_tracy::zone!("dstorage: into the destination");
+    // `DARNER_STREAM_STAGES`: the fill is the decode, the rest the landing.
+    let _landing = darner_gpu::stagetimes::landing();
+    let mut fill = darner_gpu::stagetimes::timed_fill(fill);
+    let audit = darner_gpu::touch_audit::on().then(|| darner_gpu::touch_audit::Stream {
+        file: source_path(request),
+        codec: match (request.options & ZLIB != 0, request.options & BCPACK != 0) {
+            (true, true) => "zlib+bcpack",
+            (true, false) => "zlib",
+            (false, true) => "bcpack",
+            (false, false) => "raw",
+        },
+        destination: if request.options & PAGE_DESTINATION == 0 { "address" } else { "physical" },
+        kind: if request.options & BCPACK != 0 { darner_gpu::touch_audit::Kind::Texture } else { darner_gpu::touch_audit::Kind::Other },
+    });
     if request.options & PAGE_DESTINATION == 0 {
+        match into {
+            None | Some(Destination::Title) => {}
+            Some(Destination::Buffer(_)) => {
+                // SAFETY: the buffer holds the request's `destination_size`
+                // bytes, at least `len`, and the request's hold keeps them
+                // until it has run.
+                let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+                return fill(out).map(drop);
+            }
+            Some(Destination::Refused) => return Err(E_INVALIDARG),
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
         let writing = darner_gpu::kernel_writing(request.destination as usize, len);
-        let _in_flight = InFlight::new(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        // A destination in card memory the CPU maps (`darner_gpu::rebar_pool`): decoded in the
+        // PC's memory, then copied in whole. Inflating reads back what it wrote (its matches),
+        // and a read of that memory costs about a microsecond (run `rebar-2`: eight workers at
+        // their limit for 70 s of the start).
+        let filled = if darner_gpu::rebar_pool::contains(request.destination as u64, len as u64) {
+            let mut staged = vec![0u8; len];
+            let filled = fill(&mut staged);
+            if let Ok(n) = filled {
+                out[..n.min(len)].copy_from_slice(&staged[..n.min(len)]);
+            }
+            filled
+        } else {
+            fill(out)
+        };
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -3083,7 +3508,13 @@ fn into_destination(
         } else {
             darner_gpu::title_memory_written(request.destination as usize, len, false);
         }
-        return filled;
+        // Counted by the pool census (`DARNER_POOL_CENSUS`).
+        darner_gpu::poolcensus::directstorage(request.destination as usize, len);
+        if let (Ok(bytes), Some(stream)) = (filled, audit) {
+            let _mapping = darner_gpu::title_memory_reading();
+            darner_gpu::touch_audit::landed(request.destination as usize, bytes, stream);
+        }
+        return filled.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
@@ -3092,14 +3523,18 @@ fn into_destination(
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
+    let trim_texture = request.options & (ZLIB | BCPACK) != 0 && darner_gpu::stream_texture_trim::enabled();
     for _ in 0..3 {
-        let written = into_pages(&pages, offset, len, &mut fill);
+        let written = into_pages(&pages, offset, len, &mut fill, trim_texture);
         // `DARNER_TEX_DISCARD`: the pages' bytes from here on are this
         // request's, and it can be run again to make them.
         if super::xmem::texgive::on() {
             super::xmem::texgive::written(&pages, offset, len, written.is_ok().then(|| Replay::of(request)).flatten());
         }
-        written?;
+        let bytes = written?;
+        if let Some(stream) = audit {
+            super::xmem::audit_streamed_pages(&pages, offset, bytes, stream);
+        }
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -3123,11 +3558,18 @@ fn into_pages(
     offset: usize,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
+    trim_texture: bool,
+) -> Result<usize, HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
+        let filled = fill(window.bytes());
+        if let Ok(bytes) = filled {
+            if trim_texture {
+                window.note_texture(bytes);
+            }
+            window.note_page_backing_write(bytes);
+        }
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
@@ -3149,11 +3591,14 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        if trim_texture {
+            super::xmem::note_streamed_texture(pages, offset, n);
+        }
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
-        Ok(())
+        Ok(n)
     } else {
         let known = super::xmem::pages_known(pages, offset, len);
         tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
@@ -3339,6 +3784,23 @@ mod tests {
         }
     }
 
+    /// Ported from the port source; a plain file read is
+    /// read straight into its destination here, so it holds nothing.
+    #[test]
+    fn the_staging_gate_charges_the_overlapping_decode_buffers() {
+        let size = |options| {
+            let mut read = request(options, std::ptr::null_mut(), 64 << 20, std::ptr::null(), 0, 8 << 20);
+            read.intermediate_size = 24 << 20;
+            staging_bytes(&read)
+        };
+        assert_eq!(size(0), 0);
+        assert_eq!(size(MEMORY_SOURCE), 0);
+        assert_eq!(size(ZLIB), 8 << 20);
+        assert_eq!(size(ZLIB | 2), STAGING);
+        assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+        assert_eq!(size(PAGE_DESTINATION), 8 << 20);
+    }
+
     fn enqueue(queue: *mut c_void, request: &Request) {
         let f: extern "system" fn(*mut c_void, *const Request) = call(queue, 0x18);
         f(queue, request);
@@ -3429,6 +3891,63 @@ mod tests {
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
+        void(queue, 0x40);
+    }
+
+    /// `DARNER_GDEFLATE=count`: a request from an archive with a side store
+    /// (opened by a path of other letter case) reads the same bytes as one
+    /// from a file without, and counts one hit.
+    #[test]
+    fn a_side_store_only_counts() {
+        use std::os::windows::fs::MetadataExt;
+        let plain = pattern(100_000);
+        let packed = compress_zlib(&plain);
+        let mut contents = vec![0u8; 512];
+        contents.extend_from_slice(&packed);
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("Game");
+        std::fs::create_dir_all(game.join("Data")).unwrap();
+        let archive = game.join("Data").join("one.rpf");
+        std::fs::write(&archive, &contents).unwrap();
+        let elsewhere = root.path().join("other.rpf");
+        std::fs::write(&elsewhere, &contents).unwrap();
+
+        let stores = root.path().join("Game-GDeflate");
+        let store = side::dir(&stores, std::path::Path::new(r"Data\one.rpf"));
+        std::fs::create_dir_all(&store).unwrap();
+        let meta = std::fs::metadata(&archive).unwrap();
+        let header = side::Header { size: meta.file_size(), time: meta.last_write_time(), path: r"Data\one.rpf".into() };
+        let range = side::Range { offset: 512, source: packed.len() as u32, destination: plain.len() as u32, options: ZLIB };
+        let entry = side::Entry { range, intermediate: 0, decoded: plain.len() as u32, at: 0, len: 16, sum: 0 };
+        std::fs::write(store.join("index.tsv"), header.line() + &entry.line()).unwrap();
+        std::fs::write(store.join("streams.bin"), [0u8; 16]).unwrap();
+        std::fs::write(stores.join("stats.tsv"), "").unwrap();
+        side::install_for_test(std::path::absolute(&game).unwrap(), stores);
+
+        let file = open(&root.path().join("GAME").join("data").join("ONE.RPF"));
+        let other = open(&elsewhere);
+        // SAFETY: a file object `open` made.
+        let held = unsafe { &*file.cast::<Instance<File>>() }.state.side.clone().unwrap();
+        let start = Instant::now();
+        while held.get().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never loaded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(held.get(), Some(side::State::Ready(slots)) if slots.len() == 1));
+
+        let hits = side::hits();
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut with = vec![0u8; plain.len()];
+        let mut without = vec![0u8; plain.len()];
+        let at = |b: &mut Vec<u8>| b.as_mut_ptr().cast();
+        enqueue(queue, &request(ZLIB, at(&mut with), plain.len(), file, 512, packed.len()));
+        enqueue(queue, &request(ZLIB, at(&mut without), plain.len(), other, 512, packed.len()));
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(with, plain);
+        assert_eq!(without, plain);
+        assert_eq!(side::hits() - hits, 1);
         void(queue, 0x40);
     }
 
@@ -3552,6 +4071,10 @@ mod tests {
         enqueue_status(queue, array, 1);
         void(queue, 0x30);
         assert_eq!(wait(array, 1), END_OF_FILE);
+        // Failed requests leave the index of destinations too.
+        for at in [past_end, bad_stream] {
+            assert!(!destination_in_flight(at as usize, 16));
+        }
         assert!(signaled(event));
         let (count, record) = retrieve(queue);
         assert_eq!(count, 2);
@@ -4261,7 +4784,8 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
-            next: false,
+            bypass: false,
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -4303,9 +4827,14 @@ mod tests {
         enqueue_status(queue, array, 0);
         // The queue has auto-submit disabled, so both queued reads retain the file.
         assert_eq!(release(file.cast::<Instance<File>>()), 2);
+        // Queued, not running: their destinations are known to be written.
+        let at = buffers.as_ptr() as usize;
+        assert!(destination_in_flight(at, 16) && destination_in_flight(at + 16, 16));
+        assert!(!destination_in_flight(at + 32, 16), "touching the second read is not meeting it");
 
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
+        assert!(!destination_in_flight(at, 32), "landed reads leave the index");
         std::fs::remove_file(dir.path().join("data.bin")).unwrap();
         assert_eq!(buffers[0], contents[..16]);
         assert_eq!(buffers[1], contents[16..32]);
@@ -4323,11 +4852,92 @@ mod tests {
             &request(0, out.as_mut_ptr().cast(), out.len(), file, 0, out.len()),
         );
         assert_eq!(release(file.cast::<Instance<File>>()), 1);
+        assert!(destination_in_flight(out.as_ptr() as usize, 16));
 
         void(queue, 0x40);
+        assert!(!destination_in_flight(out.as_ptr() as usize, 16), "dropped reads leave the index");
         std::fs::remove_file(dir.path().join("data.bin")).unwrap();
         assert_eq!(out, [0; 16]);
         assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+    }
+
+    #[test]
+    fn a_destination_is_in_flight_from_enqueue_until_its_read_has_run_or_is_dropped() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(1, Lane::new(1, 64));
+        l.lanes.insert(2, Lane::new(1, 64));
+        let mut buf = [0u8; 96];
+        let at = buf.as_mut_ptr() as usize;
+        for (lane, from) in [(1, 0), (2, 0), (2, 64)] {
+            let r = request(
+                MEMORY_SOURCE,
+                buf[from..].as_mut_ptr().cast(),
+                32,
+                buf.as_ptr().cast(),
+                0,
+                32,
+            );
+            let lane = l.lanes.get_mut(&lane).unwrap();
+            lane.unsubmitted.push(Command::Read(Read::new(r, Note::default())));
+        }
+        assert!(destination_in_flight(at, 32) && destination_in_flight(at + 64, 32));
+        l.submit(1, false);
+        let job = l.start().unwrap();
+        assert_eq!(job.lane, 1);
+        // Lane 2 is not submitted: dropping its commands drops the reads.
+        l.lanes.get_mut(&2).unwrap().unsubmitted.clear();
+        assert!(!destination_in_flight(at + 64, 32));
+        assert!(!destination_in_flight(at + 32, 64));
+        // Lane 1's running read still holds the first 32 bytes.
+        assert!(destination_in_flight(at, 32) && destination_in_flight(at + 31, 1));
+        l.finish(job, Ok(()));
+        assert!(!destination_in_flight(at, 96));
+    }
+
+    #[test]
+    fn a_queued_destination_is_in_flight_until_the_queue_closes() {
+        let queue = new_queue(0);
+        let mut out = [0u8; 16];
+        let src = [7u8; 16];
+        let at = out.as_mut_ptr() as usize;
+        enqueue(
+            queue,
+            &request(MEMORY_SOURCE, out.as_mut_ptr().cast(), 16, src.as_ptr().cast(), 0, 16),
+        );
+        assert!(destination_in_flight(at, 16));
+        void(queue, 0x40);
+        assert!(!destination_in_flight(at, 16));
+        assert_eq!(out, [0; 16]);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+    }
+
+    #[test]
+    fn a_destination_is_not_in_flight_once_its_status_is_signalled() {
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = [0u8; 16];
+        let src = [7u8; 16];
+        let at = out.as_mut_ptr() as usize;
+        enqueue(
+            queue,
+            &request(MEMORY_SOURCE, out.as_mut_ptr().cast(), 16, src.as_ptr().cast(), 0, 16),
+        );
+        enqueue_status(queue, array, 0);
+        assert!(destination_in_flight(at, 16));
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert!(!destination_in_flight(at, 16));
+        assert_eq!(out, src);
+        assert_eq!(release(queue.cast::<Instance<Queue>>()), 0);
+        assert_eq!(release(array.cast::<Instance<StatusArray>>()), 0);
+    }
+
+    #[test]
+    fn a_page_destination_is_not_indexed() {
+        let mut out = [0u8; 16];
+        let r = request(PAGE_DESTINATION, out.as_mut_ptr().cast(), 16, std::ptr::null(), 0, 16);
+        assert!(Destined::new(&r).0.is_none());
+        let plain = request(0, out.as_mut_ptr().cast(), 16, std::ptr::null(), 0, 16);
+        assert_eq!(Destined::new(&plain).0, Some((out.as_ptr() as usize, 16)));
     }
 
     #[test]
@@ -4343,7 +4953,7 @@ mod tests {
     fn a_head_too_big_for_staging_lets_the_next_lane_start() {
         for next in [false, true] {
             let mut l = lanes(100);
-            l.next = next;
+            l.bypass = next;
             l.lanes.insert(0, Lane::new(1, 64));
             l.lanes.insert(1, Lane::new(1, 64));
             read(&mut l, 0, ZLIB, 50);
@@ -4368,6 +4978,164 @@ mod tests {
             l.finish(first, Ok(()));
             assert_eq!(l.start().unwrap().lane, 0);
         }
+    }
+
+    // The bounded bypass: ported from the port source.
+    // Adapted: reads are zlib (a plain read holds no staging here), and a
+    // bypass marks the lanes starved (so a finish wakes the other workers).
+    fn bypassing(staging: u64) -> Lanes {
+        let mut l = lanes(staging);
+        l.bypass = true;
+        l.lanes.insert(1, Lane::new(1, 64));
+        l.lanes.insert(2, Lane::new(0, 64));
+        l
+    }
+
+    fn push_read(l: &mut Lanes, id: u64, size: u32) {
+        read(l, id, ZLIB, size);
+        l.submit(id, false);
+    }
+
+    #[test]
+    fn start_bypasses_head_of_line_blocking_across_lanes_and_allows_first_large_request() {
+        let mut lanes = bypassing(16 << 20);
+
+        // First large request (> staging) is still allowed when staged == 0.
+        push_read(&mut lanes, 1, 20 << 20);
+        let large = lanes.start().expect("first large request allowed");
+        assert_eq!(large.lane, 1);
+        assert_eq!(lanes.staged, 20 << 20);
+        lanes.finish(large, Ok(()));
+        assert_eq!(lanes.staged, 0);
+
+        // Hold 10 MiB in flight; high-priority lane 1 wants 12 MiB (doesn't fit),
+        // normal-priority lane 2 wants 4 MiB (fits) -> lane 2 starts instead of HoL blocking.
+        push_read(&mut lanes, 2, 10 << 20);
+        let hold = lanes.start().expect("10 MiB request fits");
+        assert_eq!(lanes.staged, 10 << 20);
+
+        push_read(&mut lanes, 1, 12 << 20);
+        push_read(&mut lanes, 2, 4 << 20);
+
+        let small = lanes.start().expect("smaller lane 2 request bypasses HoL");
+        assert_eq!(small.lane, 2);
+        assert_eq!(lanes.staged, 14 << 20);
+
+        // Now only lane 1's 12 MiB remains and doesn't fit -> starved.
+        lanes.starved = false;
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(hold, Ok(()));
+        lanes.finish(small, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let now_fits = lanes.start().expect("lane 1 fits once staging freed");
+        assert_eq!(now_fits.lane, 1);
+        lanes.finish(now_fits, Ok(()));
+    }
+
+    #[test]
+    fn start_prevents_hol_starvation_under_sustained_small_requests() {
+        // 1. Sustained stream of small requests while a holding job keeps staging > 0.
+        let mut lanes = bypassing(16 << 20);
+
+        push_read(&mut lanes, 2, 10 << 20);
+        let hold = lanes.start().expect("10 MiB hold starts");
+        assert_eq!(lanes.staged, 10 << 20);
+
+        push_read(&mut lanes, 1, 12 << 20);
+        for _ in 0..8 {
+            push_read(&mut lanes, 2, 2 << 20);
+        }
+
+        let mut bypasses = 0usize;
+        for _ in 0..(MAX_HOL_BYPASS + 4) {
+            if let Some(job) = lanes.start() {
+                assert_eq!(job.lane, 2, "only small fitting requests may bypass hold");
+                bypasses += 1;
+                lanes.finish(job, Ok(()));
+                push_read(&mut lanes, 2, 2 << 20);
+            } else {
+                assert!(lanes.starved);
+                break;
+            }
+        }
+        assert_eq!(bypasses, MAX_HOL_BYPASS);
+
+        lanes.finish(hold, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let large = lanes.start().expect("blocked large winner starts immediately after drain");
+        assert_eq!(large.lane, 1);
+        assert_eq!(large.staging, 12 << 20);
+        lanes.finish(large, Ok(()));
+
+        // 2. Partial drain where hold finishes while a 6 MiB bypass stays in flight:
+        //    subsequent 6 MiB requests cannot keep staged >= 6 MiB forever.
+        let mut lanes = bypassing(16 << 20);
+
+        push_read(&mut lanes, 2, 8 << 20);
+        let hold = lanes.start().expect("8 MiB hold starts");
+        push_read(&mut lanes, 1, 12 << 20);
+        push_read(&mut lanes, 2, 6 << 20);
+        push_read(&mut lanes, 2, 6 << 20);
+
+        let mut in_flight = lanes.start().expect("first 6 MiB bypasses hold");
+        assert_eq!(in_flight.lane, 2);
+        lanes.finish(hold, Ok(()));
+        assert_eq!(lanes.staged, 6 << 20);
+
+        let mut total_bypasses = 1usize;
+        for _ in 0..MAX_HOL_BYPASS {
+            push_read(&mut lanes, 2, 6 << 20);
+            if let Some(next) = lanes.start() {
+                assert_eq!(next.lane, 2);
+                total_bypasses += 1;
+                lanes.finish(in_flight, Ok(()));
+                in_flight = next;
+            } else {
+                assert!(lanes.starved);
+                break;
+            }
+        }
+        assert_eq!(total_bypasses, MAX_HOL_BYPASS);
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(in_flight, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let large = lanes.start().expect("12 MiB winner starts once remaining bypass drains");
+        assert_eq!(large.lane, 1);
+        lanes.finish(large, Ok(()));
+
+        // 3. Oversized winner (> staging) still starts at staged == 0 even with small stream.
+        let mut lanes = bypassing(16 << 20);
+
+        push_read(&mut lanes, 2, 10 << 20);
+        let hold = lanes.start().expect("10 MiB hold starts");
+        push_read(&mut lanes, 1, 20 << 20);
+        for _ in 0..8 {
+            push_read(&mut lanes, 2, 2 << 20);
+        }
+
+        for _ in 0..MAX_HOL_BYPASS {
+            let job = lanes.start().expect("bypass within budget");
+            assert_eq!(job.lane, 2);
+            lanes.finish(job, Ok(()));
+            push_read(&mut lanes, 2, 2 << 20);
+        }
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(hold, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let oversized = lanes.start().expect("oversized request starts when staged == 0");
+        assert_eq!(oversized.lane, 1);
+        assert_eq!(lanes.staged, 20 << 20);
+        lanes.finish(oversized, Ok(()));
+
+        let resumed = lanes.start().expect("small stream resumes once oversized finishes");
+        assert_eq!(resumed.lane, 2);
+        lanes.finish(resumed, Ok(()));
     }
 
     #[test]
@@ -4442,7 +5210,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, enqueued: 0, submitted: Stamp::now() })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -4896,6 +5664,44 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    /// From the port source: the queue's table has spare slots past the ones the title
+    /// calls, each its own logging stub, so a newer method never jumps past
+    /// the table.
+    #[test]
+    fn the_queue_table_has_room_after_its_last_method() {
+        let table = &QUEUE_VTABLE.0;
+        assert!(table.len() >= 16, "{} slots", table.len());
+        let spares = &table[12..];
+        assert!(spares.iter().all(|f| !f.is_null()));
+        for (i, f) in spares.iter().enumerate() {
+            assert!(!spares[..i].contains(f), "slot {} repeats", 12 + i);
+        }
+    }
+
+    /// From the port source: its staging charge (`DARNER_PORTED_STAGING_CHARGE`) counts
+    /// plain file reads and the overlapping decode buffers.
+    #[test]
+    fn the_ported_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
+        let base = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: 64 << 20,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 8 << 20,
+            intermediate_size: 24 << 20,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let size = |options| ported_staging_bytes(&Request { options, ..base });
+        assert_eq!(size(0) * 4, STAGING);
+        assert_eq!(size(MEMORY_SOURCE), 0);
+        assert_eq!(size(ZLIB), 8 << 20);
+        assert_eq!(size(ZLIB | 2), STAGING);
+        assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
     }
 }
 

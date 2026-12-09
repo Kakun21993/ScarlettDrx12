@@ -225,6 +225,7 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
+    let _zone = darner_tracy::zone!("shader: resource tracking");
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
         params: p
@@ -405,7 +406,7 @@ pub fn track(
     // (or read) its own register. Lowered per lane, M0 can be each lane's own
     // index: proven like a descriptor's loop, one pass serves every lane
     // instead of one pass per distinct index, each pass a select over the
-    // whole register range (CS_ShadowTileBalanceRTCost: 7 such loops over 87
+    // whole register range (the shadow tiles' ray cost balance: 7 such loops over 87
     // registers). Unproven, the loop is lowered as it stands.
     if movrel_waterfalls() {
         let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
@@ -1288,7 +1289,7 @@ impl<'a> Tracer<'a> {
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
         // A byte access through a buffer descriptor made raw reads what the
-        // descriptor's view does with a raw host view (commit 0b35b7f from Marvisak and contributors).
+        // descriptor's view does with a raw host view (upstream).
         if !inst.name().contains("format")
             && let Some(raw) = self.made_raw(&words)
         {
@@ -1389,7 +1390,7 @@ impl<'a> Tracer<'a> {
     /// address's high half) inside a branch that skips code when no lane
     /// is left for it, and uses it after the join, where only lanes that
     /// ran the branch are left (the title's
-    /// `CS_Alpha_Schedule`: the registers' values from before the branch,
+    /// alpha scheduler: the registers' values from before the branch,
     /// which the join also sees, are what a wave with no such lane holds).
     /// None at loop headers and without the lanes' paths.
     fn only_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
@@ -3160,7 +3161,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_merged_geometry_shader_keeps_a_raw_address_and_its_table() {
-        // GS_VoxelizeGeneric: the load at 0xb8 goes through s8, which in a
+        // A voxelizing geometry shader: the load at 0xb8 goes through s8, which in a
         // merged ES-GS is user data 0 and not a root parameter: it is a raw
         // address. The table the program uses is at 0x920, through s16
         // (user data 8). The two must not be confused.
@@ -3495,7 +3496,7 @@ pub(crate) mod tests {
     }
 
     /// Two paths add an index to one table in the code and meet before one load
-    /// (hair `CS_InterpolateStrands`): the join is the computed term, counted
+    /// (the hair strand interpolation): the join is the computed term, counted
     /// from the `s_getpc_b64`.
     #[test]
     fn two_paths_into_one_code_table_load() {

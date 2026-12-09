@@ -17,7 +17,7 @@ pub struct FourCC(pub [u8; 4]);
 
 impl FourCC {
     pub const DXIL: FourCC = FourCC(*b"DXIL");
-    /// Native code another compiler made, in place of `DXIL` (commit 0b35b7f from Marvisak and contributors).
+    /// Native code another compiler made, in place of `DXIL` (upstream).
     pub const ACCC: FourCC = FourCC(*b"ACCC");
     pub const STAT: FourCC = FourCC(*b"STAT");
     pub const RTS0: FourCC = FourCC(*b"RTS0");
@@ -60,7 +60,13 @@ pub struct Part<'a> {
 pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
+    /// The header's total size, checked against the data: the container is
+    /// exactly this many bytes, whatever follows it.
+    pub size: usize,
     pub parts: Vec<Part<'a>>,
+    /// The container's bytes (`size` of them): what the hash a program is known by is taken
+    /// of.
+    pub raw: &'a [u8],
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -110,7 +116,9 @@ impl<'a> Container<'a> {
         Ok(Container {
             digest,
             version,
+            size: total,
             parts,
+            raw: data,
         })
     }
 

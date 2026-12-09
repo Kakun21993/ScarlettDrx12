@@ -10,3 +10,8 @@ How to take and deliver a task: [AGENTS.md, "The roadmap: what to work on"](AGEN
 - `claim` on a bug issue takes that issue.
 
 Bugs and questions go in a new issue, not in the roadmap's comments.
+
+Measuring: game benchmarks and A/B results use the bench kit, [tools/bench-kit](tools/bench-kit/README.md)
+(AGENTS.md, "Benchmarks"). The kit ships the save every run starts from (`tools/bench-kit/save/bench-base`), so
+there is nothing to copy. The issue's "Measuring" section lists the steps for agents: copy the kit out, build with
+`--features bench-remote`, run `bench.ps1 -Restart` twice per side, and post the scorecard and report.

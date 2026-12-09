@@ -256,6 +256,25 @@ fn sample(bench: &Bench, host_row: u64, present: u64) -> Row {
     r.set(C::UploadRefused, u64::from(crate::residency::upload_refused()));
     r.set(C::IdleLetGoRuns, get(&crate::resource::SWEPT_US[0]));
     r.set(C::IdleLetGoMs, get(&crate::resource::SWEPT_US[1]));
+    if crate::list::thin::wanted() {
+        r.set(C::ListCpuMs, crate::list::thin::cpu_us());
+    }
+    // `DARNER_AB`: the phase of the row's title Present.
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    r.set_opt(C::AbPhase, crate::ab::phase_of(present));
+    // `DARNER_MAKE_STALLS`: makes on the title's, list and submitting threads.
+    if let Some([n, us, long, waited]) = crate::makestall::row() {
+        r.set(C::MakeFrameN, n);
+        r.set(C::MakeFrameMs, us);
+        r.set(C::MakeLongMs, long);
+        r.set(C::CopytableLockWaitMs, waited);
+    }
+    // `DARNER_STREAM_STAGES`: the last 5-second line's figures, on one row.
+    if let Some(stages) = crate::stagetimes::taken() {
+        for (c, v) in bench::STAGE_COLUMNS.into_iter().zip(stages) {
+            r.set(c, v);
+        }
+    }
     r
 }
 
