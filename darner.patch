@@ -1,0 +1,1037 @@
+From 2f93aa1d063103ab038d9b1e278cfac876a19e00 Mon Sep 17 00:00:00 2001
+From: hingeowl <hingeowl@protonmail.com>
+Date: Sun, 6 Dec 2026 16:37:31 -0700
+Subject: [PATCH 1/5] mnk: port BOM/section/modifier INI parsing, dt clamp, and
+ unit-circle look keys (F4c)
+
+---
+ crates/darner-hle/src/modules/mnk.rs | 74 ++++++++++++++++++++++++----
+ 1 file changed, 64 insertions(+), 10 deletions(-)
+
+diff --git a/crates/darner-hle/src/modules/mnk.rs b/crates/darner-hle/src/modules/mnk.rs
+index 9eff0455..8722989f 100644
+--- a/crates/darner-hle/src/modules/mnk.rs
++++ b/crates/darner-hle/src/modules/mnk.rs
+@@ -197,6 +197,12 @@ fn key(name: &str) -> Option<u8> {
+         "SHIFT" => 16,
+         "CTRL" => 17,
+         "ALT" => 18,
++        "LSHIFT" => 0xA0,
++        "RSHIFT" => 0xA1,
++        "LCTRL" | "LCONTROL" => 0xA2,
++        "RCTRL" | "RCONTROL" => 0xA3,
++        "LALT" | "LMENU" => 0xA4,
++        "RALT" | "RMENU" => 0xA5,
+         "ESC" => 27,
+         "SPACE" => 32,
+         "LEFT" => 37,
+@@ -214,9 +220,10 @@ fn parse(file: &str) -> Result<Bindings, String> {
+         sensitivity: 0.045,
+         driver_handbrake: vehicle::DEFAULT_HANDBRAKE,
+     };
++    let file = file.strip_prefix('\u{FEFF}').unwrap_or(file);
+     for (i, line) in file.lines().enumerate() {
+-        let line = line.split('#').next().unwrap_or("").trim();
+-        if line.is_empty() {
++        let line = line.split(['#', ';']).next().unwrap_or("").trim();
++        if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
+             continue;
+         }
+         let err = || format!("Invalid binding on line {}: {}", i + 1, line);
+@@ -441,7 +448,7 @@ impl Mouse {
+             self.stick = [0.0; 2];
+             return;
+         }
+-        let seconds = elapsed.as_secs_f32();
++        let seconds = elapsed.as_secs_f32().clamp(0.001, 0.05);
+         let weight = 1.0 - (-seconds / 0.020).exp();
+         // Filter velocity before limiting it. Clamping bursts first loses motion at low FPS.
+         for (v, d) in self
+@@ -531,6 +538,7 @@ pub(super) fn sample() -> Option<PadState> {
+         .axes
+         .each_ref()
+         .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
++    let (right_x, right_y) = look_stick(axes[7] - axes[6], axes[9] - axes[8], m.stick);
+     Some(PadState {
+         buttons: b
+             .buttons
+@@ -541,16 +549,24 @@ pub(super) fn sample() -> Option<PadState> {
+         right_trigger: axes[1],
+         left_x: axes[3] - axes[2],
+         left_y: axes[5] - axes[4],
+-        // The look keys over the mouse while one is held.
+-        right_x: look(axes[7] - axes[6], m.stick[0]),
+-        right_y: look(axes[9] - axes[8], m.stick[1]),
++        // The look keys over the mouse while held, normalized to the unit circle on diagonals.
++        right_x,
++        right_y,
+     })
+ }
+ 
+-/// The right stick from the look keys (`keys`, -1 to 1) and the mouse: the keys while one is
+-/// held, the mouse otherwise.
+-fn look(keys: f32, mouse: f32) -> f32 {
+-    if keys != 0.0 { keys } else { mouse }
++/// The right stick from the look keys (`kx`, `ky` in -1..=1) and the mouse:
++/// diagonal key holds normalize onto the unit circle so sweeps stay circular,
++/// and any axis with no look key held falls back to the mouse stick.
++fn look_stick(kx: f32, ky: f32, mouse: [f32; 2]) -> (f32, f32) {
++    if kx != 0.0 && ky != 0.0 {
++        let len = kx.hypot(ky);
++        return (kx / len, ky / len);
++    }
++    (
++        if kx != 0.0 { kx } else { mouse[0] },
++        if ky != 0.0 { ky } else { mouse[1] },
++    )
+ }
+ 
+ #[cfg(test)]
+@@ -663,4 +679,42 @@ DpadDown = wheeldown",
+         w.scroll(120 * 100);
+         assert_eq!(w.queue.len(), WHEEL_QUEUE_MAX);
+     }
++
++    #[test]
++    fn parse_supports_utf8_bom_semicolon_comments_sections_and_side_modifiers() {
++        let raw = "\u{FEFF}Sensitivity = 0.2 ; fast\r\n[Controls]\r\nA = LShift, RShift # sprint\r\nB = LCtrl, RCtrl\r\nX = LAlt, RAlt\r\n";
++        let b = parse(raw).unwrap();
++        assert!((b.sensitivity - 0.2).abs() < 1e-6);
++        assert!(b.buttons.contains(&(0xA0, A)));
++        assert!(b.buttons.contains(&(0xA1, A)));
++        assert!(b.buttons.contains(&(0xA2, B)));
++        assert!(b.buttons.contains(&(0xA3, B)));
++        assert!(b.buttons.contains(&(0xA4, X)));
++        assert!(b.buttons.contains(&(0xA5, X)));
++    }
++
++    #[test]
++    fn update_look_clamps_extreme_elapsed_intervals() {
++        let start = Instant::now();
++        let mut m = Mouse::default();
++        // Zero elapsed time must not produce NaN/Inf.
++        m.update_look([5, -5], start, Duration::ZERO, 0.135);
++        assert!(m.stick[0].is_finite() && m.stick[1].is_finite());
++        assert!(m.stick[0] > 0.0 && m.stick[1] > 0.0);
++        // Large stall elapsed time is clamped to 50 ms so motion stays responsive and finite.
++        let mut m2 = Mouse::default();
++        m2.update_look([10, 0], start, Duration::from_secs(5), 0.135);
++        assert!(m2.stick[0].is_finite() && m2.stick[0] > 0.24);
++    }
++
++    #[test]
++    fn keyboard_look_diagonal_normalizes_to_unit_circle() {
++        let (rx, ry) = look_stick(1.0, 1.0, [0.0, 0.0]);
++        assert!((rx.hypot(ry) - 1.0).abs() < 1e-5);
++        assert!((rx - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
++        assert!((ry - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
++        // Single-axis key preserves mouse on the perpendicular axis.
++        assert_eq!(look_stick(1.0, 0.0, [0.2, -0.5]), (1.0, -0.5));
++        assert_eq!(look_stick(0.0, 0.0, [0.2, -0.5]), (0.2, -0.5));
++    }
+ }
+
+From 6a8478d53201910c4c1ee285515bc9fed0e0c00d Mon Sep 17 00:00:00 2001
+From: MasterWolf <masterwolf@noreply.git.gtahub.st>
+Date: Mon, 7 Dec 2026 00:09:35 +0100
+Subject: [PATCH 2/5] DARNER_CARD_CLASSES=1: larp's card target and classes in
+ the card ledger, a line every 30 s and as the use passes the budget
+ (diagnostic, off by default)
+
+Task: A11. larp v1.1.0's cardmem.rs and hostmem.rs (reference/larp) against
+the card ledger and residency: Darner's per-object account is finer than
+larp's already; what it lacked, in these two files, is the reporting half.
+
+- residency.rs: with DARNER_CARD_CLASSES=1 each refresh() looks at the card
+  (planned budget from Host::video_memory, the system's budget and use from
+  video_memory_groups), works out larp's target (budget less a sixteenth,
+  at least 256 MiB), counts the looks over it, and writes one line every
+  30 s and at once when the use passes the system's budget (re-armed once
+  it is back under). Off: only the switch is read.
+- cardledger.rs: the 32 kinds summed into larp's four classes (cache,
+  placeable, the title's streaming, required; Shared in none; what no kind
+  names with the required) for that line; objects that refuse the ledger's
+  private data are counted (they were silently in "unaccounted") and said
+  once with the switch on.
+
+Told only: nothing decides from the target or the classes. larp's decisions
+(may_grow, may_place, share_pool, the kept-mip trim, texture_drop) are all
+called from files outside the row or Frozen. Unit tests for the target, the
+re-arm, the cadence, the class mapping, the sums and the line's width; the
+refusal path needs a device and is not unit-tested.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/darner-gpu/src/cardledger.rs | 242 +++++++++++++++++++++++++++-
+ crates/darner-gpu/src/residency.rs  | 133 ++++++++++++++-
+ 2 files changed, 372 insertions(+), 3 deletions(-)
+
+diff --git a/crates/darner-gpu/src/cardledger.rs b/crates/darner-gpu/src/cardledger.rs
+index 760781b0..ac37ccb7 100644
+--- a/crates/darner-gpu/src/cardledger.rs
++++ b/crates/darner-gpu/src/cardledger.rs
+@@ -39,6 +39,20 @@
+ //! turns it off (`counting()` returns false at once).
+ //! `DARNER_CARD_LEDGER=1` turns on the full 600-frame report ([`report`],
+ //! waste line, largest/unused objects, and targets census).
++//!
++//! `DARNER_CARD_CLASSES=1` (off by default) adds larp v1.1.0's card-budget
++//! line, written by `crate::residency` every 30 s and at once when the use
++//! passes the system's budget ([`class_line`]). For it the kinds are summed
++//! into larp's four classes ([`Class`];
++//! `reference/larp/crates/larp-gpu/src/cardmem.rs:49-90`): what is held to
++//! save work, what has a place in the PC's memory instead, what the title
++//! streams, and what is required; what no kind names ("unaccounted") goes
++//! with the required, as in larp's line (`cardmem.rs:324-325`). Objects that
++//! refuse the ledger's private data are counted too, switch on or off
++//! ([`UNTAGGED`]): the refused notice takes their bytes out at once, so until
++//! now they were in "unaccounted" with nothing to say so; larp counts them
++//! and says so once (`hostmem.rs:168-169, 236-241`). It is still told only:
++//! nothing decides from it.
+ 
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+@@ -903,9 +917,22 @@ mod object {
+         // SAFETY: a COM object of ours with one reference, which this drops
+         // at the end; the object takes its own. Refused, the drop takes the
+         // bytes out again.
+-        unsafe {
++        let refused = unsafe {
+             let notice = IUnknown::from_raw(notice.cast());
+-            let _ = object.SetPrivateDataInterface(&KEY, &notice);
++            object.SetPrivateDataInterface(&KEY, &notice)
++        };
++        // (Its bytes are gone with the notice, so into "unaccounted": counted,
++        // and said once with `DARNER_CARD_CLASSES=1`.)
++        if let Err(e) = refused
++            && super::UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0
++            && crate::residency::card_classes_on()
++        {
++            tracing::warn!(
++                hr = format_args!("{:#010x}", e.code().0),
++                kind = super::NAMES[kind as usize].1,
++                bytes,
++                "card ledger: an object takes no private data and is not counted (said once; the card-budget line counts them)"
++            );
+         }
+     }
+ 
+@@ -1390,6 +1417,146 @@ fn mb(bytes: u64) -> u64 {
+     bytes.saturating_add(1 << 19) >> 20
+ }
+ 
++/// Objects that refused the ledger's private data since the start, so are
++/// not counted: their bytes are in "unaccounted" (module comment).
++#[cfg(windows)]
++static UNTAGGED: AtomicU64 = AtomicU64::new(0);
++
++/// What may be done with a kind's memory when the use nears the budget, as
++/// larp v1.1.0 classes its pools, in the order larp gives it up
++/// (`reference/larp/crates/larp-gpu/src/cardmem.rs:49-63`). Told only here.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[repr(usize)]
++enum Class {
++    /// Held to save work: what pools and spares keep for later, and the free
++    /// space of our heaps (larp counts its heaps' free space here,
++    /// `cardmem.rs:321-323`).
++    Cache = 0,
++    /// On the card for speed, with a place in the PC's memory instead: title
++    /// buffers' copies, windows and arenas (`Use::CardRefused`,
++    /// `Use::SecondSide`, `Use::RtSpill` are their PC sides).
++    Placeable,
++    /// What the title streams: the host copies of its textures.
++    TitleDemand,
++    /// What the frame cannot do without, and what no kind names.
++    Required,
++}
++
++/// Every class, in [`Class`]'s order, with its name in the line (larp's).
++const CLASSES: [(Class, &str); 4] = [
++    (Class::Cache, "cache"),
++    (Class::Placeable, "placeable"),
++    (Class::TitleDemand, "the title's streaming"),
++    (Class::Required, "required"),
++];
++
++/// The class of `kind`'s memory; none for [`Kind::Shared`], which is not the
++/// card's own. Every kind is named, so a new kind has to be given a class.
++///
++/// Judgment calls: [`Kind::BeforeTwin`] is made only beside a card copy
++/// (`shadow`'s `card_make_before` returns at once without one), so it goes
++/// where the copy goes; [`Kind::Indirect`] and [`Kind::Scratch`] come from
++/// the card's own pools with no PC variant, so they are required, where
++/// larp's `Bind` pool is placeable; [`Kind::TiledTexture`] heaps are counted
++/// whole, their free tiles with them, so they are all the title's streaming.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn class(kind: Kind) -> Option<Class> {
++    match kind {
++        Kind::TextureBlockSpare
++        | Kind::TextureBlockSlack
++        | Kind::PagedSpare
++        | Kind::RtLeaseSpare
++        | Kind::UavPool
++        | Kind::AheadStore => Some(Class::Cache),
++        Kind::BufferCopy
++        | Kind::BufferCopyMapped
++        | Kind::BeforeTwin
++        | Kind::Window
++        | Kind::WindowMapped
++        | Kind::RtArena
++        | Kind::PagedTiles => Some(Class::Placeable),
++        Kind::TextureBlockUsed | Kind::TextureCommitted | Kind::TiledTexture => Some(Class::TitleDemand),
++        Kind::RenderTarget
++        | Kind::DepthTarget
++        | Kind::UavTexture
++        | Kind::TwinTexture
++        | Kind::AliasHeap
++        | Kind::AccelStructure
++        | Kind::RtScratch
++        | Kind::Scratch
++        | Kind::Indirect
++        | Kind::SwapChain
++        | Kind::DescriptorHeap
++        | Kind::Streamline
++        | Kind::External
++        | Kind::OtherMapped
++        | Kind::OtherLocal => Some(Class::Required),
++        Kind::Shared => None,
++    }
++}
++
++/// The live bytes of `samples` by class, with what of the card's use `used`
++/// no kind names (the report's "unaccounted", none when the kinds hold more)
++/// in [`Class::Required`]; and that part alone.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn by_class(samples: &[Sample; KINDS], used: u64) -> ([u64; 4], u64) {
++    let mut by = [0u64; CLASSES.len()];
++    for &(kind, _) in &NAMES {
++        if let Some(class) = class(kind) {
++            by[class as usize] += samples[kind as usize].live;
++        }
++    }
++    let unnamed = used.saturating_sub(local(samples));
++    by[Class::Required as usize] += unnamed;
++    (by, unnamed)
++}
++
++/// The card-budget line: `figures` are the planned budget, the system's
++/// budget, the card's use and the target (`crate::residency`), in bytes;
++/// `looks` the looks since the last line and those over the target;
++/// `passed` when the use has just passed the system's budget; `by` the
++/// classes and what no kind names ([`by_class`]; none while the ledger
++/// counts nothing); `untagged` the objects not counted ([`UNTAGGED`]).
++#[cfg_attr(not(windows), allow(dead_code))]
++fn class_text(figures: [u64; 4], looks: [u64; 2], passed: bool, by: Option<([u64; 4], u64)>, untagged: u64) -> String {
++    let [budget, system, used, target] = figures;
++    // (What no kind names is the report's "unaccounted" when that is not below zero.)
++    let classes = match by {
++        Some((by, unnamed)) => format!(
++            "{} (unaccounted {})",
++            CLASSES.iter().map(|&(c, name)| format!("{name} {}", mb(by[c as usize]))).collect::<Vec<_>>().join(", "),
++            mb(unnamed)
++        ),
++        None => "none (DARNER_CARD_LEDGER=0)".to_owned(),
++    };
++    let mut line = format!(
++        "card budget (DARNER_CARD_CLASSES), MB{}: target {} of {} (the system's {}), use {}, {} {} the target; by class: \
++         {classes}; since the last line {} of {} looks over the target",
++        if passed { ", as the use passes the system's budget" } else { "" },
++        mb(target),
++        mb(budget),
++        mb(system),
++        mb(used),
++        mb(used.abs_diff(target)),
++        if used > target { "over" } else { "under" },
++        looks[1],
++        looks[0]
++    );
++    if untagged > 0 {
++        line.push_str(&format!("; {untagged} objects not counted (no private data)"));
++    }
++    line.truncate(LINE - 1);
++    line
++}
++
++/// [`class_text`] of the ledger as it stands, for `crate::residency`'s
++/// card-budget line (`DARNER_CARD_CLASSES=1`): `figures` and `looks` as there.
++#[cfg(windows)]
++pub(crate) fn class_line(figures: [u64; 4], looks: [u64; 2], passed: bool) -> String {
++    let by = counting().then(|| by_class(&LEDGER.samples(), figures[2]));
++    class_text(figures, looks, passed, by, UNTAGGED.load(Relaxed))
++}
++
+ /// The report: the sums beside DXGI's figures, then the kinds that hold
+ /// something as "name MB (count)", largest first. Each line is under
+ /// [`LINE`] characters; kinds that do not fit in two lines are told as how
+@@ -1908,6 +2075,77 @@ mod tests {
+         assert_eq!(parse_mode(Some(OsStr::new(""))), Mode::Summary);
+     }
+ 
++    #[test]
++    fn every_kind_of_the_card_has_a_class_and_shared_none() {
++        for &(kind, name) in &NAMES {
++            assert_eq!(class(kind).is_none(), kind == Kind::Shared, "{name}");
++        }
++        // What the waste line says is held for later, asked for by no one, is a cache.
++        for (kind, asked) in WASTE {
++            if !asked {
++                assert_eq!(class(kind), Some(Class::Cache), "{}", NAMES[kind as usize].1);
++            }
++        }
++        for (i, (c, name)) in CLASSES.iter().enumerate() {
++            assert_eq!(*c as usize, i, "{name}");
++        }
++    }
++
++    #[test]
++    fn the_classes_add_up_to_the_use_with_what_no_kind_names_required() {
++        let l = Ledger::new();
++        l.add(Kind::TextureBlockUsed, 3000 * MIB);
++        l.add(Kind::TextureBlockSpare, 200 * MIB);
++        l.add(Kind::BufferCopy, 1000 * MIB);
++        l.add(Kind::RenderTarget, 2000 * MIB);
++        l.add(Kind::UavPool, 100 * MIB);
++        l.add(Kind::Shared, 5000 * MIB);
++        let s = l.samples();
++        let (by, unnamed) = by_class(&s, 7000 * MIB);
++        assert_eq!(by, [300 * MIB, 1000 * MIB, 3000 * MIB, 2700 * MIB]);
++        assert_eq!(unnamed, 700 * MIB);
++        // The shared kind is in no class: the classes are the card's use.
++        assert_eq!(by.iter().sum::<u64>(), 7000 * MIB);
++        // The kinds hold more than the use: nothing is added, and the sum is theirs.
++        let (by, unnamed) = by_class(&s, 1000 * MIB);
++        assert_eq!(unnamed, 0);
++        assert_eq!(by.iter().sum::<u64>(), local(&s));
++    }
++
++    #[test]
++    fn the_card_budget_line_tells_the_target_the_classes_and_the_looks() {
++        let by = Some(([300 * MIB, 1000 * MIB, 3000 * MIB, 2700 * MIB], 700 * MIB));
++        let line = class_text([16_384 * MIB, 16_384 * MIB, 7000 * MIB, 15_360 * MIB], [61, 0], false, by, 0);
++        assert_eq!(
++            line,
++            "card budget (DARNER_CARD_CLASSES), MB: target 15360 of 16384 (the system's 16384), use 7000, 8360 under the target; \
++             by class: cache 300, placeable 1000, the title's streaming 3000, required 2700 (unaccounted 700); since the last line \
++             0 of 61 looks over the target"
++        );
++        // Over the target, as the use passes the system's budget, with objects not counted.
++        let line = class_text([5116 * MIB, 5628 * MIB, 5700 * MIB, 4796 * MIB], [2, 2], true, by, 3);
++        assert!(
++            line.starts_with("card budget (DARNER_CARD_CLASSES), MB, as the use passes the system's budget: target 4796 of 5116 (the system's 5628),"),
++            "{line}"
++        );
++        assert!(line.contains(", use 5700, 904 over the target;"), "{line}");
++        assert!(line.contains("; since the last line 2 of 2 looks over the target;"), "{line}");
++        assert!(line.ends_with("; 3 objects not counted (no private data)"), "{line}");
++        // The ledger off: the figures alone.
++        let line = class_text([16_384 * MIB, 16_384 * MIB, 7000 * MIB, 15_360 * MIB], [1, 0], false, None, 0);
++        assert!(line.contains("; by class: none (DARNER_CARD_LEDGER=0);"), "{line}");
++        assert!(line.ends_with(" looks over the target"), "{line}");
++    }
++
++    #[test]
++    fn the_card_budget_line_is_under_400_characters_at_its_widest() {
++        let big = 9_999_999 * MIB;
++        let line = class_text([big; 4], [9_999_999_999; 2], true, Some(([big; 4], big)), 9_999_999_999);
++        assert!(line.len() < LINE, "{} characters: {line}", line.len());
++        // Nothing cut off.
++        assert!(line.ends_with("; 9999999999 objects not counted (no private data)"), "{line}");
++    }
++
+     #[cfg(windows)]
+     #[test]
+     fn pool_fill_line_formats_buckets_and_stays_under_line() {
+diff --git a/crates/darner-gpu/src/residency.rs b/crates/darner-gpu/src/residency.rs
+index 1e486338..47adb13b 100644
+--- a/crates/darner-gpu/src/residency.rs
++++ b/crates/darner-gpu/src/residency.rs
+@@ -1,6 +1,7 @@
+ //! Host-memory admission for speculative texture work and reusable upload storage, and the
+ //! placement ledger: which heap class the API reports for the host buffers the layer creates, and
+-//! which copies had to stay in system memory.
++//! which copies had to stay in system memory. With `DARNER_CARD_CLASSES=1` (off by default) it also
++//! writes larp's card-budget line ("The card's budget and its target" below); nothing decides from it.
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+@@ -341,6 +342,10 @@ pub(crate) fn texture_pressured() -> bool {
+ 
+ /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
+ pub(crate) fn refresh() {
++    // (Before the PC's figures: a failed sample of them does not stop the card's.)
++    if card_classes_on() {
++        card_look();
++    }
+     let Some(status) = memory_status() else { return };
+     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
+     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+@@ -452,6 +457,97 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
+     }
+ }
+ 
++// --- The card's budget and its target ---------------------------------------
++//
++// The system gives the process a budget of the card's own memory and does not refuse what goes past
++// it: it moves the excess into the PC's memory and the card reads it from there. larp v1.1.0 says so
++// with its runs (two on a card with a 7.1 GB budget had 11.8 and 13.6 GB in use when the device was
++// removed, `reference/larp/crates/larp-gpu/src/cardmem.rs:5-12`), and Darner's own small-card note
++// with one (an RTX 4050 Laptop 6 GB over its budget for the rest of a run, its shared use from 1.1 to
++// 4.9 GB in ten seconds: `host.rs` `small_card_headroom`). larp keeps one target under the budget,
++// the budget less a sixteenth of it and at least 256 MiB (`cardmem.rs:117-121, 133`), counts the
++// looks over it (170-173), and writes its account's line every 30 s and at once when the card's use
++// passes the system's budget, once until the use is back under it (`hostmem.rs:371-395`). Darner has
++// no one target: each planner keeps a line of its own (`shadow.rs` `copy_line`, `resource.rs`
++// `room`, `pool.rs` `card_target`, `resource/texres.rs` `target`, the small-card headroom), and no
++// line is written when the use passes the budget.
++//
++// `DARNER_CARD_CLASSES=1` (off by default) brings larp's target and line, told only: nothing decides
++// from them. Each `refresh` looks at the card (about twice a second from the sweep's clock,
++// `Host::sweep_every_ms`, and at each sweep), and the line gives the card ledger's kinds by larp's
++// four classes (`crate::cardledger::class_line`). The target is taken from Darner's planned budget
++// (`Host::video_memory`): larp's own with `DARNER_VRAM_BUDGET_MB` (larp's `--card-budget`) or on a
++// card of 7,680 MB and more, and under it by the small-card headroom (512 MB) on a smaller card
++// without that switch. The looks are refresh's, not one a frame as larp's: "N of M looks" is a
++// share of samples. Off, only the switch is read.
++
++/// Whether the card-budget line is written: `DARNER_CARD_CLASSES=1`.
++pub(crate) fn card_classes_on() -> bool {
++    crate::asked_for!("DARNER_CARD_CLASSES")
++}
++
++/// The least margin between the budget and the target (larp's `MARGIN_LEAST`).
++const CARD_MARGIN_LEAST: u64 = 256 * MIB;
++/// How often the card-budget line is written (larp's `EVERY`, `hostmem.rs:372`).
++const CARD_LINE_EVERY_MS: u64 = 30_000;
++
++/// The target under a budget of `budget` bytes: the budget less a sixteenth of it, at least
++/// [`CARD_MARGIN_LEAST`] (larp's `Figures::target`).
++fn card_target(budget: u64) -> u64 {
++    budget.saturating_sub((budget / 16).max(CARD_MARGIN_LEAST))
++}
++
++/// Whether a use of `used` bytes is over the target of a budget of `budget` (none with no budget).
++fn over_target(budget: u64, used: u64) -> bool {
++    budget != 0 && used > card_target(budget)
++}
++
++/// Whether the use passes the system's budget at this look: over it now (`over`), and not at the
++/// last look (`was`). A use that stays over is said once; back under, it is said again next time.
++fn passing(was: bool, over: bool) -> bool {
++    over && !was
++}
++
++/// Whether the line is due at `now` (ms) when it was last written at `written`: every
++/// [`CARD_LINE_EVERY_MS`], and at once as the use passes the system's budget.
++fn card_line_due(now: u64, written: u64, passed: bool) -> bool {
++    passed || now >= written.saturating_add(CARD_LINE_EVERY_MS)
++}
++
++/// Whether the card's use was over the system's budget at the last look.
++static CARD_OVER: AtomicBool = AtomicBool::new(false);
++/// When the line was last written ([`crate::host::coarse_ms`]).
++static CARD_WRITTEN: AtomicU64 = AtomicU64::new(0);
++/// The looks since the last line, and those over the target.
++static CARD_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// One look at the card's figures, and the line when it is due. Two threads call [`refresh`] (the
++/// sweep's and the submission's): the time of the line is taken with a compare-exchange, so a line
++/// is not written twice, and the looks are taken whole into it.
++fn card_look() {
++    // (Never makes the device: a look is no reason to.)
++    let Some(host) = crate::host::host_made() else { return };
++    let Some([budget, ..]) = host.video_memory() else { return };
++    let Some([[system, used, ..], _]) = host.video_memory_groups() else { return };
++    CARD_LOOKS[0].fetch_add(1, Ordering::Relaxed);
++    if over_target(budget, used) {
++        CARD_LOOKS[1].fetch_add(1, Ordering::Relaxed);
++    }
++    // (Swapped at every look, so that a use back under the budget is noted and the next pass said.)
++    let over = system != 0 && used > system;
++    let passed = passing(CARD_OVER.swap(over, Ordering::Relaxed), over);
++    let now = crate::host::coarse_ms();
++    let written = CARD_WRITTEN.load(Ordering::Relaxed);
++    if !card_line_due(now, written, passed) {
++        return;
++    }
++    if CARD_WRITTEN.compare_exchange(written, now, Ordering::Relaxed, Ordering::Relaxed).is_err() && !passed {
++        return;
++    }
++    let looks = CARD_LOOKS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
++    tracing::info!("{}", crate::cardledger::class_line([budget, system, used, card_target(budget)], looks, passed));
++}
++
+ // --- Where the copies went -------------------------------------------------
+ //
+ // The admission rules above decide how much host memory the layer may take. What the copy
+@@ -993,6 +1089,41 @@ mod tests {
+         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+     }
+ 
++    #[test]
++    fn the_card_target_is_the_budget_less_a_sixteenth_and_at_least_256_mib() {
++        assert_eq!(card_target(16 * GIB), 15_360 * MIB);
++        assert_eq!(card_target(8 * GIB), 7680 * MIB);
++        assert_eq!(card_target(4 * GIB), 3840 * MIB);
++        // Under 4 GiB a sixteenth is under 256 MiB: the margin is 256 MiB.
++        assert_eq!(card_target(2 * GIB), 1792 * MIB);
++        assert_eq!(card_target(GIB), 768 * MIB);
++        assert_eq!(card_target(100 * MIB), 0);
++        assert_eq!(card_target(0), 0);
++        assert!(over_target(8 * GIB, 7680 * MIB + 1));
++        assert!(!over_target(8 * GIB, 7680 * MIB));
++        // No budget, no target to be over.
++        assert!(!over_target(0, GIB));
++    }
++
++    #[test]
++    fn passing_the_budget_is_said_once_and_again_after_the_use_is_back_under() {
++        // As `card_look` does it: the flag swapped at every look.
++        let flag = AtomicBool::new(false);
++        let said: Vec<bool> = [false, true, true, false, true].iter().map(|&over| passing(flag.swap(over, Ordering::Relaxed), over)).collect();
++        assert_eq!(said, [false, true, false, false, true]);
++    }
++
++    #[test]
++    fn the_card_line_comes_every_30_s_and_at_once_as_the_use_passes_the_budget() {
++        assert!(!card_line_due(29_999, 0, false));
++        assert!(card_line_due(30_000, 0, false));
++        assert!(!card_line_due(59_999, 30_000, false));
++        assert!(card_line_due(1, 0, true));
++        assert!(card_line_due(30_001, 30_000, true));
++        // (No overflow at the end of the clock.)
++        assert!(card_line_due(u64::MAX, u64::MAX, false));
++    }
++
+     #[test]
+     fn host_texture_idle_follows_host_commit_not_only_the_card() {
+         assert_eq!(host_texture_idle_for(20 * GIB, 64 * GIB), None);
+
+From 1271784f852c68c4e976c3c4178dcd72a25f3241 Mon Sep 17 00:00:00 2001
+From: MasterWolf <masterwolf@noreply.git.gtahub.st>
+Date: Mon, 7 Dec 2026 00:09:35 +0100
+Subject: [PATCH 3/5] DARNER_CARD_CLASSES: count only card objects that refuse
+ private data; the re-arm and the line's taking in tested helpers; comments
+ corrected, larp credited
+
+Task: A11 (review of f1baa71).
+
+- cardledger.rs: the count of objects that refuse the ledger's private data
+  (UNTAGGED) took Shared objects too, whose bytes are missing from the PC's
+  figure, not from the card's "unaccounted" the card-budget line speaks of.
+  note_untagged counts the card's kinds only (tested); the line says "card
+  objects". The comments now give TextureCommitted's class as a judgment
+  call (larp's committed host textures are required, cardmem.rs:80-88; here
+  they are the title's streamed textures that no texture block takes), say
+  that with DARNER_TEXHEAP=1 the texheap textures show as required
+  (unaccounted), and credit larp.
+- residency.rs: card_look's re-arm and the compare-exchange that keeps two
+  threads from writing one line are now note_over and take_line, which it
+  calls, and the tests run them: the swap-only-when-over form, which never
+  re-arms, fails the re-arm test, and of two looks that read the same time
+  only the first takes the line (a plain store in place of the
+  compare-exchange fails that test). The section comment gives the target
+  as host.rs planned_budget makes it (by the system's budget, not the
+  card's size; the small-card headroom is DARNER_SMALL_CARD_HEADROOM_MB,
+  never below 2 GiB), the looks' rate with non-default sweep intervals, and
+  Streamline's existing warnings past the budget; refresh()'s doc names its
+  two callers.
+
+Untested still: the DXGI look and the COM refusal itself (needs a device).
+
+Ported from larp v1.1.0 (reference/larp/crates/larp-gpu/src/cardmem.rs,
+hostmem.rs; GPL-3.0-or-later).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/darner-gpu/src/cardledger.rs | 77 ++++++++++++++++++++-------
+ crates/darner-gpu/src/residency.rs  | 81 +++++++++++++++++++++--------
+ 2 files changed, 118 insertions(+), 40 deletions(-)
+
+diff --git a/crates/darner-gpu/src/cardledger.rs b/crates/darner-gpu/src/cardledger.rs
+index ac37ccb7..cbda312c 100644
+--- a/crates/darner-gpu/src/cardledger.rs
++++ b/crates/darner-gpu/src/cardledger.rs
+@@ -47,12 +47,18 @@
+ //! `reference/larp/crates/larp-gpu/src/cardmem.rs:49-90`): what is held to
+ //! save work, what has a place in the PC's memory instead, what the title
+ //! streams, and what is required; what no kind names ("unaccounted") goes
+-//! with the required, as in larp's line (`cardmem.rs:324-325`). Objects that
+-//! refuse the ledger's private data are counted too, switch on or off
+-//! ([`UNTAGGED`]): the refused notice takes their bytes out at once, so until
+-//! now they were in "unaccounted" with nothing to say so; larp counts them
+-//! and says so once (`hostmem.rs:168-169, 236-241`). It is still told only:
+-//! nothing decides from it.
++//! with the required, as in larp's line (`cardmem.rs:324-325`). So with
++//! `DARNER_TEXHEAP=1` the textures placed in `crate::texheap`'s heaps
++//! (targets and title-filled textures alike), which are not told here, show
++//! as required (unaccounted), where larp counts its texheap's pieces as the
++//! title's streaming (`cardmem.rs:78`). Card objects that refuse the
++//! ledger's private data are counted too, switch on or off ([`UNTAGGED`]):
++//! the refused notice takes their bytes out at once, so until now they were
++//! in "unaccounted" with nothing to say so; larp counts them and says so
++//! once (`hostmem.rs:168-169, 236-241`). It is still told only: nothing
++//! decides from it. Ported from larp v1.1.0
++//! (`reference/larp/crates/larp-gpu/src/cardmem.rs` and `hostmem.rs`;
++//! GPL-3.0-or-later).
+ 
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+@@ -921,17 +927,18 @@ mod object {
+             let notice = IUnknown::from_raw(notice.cast());
+             object.SetPrivateDataInterface(&KEY, &notice)
+         };
+-        // (Its bytes are gone with the notice, so into "unaccounted": counted,
+-        // and said once with `DARNER_CARD_CLASSES=1`.)
++        // (A card object's bytes are gone with the notice, so into
++        // "unaccounted": counted, and the first said with
++        // `DARNER_CARD_CLASSES=1`.)
+         if let Err(e) = refused
+-            && super::UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0
++            && super::note_untagged(&super::UNTAGGED, kind)
+             && crate::residency::card_classes_on()
+         {
+             tracing::warn!(
+                 hr = format_args!("{:#010x}", e.code().0),
+                 kind = super::NAMES[kind as usize].1,
+                 bytes,
+-                "card ledger: an object takes no private data and is not counted (said once; the card-budget line counts them)"
++                "card ledger: a card object takes no private data and is not counted (said once; the card-budget line counts them)"
+             );
+         }
+     }
+@@ -1417,11 +1424,20 @@ fn mb(bytes: u64) -> u64 {
+     bytes.saturating_add(1 << 19) >> 20
+ }
+ 
+-/// Objects that refused the ledger's private data since the start, so are
+-/// not counted: their bytes are in "unaccounted" (module comment).
++/// Card objects that refused the ledger's private data since the start, so
++/// are not counted: their bytes are in "unaccounted" (module comment).
+ #[cfg(windows)]
+ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+ 
++/// Counts in `untagged` an object of `kind` that refused the ledger's private
++/// data when it is the card's: a [`Kind::Shared`] one's bytes are missing from
++/// the PC's figure, not from the card's "unaccounted". True for the first so
++/// counted.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn note_untagged(untagged: &AtomicU64, kind: Kind) -> bool {
++    kind != Kind::Shared && untagged.fetch_add(1, Relaxed) == 0
++}
++
+ /// What may be done with a kind's memory when the use nears the budget, as
+ /// larp v1.1.0 classes its pools, in the order larp gives it up
+ /// (`reference/larp/crates/larp-gpu/src/cardmem.rs:49-63`). Told only here.
+@@ -1458,7 +1474,13 @@ const CLASSES: [(Class, &str); 4] = [
+ /// where the copy goes; [`Kind::Indirect`] and [`Kind::Scratch`] come from
+ /// the card's own pools with no PC variant, so they are required, where
+ /// larp's `Bind` pool is placeable; [`Kind::TiledTexture`] heaps are counted
+-/// whole, their free tiles with them, so they are all the title's streaming.
++/// whole, their free tiles with them, so they are all the title's streaming;
++/// [`Kind::TextureCommitted`] is the title's streaming, where larp's committed
++/// host textures (`Pool::Textures`, `hostmem.rs:62-66`) are required
++/// (`cardmem.rs:80-88`): larp places the title's streamed textures in its
++/// texheap's pieces, Darner (`DARNER_TEXHEAP` off by default) in texture
++/// blocks or, where a block does not take them, committed, so these are of
++/// the same sort as [`Kind::TextureBlockUsed`]'s.
+ #[cfg_attr(not(windows), allow(dead_code))]
+ fn class(kind: Kind) -> Option<Class> {
+     match kind {
+@@ -1516,7 +1538,9 @@ fn by_class(samples: &[Sample; KINDS], used: u64) -> ([u64; 4], u64) {
+ /// `looks` the looks since the last line and those over the target;
+ /// `passed` when the use has just passed the system's budget; `by` the
+ /// classes and what no kind names ([`by_class`]; none while the ledger
+-/// counts nothing); `untagged` the objects not counted ([`UNTAGGED`]).
++/// counts nothing; with `DARNER_TEXHEAP=1` texheap's textures are in what no
++/// kind names, module comment); `untagged` the card objects not counted
++/// ([`UNTAGGED`]).
+ #[cfg_attr(not(windows), allow(dead_code))]
+ fn class_text(figures: [u64; 4], looks: [u64; 2], passed: bool, by: Option<([u64; 4], u64)>, untagged: u64) -> String {
+     let [budget, system, used, target] = figures;
+@@ -1543,7 +1567,7 @@ fn class_text(figures: [u64; 4], looks: [u64; 2], passed: bool, by: Option<([u64
+         looks[0]
+     );
+     if untagged > 0 {
+-        line.push_str(&format!("; {untagged} objects not counted (no private data)"));
++        line.push_str(&format!("; {untagged} card objects not counted (no private data)"));
+     }
+     line.truncate(LINE - 1);
+     line
+@@ -2089,6 +2113,23 @@ mod tests {
+         for (i, (c, name)) in CLASSES.iter().enumerate() {
+             assert_eq!(*c as usize, i, "{name}");
+         }
++        // The judgment calls of `class`'s comment.
++        assert_eq!(class(Kind::TextureCommitted), class(Kind::TextureBlockUsed));
++        assert_eq!(class(Kind::TextureCommitted), Some(Class::TitleDemand));
++        assert_eq!(class(Kind::BeforeTwin), class(Kind::BufferCopy));
++        assert_eq!(class(Kind::Indirect), Some(Class::Required));
++    }
++
++    #[test]
++    fn only_card_objects_that_refuse_private_data_are_counted_and_the_first_said() {
++        let untagged = AtomicU64::new(0);
++        // A shared object's bytes are not the card's: not in the card-budget line's count.
++        assert!(!note_untagged(&untagged, Kind::Shared));
++        assert_eq!(untagged.load(Relaxed), 0);
++        assert!(note_untagged(&untagged, Kind::TextureCommitted));
++        assert!(!note_untagged(&untagged, Kind::RenderTarget));
++        assert!(!note_untagged(&untagged, Kind::Shared));
++        assert_eq!(untagged.load(Relaxed), 2);
+     }
+ 
+     #[test]
+@@ -2122,7 +2163,7 @@ mod tests {
+              by class: cache 300, placeable 1000, the title's streaming 3000, required 2700 (unaccounted 700); since the last line \
+              0 of 61 looks over the target"
+         );
+-        // Over the target, as the use passes the system's budget, with objects not counted.
++        // Over the target, as the use passes the system's budget, with card objects not counted.
+         let line = class_text([5116 * MIB, 5628 * MIB, 5700 * MIB, 4796 * MIB], [2, 2], true, by, 3);
+         assert!(
+             line.starts_with("card budget (DARNER_CARD_CLASSES), MB, as the use passes the system's budget: target 4796 of 5116 (the system's 5628),"),
+@@ -2130,7 +2171,7 @@ mod tests {
+         );
+         assert!(line.contains(", use 5700, 904 over the target;"), "{line}");
+         assert!(line.contains("; since the last line 2 of 2 looks over the target;"), "{line}");
+-        assert!(line.ends_with("; 3 objects not counted (no private data)"), "{line}");
++        assert!(line.ends_with("; 3 card objects not counted (no private data)"), "{line}");
+         // The ledger off: the figures alone.
+         let line = class_text([16_384 * MIB, 16_384 * MIB, 7000 * MIB, 15_360 * MIB], [1, 0], false, None, 0);
+         assert!(line.contains("; by class: none (DARNER_CARD_LEDGER=0);"), "{line}");
+@@ -2143,7 +2184,7 @@ mod tests {
+         let line = class_text([big; 4], [9_999_999_999; 2], true, Some(([big; 4], big)), 9_999_999_999);
+         assert!(line.len() < LINE, "{} characters: {line}", line.len());
+         // Nothing cut off.
+-        assert!(line.ends_with("; 9999999999 objects not counted (no private data)"), "{line}");
++        assert!(line.ends_with("; 9999999999 card objects not counted (no private data)"), "{line}");
+     }
+ 
+     #[cfg(windows)]
+diff --git a/crates/darner-gpu/src/residency.rs b/crates/darner-gpu/src/residency.rs
+index 47adb13b..2237913a 100644
+--- a/crates/darner-gpu/src/residency.rs
++++ b/crates/darner-gpu/src/residency.rs
+@@ -340,7 +340,8 @@ pub(crate) fn texture_pressured() -> bool {
+     COMMIT_PRESSURED.load(Ordering::Relaxed)
+ }
+ 
+-/// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
++/// Called about twice a second from the sweep's clock (`Host::sweep_every_ms`, with the default
++/// sweep intervals) and by each sweep (`sweep_pass`). A failed sample keeps the last good state.
+ pub(crate) fn refresh() {
+     // (Before the PC's figures: a failed sample of them does not stop the card's.)
+     if card_classes_on() {
+@@ -470,16 +471,21 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
+ // passes the system's budget, once until the use is back under it (`hostmem.rs:371-395`). Darner has
+ // no one target: each planner keeps a line of its own (`shadow.rs` `copy_line`, `resource.rs`
+ // `room`, `pool.rs` `card_target`, `resource/texres.rs` `target`, the small-card headroom), and no
+-// line is written when the use passes the budget.
++// line of its own each time the use passes the system's budget (only Streamline's warnings when
++// DLSS records or frame generation is set past it, `streamline.rs` `evaluate`, `present_begins`).
+ //
+ // `DARNER_CARD_CLASSES=1` (off by default) brings larp's target and line, told only: nothing decides
+-// from them. Each `refresh` looks at the card (about twice a second from the sweep's clock,
+-// `Host::sweep_every_ms`, and at each sweep), and the line gives the card ledger's kinds by larp's
+-// four classes (`crate::cardledger::class_line`). The target is taken from Darner's planned budget
+-// (`Host::video_memory`): larp's own with `DARNER_VRAM_BUDGET_MB` (larp's `--card-budget`) or on a
+-// card of 7,680 MB and more, and under it by the small-card headroom (512 MB) on a smaller card
+-// without that switch. The looks are refresh's, not one a frame as larp's: "N of M looks" is a
+-// share of samples. Off, only the switch is read.
++// from them. Each `refresh` looks at the card (with the default sweep intervals about twice a second
++// from the sweep's clock, `Host::sweep_every_ms`, and at each sweep; with `DARNER_SWEEP_EVERY_MS` at
++// or under `DARNER_SWEEP_PRESSED_MS`, only at each sweep, at most once a second), and the line gives
++// the card ledger's kinds by larp's four classes (`crate::cardledger::class_line`). The target is
++// taken from Darner's planned budget (`Host::video_memory`, `host.rs` `planned_budget`): larp's own
++// with `DARNER_VRAM_BUDGET_MB` (larp's `--card-budget`; at least 2,048 MB here) or when the system's
++// budget is 7,680 MB or more; under a smaller budget the small-card headroom
++// (`DARNER_SMALL_CARD_HEADROOM_MB`, 512 MB by default, 0 off) comes off it first, never below 2 GiB.
++// The looks are refresh's, not one a frame as larp's: "N of M looks" is a share of samples. Off,
++// only the switch is read. Ported from larp v1.1.0 (`reference/larp/crates/larp-gpu/src/cardmem.rs`
++// and `hostmem.rs`; GPL-3.0-or-later).
+ 
+ /// Whether the card-budget line is written: `DARNER_CARD_CLASSES=1`.
+ pub(crate) fn card_classes_on() -> bool {
+@@ -514,6 +520,22 @@ fn card_line_due(now: u64, written: u64, passed: bool) -> bool {
+     passed || now >= written.saturating_add(CARD_LINE_EVERY_MS)
+ }
+ 
++/// Notes in `flag` whether the use is over the system's budget at this look (`over`), and says
++/// whether it passes it now ([`passing`]). Swapped at every look, so that a use back under the
++/// budget is noted and the next pass said.
++fn note_over(flag: &AtomicBool, over: bool) -> bool {
++    passing(flag.swap(over, Ordering::Relaxed), over)
++}
++
++/// Whether this look writes the line at `now` (ms), having read `was` in `written`: when it is due
++/// ([`card_line_due`]) and this look takes the time in `written` with a compare-exchange, so that
++/// of two looks that read the same time one writes the line; a look that passes the system's
++/// budget writes it whatever the other does.
++fn take_line(written: &AtomicU64, was: u64, now: u64, passed: bool) -> bool {
++    card_line_due(now, was, passed)
++        && (written.compare_exchange(was, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() || passed)
++}
++
+ /// Whether the card's use was over the system's budget at the last look.
+ static CARD_OVER: AtomicBool = AtomicBool::new(false);
+ /// When the line was last written ([`crate::host::coarse_ms`]).
+@@ -522,8 +544,8 @@ static CARD_WRITTEN: AtomicU64 = AtomicU64::new(0);
+ static CARD_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
+ /// One look at the card's figures, and the line when it is due. Two threads call [`refresh`] (the
+-/// sweep's and the submission's): the time of the line is taken with a compare-exchange, so a line
+-/// is not written twice, and the looks are taken whole into it.
++/// sweep's and the submission's): the time of the line is taken with a compare-exchange
++/// ([`take_line`]), so a line is not written twice, and the looks are taken whole into it.
+ fn card_look() {
+     // (Never makes the device: a look is no reason to.)
+     let Some(host) = crate::host::host_made() else { return };
+@@ -533,15 +555,8 @@ fn card_look() {
+     if over_target(budget, used) {
+         CARD_LOOKS[1].fetch_add(1, Ordering::Relaxed);
+     }
+-    // (Swapped at every look, so that a use back under the budget is noted and the next pass said.)
+-    let over = system != 0 && used > system;
+-    let passed = passing(CARD_OVER.swap(over, Ordering::Relaxed), over);
+-    let now = crate::host::coarse_ms();
+-    let written = CARD_WRITTEN.load(Ordering::Relaxed);
+-    if !card_line_due(now, written, passed) {
+-        return;
+-    }
+-    if CARD_WRITTEN.compare_exchange(written, now, Ordering::Relaxed, Ordering::Relaxed).is_err() && !passed {
++    let passed = note_over(&CARD_OVER, system != 0 && used > system);
++    if !take_line(&CARD_WRITTEN, CARD_WRITTEN.load(Ordering::Relaxed), crate::host::coarse_ms(), passed) {
+         return;
+     }
+     let looks = CARD_LOOKS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+@@ -1107,10 +1122,32 @@ mod tests {
+ 
+     #[test]
+     fn passing_the_budget_is_said_once_and_again_after_the_use_is_back_under() {
+-        // As `card_look` does it: the flag swapped at every look.
++        // `card_look`'s own step: the flag swapped at every look. (Swapped only when over, as
++        // `over && !flag.swap(..)` would, it stays set under the budget and the last is not said.)
+         let flag = AtomicBool::new(false);
+-        let said: Vec<bool> = [false, true, true, false, true].iter().map(|&over| passing(flag.swap(over, Ordering::Relaxed), over)).collect();
++        let said: Vec<bool> = [false, true, true, false, true].iter().map(|&over| note_over(&flag, over)).collect();
+         assert_eq!(said, [false, true, false, false, true]);
++        assert!(flag.load(Ordering::Relaxed));
++    }
++
++    #[test]
++    fn the_card_line_is_taken_by_one_look_and_at_once_as_the_use_passes_the_budget() {
++        let written = AtomicU64::new(0);
++        assert!(!take_line(&written, 0, 29_999, false));
++        assert_eq!(written.load(Ordering::Relaxed), 0);
++        // Two looks (the sweep's thread and the submission's) read 0 and are due at once: the
++        // first takes the line, the second finds the time taken and writes none.
++        assert!(take_line(&written, 0, 30_000, false));
++        assert_eq!(written.load(Ordering::Relaxed), 30_000);
++        assert!(!take_line(&written, 0, 30_000, false));
++        // The one that passes the system's budget writes it all the same.
++        assert!(take_line(&written, 0, 30_000, true));
++        // Read again: not due until 30 s later, or as the use passes the budget.
++        assert!(!take_line(&written, 30_000, 59_999, false));
++        assert!(take_line(&written, 30_000, 30_001, true));
++        assert_eq!(written.load(Ordering::Relaxed), 30_001);
++        assert!(take_line(&written, 30_001, 60_001, false));
++        assert_eq!(written.load(Ordering::Relaxed), 60_001);
+     }
+ 
+     #[test]
+
+From 9ff97e2746a32dde6491175d59c281fc0e1a81b2 Mon Sep 17 00:00:00 2001
+From: MasterWolf <masterwolf@noreply.git.gtahub.st>
+Date: Mon, 7 Dec 2026 00:09:35 +0100
+Subject: [PATCH 4/5] DARNER_CARD_CLASSES: say which threads look at the card
+ (comments only)
+
+refresh calls card_look on the submitting thread (Host::sweep_every_ms, and
+sweep_pass by default); the sweep's own thread calls it too only with
+DARNER_SWEEP_OFF_THREAD=1. The doc and a test comment said two threads always
+did. No code change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/darner-gpu/src/residency.rs | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/crates/darner-gpu/src/residency.rs b/crates/darner-gpu/src/residency.rs
+index 2237913a..3e26c172 100644
+--- a/crates/darner-gpu/src/residency.rs
++++ b/crates/darner-gpu/src/residency.rs
+@@ -543,9 +543,9 @@ static CARD_WRITTEN: AtomicU64 = AtomicU64::new(0);
+ /// The looks since the last line, and those over the target.
+ static CARD_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
+-/// One look at the card's figures, and the line when it is due. Two threads call [`refresh`] (the
+-/// sweep's and the submission's): the time of the line is taken with a compare-exchange
+-/// ([`take_line`]), so a line is not written twice, and the looks are taken whole into it.
++/// One look at the card's figures, and the line when it is due. [`refresh`] calls it on the
++/// submitting thread (and on the sweep's own, with `DARNER_SWEEP_OFF_THREAD=1`): the line's time
++/// is taken with a compare-exchange ([`take_line`]), so it is written once, with the looks whole.
+ fn card_look() {
+     // (Never makes the device: a look is no reason to.)
+     let Some(host) = crate::host::host_made() else { return };
+@@ -1135,8 +1135,8 @@ mod tests {
+         let written = AtomicU64::new(0);
+         assert!(!take_line(&written, 0, 29_999, false));
+         assert_eq!(written.load(Ordering::Relaxed), 0);
+-        // Two looks (the sweep's thread and the submission's) read 0 and are due at once: the
+-        // first takes the line, the second finds the time taken and writes none.
++        // Two looks (with DARNER_SWEEP_OFF_THREAD=1, the sweep's thread and the submitting one)
++        // read 0 and are due at once: the first takes the line, the second finds it taken.
+         assert!(take_line(&written, 0, 30_000, false));
+         assert_eq!(written.load(Ordering::Relaxed), 30_000);
+         assert!(!take_line(&written, 0, 30_000, false));
+
+From d3e82a575f60598bf6cc1aff764467eb6b343822 Mon Sep 17 00:00:00 2001
+From: hingeowl <hingeowl@protonmail.com>
+Date: Sun, 6 Dec 2026 18:00:46 -0700
+Subject: [PATCH 5/5] mnk: keep real elapsed seconds as velocity divisor, cap
+ only smoothing weight
+
+---
+ crates/darner-hle/src/modules/mnk.rs | 22 ++++++++++++++++------
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/crates/darner-hle/src/modules/mnk.rs b/crates/darner-hle/src/modules/mnk.rs
+index 8722989f..9dac390a 100644
+--- a/crates/darner-hle/src/modules/mnk.rs
++++ b/crates/darner-hle/src/modules/mnk.rs
+@@ -448,8 +448,8 @@ impl Mouse {
+             self.stick = [0.0; 2];
+             return;
+         }
+-        let seconds = elapsed.as_secs_f32().clamp(0.001, 0.05);
+-        let weight = 1.0 - (-seconds / 0.020).exp();
++        let seconds = elapsed.as_secs_f32().max(0.001);
++        let weight = 1.0 - (-seconds.min(0.05) / 0.020).exp();
+         // Filter velocity before limiting it. Clamping bursts first loses motion at low FPS.
+         for (v, d) in self
+             .velocity
+@@ -701,10 +701,20 @@ DpadDown = wheeldown",
+         m.update_look([5, -5], start, Duration::ZERO, 0.135);
+         assert!(m.stick[0].is_finite() && m.stick[1].is_finite());
+         assert!(m.stick[0] > 0.0 && m.stick[1] > 0.0);
+-        // Large stall elapsed time is clamped to 50 ms so motion stays responsive and finite.
+-        let mut m2 = Mouse::default();
+-        m2.update_look([10, 0], start, Duration::from_secs(5), 0.135);
+-        assert!(m2.stick[0].is_finite() && m2.stick[0] > 0.24);
++        // Steady 250 px/s across a delayed 80 ms poll preserves exact velocity without surging.
++        let mut steady = Mouse::default();
++        let mut t = start;
++        for _ in 0..32 {
++            t += Duration::from_millis(8);
++            steady.update_look([2, 0], t, Duration::from_millis(8), 0.135);
++        }
++        let baseline_x = steady.stick[0];
++        t += Duration::from_millis(80);
++        steady.update_look([20, 0], t, Duration::from_millis(80), 0.135);
++        assert!((steady.stick[0] - baseline_x).abs() < 1e-4);
++        t += Duration::from_millis(8);
++        steady.update_look([2, 0], t, Duration::from_millis(8), 0.135);
++        assert!((steady.stick[0] - baseline_x).abs() < 1e-4);
+     }
+ 
+     #[test]

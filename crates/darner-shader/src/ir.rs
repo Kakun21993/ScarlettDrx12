@@ -871,12 +871,15 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // it and narrowed from it are empty, SCC of such a narrowing is clear), along the branches
     // that decides; a chain of decided branches that comes back to where it was, knowing the
     // same, never ends. A loop whose way out is not decided so ends as the program's scalars
-    // say, the same with lanes as without, unless the region brings a lane's value into the
-    // scalars (`v_readfirstlane` / `v_readlane`): an inactive lane's old contents may then
-    // keep it turning as far as the watchdog where any other value would have ended it. Only
-    // in such a region does a reachable cycle without a proven exit keep the guard. (Keeping
-    // it around every loop left the 32-lane forms of programs with ordinary loops out: the
-    // player could not swim and boats sank near the player, #1914.)
+    // say, the same with lanes as without, unless a lane's value brought into the scalars in
+    // the region (`v_readfirstlane` / `v_readlane`) decides a branch of it: an inactive lane's
+    // old contents may then keep it turning as far as the watchdog where any other value would
+    // have ended it. Only in such a region does a reachable cycle without a proven exit keep
+    // the guard. (Keeping it around every loop left the 32-lane forms of programs with
+    // ordinary loops out: the player could not swim and boats sank near the player, #1914.
+    // Keeping it in every region with a lane read kept the raster classification's prefix
+    // sums over the group's waves folded or wave-wide, though their lane reads decide none
+    // of their branches.)
     let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
         use std::collections::{BTreeMap, BTreeSet};
         // (dwords known to hold no lane, SCC values known)
@@ -1046,11 +1049,48 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
             false
         };
-        let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
-            p.blocks[x].insts.iter().any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
+        let lane_read = |i: &Inst| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane");
+        // The values a lane read of the region reaches: through any instruction or join that
+        // reads one, and, once a scalar or memory store takes one, through every scalar load
+        // of the region (the store may be read back).
+        let mut steered: HashSet<Value> = HashSet::new();
+        let mut loads_too = false;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for x in (0..n).filter(|&x| inside[x]) {
+                let block = &p.blocks[x];
+                for phi in &block.phis {
+                    if phi.args.iter().any(|a| steered.contains(a)) {
+                        changed |= steered.insert(phi.value);
+                    }
+                }
+                for inst in &block.insts {
+                    let name = inst.name();
+                    let reached = lane_read(inst)
+                        || inst.reads.iter().any(|r| steered.contains(&r.1))
+                        || loads_too && (name.starts_with("s_load") || name.starts_with("s_buffer_load"));
+                    if !reached {
+                        continue;
+                    }
+                    if inst.writes.is_empty() && !matches!(inst.fields, Fields::Sopp { .. }) {
+                        changed |= !loads_too;
+                        loads_too = true;
+                    }
+                    for w in &inst.writes {
+                        changed |= steered.insert(w.1);
+                    }
+                }
+            }
+        }
+        // Whether such a value decides a way through the region: a branch (or a jump to a
+        // register) that reads one.
+        let lanes_steer = (0..n).filter(|&x| inside[x]).any(|x| {
+            matches!(p.blocks[x].exit, Exit::Branch { .. } | Exit::Indirect)
+                && p.blocks[x].insts.last().is_some_and(|last| last.reads.iter().any(|r| steered.contains(&r.1)))
         });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+        decided_cycle(start.clone()) || lanes_steer && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -2099,6 +2139,41 @@ mod tests {
         ], &[]);
         for deep in [false, true] {
             assert_eq!(skips(&without_skips(&counted, deep).expect("a counted loop ends")), 0);
+        }
+    }
+
+    /// A lane's value read in the region keeps the skip only where it decides a way through
+    /// the region (directly, through joins, or stored and loaded back). Read for the lanes
+    /// alone it cannot keep a scalar-counted loop turning: the skip is left out, as for the
+    /// prefix sum over the group's waves in the raster classification's three programs
+    /// (eae3498e6553afa8, 67353810417f6c19, 4e9b58cc637d9272), whose loops are bounded by scalar
+    /// counters and whose skips kept them folded or wave-wide.
+    #[test]
+    fn a_lane_read_keeps_the_skip_only_where_its_value_steers_a_branch() {
+        const READ: u32 = 0x7E0E_0500; // v_readfirstlane_b32 s7, v0
+        const COUNT: [u32; 3] = [
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0x8106_8106, // s_add_i32 s6, s6, 1
+            0xBF03_0006, // s_cmp_ge_i32 s6, s0
+        ];
+        const AGAIN: u32 = 0xBF84_FFFD; // s_cbranch_scc0 to the increment
+        // read for the lanes only (v_mov_b32 v1, s7)
+        let beside = skip(&[&[READ, 0x7E02_0207][..], &COUNT, &[AGAIN]].concat(), &[]);
+        // the loop's bound (s_cmp_ge_i32 s6, s7)
+        let bound = skip(&[READ, COUNT[0], COUNT[1], 0xBF03_0706, AGAIN], &[]);
+        // stored and loaded back as the bound (s_store_dword s7, s[2:3], 0;
+        // s_load_dword s9, s[2:3], 0; s_waitcnt lgkmcnt(0); s_cmp_ge_i32 s6, s9)
+        let stored = skip(
+            &[
+                READ, 0xF440_01C1, 0xFA00_0000, 0xF400_0241, 0xFA00_0000, 0xBF8C_C07F, COUNT[0], COUNT[1],
+                0xBF03_0906, AGAIN,
+            ],
+            &[],
+        );
+        for deep in [false, true] {
+            assert_eq!(skips(&without_skips(&beside, deep).expect("the lane steers nothing")), 0);
+            assert!(without_skips(&bound, deep).is_none());
+            assert!(without_skips(&stored, deep).is_none());
         }
     }
 

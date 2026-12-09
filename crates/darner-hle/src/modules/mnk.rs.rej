@@ -1,0 +1,37 @@
+diff a/crates/darner-hle/src/modules/mnk.rs b/crates/darner-hle/src/modules/mnk.rs	(rejected hunks)
+@@ -448,8 +448,8 @@ impl Mouse {
+             self.stick = [0.0; 2];
+             return;
+         }
+-        let seconds = elapsed.as_secs_f32().clamp(0.001, 0.05);
+-        let weight = 1.0 - (-seconds / 0.020).exp();
++        let seconds = elapsed.as_secs_f32().max(0.001);
++        let weight = 1.0 - (-seconds.min(0.05) / 0.020).exp();
+         // Filter velocity before limiting it. Clamping bursts first loses motion at low FPS.
+         for (v, d) in self
+             .velocity
+@@ -701,10 +701,20 @@ DpadDown = wheeldown",
+         m.update_look([5, -5], start, Duration::ZERO, 0.135);
+         assert!(m.stick[0].is_finite() && m.stick[1].is_finite());
+         assert!(m.stick[0] > 0.0 && m.stick[1] > 0.0);
+-        // Large stall elapsed time is clamped to 50 ms so motion stays responsive and finite.
+-        let mut m2 = Mouse::default();
+-        m2.update_look([10, 0], start, Duration::from_secs(5), 0.135);
+-        assert!(m2.stick[0].is_finite() && m2.stick[0] > 0.24);
++        // Steady 250 px/s across a delayed 80 ms poll preserves exact velocity without surging.
++        let mut steady = Mouse::default();
++        let mut t = start;
++        for _ in 0..32 {
++            t += Duration::from_millis(8);
++            steady.update_look([2, 0], t, Duration::from_millis(8), 0.135);
++        }
++        let baseline_x = steady.stick[0];
++        t += Duration::from_millis(80);
++        steady.update_look([20, 0], t, Duration::from_millis(80), 0.135);
++        assert!((steady.stick[0] - baseline_x).abs() < 1e-4);
++        t += Duration::from_millis(8);
++        steady.update_look([2, 0], t, Duration::from_millis(8), 0.135);
++        assert!((steady.stick[0] - baseline_x).abs() < 1e-4);
+     }
+ 
+     #[test]
