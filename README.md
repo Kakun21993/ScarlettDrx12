@@ -1,6 +1,7 @@
 # Darner-Against-Larp
 
 this fork have fixes:
+
 **-Enable `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` with `SetMaximumFrameLatency(1)` and bounded waitable sync in `host.rs` (excluding frame-generation proxies).**
 
 **-Implement high-resolution waitable timer (`CreateWaitableTimerExW`) and `QueryPerformanceCounter` pacing with a `<= 0.5 ms` spin-loop in `frame.rs`.**
