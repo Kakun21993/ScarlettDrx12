@@ -28,6 +28,7 @@ pub struct Record<'a> {
 
 impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
+    #[must_use]
     pub fn unpack(&self) -> Option<Vec<u8>> {
         let mut state = zlib_rs::Inflate::new(false, 15);
         let mut out = Vec::new();
@@ -81,6 +82,7 @@ impl Record<'_> {
 
 /// An SGD5 file, or a file holding one (an archive: records are found by
 /// their marker, so no index is needed).
+#[must_use]
 pub fn is_sgd5(file: &[u8]) -> bool {
     memchr::memmem::find(file, MAGIC).is_some()
 }

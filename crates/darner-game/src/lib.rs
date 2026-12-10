@@ -139,6 +139,7 @@ pub struct StreamPager {
 impl KnownBuild {
     /// The places of the title's code the layer hooks in this build
     /// (`hooks`), if the table has the build.
+    #[must_use]
     pub fn hooks(&self) -> Option<&'static hooks::Hooks> {
         hooks::hooks(self.blake3)
     }
@@ -406,6 +407,7 @@ pub struct PackageCheck {
 }
 
 /// Checks the build's required files in the package folder `dir`.
+#[must_use]
 pub fn check_package(build: &'static KnownBuild, dir: &std::path::Path) -> PackageCheck {
     let mut check = PackageCheck::default();
     for file in build.required_files {
@@ -423,6 +425,7 @@ pub fn check_package(build: &'static KnownBuild, dir: &std::path::Path) -> Packa
 }
 
 /// Looks up a build by the BLAKE3 hash of its executable.
+#[must_use]
 pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
     KNOWN_BUILDS
         .iter()
@@ -946,7 +949,7 @@ mod tests {
             }
             if let Some(heap) = build.graphics_heap {
                 // Whole 64 KiB pages below 4 GiB, the twin's part not empty.
-                assert!(heap.prefix < heap.total && heap.total <= u32::MAX as usize, "{heap:?}");
+                assert!(heap.prefix < heap.total && u32::try_from(heap.total).is_ok(), "{heap:?}");
                 assert!(heap.total.is_multiple_of(64 << 10) && heap.prefix.is_multiple_of(64 << 10), "{heap:?}");
             }
             if let Some(fp) = build.first_person {

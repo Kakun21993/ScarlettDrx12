@@ -10,13 +10,12 @@ use anyhow::{Context, Result};
 
 fn sanitize_text(input: &str) -> String {
     let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
+    if let Ok(user) = std::env::var("USERNAME")
+        && user.len() >= 2 {
             out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
             out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
             out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
         }
-    }
     out
 }
 
@@ -40,7 +39,7 @@ fn crc32(data: &[u8]) -> u32 {
 /// in U+FFFD for it.
 fn decode_text(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
-        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        let words = rest.as_chunks::<2>().0.iter().map(|c| word([c[0], c[1]]));
         let mut text: String = char::decode_utf16(words)
             .map(|c| c.unwrap_or('\u{FFFD}'))
             .collect();
@@ -184,11 +183,10 @@ pub fn run() -> Result<()> {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
-                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log"))
+                    && let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
                         add_file(format!("logs/{name}"), &p);
                     }
-                }
             }
         }
     }
@@ -340,7 +338,7 @@ mod place_tests {
         let elsewhere = root.join("mine.ini");
         std::fs::write(&elsewhere, "d").unwrap();
         let given = format!(" {} ", elsewhere.display());
-        assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere.clone()));
+        assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere));
         // A path given that is not there: darner goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
         assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
@@ -356,7 +354,7 @@ mod place_tests {
         let user = PathBuf::from("U:/AppData/Local/darner/data");
         assert_eq!(
             data_dirs(Some(user.clone()), false, root),
-            vec![("data", user.clone()), ("data-beside-darner", root.join("data"))]
+            vec![("data", user), ("data-beside-darner", root.join("data"))]
         );
         let set = PathBuf::from("D:/saves");
         assert_eq!(data_dirs(Some(set.clone()), true, root), vec![("data", set)]);

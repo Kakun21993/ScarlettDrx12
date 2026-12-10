@@ -3,6 +3,116 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+/// Asks NVIDIA's driver for the discrete card on a hybrid (Optimus) laptop: the
+/// driver looks for this export in the process's executable when it loads.
+/// build.rs exports it (an executable exports nothing by itself), as it does
+/// `D3D12SDKVersion`.
+#[cfg(windows)]
+// SAFETY: Exported symbol read by the NVIDIA graphics driver loader at process startup to select the discrete GPU.
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static NvOptimusEnablement: u32 = 1;
+
+/// AMD's (`PowerXpress` / switchable graphics) equivalent of [`NvOptimusEnablement`].
+#[cfg(windows)]
+// SAFETY: Exported symbol read by the AMD graphics driver loader at process startup to select the discrete GPU.
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
+
+/// The process-wide settings every command but a look at the help gets: the 1 ms
+/// timer for as long as `main` runs, the scheduling boost, and a working-set trim
+/// for after shader work. `darner_hle::runtime::use_console_timers` makes the same
+/// timer and throttling requests again when a title starts (each request is
+/// counted by Windows, so asking twice is harmless).
+#[cfg(windows)]
+mod win_runtime {
+    use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+        SetPriorityClass, SetProcessInformation,
+    };
+
+    /// Holds a 1 ms system timer resolution until dropped.
+    pub struct TimerResolutionGuard;
+
+    impl TimerResolutionGuard {
+        pub(super) fn lock_1ms() -> Self {
+            // SAFETY: timeBeginPeriod(1) takes a scalar period value with no pointers.
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            Self
+        }
+    }
+
+    impl Drop for TimerResolutionGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the 1 ms timer resolution acquired in lock_1ms.
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+
+    /// Above-normal priority class and no execution-speed throttling, honouring the
+    /// same opt-outs as `darner_hle::runtime::use_console_timers`:
+    /// `DARNER_PROCESS_PRIORITY=normal` (or `0`) keeps the priority it was started
+    /// with, and `DARNER_EFFICIENCY_MODE=1` leaves execution speed to Windows.
+    pub fn boost_process_scheduling() {
+        let priority_normal = std::env::var_os("DARNER_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0");
+        let efficiency = std::env::var_os("DARNER_EFFICIENCY_MODE").is_some_and(|v| v == "1");
+        // SAFETY: GetCurrentProcess() returns a valid pseudo-handle for the current process
+        // that never needs closing; SetPriorityClass only takes it and a scalar class.
+        unsafe {
+            let process = GetCurrentProcess();
+            if !priority_normal {
+                SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS);
+            }
+        }
+        if efficiency {
+            return;
+        }
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // SAFETY: GetCurrentProcess() returns a valid pseudo-handle for the current process,
+        // and `state` is a live PROCESS_POWER_THROTTLING_STATE whose exact size is passed;
+        // Windows only reads it during the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+
+    /// Hands the pages the shader work touched back to Windows (they come back on
+    /// the next touch). Not with `DARNER_KEEP_RAM_GB`, whose hard working-set
+    /// minimum the user asked for (`play::keep_ram`).
+    pub fn trim_working_set() {
+        if std::env::var_os("DARNER_KEEP_RAM_GB").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        // SAFETY: GetCurrentProcess() returns the current process pseudo-handle, and passing
+        // usize::MAX for both min and max working set sizes instructs Windows to trim unused
+        // physical pages without altering virtual allocations or raising exceptions on failure.
+        unsafe {
+            let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        }
+    }
+}
+
+// Global mimalloc allocator is registered once in `darner-gpu` so the binary
+// and all workspace crates share it without a duplicate `#[global_allocator]` symbol.
 // (the port source's `agility` is left out: Darner's `match_d3d12_core` below picks the runtime and exports
 // the same two symbols.)
 #[cfg(windows)]
@@ -106,7 +216,7 @@ use darner_core::i18n;
 pub static D3D12SDKVersion: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(614);
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
-/// `1.<sdk>.<patch>.0`, e.g. 1.614.1.0): from the file's VS_FIXEDFILEINFO.
+/// `1.<sdk>.<patch>.0`, e.g. 1.614.1.0): from the file's `VS_FIXEDFILEINFO`.
 fn agility_version(dll: &[u8]) -> Option<u32> {
     let signature = 0xFEEF_04BD_u32.to_le_bytes();
     let at = dll.windows(4).position(|w| w == signature)?;
@@ -161,7 +271,7 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
 /// unreadable (Windows older than 10 2004 reads no `D3D12SDKVersion`), 4.
 #[cfg(windows)]
 fn os_runtime() -> u32 {
-    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+    let system = std::env::var_os("SystemRoot").map_or_else(|| r"C:\Windows".into(), std::path::PathBuf::from);
     std::fs::read(system.join("System32").join("D3D12Core.dll"))
         .ok()
         .and_then(|dll| exported_sdk_version(&dll))
@@ -191,7 +301,7 @@ pub(crate) fn windows_build() -> Option<u32> {
     }
     let mut info = OsVersionInfo { size: size_of::<OsVersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, service_pack: [0; 128] };
     // SAFETY: `info` is an OSVERSIONINFOW with its size set, as RtlGetVersion takes.
-    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.build)
+    (unsafe { RtlGetVersion(&raw mut info) } == 0).then_some(info.build)
 }
 
 /// Whether this runs under Wine (Proton included): its ntdll exports
@@ -227,17 +337,14 @@ pub(crate) fn match_d3d12_core() {
         D3D12SDKVersion.store(os_runtime(), Relaxed);
         return;
     };
-    match agility_version(&bytes) {
-        Some(v) => {
-            if v != 614 {
-                println!("{} is the D3D12 Agility SDK 1.{v}: asking Windows for that version.", core.display());
-            }
-            D3D12SDKVersion.store(v, Relaxed);
+    if let Some(v) = agility_version(&bytes) {
+        if v != 614 {
+            println!("{} is the D3D12 Agility SDK 1.{v}: asking Windows for that version.", core.display());
         }
-        None => {
-            D3D12SDKVersion.store(os_runtime(), Relaxed);
-            println!("{} is not a D3D12 Agility SDK runtime Windows can use: Windows' own is used.", core.display());
-        }
+        D3D12SDKVersion.store(v, Relaxed);
+    } else {
+        D3D12SDKVersion.store(os_runtime(), Relaxed);
+        println!("{} is not a D3D12 Agility SDK runtime Windows can use: Windows' own is used.", core.display());
     }
 }
 
@@ -278,14 +385,14 @@ static WINDOWS_COPY_BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::A
 
 /// Whether a delay-loaded DLL's name is Direct3D 12's (`d3d12.dll`, in any case).
 #[cfg(windows)]
-fn is_d3d12(name: &[u8]) -> bool {
+const fn is_d3d12(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"d3d12.dll")
 }
 
 /// Whether [`delay_load_hook`] loads the DLL itself: Direct3D 12's, at its
 /// pre-load notification, where a copy of Windows' own lies beside the program.
 #[cfg(windows)]
-fn loads_system32s(notify: u32, name: &[u8], windows_copy_beside: bool) -> bool {
+const fn loads_system32s(notify: u32, name: &[u8], windows_copy_beside: bool) -> bool {
     windows_copy_beside && notify == DLI_NOTE_PRE_LOAD_LIBRARY && is_d3d12(name)
 }
 
@@ -518,7 +625,7 @@ enum Command {
         exes: Vec<String>,
     },
     /// Re-encode the game's compressed streaming ranges (from texture packs' tables,
-    /// an entry table, a streaming log) as GDeflate side stores in another folder;
+    /// an entry table, a streaming log) as `GDeflate` side stores in another folder;
     /// the input is only read.
     #[cfg(windows)]
     Repack {
@@ -528,16 +635,16 @@ enum Command {
         /// Where the side stores go (`<archive>.gdeflate` folders).
         #[arg(long)]
         output: PathBuf,
-        /// A streaming log of the game's requests (DARNER_DSTORAGE_LOG; else requests.log in or beside the output).
+        /// A streaming log of the game's requests (`DARNER_DSTORAGE_LOG`; else requests.log in or beside the output).
         #[arg(long)]
         requests: Option<PathBuf>,
         /// An entry table of the archives' chunks (else entries.tsv in or beside the output).
         #[arg(long)]
         entries: Option<PathBuf>,
-        /// Stop after this many GB of GDeflate streams written in this run.
+        /// Stop after this many GB of `GDeflate` streams written in this run.
         #[arg(long)]
         limit_gb: Option<f64>,
-        /// The folder of dstorage.dll and dstoragecore.dll (else DARNER_DSTORAGE_RUNTIME, else this program's).
+        /// The folder of dstorage.dll and dstoragecore.dll (else `DARNER_DSTORAGE_RUNTIME`, else this program's).
         #[arg(long)]
         runtime: Option<PathBuf>,
         /// Threads that decode, encode and check ranges (0: the logical processors less two, 1 to 16).
@@ -570,7 +677,7 @@ enum Command {
     /// F1 preset and rows picked for it and why. Nothing is written without --write.
     #[cfg(windows)]
     Rig {
-        /// The Darner folder whose darner-settings.txt to write (default: DARNER_HOME, else
+        /// The Darner folder whose darner-settings.txt to write (default: `DARNER_HOME`, else
         /// %LOCALAPPDATA%\darner).
         #[arg(long)]
         home: Option<PathBuf>,
@@ -698,7 +805,110 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     if to_play && cfg!(windows) {
         args.insert(next, "play".into());
     }
-    args
+    if args.get(next).and_then(|a| a.to_str()) == Some("play") {
+        normalize_play_args(args, next)
+    } else {
+        args
+    }
+}
+
+fn normalize_dlss_value(value: &str) -> Option<&'static str> {
+    let folded: String = value.chars().filter(|&c| c != '-' && c != '_').collect::<String>().to_ascii_lowercase();
+    match folded.as_str() {
+        "off" => Some("off"),
+        "dlaa" => Some("dlaa"),
+        "quality" => Some("quality"),
+        "balanced" => Some("balanced"),
+        "performance" => Some("performance"),
+        "ultraperformance" => Some("ultraperformance"),
+        _ => None,
+    }
+}
+
+fn normalize_preload_value(value: &str) -> Option<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "all" => Some("all"),
+        "hot" | "used" => Some("hot"),
+        _ => None,
+    }
+}
+
+/// Applies lookahead normalization for `play` subcommand options:
+/// - `--preload` without a following mode token (`all`/`hot`/`used`) becomes `--preload=all`
+///   so trailing flags (such as `--dlss`) or a trailing executable path are never swallowed.
+/// - `--dlss ultra performance` (two non-flag tokens) merges into `ultraperformance`.
+fn normalize_play_args(args: Vec<std::ffi::OsString>, play_at: usize) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter().peekable();
+    for _ in 0..=play_at {
+        if let Some(arg) = iter.next() {
+            out.push(arg);
+        }
+    }
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.to_str() else {
+            out.push(arg);
+            continue;
+        };
+        if text == "--" {
+            out.push(arg);
+            out.extend(iter);
+            break;
+        }
+        if text == "--preload" {
+            if let Some(mode) = iter
+                .peek()
+                .and_then(|next| next.to_str())
+                .filter(|next| !next.starts_with('-'))
+                .and_then(normalize_preload_value)
+            {
+                let _ = iter.next();
+                out.push(arg);
+                out.push(mode.into());
+            } else {
+                out.push("--preload=all".into());
+            }
+            continue;
+        }
+        if let Some(val) = text.strip_prefix("--preload=") {
+            if let Some(mode) = normalize_preload_value(val) {
+                out.push(format!("--preload={mode}").into());
+            } else {
+                out.push(arg);
+            }
+            continue;
+        }
+        if text == "--dlss" {
+            out.push(arg);
+            if let Some(first_raw) = iter.peek().and_then(|n| n.to_str()).filter(|n| !n.starts_with('-')).map(str::to_owned) {
+                let _ = iter.next();
+                let merged_ultra = iter
+                    .peek()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.starts_with('-'))
+                    .is_some_and(|second| format!("{first_raw}{second}").eq_ignore_ascii_case("ultraperformance"));
+                if merged_ultra {
+                    let _ = iter.next();
+                    out.push("ultraperformance".into());
+                } else if let Some(norm) = normalize_dlss_value(&first_raw) {
+                    out.push(norm.into());
+                } else {
+                    out.push(first_raw.into());
+                }
+            }
+            continue;
+        }
+        if let Some(val) = text.strip_prefix("--dlss=") {
+            if let Some(norm) = normalize_dlss_value(val) {
+                out.push(format!("--dlss={norm}").into());
+            } else {
+                out.push(arg);
+            }
+            continue;
+        }
+        out.push(arg);
+    }
+    out
 }
 
 /// The most a budget option takes, in MB (1 TiB): more would overflow `<< 20` on the way
@@ -828,7 +1038,11 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
         // (Read before `prepare` clears the `DARNER_...` variables: the menu's restart sets it.)
-        let preload = options.preload || std::env::var_os("DARNER_PRELOAD").is_some_and(|v| v == "1");
+        let preload_mode = options.preload.or_else(|| {
+            std::env::var_os("DARNER_PRELOAD")
+                .is_some_and(|v| v == "1")
+                .then_some(play::PreloadMode::All)
+        });
         let clear = std::env::var_os("DARNER_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let named_cache = darner_core::folders::cache_named();
         let own_console = play::console_is_ours();
@@ -845,9 +1059,9 @@ fn main() -> Result<()> {
             // An explicit request also runs when the automatic preload already completed.
             // (After the clearing above: a cache left without made pipelines is preloaded as well, #4176.)
             let mark = play::preload_needed(&ready);
-            if preload || mark.is_some() {
+            if preload_mode.is_some() || mark.is_some() {
                 // F1's PRELOAD SHADERS records a completed preload too: the next start does not ask again.
-                play::preload(&ready.exe, mark.as_deref().or(ready.preload_mark.as_deref()));
+                play::preload(&ready.exe, mark.as_deref().or(ready.preload_mark.as_deref()), preload_mode);
                 // Before the title's device and frames: what the preload left touched goes back.
                 win_runtime::trim_working_set();
             }
@@ -1203,7 +1417,7 @@ fn report_policy_violations<P: AsRef<Path>>(
 }
 
 #[cfg(windows)]
-fn preload_used(requested: bool, all: bool, recorded: bool) -> bool {
+const fn preload_used(requested: bool, all: bool, recorded: bool) -> bool {
     !all && (requested || recorded)
 }
 
@@ -1389,7 +1603,7 @@ mod tests {
         assert_eq!(super::on_wine(), wine);
     }
 
-    /// A D3D12Core.dll's VS_FIXEDFILEINFO: signature, structure version, then
+    /// A D3D12Core.dll's `VS_FIXEDFILEINFO`: signature, structure version, then
     /// the file version's high and low words (1.620.2.0 here).
     fn core_bytes(major: u32, minor: u32) -> Vec<u8> {
         let mut b = vec![0u8; 40];
@@ -1489,6 +1703,40 @@ mod tests {
         use clap::Parser;
 
         assert!(super::Cli::try_parse_from(["darner", "preload", "--used", "--all"]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn play_preload_and_dlss_lookahead_parsing_covers_all_forms() {
+        let parse = |args: &[&str]| {
+            let normalized = super::with_play(args.iter().map(Into::into).collect());
+            let cli = super::Cli::try_parse_from(normalized).expect("cli parses");
+            let super::Command::Play(opts) = cli.command else {
+                panic!("expected Play command");
+            };
+            opts
+        };
+
+        let a = parse(&["darner", "play", "--preload"]);
+        assert_eq!(a.preload, Some(crate::play::PreloadMode::All));
+
+        let b = parse(&["darner", "play", "--preload", "--dlss", "ultraperformance"]);
+        assert_eq!(b.preload, Some(crate::play::PreloadMode::All));
+        assert_eq!(b.dlss, "ultraperformance");
+
+        let c = parse(&["darner", "play", "--preload", "all", "--dlss", "ultra", "performance"]);
+        assert_eq!(c.preload, Some(crate::play::PreloadMode::All));
+        assert_eq!(c.dlss, "ultraperformance");
+
+        let d = parse(&["darner", "play", "--preload=all"]);
+        assert_eq!(d.preload, Some(crate::play::PreloadMode::All));
+
+        let e = parse(&["darner", "play", "--preload", "hot"]);
+        assert_eq!(e.preload, Some(crate::play::PreloadMode::Hot));
+
+        let f = parse(&["darner", "play", "--preload", r"C:\game\game.exe"]);
+        assert_eq!(f.preload, Some(crate::play::PreloadMode::All));
+        assert_eq!(f.exe, Some(std::path::PathBuf::from(r"C:\game\game.exe")));
     }
 
 }

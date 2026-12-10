@@ -1617,6 +1617,7 @@ impl Paged {
 
     /// Mode 3: the tiles [`Paged::write_direct`] gave memory whose mapping is not on the queue
     /// yet (sorted), for the plan of the next send ([`Plan::direct`]); none are left behind.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_pending(&self) -> Vec<u32> {
         self.take_direct().0
     }

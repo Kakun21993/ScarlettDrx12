@@ -3,7 +3,7 @@
 //! object, offset, source bytes, destination bytes, options in hex, four
 //! times, result in hex, and in newer logs the zlib intermediate bytes). A
 //! request that succeeded (result `0`), read from a file and decoded (zlib,
-//! BCPack or both; other option bits than the destination's kind refuse it)
+//! `BCPack` or both; other option bits than the destination's kind refuse it)
 //! becomes a range; each range once. A path from the log is matched to the
 //! file under the input folder with the longest common tail of folder names
 //! (case ignored).
@@ -20,14 +20,14 @@ use crate::{BCPACK, PAGE_DESTINATION, Range, ZLIB};
 /// each with the request's zlib intermediate bytes (0 where the log is older
 /// than that column).
 #[derive(Default, Debug)]
-pub(crate) struct Trace {
+pub struct Trace {
     pub(crate) files: BTreeMap<String, BTreeMap<Range, u32>>,
     /// Requests from memory, without decoding, with options not known, that
     /// failed, or from a file object no `F` line named.
     pub(crate) skipped: u64,
 }
 
-pub(crate) fn parse(reader: impl BufRead) -> Result<Trace> {
+pub fn parse(reader: impl BufRead) -> Result<Trace> {
     let mut names: HashMap<String, String> = HashMap::new();
     let mut trace = Trace::default();
     for (n, line) in reader.lines().enumerate() {
@@ -88,7 +88,7 @@ fn parts(path: &Path) -> Vec<String> {
 
 /// The file under the input folder (as a path under it) that a path from the
 /// log names: the same file name and the longest common tail of folders.
-pub(crate) fn find_in<'a>(files: impl IntoIterator<Item = &'a PathBuf>, game_path: &str) -> Option<PathBuf> {
+pub fn find_in<'a>(files: impl IntoIterator<Item = &'a PathBuf>, game_path: &str) -> Option<PathBuf> {
     let wanted = parts(Path::new(&game_path.replace('/', "\\")));
     let tail = |p: &PathBuf| {
         let have = parts(p);

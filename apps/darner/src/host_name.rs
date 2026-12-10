@@ -66,6 +66,8 @@ fn rename_main_module(_name: &str) -> Option<()> {
 
 /// Keeps the main module under `DARNER_HOST_NAME` until dropped (see `apply`).
 pub struct Guard {
+    // Held for its Drop implementation, which restores the original host name on exit.
+    #[allow(dead_code)]
     #[cfg(windows)]
     renamed: Option<imp::Renamed>,
     name: Option<String>,
@@ -156,7 +158,7 @@ mod imp {
                 unsafe { (std::mem::transmute(lock), std::mem::transmute(unlock)) };
             let mut cookie = 0usize;
             // SAFETY: flags 0 (wait, return status), no state out.
-            let status = unsafe { lock(0, std::ptr::null_mut(), &mut cookie) };
+            let status = unsafe { lock(0, std::ptr::null_mut(), &raw mut cookie) };
             (status >= 0).then_some(Self { unlock, cookie })
         }
     }
@@ -172,7 +174,7 @@ mod imp {
         let peb: *const u8;
         // SAFETY: on x64 Windows `gs:[0x60]` is the current PEB.
         unsafe {
-            core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags))
+            core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
         };
         peb
     }
@@ -182,8 +184,8 @@ mod imp {
         let peb = peb();
         // SAFETY: the PEB is the process' own; its fields are pointers.
         unsafe {
-            let base = *(peb.add(PEB_IMAGE_BASE) as *const usize);
-            let ldr = *(peb.add(PEB_LDR) as *const *mut u8);
+            let base = *peb.add(PEB_IMAGE_BASE).cast::<usize>();
+            let ldr = *peb.add(PEB_LDR).cast::<*mut u8>();
             if ldr.is_null() {
                 return None;
             }
@@ -227,8 +229,8 @@ mod imp {
         // a pointer to one never sees freed memory.
         unsafe {
             let entry = main_entry()?;
-            let full_at = entry.add(ENTRY_FULL_NAME) as *mut UnicodeString;
-            let base_at = entry.add(ENTRY_BASE_NAME) as *mut UnicodeString;
+            let full_at = entry.add(ENTRY_FULL_NAME).cast::<UnicodeString>();
+            let base_at = entry.add(ENTRY_BASE_NAME).cast::<UnicodeString>();
             let full = *full_at;
             let base = *base_at;
             let old: &[u16] = if full.buffer.is_null() {
@@ -251,8 +253,8 @@ mod imp {
             // SAFETY: the entry found by `rename_main_module`; loader entries
             // of the main module live for the whole process.
             unsafe {
-                (self.entry.add(ENTRY_FULL_NAME) as *mut UnicodeString).write(self.full);
-                (self.entry.add(ENTRY_BASE_NAME) as *mut UnicodeString).write(self.base);
+                self.entry.add(ENTRY_FULL_NAME).cast::<UnicodeString>().write(self.full);
+                self.entry.add(ENTRY_BASE_NAME).cast::<UnicodeString>().write(self.base);
             }
         }
     }

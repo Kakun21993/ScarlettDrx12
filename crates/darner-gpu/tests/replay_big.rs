@@ -70,11 +70,11 @@ fn buffer(device: &ID3D12Device, kind: u32, size: u64) -> (ID3D12Resource, *mut 
     // SAFETY: plain creation and mapping.
     unsafe {
         device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+            .CreateCommittedResource(&raw const heap, D3D12_HEAP_FLAG_NONE, &raw const desc, state, None, &raw mut made)
             .unwrap();
         let made = made.unwrap();
         if kind > 0 {
-            made.Map(0, None, Some(&mut data)).unwrap();
+            made.Map(0, None, Some(&raw mut data)).unwrap();
             // Not all zero, as real data is.
             for at in (0..size as usize).step_by(4096) {
                 data.cast::<u8>().add(at).write(at as u8 | 1);
@@ -127,7 +127,7 @@ struct Big {
 }
 
 impl Big {
-    fn new(device: &ID3D12Device, textures: usize) -> Big {
+    fn new(device: &ID3D12Device, textures: usize) -> Self {
         let texture = |size: u32, flags, state| {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -152,14 +152,14 @@ impl Big {
             unsafe {
                 device
                     .CreateCommittedResource(
-                        &heap,
+                        &raw const heap,
                         D3D12_HEAP_FLAG_NONE,
-                        &desc,
+                        &raw const desc,
                         state,
                         None,
-                        &mut made,
+                        &raw mut made,
                     )
-                    .unwrap()
+                    .unwrap();
             };
             made.unwrap()
         };
@@ -227,13 +227,13 @@ impl Big {
                 };
                 device.CreateShaderResourceView(
                     b,
-                    Some(&desc),
+                    Some(&raw const desc),
                     D3D12_CPU_DESCRIPTOR_HANDLE {
                         ptr: start + i * step,
                     },
                 );
             }
-            Big {
+            Self {
                 device: device.clone(),
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(),
@@ -327,11 +327,11 @@ impl Big {
 fn a_frame_of_a_titles_size() {
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: plain creation.
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap() };
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &raw mut device).unwrap() };
     let device = device.unwrap();
     let textures = number("BIG_TEXTURES", 17_000);
     let timed = |what: &str, began: Instant| {
-        println!("{what}: {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+        println!("{what}: {:.1} ms", began.elapsed().as_secs_f64() * 1e3);
     };
     let began = Instant::now();
     {

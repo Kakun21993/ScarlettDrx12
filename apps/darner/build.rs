@@ -55,34 +55,35 @@ use std::time::SystemTime;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     stamp();
-    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
-        Ok("msvc") => {
-            icon();
-            println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
-            println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
-            // From the port source, only in a build made with `DARNER_PORTED_DELAYLOAD_WINMM=1`: a
-            // `winmm.dll` proxy beside the program is then loaded by `mods::load_winmm`
-            // (`DARNER_PORTED_MODS=1`), not while Windows starts the process, so mods
-            // that read the host's name see `DARNER_HOST_NAME` (`src/host_name.rs`).
-            // Off by default: Darner's MFG Unlocker proxy (`winmm.dll` beside
-            // darner.exe) is loaded by Windows at the start, before the device.
-            println!("cargo:rerun-if-env-changed=DARNER_PORTED_DELAYLOAD_WINMM");
-            if std::env::var("DARNER_PORTED_DELAYLOAD_WINMM").is_ok_and(|v| v.trim() == "1") {
-                println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
-            }
-            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
-            println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    if let Ok("msvc") = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        icon();
+        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // The hybrid-laptop hints (main.rs): NVIDIA's and AMD's drivers look them up in the
+        // executable's export directory to give the process the discrete card.
+        println!("cargo:rustc-link-arg-bins=/EXPORT:NvOptimusEnablement,DATA");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:AmdPowerXpressRequestHighPerformance,DATA");
+        // From the port source, only in a build made with `DARNER_PORTED_DELAYLOAD_WINMM=1`: a
+        // `winmm.dll` proxy beside the program is then loaded by `mods::load_winmm`
+        // (`DARNER_PORTED_MODS=1`), not while Windows starts the process, so mods
+        // that read the host's name see `DARNER_HOST_NAME` (`src/host_name.rs`).
+        // Off by default: Darner's MFG Unlocker proxy (`winmm.dll` beside
+        // darner.exe) is loaded by Windows at the start, before the device.
+        println!("cargo:rerun-if-env-changed=DARNER_PORTED_DELAYLOAD_WINMM");
+        if std::env::var("DARNER_PORTED_DELAYLOAD_WINMM").is_ok_and(|v| v.trim() == "1") {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
         }
-        _ => {
-            let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
-            let def = std::path::Path::new(&out).join("darner-exports.def");
-            std::fs::write(
-                &def,
-                "EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\nNvOptimusEnablement DATA\nAmdPowerXpressRequestHighPerformance DATA\n",
-            )
-                .expect("the .def is written into OUT_DIR");
-            println!("cargo:rustc-link-arg-bins={}", def.display());
-        }
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    } else {
+        let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
+        let def = std::path::Path::new(&out).join("darner-exports.def");
+        std::fs::write(
+            &def,
+            "EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\nNvOptimusEnablement DATA\nAmdPowerXpressRequestHighPerformance DATA\n",
+        )
+            .expect("the .def is written into OUT_DIR");
+        println!("cargo:rustc-link-arg-bins={}", def.display());
     }
     replacements();
 }
@@ -131,7 +132,7 @@ fn stamp() {
     // Commits made on that date, and since the last release tag (as the build name counts them).
     let today = git(&["rev-list", "--count", &format!("--since={date} 00:00:00"), "HEAD"], &[]);
     let since = match git(&["describe", "--tags", "--match", "v20*", "--long", "HEAD"], &[]) {
-        Some(d) => d.rsplitn(3, '-').nth(1).map(str::to_owned),
+        Some(d) => d.rsplit('-').nth(1).map(str::to_owned),
         None => git(&["rev-list", "--count", "HEAD"], &[]),
     };
     // A hand-made release (HEAD exactly on a release tag) keeps the tag's name in the title.
@@ -145,8 +146,8 @@ fn stamp() {
     println!("cargo:rustc-env=DARNER_STAMP_NAMED={}", if named { "1" } else { "" });
 }
 
-/// Writes `darner.ico` as a `.res` (an empty first entry, each picture as RT_ICON, then the
-/// RT_GROUP_ICON that lists them) and hands it to the linker.
+/// Writes `darner.ico` as a `.res` (an empty first entry, each picture as `RT_ICON`, then the
+/// `RT_GROUP_ICON` that lists them) and hands it to the linker.
 fn icon() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     let file = std::path::Path::new(&dir).join("darner.ico");

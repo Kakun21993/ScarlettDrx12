@@ -133,6 +133,7 @@ static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) fn tiles_send(host: &Host, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
     if unmaps {
         wait_sent();
+        ported_core_upload::behind_copies(&host.queue);
     }
     let _cq = compute_queue::to_queue(&host.queue);
     send(&host.queue);

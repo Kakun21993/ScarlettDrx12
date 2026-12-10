@@ -28,9 +28,10 @@ pub fn file_for(key: &str) -> String {
 /// The first line's tag: bump it when the line format changes.
 const HEADER: &str = "darner-precompiled 2";
 
-/// Whether `DARNER_PRECOMPILE_SKIP_DONE=1` asks for the skipping (off by default).
+/// Whether `DARNER_PRECOMPILE_SKIP_DONE` skips unchanged archive files
+/// (enabled by default; `DARNER_PRECOMPILE_SKIP_DONE=0` forces a full re-scan).
 pub fn asked_for() -> bool {
-    std::env::var_os("DARNER_PRECOMPILE_SKIP_DONE").is_some_and(|v| v == "1")
+    std::env::var_os("DARNER_PRECOMPILE_SKIP_DONE").is_none_or(|v| v != "0")
 }
 
 /// What identifies a file's contents without reading them: its size and modification time
@@ -85,7 +86,7 @@ impl Stamps {
     /// ours. A handle belongs to the file it opened, not to the name: if a newer generation
     /// renames its list over the name after this check, our line still goes to the old file
     /// (on NTFS, std's rename either fails on the open file or unlinks it while our handle
-    /// stays on it; see MoveFileEx / FILE_RENAME_INFO in the Win32 docs), never into the new list.
+    /// stays on it; see `MoveFileEx` / `FILE_RENAME_INFO` in the Win32 docs), never into the new list.
     fn open_ours(&self) -> Option<std::fs::File> {
         let mut file = OpenOptions::new().read(true).append(true).open(&self.path).ok()?;
         let mut first = String::new();

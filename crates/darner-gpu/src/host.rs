@@ -1225,6 +1225,7 @@ pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64
 /// or more (by the host's allocation size). D3D12 gives a texture no address
 /// on the card: the fault report names its range by the image's size, levels
 /// and format, so its line gives those.
+#[allow(dead_code)]
 pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource) {
     if !notes_on() {
         return;
@@ -1562,6 +1563,10 @@ fn sweep_pass(reclaimed_request: bool) {
         }
         optimize_heaps(now_ms());
         trim_spare_uploads();
+        let finished = finished();
+        let now = now_ms();
+        crate::shadow::trim_uploads(finished, now);
+        crate::heapfeed::trim_uploads(finished, now);
         sweep_spare_chunks();
         crate::texback::sweep_read_backs();
         send::trim();
@@ -3299,6 +3304,26 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+
+    /// Persistent hardware identity of the active adapter (`VendorId`, `DeviceId`,
+    /// `SubSysId`, `Revision`, `DedicatedVideoMemory`). Intentionally omits `AdapterLuid`,
+    /// which Windows regenerates on every OS boot and would spuriously invalidate disk caches.
+    pub(crate) fn adapter_hardware_id(&self) -> [u8; 24] {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return [0u8; 24];
+        };
+        // SAFETY: a plain DXGI adapter descriptor query.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            return [0u8; 24];
+        };
+        let mut out = [0u8; 24];
+        out[0..4].copy_from_slice(&desc.VendorId.to_le_bytes());
+        out[4..8].copy_from_slice(&desc.DeviceId.to_le_bytes());
+        out[8..12].copy_from_slice(&desc.SubSysId.to_le_bytes());
+        out[12..16].copy_from_slice(&desc.Revision.to_le_bytes());
+        out[16..24].copy_from_slice(&(desc.DedicatedVideoMemory as u64).to_le_bytes());
+        out
+    }
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
@@ -4140,7 +4165,6 @@ type Note = (String, Option<(u64, u64)>);
 type States = darner_core::FastHashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
-    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -6982,8 +7006,8 @@ impl Deferred {
         self.textures.trim();
         self.writes.trim();
         self.backs.trim();
-        self.back_wanted.clear();
-        self.texture_backs.clear();
+        self.back_wanted.trim();
+        self.texture_backs.trim();
         self.ported_readback.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
@@ -7010,8 +7034,8 @@ impl Deferred {
         self.card_written = Default::default();
         self.card_written_any = false;
         self.undeclared_writes = false;
-        self.card_copied.clear();
-        self.held.clear();
+        self.card_copied.trim();
+        self.held.trim();
         // Its placed constants' buffers: back to the card's scratch pool
         // unless a slot still shows them; any the close did not move back to
         // common go as before.
@@ -7074,11 +7098,13 @@ fn past_keep(capacity: usize, size: usize) -> bool {
 /// descriptor stage, not ported).
 pub(crate) type FastHash = std::hash::BuildHasherDefault<AddressHash>;
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
+#[allow(dead_code)]
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
 /// The port source's `Reuse`: emptied for the next use, with its capacity kept up to
 /// [`KEEP_BYTES`] (always, where Darner's [`Trim`] does so only with
 /// [`list_reuse`]). The elements are dropped in the same order either way.
+#[allow(dead_code)]
 pub(crate) trait Reuse {
     fn reuse(&mut self);
 }
@@ -10727,6 +10753,7 @@ impl Host {
     /// Host queue `queue`'s clock (0: the direct queue, 1: the second queue
     /// of `compute_queue`, when made): what it reads now and its ticks a
     /// second (the port source, for `crate::cardzones`).
+    #[allow(dead_code)]
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
         let q = match queue {
             0 => self.queue.clone(),
@@ -15901,6 +15928,7 @@ impl HostList {
     /// The legacy state this list last moved title texture host copy `copy`
     /// to ([`HostList::transition`]), if it uses the copy (the port source's
     /// `last_use`, for the pass recorder, `crate::passrec`).
+    #[allow(dead_code)]
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|s| s.1)
@@ -20458,6 +20486,7 @@ impl Host {
     /// Sends `list`, a closed list of a caller's own (`crate::dlssfg`), on
     /// our queue and signals the caller's `fence` with `value` behind it
     /// (the port source's `run_own` on Darner's one queue).
+    #[allow(dead_code)]
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
@@ -21263,6 +21292,12 @@ mod present_aside {
         // worker threads without affecting handle lifetime.
         unsafe {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            let name: Vec<u16> = "Games".encode_utf16().chain([0]).collect();
+            let mut task_index = 0u32;
+            let _ = windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW(
+                name.as_ptr(),
+                &raw mut task_index,
+            );
         }
         crate::cores::keep_on_fast_cores("darner-present");
         let mut pace = Pace::default();
@@ -21509,6 +21544,25 @@ impl SwapChainRetry {
     }
 }
 
+/// RAII owner for DXGI's `GetFrameLatencyWaitableObject` handle on native non-FG swap chains.
+struct LatencyWaitable(HANDLE);
+
+// SAFETY: Win32 waitable event handles are safe to transfer across threads.
+unsafe impl Send for LatencyWaitable {}
+// SAFETY: as above; waited on only under the `Presenter` mutex.
+unsafe impl Sync for LatencyWaitable {}
+
+impl Drop for LatencyWaitable {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was returned by `GetFrameLatencyWaitableObject` and is owned exclusively by this wrapper.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -21554,6 +21608,11 @@ struct Presenter {
     flicker: Option<flicker::Detector>,
     /// Presents shown at an even pace ([`pace`]).
     pace: pace::Pace,
+    /// Whether this swap chain was created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+    /// (kept for `ResizeBuffers`, which may not change swap chain creation flags).
+    waitable: bool,
+    /// Waitable frame-latency handle used to cap native queued frames to 1 (`SetMaximumFrameLatency(1)`).
+    latency_handle: Option<LatencyWaitable>,
 }
 
 impl Presenter {
@@ -21584,6 +21643,16 @@ impl Presenter {
                 called,
             })));
             return;
+        }
+        // With native non-FG presentation, wait for the DXGI frame-latency object before
+        // issuing `Present` so stale frames cannot buffer 2-3 deep ahead of scanout.
+        if presenting.is_none()
+            && let Some(waitable) = &self.latency_handle
+        {
+            // SAFETY: `waitable.0` is a valid live handle returned by `GetFrameLatencyWaitableObject`.
+            unsafe {
+                let _ = WaitForSingleObject(waitable.0, 100);
+            }
         }
         let issued = Instant::now();
         // (The benchmark record times the host's Present call.)
@@ -21676,9 +21745,16 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
     asked.is_ok() && allowed.as_bool()
 }
 
-/// The swap chain's flags for [`tearing`].
-fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
-    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+/// The swap chain's flags for [`tearing`] and optional frame-latency waitable sync.
+fn chain_flags(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut raw = 0i32;
+    if tearing {
+        raw |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+    }
+    if waitable {
+        raw |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(raw)
 }
 
 /// Whether the swap chain last made allows tearing ([`tearing`]), for
@@ -23008,7 +23084,7 @@ impl Host {
                 // SAFETY: no back buffer is held; every submission was waited for.
                 unsafe {
                     p.swap_chain
-                        .ResizeBuffers(buffers, width, height, format, chain_flags(p.tearing))
+                        .ResizeBuffers(buffers, width, height, format, chain_flags(p.tearing, p.waitable))
                 }
             })?;
             match resized {
@@ -23565,8 +23641,21 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | flicker_usage(),
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: chain_flags(tearing).0 as u32,
+                Flags: chain_flags(tearing, false).0 as u32,
                 ..Default::default()
+            };
+            let mut desc_waitable = desc;
+            desc_waitable.Flags = chain_flags(tearing, true).0 as u32;
+            let native_waitable_chain = |queue: &ID3D12CommandQueue| -> windows::core::Result<(IDXGISwapChain3, bool)> {
+                if let Ok(sc) = factory.CreateSwapChainForHwnd(queue, hwnd, &desc_waitable, None, None)
+                    && let Ok(sc3) = sc.cast::<IDXGISwapChain3>()
+                {
+                    return Ok((sc3, true));
+                }
+                Ok((
+                    factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    false,
+                ))
             };
             // FSR 3 frame generation (where DLSS Frame Generation does not
             // run): FidelityFX's frame interpolation swap chain.
@@ -23581,14 +23670,14 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = if let Some(swap_chain) = fsr { swap_chain } else { match proxied {
+            let (swap_chain, waitable) = if let Some(swap_chain) = fsr { (swap_chain, false) } else { match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
-                    swap_chain
+                    (swap_chain, false)
                 }
                 Some(Err(e)) => {
                     crate::streamline::swap_chain_made(false, Some(&e));
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                    native_waitable_chain(&self.queue)?
                 }
                 // (`DARNER_STREAMLINE_PRESENT=1`, DLSS without frame
                 // generation: Streamline's proxy of it, for its present hook.)
@@ -23600,13 +23689,25 @@ impl Host {
                         }
                     }
                     match &own {
-                        Some(own) => factory.CreateSwapChainForHwnd(&own.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                        None => crate::streamline::present_hooked(
-                            factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                        ),
+                        Some(own) => native_waitable_chain(&own.queue)?,
+                        None => {
+                            let (chain, waitable) = native_waitable_chain(&self.queue)?;
+                            (crate::streamline::present_hooked(chain), waitable)
+                        }
                     }
                 }
             } };
+            let latency_handle = if waitable {
+                if let Ok(sc2) = swap_chain.cast::<IDXGISwapChain2>() {
+                    let _ = sc2.SetMaximumFrameLatency(1);
+                    let handle = sc2.GetFrameLatencyWaitableObject();
+                    (!handle.is_invalid()).then_some(LatencyWaitable(handle))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             no_alt_enter(&swap_chain, hwnd);
             // (the port source: the window the picture is shown in, for the overlay's
             // size and the planes' client area.)
@@ -23614,7 +23715,7 @@ impl Host {
             crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
             let copy = self.new_list_of(crate::marks::ListKind::Present)?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, waitable, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -23647,6 +23748,8 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 flicker: flicker::Detector::asked(),
                 pace: pace::Pace::default(),
+                waitable,
+                latency_handle,
             })
         }
     }
@@ -23684,15 +23787,11 @@ fn no_alt_enter(swap_chain: &IDXGISwapChain3, hwnd: HWND) {
     }
 }
 
-/// The property our hook of the title's window procedure puts on the
-/// windows the title makes (`TITLE_PROC` in `darner_hle::modules::lifecycle`).
-const TITLE_HOOK: PCWSTR = w!("darner.wndproc");
-
 /// A visible top-level window of this process, as [`title_window`] finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Candidate {
     hwnd: usize,
-    /// Carries [`TITLE_HOOK`]: a window the title made.
+    /// Marked by `darner_core::window_hook`: a window the title made.
     hooked: bool,
     /// Its client area is not empty.
     sized: bool,
@@ -23731,7 +23830,7 @@ fn title_window() -> Option<HWND> {
             {
                 let mut area = RECT::default();
                 let sized = GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top;
-                let hooked = !GetPropW(hwnd, TITLE_HOOK).0.is_null();
+                let hooked = darner_core::window_hook::is_hooked(hwnd.0 as usize);
                 (*(found.0 as *mut Vec<Candidate>)).push(Candidate { hwnd: hwnd.0 as usize, hooked, sized });
             }
         }
@@ -24086,6 +24185,7 @@ pub(crate) fn use_class(state: u32) -> u32 {
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
+#[allow(dead_code)]
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
     if hwnd.0.is_null() {
@@ -24106,6 +24206,7 @@ pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
 /// layer draws over the picture (`crate::overlay`). Asked as a thread that
 /// knows each monitor's DPI, whatever the process declared of itself (one
 /// that declared nothing is told 96 and a client area scaled to match).
+#[allow(dead_code)]
 pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};

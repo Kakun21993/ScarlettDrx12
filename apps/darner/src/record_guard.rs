@@ -77,11 +77,11 @@ struct Head {
 
 impl Head {
     /// The header from the set's first 0x30 bytes.
-    fn from(t: &RecordSetGuard, b: &[u8; 0x30]) -> Head {
+    fn from(t: &RecordSetGuard, b: &[u8; 0x30]) -> Self {
         let u16_at = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
         let mut base = [0; 8];
         base.copy_from_slice(&b[t.base_at..t.base_at + 8]);
-        Head { base: u64::from_le_bytes(base), count: u16_at(t.count_at), used: u16_at(t.used_at), cap: u16_at(t.cap_at) }
+        Self { base: u64::from_le_bytes(base), count: u16_at(t.count_at), used: u16_at(t.used_at), cap: u16_at(t.cap_at) }
     }
 }
 
@@ -319,7 +319,7 @@ mod tests {
     }
 
     /// A set of `n` type-0x1A records (newest first) in a buffer of `cap`
-    /// bytes at 0x10_0000.
+    /// bytes at `0x10_0000`.
     fn set(n: usize, cap: u16) -> (Vec<u8>, Head) {
         let mut buf = vec![0u8; usize::from(cap)];
         let used = n * 0x30;

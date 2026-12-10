@@ -875,10 +875,10 @@ struct Lanes<'a> {
     /// Block and index of each phi value.
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
-    unresolved: HashSet<Value>,
+    unresolved: darner_core::FastHashSet<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
     /// back edges), carried across resets so their joins stay in `masks`.
-    derived_phis: HashSet<Value>,
+    derived_phis: darner_core::FastHashSet<Value>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -895,7 +895,7 @@ struct Lanes<'a> {
     /// [`Atom::Phi`] joins created in the current pass, resolved in
     /// `check_joins` and exported in `finish`.
     phi_joins: Vec<PhiJoin>,
-    phi_join_ids: HashSet<Value>,
+    phi_join_ids: darner_core::FastHashSet<Value>,
     /// Per block: what a lane knows on entry, over forward edges only.
     first: Vec<Bool>,
     /// Per block ending in a branch: when a lane takes it.
@@ -908,7 +908,7 @@ struct Lanes<'a> {
     host: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
-    scc_every: HashSet<Value>,
+    scc_every: darner_core::FastHashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
     /// See [`Structured::left`].
@@ -988,8 +988,8 @@ impl<'a> Lanes<'a> {
             incoming,
             defs,
             phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
+            unresolved: darner_core::FastHashSet::default(),
+            derived_phis: darner_core::FastHashSet::default(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -997,13 +997,13 @@ impl<'a> Lanes<'a> {
             scc_lane: Map::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
+            phi_join_ids: darner_core::FastHashSet::default(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
             host: HashSet::new(),
-            scc_every: HashSet::new(),
+            scc_every: darner_core::FastHashSet::default(),
             wave_any: vec![None; blocks.len()],
             left: vec![None; blocks.len()],
             quad_sources: if LIVE_QUADS.get() { live_quad_sources(p) } else { HashSet::new() },
@@ -1114,7 +1114,7 @@ impl<'a> Lanes<'a> {
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
+        let mut seen_derived = darner_core::FastHashSet::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
@@ -1257,7 +1257,7 @@ impl<'a> Lanes<'a> {
         // lowering refuses what reads it instead of taking the other
         // pair's lanes 32-63. Not where the low dword holds a number: see
         // the shortcut in `mask`.
-        let (mut high, mut split) = (Map::default(), HashSet::new());
+        let (mut high, mut split) = (Map::default(), darner_core::FastHashSet::default());
         let keys = self.masks.keys().chain(self.other.keys());
         for &(lo, hi) in keys.chain(&self.seen) {
             if *high.entry(lo).or_insert(hi) != hi {

@@ -75,8 +75,8 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn new(chunks: Vec<Range<usize>>) -> Queue {
-        Queue { chunks, next: AtomicUsize::new(0) }
+    pub const fn new(chunks: Vec<Range<usize>>) -> Self {
+        Self { chunks, next: AtomicUsize::new(0) }
     }
 
     /// The next chunk, or none when all are taken.

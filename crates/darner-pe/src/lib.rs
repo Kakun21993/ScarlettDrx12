@@ -27,7 +27,7 @@ pub enum PeError {
 
 impl From<object::read::Error> for PeError {
     fn from(e: object::read::Error) -> Self {
-        PeError::Malformed(e.to_string())
+        Self::Malformed(e.to_string())
     }
 }
 

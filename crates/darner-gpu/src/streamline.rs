@@ -3019,7 +3019,7 @@ pub(crate) fn before_target_draw(
             seen.push(key);
             tracing::info!(
                 pipeline = %pipeline.name,
-                state = %pipeline.state,
+                state = %pipeline.state_text(),
                 triangle,
                 after_the_copy_in_its_list = list.hudless() != 0,
                 "DLSS Frame Generation: this pipeline draws into the texture the title presents (the scene's composite does; an interface drawn here before the interface composite would be in the colour without the interface)"
@@ -3070,7 +3070,7 @@ pub(crate) fn before_target_draw(
         height = desc.Height,
         format = desc.Format.0,
         pipeline = %pipeline.name,
-        state = %pipeline.state,
+        state = %pipeline.state_text(),
         "DLSS Frame Generation: the colour without the interface is copied in front of the title's interface composite (first time)"
     );
 }

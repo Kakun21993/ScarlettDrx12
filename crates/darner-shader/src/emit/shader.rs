@@ -430,6 +430,7 @@ pub(crate) mod flags {
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     /// The port source's name for [`EARLY_DEPTH_STENCIL`]: ForceEarlyDepthStencil (no `SFI0` bit).
+    #[allow(dead_code)]
     pub const EARLY_DEPTH: u64 = EARLY_DEPTH_STENCIL;
     // (the port source's RAYTRACING_TIER_1_1, for `crate::emit::sites`' inline ray queries,
     // and ROVS, for `Shader::ordered_views`, are the ones above.)
@@ -849,15 +850,22 @@ impl Shader {
             }
             _ => args,
         };
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        // Fast path: reuse an already-declared `dx.op.<name>` function without
+        // allocating a `params` Vec or re-interning its function type on every op.
+        let op_name = format!("dx.op.{name}");
+        let f = if let Some(existing) = self.m.find_function(&op_name) {
+            existing
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m.function(&op_name, fty, Some(attr), false)
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 

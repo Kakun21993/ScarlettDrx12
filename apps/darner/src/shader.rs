@@ -10,10 +10,10 @@ use darner_shader::gfx10::{self, Instruction};
 use darner_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
 
 /// Files above this size are skipped (read whole into memory for now).
-pub(crate) const MAX_FILE: u64 = 2 << 30;
+pub const MAX_FILE: u64 = 2 << 30;
 
 /// A shader container in a file: as is, or packed in an SGD5 record.
-pub(crate) enum Source<'a> {
+pub enum Source<'a> {
     Raw { offset: usize, data: &'a [u8] },
     Packed(sgd5::Record<'a>),
 }
@@ -37,7 +37,7 @@ impl Source<'_> {
 
 /// The packed records of SGD5 data, and every container stored as is (the
 /// executable keeps some records uncompressed), found by its magic.
-pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
+pub fn sources(data: &[u8]) -> Vec<Source<'_>> {
     let mut out: Vec<Source<'_>> = Vec::new();
     if sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
@@ -149,7 +149,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 continue;
             }
             let path = entry.path();
-            if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 eprintln!("skipping large file {}", path.display());
                 continue;
             }

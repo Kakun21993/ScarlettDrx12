@@ -37,7 +37,7 @@ pub struct ImportLibrary {
 impl ImportLibrary {
     pub fn parse(data: &[u8]) -> Result<Self, PeError> {
         let archive = ArchiveFile::parse(data)?;
-        let mut lib = ImportLibrary::default();
+        let mut lib = Self::default();
         for member in archive.members() {
             let member = member?;
             let bytes = member.data(data)?;

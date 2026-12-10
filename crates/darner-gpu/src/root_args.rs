@@ -1,5 +1,5 @@
 //! `DARNER_ROOT_ARG_SKIP=1`: a draw's graphics root arguments that the host
-//! list already holds are not set again. Off by default.
+//! list already holds are not set again. On by default (`DARNER_ROOT_ARG_SKIP=0` to disable).
 //!
 //! Every draw and mesh dispatch of the title sets all of its pipeline's root
 //! arguments on the host list ([`crate::draw::State::bind`]): the user-data
@@ -54,14 +54,17 @@ pub(crate) fn range() -> bool {
     on
 }
 
-/// Whether the switch is on (read once).
+/// Whether the switch is on (read once; enabled by default unless `DARNER_ROOT_ARG_SKIP=0`).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         // (`DARNER_PORTED_CORE_RECORD`: on with it, the port source's own way.)
-        let on = crate::switch::on("DARNER_ROOT_ARG_SKIP") || crate::ported_core_record::roots();
+        let on = std::env::var_os("DARNER_ROOT_ARG_SKIP").is_none_or(|v| v != "0")
+            || crate::ported_core_record::roots();
         if on {
-            tracing::info!("DARNER_ROOT_ARG_SKIP=1: graphics root arguments the host list already holds are not set again");
+            tracing::info!(
+                "DARNER_ROOT_ARG_SKIP: graphics root arguments the host list already holds are not set again (set DARNER_ROOT_ARG_SKIP=0 to disable)"
+            );
         }
         on
     })
@@ -77,21 +80,85 @@ pub(crate) enum Kind {
     Table,
 }
 
+/// Inline root-constant history up to D3D12's 64-dword limit, spilling to
+/// the heap only if a synthetic caller exceeds 64 dwords.
+enum HeldWords {
+    Inline { len: u8, buf: [u32; 64] },
+    Heap(Vec<u32>),
+}
+
+impl HeldWords {
+    fn from_slice(values: &[u32]) -> Self {
+        if values.len() <= 64 {
+            let mut buf = [0u32; 64];
+            buf[..values.len()].copy_from_slice(values);
+            Self::Inline { len: values.len() as u8, buf }
+        } else {
+            Self::Heap(values.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u32] {
+        match self {
+            Self::Inline { len, buf } => &mut buf[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+
+    fn assign(&mut self, values: &[u32]) {
+        if values.len() <= 64 {
+            match self {
+                Self::Inline { len, buf } => {
+                    *len = values.len() as u8;
+                    buf[..values.len()].copy_from_slice(values);
+                }
+                Self::Heap(_) => *self = Self::from_slice(values),
+            }
+        } else {
+            match self {
+                Self::Inline { .. } => *self = Self::from_slice(values),
+                Self::Heap(vec) => {
+                    vec.clear();
+                    vec.extend_from_slice(values);
+                }
+            }
+        }
+    }
+}
+
 /// What one host list holds of the graphics root arguments set through
 /// here since its root signature was last set.
 #[derive(Default)]
 pub(crate) struct RootArgs {
     /// Root constants by parameter: the dwords set from offset 0.
-    constants: Vec<(u32, Vec<u32>)>,
+    constants: Vec<(u32, HeldWords)>,
     /// Root views and one-view tables by parameter: kind and GPU address
     /// (or descriptor handle).
     views: Vec<(u32, Kind, u64)>,
+    /// Compute root views and one-view tables by parameter.
+    compute_views: Vec<(u32, Kind, u64)>,
     /// `DARNER_ROOT_ARG_RANGE`: the compute root constants by parameter, as
     /// `constants` (compute root views are not followed).
-    compute_constants: Vec<(u32, Vec<u32>)>,
+    compute_constants: Vec<(u32, HeldWords)>,
+    /// `DARNER_ROOT_ARG_SKIP`'s counts not yet added to [`COUNTS`].
+    skip_counts: [u64; 4],
     /// `DARNER_ROOT_ARG_RANGE`'s counts not yet added to the shared ones:
     /// sets asked, left out, words asked, words written.
     range_counts: [u64; 4],
+}
+
+impl Drop for RootArgs {
+    fn drop(&mut self) {
+        self.flush_skip_counts();
+        self.flush_range_counts();
+    }
 }
 
 impl RootArgs {
@@ -113,6 +180,7 @@ impl RootArgs {
     /// signature was set).
     pub(crate) fn clear_compute(&mut self) {
         self.compute_constants.clear();
+        self.compute_views.clear();
     }
 
     /// The constants of a bind point were written whole without being
@@ -124,6 +192,22 @@ impl RootArgs {
         }
     }
 
+    fn flush_skip_counts(&mut self) {
+        for (sum, n) in COUNTS[..RANGE_ASKED].iter().zip(std::mem::take(&mut self.skip_counts)) {
+            if n > 0 {
+                sum.fetch_add(n, Relaxed);
+            }
+        }
+    }
+
+    fn flush_range_counts(&mut self) {
+        for (sum, n) in COUNTS[RANGE_ASKED..].iter().zip(std::mem::take(&mut self.range_counts)) {
+            if n > 0 {
+                sum.fetch_add(n, Relaxed);
+            }
+        }
+    }
+
     /// `DARNER_ROOT_ARG_RANGE`: the words of `values` to write at `param`
     /// of the bind point, at their own offset: all of them when nothing is
     /// known there or it held another number of words, none when it holds
@@ -132,17 +216,16 @@ impl RootArgs {
         let held = if compute { &mut self.compute_constants } else { &mut self.constants };
         let range = match held.iter_mut().find(|(p, _)| *p == param) {
             Some((_, words)) => {
-                let range = constant_span(Some(words), values);
-                if words.len() == values.len() {
-                    words[range.clone()].copy_from_slice(&values[range.clone()]);
+                let range = constant_span(Some(words.as_slice()), values);
+                if words.as_slice().len() == values.len() {
+                    words.as_mut_slice()[range.clone()].copy_from_slice(&values[range.clone()]);
                 } else {
-                    words.clear();
-                    words.extend_from_slice(values);
+                    words.assign(values);
                 }
                 range
             }
             None => {
-                held.push((param, values.to_vec()));
+                held.push((param, HeldWords::from_slice(values)));
                 0..values.len()
             }
         };
@@ -153,9 +236,7 @@ impl RootArgs {
         local[2] += values.len() as u64;
         local[3] += range.len() as u64;
         if local[0] >= 1024 {
-            for (sum, n) in COUNTS[RANGE_ASKED..].iter().zip(std::mem::take(local)) {
-                sum.fetch_add(n, Relaxed);
-            }
+            self.flush_range_counts();
         }
         range
     }
@@ -163,42 +244,66 @@ impl RootArgs {
     /// Whether `values` must be set at `param` (from offset 0); noted as
     /// held if so.
     pub(crate) fn constants(&mut self, param: u32, values: &[u32]) -> bool {
-        count(CONSTANTS_ASKED);
-        match self.constants.iter_mut().find(|(p, _)| *p == param) {
-            Some((_, held)) if held.as_slice() == values => {
-                count(CONSTANTS_LEFT_OUT);
-                false
-            }
+        let changed = match self.constants.iter_mut().find(|(p, _)| *p == param) {
+            Some((_, held)) if held.as_slice() == values => false,
             Some((_, held)) => {
-                held.clear();
-                held.extend_from_slice(values);
+                held.assign(values);
                 true
             }
             None => {
-                self.constants.push((param, values.to_vec()));
+                self.constants.push((param, HeldWords::from_slice(values)));
                 true
             }
+        };
+        self.skip_counts[CONSTANTS_ASKED] += 1;
+        self.skip_counts[CONSTANTS_LEFT_OUT] += u64::from(!changed);
+        if self.skip_counts[CONSTANTS_ASKED] + self.skip_counts[VIEWS_ASKED] >= 1024 {
+            self.flush_skip_counts();
         }
+        changed
     }
 
     /// Whether the view or table `value` of `kind` must be set at `param`;
     /// noted as held if so.
     pub(crate) fn view(&mut self, param: u32, kind: Kind, value: u64) -> bool {
-        count(VIEWS_ASKED);
-        match self.views.iter_mut().find(|(p, ..)| *p == param) {
-            Some((_, k, v)) if *k == kind && *v == value => {
-                count(VIEWS_LEFT_OUT);
-                false
-            }
+        let changed = Self::record_view(&mut self.views, &mut self.skip_counts, param, kind, value);
+        if self.skip_counts[CONSTANTS_ASKED] + self.skip_counts[VIEWS_ASKED] >= 1024 {
+            self.flush_skip_counts();
+        }
+        changed
+    }
+
+    /// Whether the compute view or table `value` of `kind` must be set at
+    /// `param`; noted as held if so.
+    pub(crate) fn compute_view(&mut self, param: u32, kind: Kind, value: u64) -> bool {
+        let changed = Self::record_view(&mut self.compute_views, &mut self.skip_counts, param, kind, value);
+        if self.skip_counts[CONSTANTS_ASKED] + self.skip_counts[VIEWS_ASKED] >= 1024 {
+            self.flush_skip_counts();
+        }
+        changed
+    }
+
+    fn record_view(
+        held: &mut Vec<(u32, Kind, u64)>,
+        skip_counts: &mut [u64; 4],
+        param: u32,
+        kind: Kind,
+        value: u64,
+    ) -> bool {
+        let changed = match held.iter_mut().find(|(p, ..)| *p == param) {
+            Some((_, k, v)) if *k == kind && *v == value => false,
             Some(entry) => {
                 *entry = (param, kind, value);
                 true
             }
             None => {
-                self.views.push((param, kind, value));
+                held.push((param, kind, value));
                 true
             }
-        }
+        };
+        skip_counts[VIEWS_ASKED] += 1;
+        skip_counts[VIEWS_LEFT_OUT] += u64::from(!changed);
+        changed
     }
 }
 
@@ -210,10 +315,6 @@ const VIEWS_LEFT_OUT: usize = 3;
 /// changed), words asked, words written (in that order, [`RootArgs::constant_range`]).
 const RANGE_ASKED: usize = 4;
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-
-fn count(which: usize) {
-    COUNTS[which].fetch_add(1, Relaxed);
-}
 
 /// The words of `new` that differ from `old`, the words a root parameter
 /// holds: from the first to the last that differs (one call, even with
@@ -389,5 +490,41 @@ mod tests {
         assert!(held.view(4, Kind::Srv, 0xA000)); // the title's view
         assert!(held.view(4, Kind::Srv, 0xB000)); // ours, same parameter
         assert!(held.view(4, Kind::Srv, 0xA000)); // the title's again: set
+    }
+
+    #[test]
+    fn held_words_handles_empty_inline_and_heap_transitions() {
+        let mut words = HeldWords::from_slice(&[]);
+        assert!(words.as_slice().is_empty());
+
+        let full_inline: [u32; 64] = std::array::from_fn(|i| i as u32 + 1);
+        words.assign(&full_inline);
+        assert!(matches!(words, HeldWords::Inline { len: 64, .. }));
+        assert_eq!(words.as_slice(), &full_inline);
+
+        let heap_words: [u32; 72] = std::array::from_fn(|i| i as u32 + 100);
+        words.assign(&heap_words);
+        assert!(matches!(words, HeldWords::Heap(_)));
+        assert_eq!(words.as_slice(), &heap_words);
+
+        let small = [9u32, 8, 7];
+        words.assign(&small);
+        assert!(matches!(words, HeldWords::Inline { len: 3, .. }));
+        assert_eq!(words.as_slice(), &small);
+    }
+
+    #[test]
+    fn compute_view_elides_duplicates_and_resets_with_clear_compute() {
+        let mut held = RootArgs::default();
+        assert!(held.view(2, Kind::Srv, 0x1000));
+        assert!(held.compute_view(2, Kind::Srv, 0x2000));
+        assert!(!held.compute_view(2, Kind::Srv, 0x2000));
+        // Value change or kind change re-emits.
+        assert!(held.compute_view(2, Kind::Srv, 0x3000));
+        assert!(held.compute_view(2, Kind::Table, 0x3000));
+        // Clearing compute resets compute views without disturbing graphics views.
+        held.clear_compute();
+        assert!(!held.view(2, Kind::Srv, 0x1000));
+        assert!(held.compute_view(2, Kind::Table, 0x3000));
     }
 }

@@ -198,6 +198,7 @@ struct State {
 static QUEUES: OnceLock<Option<Queues>> = OnceLock::new();
 
 /// The second queue, if it was made (`crate::cardzones` reads its clock).
+#[allow(dead_code)]
 pub(crate) fn queue() -> Option<ID3D12CommandQueue> {
     QUEUES.get()?.as_ref().map(|q| q.compute.clone())
 }

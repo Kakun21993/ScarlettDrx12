@@ -471,12 +471,12 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
     // half need not be evaluated. A first half also read as data (or used
     // without a second half) must keep P0 + i * P10. Follow phi uses too,
     // without forcing ordinary pairs to read per-vertex attributes.
-    let folded: std::collections::HashSet<_> = io
+    let folded: darner_core::FastHashSet<_> = io
         .interps
         .iter()
         .filter_map(|(s, i)| matches!(i, Interp::Interpolated { .. }).then_some(*s))
         .collect();
-    let mut used: std::collections::HashSet<_> = p
+    let mut used: darner_core::FastHashSet<_> = p
         .blocks
         .iter()
         .enumerate()

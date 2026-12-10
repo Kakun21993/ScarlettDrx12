@@ -598,6 +598,7 @@ pub(crate) struct Twin {
     /// plane's mips and slices, or with `DARNER_TWIN_VIA_BUFFER=1` the one
     /// plane's), asked once when the twin is made (from the port source); empty without
     /// `through`.
+    #[allow(dead_code)]
     pub(crate) through_rows: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
     /// `through` holds a stencil plane (its subresources follow the depth
     /// plane's in the depth texture); else, with `DARNER_TWIN_VIA_BUFFER=1`,
@@ -2198,6 +2199,10 @@ struct Hosted {
     /// Its next host copy is made in the PC's memory (`DARNER_TEX_PARK=2`,
     /// [`park`]): set when the copy is parked, cleared when it is promoted.
     park: std::sync::atomic::AtomicBool,
+    /// Its next host copy is made in a fuller card block: the card guard's
+    /// compaction moved it out of one it empties ([`park`],
+    /// `crate::pool::compacted_next`). Cleared once that copy is made.
+    compact: std::sync::atomic::AtomicBool,
     /// `DARNER_TEXTURE_QUALITY`: the level its host copies begin at at
     /// least for the run (0: whole), decided at its first copy
     /// ([`quality::cut`]). Not small: such a copy never waits to grow.
@@ -3270,8 +3275,15 @@ fn hosted_with(
             None if r.host.park.load(Relaxed) && crate::pool::park_on() => {
                 crate::pool::parked_next(|| create(&r.desc.levels_from(base), r.host.state, clear, false, alias))
             }
+            // Moved by the card guard's compaction ([`park`]): a fuller card block.
+            None if r.host.compact.load(Relaxed) && crate::pool::park_on() => {
+                crate::pool::compacted_next(|| create(&r.desc.levels_from(base), r.host.state, clear, false, alias))
+            }
             None => create(&r.desc.levels_from(base), r.host.state, clear, false, alias),
         };
+        if matches!(created, Ok(Some(_))) {
+            r.host.compact.store(false, Relaxed);
+        }
         let (texture, aliased_rt) = match created {
             Ok(Some(texture)) => texture,
             Err(TextureAllocError::ParkDeferred) => {
@@ -7254,6 +7266,7 @@ pub(crate) fn host_wrote(this: This) -> bool {
 /// The host writes texture `this` by a copy or resolve: whether it had not
 /// before. (From the port source.)
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn note_host_written(this: This) -> bool {
     !this.is_null() && !resource(this).host.host_written.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
@@ -7269,6 +7282,7 @@ pub(crate) fn follow_locks(this: This) -> bool {
 /// Whether `this` is a texture [`texture_at`] made for views placed in
 /// memory (not a title object). (From the port source.)
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn made_for_views(this: This) -> bool {
     !this.is_null() && resource(this).host.placed.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -7957,6 +7971,7 @@ fn fresh_hosted(state: u32, clear: *const c_void) -> Hosted {
         small: std::sync::atomic::AtomicU32::new(0),
         asked: std::sync::atomic::AtomicU64::new(0),
         park: std::sync::atomic::AtomicBool::new(false),
+        compact: std::sync::atomic::AtomicBool::new(false),
         cut: std::sync::atomic::AtomicU32::new(0),
         moved: std::sync::atomic::AtomicBool::new(false),
         host_written: std::sync::atomic::AtomicBool::new(false),

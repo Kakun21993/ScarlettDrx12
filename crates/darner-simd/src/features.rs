@@ -23,7 +23,7 @@ pub struct CpuFeatures {
 }
 
 impl CpuFeatures {
-    fn detect() -> CpuFeatures {
+    fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
         {
             // Leaf 7 exists on every processor with AVX2; ask its maximum first anyway.
@@ -31,7 +31,7 @@ impl CpuFeatures {
                 let max = std::arch::x86_64::__cpuid(0).eax;
                 max >= 7 && std::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 9) != 0
             };
-            CpuFeatures {
+            Self {
                 avx: std::is_x86_feature_detected!("avx"),
                 avx2: std::is_x86_feature_detected!("avx2"),
                 fma: std::is_x86_feature_detected!("fma"),
@@ -46,6 +46,7 @@ impl CpuFeatures {
     }
 
     /// The names of the extensions there, for the one log line.
+    #[must_use]
     pub fn names(&self) -> String {
         let all = [
             ("avx", self.avx),

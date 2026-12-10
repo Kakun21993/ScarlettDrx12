@@ -19,7 +19,8 @@
 //! `DARNER_BVH_SIZE_ANSWER=0` binds the builder's own methods and leaves
 //! its stores alone.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+use darner_core::FastHashMap as HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -154,7 +155,7 @@ impl Inputs {
     /// are not part of it: the builder is told sizes before it places data.
     fn key(&self, geometries: &[Geometry]) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = darner_core::FastHasher::default();
         (self.top, self.flags, self.count).hash(&mut h);
         for g in geometries {
             match *g {

@@ -449,6 +449,7 @@ const MIPS: &[Mips] = &[Mips {
 }];
 
 /// The table of the build with this BLAKE3 hash, if we have one for it.
+#[must_use]
 pub fn mips(blake3_hex: &str) -> Option<&'static Mips> {
     MIPS.iter().find(|m| m.blake3.eq_ignore_ascii_case(blake3_hex))
 }

@@ -18,12 +18,11 @@ pub fn check() {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "darner.exe".to_owned());
-    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
+    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own)
+        && heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", darner_core::i18n::text("advisor.nv_heap_warn"));
             eprintln!("{}", darner_core::i18n::text("advisor.nv_heap_fix"));
         }
-    }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {

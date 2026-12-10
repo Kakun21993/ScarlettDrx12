@@ -95,7 +95,8 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use darner_core::FastHashMap as HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -4300,7 +4301,7 @@ fn leaf_flags(job: &Job, desc: u64, cpu: u64, i: u64) {
 /// `f` on one of the maps above (taken after [`map`]'s lock where both are held).
 #[cfg(feature = "diagnostics")]
 fn with<K, V, R>(m: &Mutex<Option<HashMap<K, V>>>, f: impl FnOnce(&mut HashMap<K, V>) -> R) -> R {
-    f(m.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+    f(m.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::default))
 }
 
 /// The samples of the committed hits of site `n` (ordinal, a site with a candidate body; `k`

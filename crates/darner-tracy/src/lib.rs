@@ -34,6 +34,7 @@ pub const ON: bool = cfg!(feature = "tracy");
 
 /// Whether a profiler is connected now (always false without the feature).
 #[inline(always)]
+#[must_use]
 pub fn connected() -> bool {
     #[cfg(feature = "tracy")]
     {
@@ -109,8 +110,8 @@ pub struct Zone {
 impl Zone {
     /// A zone that records nothing.
     #[inline(always)]
-    pub fn off() -> Zone {
-        Zone {
+    pub const fn off() -> Self {
+        Self {
             #[cfg(feature = "tracy")]
             span: None,
         }
@@ -118,45 +119,46 @@ impl Zone {
 
     /// A zone at `location` if a profiler is connected.
     #[inline(always)]
-    pub fn at(location: &'static Location) -> Zone {
+    pub fn at(location: &'static Location) -> Self {
         #[cfg(feature = "tracy")]
         {
             if connected() {
-                return Zone {
+                return Self {
                     span: tracy_client::Client::running().map(|c| c.span(location, 0)),
                 };
             }
         }
         let _ = location;
-        Zone::off()
+        Self::off()
     }
 
     /// A zone whose name is made at run time, if a profiler is connected:
     /// for a set of names not known when this is compiled. The profiler
     /// keeps a copy of the name with every such zone.
     #[inline(always)]
-    pub fn named(name: &str) -> Zone {
+    pub fn named(name: &str) -> Self {
         #[cfg(feature = "tracy")]
         {
             if connected() {
-                return Zone {
+                return Self {
                     span: tracy_client::Client::running().map(|c| c.span_alloc(Some(name), "", "", 0, 0)),
                 };
             }
         }
         let _ = name;
-        Zone::off()
+        Self::off()
     }
 
     /// [`Zone::at`] if the fine zones are on ([`fine`]).
     #[inline(always)]
-    pub fn fine_at(location: &'static Location) -> Zone {
-        if fine() { Zone::at(location) } else { Zone::off() }
+    pub fn fine_at(location: &'static Location) -> Self {
+        if fine() { Self::at(location) } else { Self::off() }
     }
 
     /// Whether the zone is being recorded (a text for it is worth making).
     #[inline(always)]
-    pub fn on(&self) -> bool {
+    #[must_use]
+    pub const fn on(&self) -> bool {
         #[cfg(feature = "tracy")]
         {
             self.span.is_some()
@@ -203,7 +205,7 @@ struct Text {
 #[cfg(feature = "tracy")]
 impl Default for Text {
     fn default() -> Self {
-        Text { bytes: [0; 255], len: 0 }
+        Self { bytes: [0; 255], len: 0 }
     }
 }
 
@@ -232,7 +234,7 @@ impl std::fmt::Write for Text {
 /// Type-checks format arguments the build does not use.
 #[doc(hidden)]
 #[inline(always)]
-pub fn __unused(_: std::fmt::Arguments<'_>) {}
+pub const fn __unused(_: std::fmt::Arguments<'_>) {}
 
 /// A `&'static Location` for a zone named `$name` (a string literal).
 #[cfg(feature = "tracy")]
@@ -428,7 +430,7 @@ fn described() -> bool {
     let mut text = std::ptr::null_mut();
     // SAFETY: this thread; the system allocates the text, freed below.
     unsafe {
-        if GetThreadDescription(GetCurrentThread(), &mut text) < 0 || text.is_null() {
+        if GetThreadDescription(GetCurrentThread(), &raw mut text) < 0 || text.is_null() {
             return false;
         }
         let named = *text != 0;
@@ -457,12 +459,13 @@ impl CardRow {
     /// A row named `name` for a clock that reads `now` at this call and
     /// ticks every `tick_ns` nanoseconds. None without the feature or
     /// without a running client.
-    pub fn new(name: &str, now: i64, tick_ns: f32) -> Option<CardRow> {
+    #[must_use]
+    pub fn new(name: &str, now: i64, tick_ns: f32) -> Option<Self> {
         #[cfg(feature = "tracy")]
         {
             let client = tracy_client::Client::running()?;
             let context = client.new_gpu_context(Some(name), tracy_client::GpuContextType::Direct3D12, now, tick_ns).ok()?;
-            Some(CardRow { context, next: std::sync::atomic::AtomicU16::new(0) })
+            Some(Self { context, next: std::sync::atomic::AtomicU16::new(0) })
         }
         #[cfg(not(feature = "tracy"))]
         {

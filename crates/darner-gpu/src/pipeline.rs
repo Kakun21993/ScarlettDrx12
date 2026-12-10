@@ -18,7 +18,7 @@
 
 use darner_core::FastHashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Full 32-byte BLAKE3 hash of [`Self::container`].
+    pub(crate) full_hash: [u8; 32],
     container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
@@ -84,7 +86,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<FastHashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: RwLock<Option<FastHashMap<[u8; 32], Arc<Shader>>>> = RwLock::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -117,32 +119,55 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// [`shader`] with `full` already computed from these bytes (not from a
 /// pipeline's short recorded name). From the port source.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(FastHashMap::default)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
+    let key = *full.as_bytes();
+    if let Some(existing) = SHADERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&key))
+        .cloned()
+    {
+        return existing;
+    }
+    let short = full.to_hex()[..16].to_owned();
+    #[cfg(windows)]
+    let ambient = (stage == "compute").then(|| crate::ambient::role(bytes)).flatten();
+    #[cfg(windows)]
+    let mirror = (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten();
+    let candidate = Arc::new(Shader {
+        stage,
+        hash: short,
+        full_hash: key,
+        container: bytes.to_vec(),
+        #[cfg(windows)]
+        ambient,
+        #[cfg(windows)]
+        mirror,
+        #[cfg(windows)]
+        translated: OnceLock::new(),
+        #[cfg(windows)]
+        masked: false,
+        #[cfg(windows)]
+        masked_twin: OnceLock::new(),
+    });
+    let mut shaders = SHADERS.write().unwrap_or_else(|e| e.into_inner());
+    match shaders.get_or_insert_with(FastHashMap::default).entry(key) {
+        std::collections::hash_map::Entry::Occupied(existing) => existing.get().clone(),
+        std::collections::hash_map::Entry::Vacant(slot) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             #[cfg(windows)]
-            crate::cardmeter::name_shader(&full.to_hex()[..16], bytes);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-                #[cfg(windows)]
-                masked: false,
-                #[cfg(windows)]
-                masked_twin: OnceLock::new(),
-            })
-        })
-        .clone()
+            crate::cardmeter::name_shader(&candidate.hash, bytes);
+            slot.insert(candidate).clone()
+        }
+    }
+}
+
+#[cfg(windows)]
+fn shader_save_dir() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("DARNER_SHADER_SAVE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from))
+        .as_deref()
 }
 
 /// A translated shader and the console resources its code reads.
@@ -203,9 +228,8 @@ impl Shader {
                 }
                 // `DARNER_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("DARNER_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
+                if let Some(dir) = shader_save_dir() {
+                    let _ = std::fs::create_dir_all(dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
@@ -381,6 +405,7 @@ impl Shader {
                 Arc::new(Shader {
                     stage: self.stage,
                     hash: format!("{}-mask", self.hash),
+                    full_hash: self.full_hash,
                     container: self.container.clone(),
                     ambient: None,
                     mirror: self.mirror,
@@ -871,6 +896,7 @@ pub(crate) fn library_counts() -> [u64; 4] {
 /// driver) and loaded from the library since the start; being made now, and
 /// queued and not made yet.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), make::making_now(), make::waiting()]
@@ -883,6 +909,7 @@ pub(crate) fn host_counts() -> [u64; 4] {
 /// (`with_pixel_mask`) does that job here, and a pipeline without a pixel
 /// shader has none (`None`: the draw takes [`host_pipeline`]).
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     host_pipeline_masked(this)
 }

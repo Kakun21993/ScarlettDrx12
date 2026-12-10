@@ -212,13 +212,36 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    // Only with the decoded-result store on (`DARNER_DSTORAGE_CACHE=1`).
-    let id = store::global().and_then(|_| store::FileId::of(&kept, &file));
-    let files = Files::new(file, Io::chosen());
+    let lang_pack = darner_core::i18n::language_pack_of(&kept);
+    let cold = darner_core::i18n::is_cold_language_pack(&kept);
+    let (files, id, side, promoted) = if cold {
+        let files = Files::new_cold(file, Io::chosen());
+        tracing::debug!(
+            path = %kept,
+            lang = lang_pack.unwrap_or(""),
+            "dstorage: opened language archive as cold stub (0 MB idle index)"
+        );
+        (files, OnceLock::new(), OnceLock::new(), AtomicBool::new(false))
+    } else {
+        let is_rpf = is_rpf_path(&kept);
+        let files = Files::new_with_rpf(file, Io::chosen(), is_rpf);
+        if is_rpf {
+            calibrate_drive_once(&files.first, &kept);
+        }
+        let id = OnceLock::new();
+        // Only with the decoded-result store on (`DARNER_DSTORAGE_CACHE=1`).
+        let _ = id.set(store::global().and_then(|_| store::FileId::of(&kept, &files.first)));
+        let side = OnceLock::new();
+        // Only with `DARNER_GDEFLATE=count`; its index loads on a thread of its own.
+        let _ = side.set(side::opened(&kept, &files.first));
+        if let Some(lang) = lang_pack {
+            let mut refs = lang_pack_refs().lock().unwrap_or_else(|e| e.into_inner());
+            *refs.entry(lang).or_insert(0) += 1;
+        }
+        (files, id, side, AtomicBool::new(lang_pack.is_some()))
+    };
     let path = kept.encode_utf16().collect();
-    // Only with `DARNER_GDEFLATE=count`; its index loads on a thread of its own.
-    let side = side::opened(&kept, &files.first);
-    let file = File { files, path, name: kept.clone(), id, side };
+    let file = File { files, path, name: kept.clone(), id, side, lang_pack, promoted };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -454,6 +477,12 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+static LANG_PACK_REFS: OnceLock<Mutex<HashMap<&'static str, usize>>> = OnceLock::new();
+
+fn lang_pack_refs() -> &'static Mutex<HashMap<&'static str, usize>> {
+    LANG_PACK_REFS.get_or_init(|| Mutex::new(HashMap::default()))
+}
+
 struct File {
     files: Files,
     /// The path the title opened it by, for what is said of a request of
@@ -463,10 +492,66 @@ struct File {
     path: Vec<u16>,
     /// What the decoded-result store knows it by (`None`: the store is off,
     /// or the file's size and time could not be read; nothing of it is
-    /// stored or served).
-    id: Option<store::FileId>,
+    /// stored or served). Initialized lazily for cold language stubs.
+    id: OnceLock<Option<store::FileId>>,
     /// Its archive's GDeflate side store (`None`: `DARNER_GDEFLATE` is off).
-    side: Option<side::Side>,
+    /// Initialized lazily for cold language stubs.
+    side: OnceLock<Option<side::Side>>,
+    /// Localization/voice archive tag if this file is a per-language pack.
+    lang_pack: Option<&'static str>,
+    /// Whether this language archive has been promoted from a cold stub to active.
+    promoted: AtomicBool,
+}
+
+impl File {
+    fn promote_if_cold(&self) {
+        if let Some(lang) = self.lang_pack
+            && !self.promoted.swap(true, Ordering::AcqRel)
+        {
+            let mut refs = lang_pack_refs().lock().unwrap_or_else(|e| e.into_inner());
+            *refs.entry(lang).or_insert(0) += 1;
+            tracing::info!(
+                lang,
+                path = %self.name,
+                "dstorage: promoted cold language archive to active on first read"
+            );
+        }
+    }
+
+    fn file_id(&self) -> Option<&store::FileId> {
+        self.promote_if_cold();
+        self.id
+            .get_or_init(|| store::global().and_then(|_| store::FileId::of(&self.name, &self.files.first)))
+            .as_ref()
+    }
+
+    fn side_store(&self) -> Option<&side::Side> {
+        self.promote_if_cold();
+        self.side
+            .get_or_init(|| side::opened(&self.name, &self.files.first))
+            .as_ref()
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if let Some(lang) = self.lang_pack
+            && self.promoted.load(Ordering::Acquire)
+        {
+            let mut refs = lang_pack_refs().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = refs.get_mut(lang) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    refs.remove(lang);
+                    tracing::info!(
+                        lang,
+                        path = %self.name,
+                        "dstorage: released inactive language archive buffers (refcount == 0)"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The GDeflate side store of a request's file (none for a memory source).
@@ -476,7 +561,7 @@ fn side_of(request: &Request) -> Option<&side::Side> {
     }
     // SAFETY: a file object we created; the title keeps it open until the
     // request completes.
-    unsafe { &*request.source.cast::<Instance<File>>() }.state.side.as_ref()
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.side_store()
 }
 
 pub mod side;
@@ -496,7 +581,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     }
     // SAFETY: a file object we created; the title keeps it open until the
     // request completes.
-    unsafe { &*request.source.cast::<Instance<File>>() }.state.id.as_ref()
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.file_id()
 }
 
 mod store;
@@ -567,24 +652,240 @@ impl Io {
     const DEFAULT: Io = Io::Handles;
 }
 
+fn is_rpf_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rpf"))
+}
+
+/// Calibrated drive latency and safe in-flight request profile discovered at
+/// first archive open without `DeviceIoControl` bus-type heuristics.
+#[derive(Clone, Copy, Debug)]
+struct DriveProfile {
+    l_base_us: f64,
+    safe_ceiling: usize,
+    spike_threshold_us: f64,
+}
+
+static DRIVE_PROFILE: OnceLock<DriveProfile> = OnceLock::new();
+
+#[cfg(windows)]
+fn probe_aligned_batch(
+    handle: HANDLE,
+    scratch: &mut [u8],
+    count: usize,
+    chunk_bytes: usize,
+) -> std::io::Result<f64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects};
+
+    const WAIT_OBJECT_0_U32: u32 = 0;
+
+    struct EventVec(Vec<HANDLE>);
+    impl Drop for EventVec {
+        fn drop(&mut self) {
+            for &h in &self.0 {
+                if !h.is_null() {
+                    // SAFETY: `h` was created by `CreateEventW` for this probe batch.
+                    unsafe { CloseHandle(h) };
+                }
+            }
+        }
+    }
+
+    let mut events = EventVec(Vec::with_capacity(count));
+    for _ in 0..count {
+        // SAFETY: manual-reset, initially nonsignaled event handle for overlapped I/O.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if ev.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        events.0.push(ev);
+    }
+    let mut overlappeds: Vec<OVERLAPPED> = events
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, &ev)| {
+            let offset = (i * chunk_bytes) as u64;
+            let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+            ov.Anonymous.Anonymous.Offset = offset as u32;
+            ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+            ov
+        })
+        .collect();
+
+    let started = std::time::Instant::now();
+    let mut pending = false;
+    let mut issued = 0usize;
+    let mut err_out: Option<std::io::Error> = None;
+    for (ov, dst) in overlappeds
+        .iter_mut()
+        .zip(scratch.chunks_exact_mut(chunk_bytes))
+        .take(count)
+    {
+        // SAFETY: `handle` is an open overlapped file handle; `dst` and `ov`
+        // remain live and pinned in memory until every pending operation finishes or is
+        // cancelled and waited before return.
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                dst.as_mut_ptr(),
+                chunk_bytes as u32,
+                std::ptr::null_mut(),
+                ov,
+            )
+        } != 0;
+        if !ok {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+                pending = true;
+            } else {
+                err_out = Some(err);
+                break;
+            }
+        }
+        issued += 1;
+    }
+    if let Some(err) = err_out {
+        if pending {
+            // SAFETY: cancel any earlier pending IRPs before `scratch`/`overlappeds` drop.
+            unsafe { CancelIoEx(handle, std::ptr::null()) };
+            for ov in &mut overlappeds[..issued] {
+                let mut dummy = 0u32;
+                // SAFETY: draining cancelled overlapped request prior to cleanup.
+                unsafe { GetOverlappedResult(handle, ov, &mut dummy, 1) };
+            }
+        }
+        return Err(err);
+    }
+
+    // Wait up to 50 ms so startup calibration never hangs on stalled media.
+    // SAFETY: `events.0` contains `count` valid Win32 manual-reset event handles.
+    let wait = unsafe { WaitForMultipleObjects(count as u32, events.0.as_ptr(), 1, 50) };
+    let elapsed_us = started.elapsed().as_secs_f64() * 1e6;
+    if wait != WAIT_OBJECT_0_U32 {
+        // SAFETY: cancel outstanding IRPs before dropping `scratch` and `overlappeds`.
+        unsafe { CancelIoEx(handle, std::ptr::null()) };
+        for ov in &mut overlappeds {
+            let mut dummy = 0u32;
+            // SAFETY: ensure kernel releases `OVERLAPPED` and buffer pointers before return.
+            unsafe { GetOverlappedResult(handle, ov, &mut dummy, 1) };
+        }
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "probe timeout"));
+    }
+    Ok(elapsed_us)
+}
+
+#[cfg(windows)]
+fn calibrate_drive_once(file: &std::fs::File, path: &str) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+
+    const CHUNK: usize = 64 * 1024;
+    const SECTOR: usize = 4096;
+    const MIN_LEN: u64 = 16 * CHUNK as u64;
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    if DRIVE_PROFILE.get().is_some()
+        || !file.metadata().is_ok_and(|m| m.len() >= MIN_LEN)
+        || STARTED.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+
+    let probed = reopen(file, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING)
+        .or_else(|| reopen(file, FILE_FLAG_OVERLAPPED));
+    let Some(probed) = probed else {
+        return;
+    };
+
+    let mut raw_buf = vec![0u8; 16 * CHUNK + SECTOR];
+    let skip = raw_buf.as_ptr().align_offset(SECTOR);
+    let scratch = &mut raw_buf[skip..skip + 16 * CHUNK];
+    let raw = probed.as_raw_handle();
+
+    let (Ok(t4_us), Ok(t16_us)) = (
+        probe_aligned_batch(raw, scratch, 4, CHUNK),
+        probe_aligned_batch(raw, scratch, 16, CHUNK),
+    ) else {
+        return;
+    };
+
+    let l_base_us = (t4_us / 4.0).clamp(50.0, 20_000.0);
+    let slope = t16_us / t4_us.max(1.0);
+    let safe_ceiling = if l_base_us <= 450.0 && slope <= 2.5 {
+        96
+    } else if l_base_us <= 1200.0 {
+        64
+    } else {
+        28
+    };
+    let spike_threshold_us = (l_base_us * 2.2).max(3500.0);
+    let profile = DriveProfile { l_base_us, safe_ceiling, spike_threshold_us };
+    let _ = DRIVE_PROFILE.set(profile);
+    tracing::info!(
+        path,
+        t4_us = format_args!("{t4_us:.0}"),
+        t16_us = format_args!("{t16_us:.0}"),
+        slope = format_args!("{slope:.2}"),
+        l_base_us = format_args!("{l_base_us:.0}"),
+        safe_ceiling,
+        spike_threshold_us = format_args!("{spike_threshold_us:.0}"),
+        "dstorage: calibrated drive profile from startup micro-probe"
+    );
+}
+
+#[cfg(not(windows))]
+fn calibrate_drive_once(_file: &std::fs::File, _path: &str) {}
+
 /// A file as the workers read it: the handle the title opened, and those
 /// made from it when a worker first reads.
 struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
+    unbuffered: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
     native: OnceLock<Option<native_dstorage::NativeFile>>,
 }
 
 impl Files {
+    #[allow(dead_code)]
     fn new(first: std::fs::File, io: Io) -> Files {
+        Self::new_with_rpf(first, io, false)
+    }
+
+    fn new_with_rpf(first: std::fs::File, io: Io, is_rpf: bool) -> Files {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
             Io::Handles | Io::Direct | Io::Windows => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, native: OnceLock::new() }
+        let unbuffered = if is_rpf && matches!(io, Io::Handles | Io::Overlapped) {
+            workers
+        } else {
+            0
+        };
+        Files {
+            first,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+            unbuffered: (0..unbuffered).map(|_| OnceLock::new()).collect(),
+            io,
+            native: OnceLock::new(),
+        }
+    }
+
+    fn new_cold(first: std::fs::File, io: Io) -> Files {
+        Files {
+            first,
+            others: Box::new([]),
+            unbuffered: Box::new([]),
+            io,
+            native: OnceLock::new(),
+        }
     }
 
     #[cfg(test)]
@@ -677,6 +978,19 @@ impl Files {
     /// Reads guest destinations through the original retryable Win32 path.
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+        const SECTOR: usize = 4096;
+        const DIRECT_MIN: usize = 64 * 1024;
+        if !self.unbuffered.is_empty()
+            && offset.is_multiple_of(SECTOR as u64)
+            && out.len().is_multiple_of(SECTOR)
+            && out.len() >= DIRECT_MIN
+            && let Some(direct_file) = self.unbuffered[this_thread() % self.unbuffered.len()]
+                .get_or_init(|| reopen(&self.first, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING))
+                .as_ref()
+            && let Ok(n) = read_direct(direct_file, out, offset)
+        {
+            return Ok(n);
+        }
         let flags = match self.io {
             Io::One | Io::Handles | Io::Windows => 0,
             Io::Overlapped => FILE_FLAG_OVERLAPPED,
@@ -1063,6 +1377,110 @@ struct Blocked {
     bypasses: usize,
 }
 
+struct AdaptiveQueue {
+    enabled: bool,
+    ewma_us: f64,
+    prev_batch_us: f64,
+    batch_sum_us: f64,
+    batch_count: u32,
+    calm_batches: u32,
+    active_limit: usize,
+    synced_profile: bool,
+    profile_override: Option<DriveProfile>,
+}
+
+impl AdaptiveQueue {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ewma_us: 0.0,
+            prev_batch_us: 0.0,
+            batch_sum_us: 0.0,
+            batch_count: 0,
+            calm_batches: 0,
+            active_limit: 96,
+            synced_profile: false,
+            profile_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_profile(profile: DriveProfile) -> Self {
+        Self {
+            enabled: true,
+            ewma_us: 0.0,
+            prev_batch_us: 0.0,
+            batch_sum_us: 0.0,
+            batch_count: 0,
+            calm_batches: 0,
+            active_limit: profile.safe_ceiling,
+            synced_profile: true,
+            profile_override: Some(profile),
+        }
+    }
+
+    fn profile(&self) -> DriveProfile {
+        self.profile_override
+            .or_else(|| DRIVE_PROFILE.get().copied())
+            .unwrap_or(DriveProfile { l_base_us: 400.0, safe_ceiling: 96, spike_threshold_us: 3500.0 })
+    }
+
+    fn limit(&mut self) -> usize {
+        if !self.enabled {
+            return usize::MAX;
+        }
+        if !self.synced_profile
+            && let Some(profile) = self.profile_override.or_else(|| DRIVE_PROFILE.get().copied())
+        {
+            self.active_limit = profile.safe_ceiling;
+            self.synced_profile = true;
+        }
+        self.active_limit.max(4)
+    }
+
+    fn observe(&mut self, duration_us: f64) {
+        if !self.enabled {
+            return;
+        }
+        self.batch_sum_us += duration_us;
+        self.batch_count += 1;
+        if self.batch_count < 4 {
+            return;
+        }
+        let curr = self.batch_sum_us / f64::from(self.batch_count);
+        self.batch_sum_us = 0.0;
+        self.batch_count = 0;
+
+        let profile = self.profile();
+        if !self.synced_profile && DRIVE_PROFILE.get().is_some() {
+            self.active_limit = profile.safe_ceiling;
+            self.synced_profile = true;
+        }
+        self.ewma_us = if self.ewma_us == 0.0 {
+            curr
+        } else {
+            0.35 * curr + 0.65 * self.ewma_us
+        };
+        let delta = if self.prev_batch_us == 0.0 { 0.0 } else { curr - self.prev_batch_us };
+        self.prev_batch_us = curr;
+
+        if delta > 0.4 * profile.l_base_us || curr > profile.spike_threshold_us {
+            self.active_limit = (profile.safe_ceiling / 2).max(4);
+            self.calm_batches = 0;
+        } else if curr < profile.l_base_us * 1.4 {
+            self.calm_batches = self.calm_batches.saturating_add(1);
+            if self.calm_batches >= 2 {
+                self.active_limit =
+                    if profile.safe_ceiling >= 96 && self.calm_batches >= 6 && self.ewma_us < 2000.0 {
+                        128
+                    } else {
+                        profile.safe_ceiling
+                    };
+            }
+        }
+    }
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -1071,6 +1489,10 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// Number of reads currently executing across all lanes.
+    running_count: usize,
+    /// Predictive latency-derivative queue depth controller.
+    adaptive: AdaptiveQueue,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// [`hol_bypass`], and the head it passes over.
@@ -1154,6 +1576,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             next_seq: 0,
             staged: 0,
             staging: ported_staging_override().unwrap_or(STAGING),
+            running_count: 0,
+            adaptive: AdaptiveQueue::new(true),
             starved: false,
             bypass: hol_bypass(),
             blocked: None,
@@ -1200,7 +1624,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         let priority = match number("DARNER_DSTORAGE_PRIORITY") {
             Some(p) => p.clamp(-2, 2),
             None if ported => 0,
-            None => if shared { 0 } else { -1 },
+            None => -1,
         };
         let started = (0..workers)
             .filter(|i| {
@@ -1577,7 +2001,11 @@ pub(crate) mod stream_log {
 /// runs, so what comes into view takes that much longer to sharpen. With 2
 /// workers it was 1.8 MB; with 8 the frames were as with 4.
 fn shared_workers(processors: usize) -> usize {
-    (processors / 4).clamp(2, 8)
+    if processors < 4 {
+        (processors / 4).min(processors.saturating_sub(2).max(1)).clamp(1, 8)
+    } else {
+        (processors / 4).min(processors.saturating_sub(2)).clamp(2, 8)
+    }
 }
 
 /// `DARNER_PORTED_WORKERS=1` (off by default): the port source's workers, as many as the
@@ -1669,13 +2097,17 @@ fn work(scheduler: &'static Scheduler) {
 impl Lanes {
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
+        let elapsed_now = started.elapsed();
+        if job.request.options & MEMORY_SOURCE == 0 {
+            self.adaptive.observe(elapsed_now.as_secs_f64() * 1e6);
+        }
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
-        *busy += started.elapsed();
+        *busy += elapsed_now;
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
-            self.bcpack.1 += started.elapsed();
+            self.bcpack.1 += elapsed_now;
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
@@ -1737,6 +2169,11 @@ impl Lanes {
     /// lanes that fit start before it, then starts wait until staging has
     /// drained for it (ported from the port source).
     fn start(&mut self) -> Option<Job> {
+        let in_flight_limit = self.adaptive.limit();
+        if self.running_count > 0 && self.running_count >= in_flight_limit {
+            self.starved = true;
+            return None;
+        }
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -1786,6 +2223,7 @@ impl Lanes {
         let (seq, Read { request, note, file, destined, into, queued }) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq);
+        self.running_count += 1;
         if stuck::on() {
             self.running_since.insert((id, seq), stuck::Started::new(&request));
         }
@@ -1847,6 +2285,7 @@ impl Lanes {
         // have landed.
         drop(destined);
         self.running_since.remove(&(id, seq));
+        self.running_count = self.running_count.saturating_sub(1);
         self.staged -= staging;
         if let Some(lane) = self.lanes.get_mut(&id) {
             lane.running.remove(&seq);
@@ -1881,22 +2320,26 @@ impl Lanes {
         }
         trace_batch(id, &lane.unsubmitted, early);
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        let Lane { unsubmitted, reads, statuses, .. } = lane;
+        for command in unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
                     read.queued = now;
-                    lane.reads.push_back((seq, read));
+                    reads.push_back((seq, read));
                 }
                 Command::Status(mut status) => {
                     status.submitted = now;
-                    lane.statuses.push_back((seq, Mark::Status(status)));
+                    statuses.push_back((seq, Mark::Status(status)));
                 }
-                Command::Signal(signal) => lane.statuses.push_back((seq, Mark::Signal(signal))),
-                Command::Event(event) => lane.statuses.push_back((seq, Mark::Event(event))),
+                Command::Signal(signal) => statuses.push_back((seq, Mark::Signal(signal))),
+                Command::Event(event) => statuses.push_back((seq, Mark::Event(event))),
             }
+        }
+        if unsubmitted.capacity() > 4096 {
+            unsubmitted.shrink_to(1024);
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
@@ -2583,15 +3026,40 @@ extern "system" fn enqueue_set_event(this: QueueRef, event: HANDLE) {
 }
 
 /// `CancelRequestsWithTag`.
-// shortcut: nothing is cancelled; the requests run and complete as usual,
-// which the console allows for requests already started. Drop the matching
-// unstarted reads (failing them with E_ABORT) if a title waits on a cancel.
-extern "system" fn cancel_with_tag(_: QueueRef, mask: u64, value: u64) {
-    tracing::warn!(
-        mask = format_args!("{mask:#x}"),
-        value = format_args!("{value:#x}"),
-        "dstorage: cancel by tag (the requests run to completion)"
-    );
+extern "system" fn cancel_with_tag(this: QueueRef, mask: u64, value: u64) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: a queue we created and the title still holds.
+    let id = unsafe { &*this }.state.id;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let mut lanes = scheduler.lock();
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
+        return;
+    };
+    let before_unsubmitted = lane.unsubmitted.len();
+    lane.unsubmitted.retain(|cmd| match cmd {
+        Command::Read(r) => (r.request.tag & mask) != value,
+        _ => true,
+    });
+    let mut cancelled = before_unsubmitted.saturating_sub(lane.unsubmitted.len());
+    let before_reads = lane.reads.len();
+    lane.reads.retain(|(_, r)| (r.request.tag & mask) != value);
+    cancelled += before_reads.saturating_sub(lane.reads.len());
+    if cancelled > 0 {
+        lane.flush();
+        stats::depth(lanes.lanes.values().map(|l| l.reads.len()).sum());
+        scheduler.finished.notify_all();
+        tracing::debug!(
+            queue = id,
+            cancelled,
+            mask = format_args!("{mask:#x}"),
+            value = format_args!("{value:#x}"),
+            "dstorage: cancelled unstarted requests by tag"
+        );
+    }
 }
 
 /// `GetErrorEvent`: the queue's event, set when one of its requests fails
@@ -3345,7 +3813,9 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
         return Ok(());
     }
     // SAFETY: the queued request holds a reference to this file object.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
+    let file_state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    file_state.promote_if_cold();
+    let files = &file_state.files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let len = out.slice().len();
@@ -3927,7 +4397,7 @@ mod tests {
         let file = open(&root.path().join("GAME").join("data").join("ONE.RPF"));
         let other = open(&elsewhere);
         // SAFETY: a file object `open` made.
-        let held = unsafe { &*file.cast::<Instance<File>>() }.state.side.clone().unwrap();
+        let held = unsafe { &*file.cast::<Instance<File>>() }.state.side_store().cloned().unwrap();
         let start = Instant::now();
         while held.get().is_none() {
             assert!(start.elapsed() < Duration::from_secs(10), "never loaded");
@@ -4783,6 +5253,8 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            running_count: 0,
+            adaptive: AdaptiveQueue::new(false),
             starved: false,
             bypass: false,
             blocked: None,
@@ -5702,6 +6174,41 @@ mod tests {
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    #[test]
+    fn adaptive_queue_clamps_on_spike_and_fast_recovers() {
+        let profile = DriveProfile { l_base_us: 400.0, safe_ceiling: 96, spike_threshold_us: 3500.0 };
+        let mut q = AdaptiveQueue::with_profile(profile);
+        assert_eq!(q.limit(), 96);
+
+        // Baseline batch near L_base stays at safe_ceiling.
+        for _ in 0..4 {
+            q.observe(420.0);
+        }
+        assert_eq!(q.limit(), 96);
+
+        // Rising derivative (ΔL > 0.4 * 400) triggers immediate pre-saturation clamp.
+        for _ in 0..4 {
+            q.observe(700.0);
+        }
+        assert_eq!(q.limit(), 48);
+
+        // 1 calm batch is not enough; 2 consecutive calm batches fast-recover to safe_ceiling.
+        for _ in 0..4 {
+            q.observe(450.0);
+        }
+        assert_eq!(q.limit(), 48);
+        for _ in 0..4 {
+            q.observe(450.0);
+        }
+        assert_eq!(q.limit(), 96);
+
+        // Sustained low latency opens probe window up to 128.
+        for _ in 0..16 {
+            q.observe(380.0);
+        }
+        assert_eq!(q.limit(), 128);
     }
 }
 

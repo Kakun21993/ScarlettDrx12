@@ -314,6 +314,7 @@ static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset). From the port source.
+#[allow(dead_code)]
 pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }

@@ -60,13 +60,13 @@ fn at() -> &'static At {
 ///
 /// # Safety
 /// `at` is readable for `T`.
-unsafe fn get<T: Copy>(at: usize) -> T {
+const unsafe fn get<T: Copy>(at: usize) -> T {
     unsafe { (at as *const T).read_unaligned() }
 }
 
 /// # Safety
 /// `at` is writable for `T`.
-unsafe fn put<T>(at: usize, value: T) {
+const unsafe fn put<T>(at: usize, value: T) {
     unsafe { (at as *mut T).write_unaligned(value) }
 }
 
@@ -78,10 +78,10 @@ fn stop(what: &str, why: &str) -> ! {
 }
 
 impl At {
-    fn f(&self, rva: usize) -> usize {
+    const fn f(&self, rva: usize) -> usize {
         self.base + rva
     }
-    fn g(&self, rva: usize) -> usize {
+    const fn g(&self, rva: usize) -> usize {
         self.base + rva
     }
     /// # Safety
@@ -266,7 +266,7 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
 /// The title zeroes set A's ten targets through their CPU pointers once,
 /// when it has made them; those pointers are readback buffers, zeros
 /// until their first copy. Its one caller tail-jumps to it.
-extern "system" fn targets_a_clear() -> u64 {
+const extern "system" fn targets_a_clear() -> u64 {
     0
 }
 
@@ -371,7 +371,7 @@ static ITEM_SAID: AtomicBool = AtomicBool::new(false);
 
 /// For `hooks.rs` `readback_dest`: whether the item's texture (its
 /// resource object) is one the card writes, which gets a block.
-pub(crate) fn card_written(resource: usize) -> bool {
+pub fn card_written(resource: usize) -> bool {
     buffers::card_written(resource)
 }
 
@@ -389,7 +389,7 @@ pub(crate) fn card_written(resource: usize) -> bool {
 /// # Safety
 /// `item` is the title's readback item in its making, `layout` the
 /// getter just made for it.
-pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> u64 {
+pub unsafe fn item_block(item: usize, resource: usize, layout: usize) -> u64 {
     if layout == 0 {
         stop("no block for a readback item of a texture the card writes", "the title made no layout for its description");
     }

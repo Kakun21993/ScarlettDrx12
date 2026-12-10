@@ -27,6 +27,22 @@
 //! shaders write), not one the host GPU wrote, not placed where a target
 //! is, whose copy no list holds now (`Arc` count 1), not tiled, not an
 //! aliased target, cut from a pool block.
+//!
+//! With `DARNER_CARD_GUARD` (on by default while a ReBAR pool is live),
+//! these moves run against a target that follows DXGI's budget: a twentieth
+//! under it, 256 MB at least (`crate::pool::card_guard_target`; with `=2`,
+//! the lower of the two).
+//!
+//! With the guard, over its target, the card's texture blocks are compacted
+//! too (`DARNER_CARD_COMPACT`, `crate::pool::card_compact_on`): a block is
+//! given back to the driver only once empty, and the guard's moves alone
+//! left every block a few copies used lately, which it never parks. The
+//! emptiest blocks are set to be emptied (no new copy is cut from them) and
+//! all their copies, used lately or not, are moved the same way into the
+//! fullest card blocks that stay (`crate::pool::compacted_next`), at most
+//! [`COMPACT_MOST`] a look: whole before, whole after, the old copy shown
+//! until the new one's upload has run. Copies not used lately in them may
+//! still go to the PC's memory as above.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -57,6 +73,14 @@ const PENDING_MS: u64 = 15_000;
 const LEAST: u64 = 64 << 10;
 /// Textures looked at under one hold of the table's lock.
 const PART: usize = 4096;
+/// Bytes compaction moves on the card at one look at most (a look a second):
+/// each is an upload from title memory, as a park move is.
+const COMPACT_MOST: u64 = 64 << 20;
+/// A block set to be emptied that is not empty after this long takes copies
+/// again (a piece no move could take keeps it).
+const DRAIN_MS: u64 = 120_000;
+/// The least time between two of compaction's lines.
+const COMPACT_SAY_MS: u64 = 10_000;
 
 /// Whether copies move (`DARNER_TEX_PARK=2`).
 pub(crate) fn on() -> bool {
@@ -95,14 +119,50 @@ struct State {
     moved: HashMap<usize, u64>,
     /// (ms, bytes) of the last looks' parking.
     pending: VecDeque<(u64, u64)>,
+    /// When compaction's line was last said (ms), and [`COMPACT`] and
+    /// `crate::pool::compact_given` then.
+    compact_said: Option<(u64, [u64; 3], [u64; 2])>,
 }
 
 static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Default::default);
 
+/// Since the start, of the card guard (`DARNER_CARD_GUARD`): looks
+/// that parked, copies parked and their bytes.
+static GUARD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Since the start, of compaction: copies moved on the card and their bytes,
+/// blocks set to be emptied.
+static COMPACT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Where [`move_copies`] makes the next copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum To {
+    /// The PC's memory (parked).
+    Pc,
+    /// The card, as any new copy (promoted).
+    Card,
+    /// The fullest card block that is not being emptied (compaction).
+    Fuller,
+}
+
+/// The card's use (DXGI's figure) a look parks down to, for a card of
+/// `budget` bytes (0: not known yet): with the moves (`DARNER_TEX_PARK=2`)
+/// the park's target `park_target`, and the card guard's where that is
+/// less (with both: the lower of the two).
+fn look_target(park2: bool, guard: bool, budget: u64, park_target: u64) -> Option<u64> {
+    let g = (guard && budget > 0).then(|| crate::pool::card_guard_target(budget));
+    match (park2, g) {
+        (true, Some(g)) => Some(park_target.min(g)),
+        (true, None) => Some(park_target),
+        (false, Some(g)) => Some(g),
+        (false, None) => None,
+    }
+}
+
 /// Starts the moves' thread, once, when they are on. Cheap otherwise.
 pub(crate) fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
-    if !on() {
+    if !on() && !crate::pool::card_guard_on() {
         return;
     }
     STARTED.call_once(|| {
@@ -149,6 +209,21 @@ struct Candidate {
     parked: bool,
     /// Of a card copy, the thousandths of its block held (emptiest first).
     block_full: u64,
+    /// Its block (`crate::pool::block_of`) and its piece's bytes.
+    block: Option<(usize, usize)>,
+    len: u64,
+    /// A list holds the copy now: it may not move at this look.
+    busy: bool,
+    /// Moved lately ([`PROTECT_MS`]): not parked or promoted again, though
+    /// compaction still moves it out of a block it empties.
+    protected: bool,
+}
+
+impl Candidate {
+    /// Whether parking or promotion may take it.
+    fn movable(&self) -> bool {
+        !self.busy && !self.protected && self.bytes >= LEAST
+    }
 }
 
 fn tick() {
@@ -168,13 +243,49 @@ fn tick() {
         return;
     }
     st.next_ms = now_ms + EVERY_MS;
-    let Some([_, used, ..]) = host.video_memory() else { return };
+    let Some([budget, used, ..]) = host.video_memory() else { return };
+    let guard = crate::pool::card_guard_on();
+    let compact = crate::pool::card_compact_on();
+    let Some(target) = look_target(on(), guard, budget, crate::pool::park_card_target()) else {
+        crate::pool::undrain_blocks(u64::MAX);
+        return;
+    };
+    // Blocks set to be emptied take copies again well under the target, and
+    // after [`DRAIN_MS`] whatever the card.
+    let undrain_before =
+        if !compact || used.saturating_add(BAND) < target { u64::MAX } else { now_ms.saturating_sub(DRAIN_MS) };
+    crate::pool::undrain_blocks(undrain_before);
+    let blocks = if compact && used > target { crate::pool::card_blocks() } else { Vec::new() };
+    let compacting = crate::pool::compact_wanted(&blocks);
+    if compacting {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "card compaction (DARNER_CARD_COMPACT): over the card guard's target the emptiest card texture blocks (under \
+                 {}/1000 full) are emptied: their copies, used lately or not, move whole into the fullest blocks that stay, \
+                 {} MB a look at most, the old copy shown until the new one's upload has run; an emptied block is given back \
+                 to the driver; =0 turns it off",
+                crate::pool::COMPACT_PER_MILLE,
+                COMPACT_MOST >> 20
+            );
+        });
+    }
+    if guard && !on() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                target_mb = target >> 20,
+                budget_mb = budget >> 20,
+                "card guard (DARNER_CARD_GUARD): moving least-used textures to PC memory over the target"
+            );
+        });
+    }
     let pending = st.pending.iter().map(|&(_, b)| b).sum();
-    let (mut park_need, promote_room) = plan(used, crate::pool::park_card_target(), pending);
+    let (mut park_need, promote_room) = plan(used, target, pending);
     if !crate::pool::park_shared_room() {
         park_need = 0;
     }
-    if park_need == 0 && promote_room == 0 {
+    if park_need == 0 && promote_room == 0 && !compacting {
         return;
     }
     let Some(idle_cutoff) = super::frame_at(&st.ring, now_ms.saturating_sub(IDLE_MS)) else { return };
@@ -182,7 +293,7 @@ fn tick() {
     let protected: HashSet<usize> = st.moved.keys().copied().collect();
     drop(st);
     MOVES[LOOKS].fetch_add(1, Relaxed);
-    let found = look(&protected, park_need > 0, promote_room > 0);
+    let found = look(&protected, park_need > 0 || compacting, promote_room > 0);
     let raws: HashSet<usize> = found.iter().map(|c| c.raw).collect();
     let cutoff = if park_need > 0 { idle_cutoff } else { recent_cutoff };
     let uses = crate::descriptor::slot_use(&raws, frame, cutoff);
@@ -198,19 +309,50 @@ fn tick() {
     };
     let mut moved = Vec::new();
     let mut parked_bytes = 0;
+    let mut moved_n = 0;
     if park_need > 0 {
-        let chosen = choose_park(found.iter().filter(|c| !c.parked).map(|c| (*c, use_of(c))).collect(), park_need);
-        let done = move_copies(&chosen, true);
+        let chosen =
+            choose_park(found.iter().filter(|c| !c.parked && c.movable()).map(|c| (*c, use_of(c))).collect(), park_need);
+        let done = move_copies(&chosen, To::Pc);
         parked_bytes = chosen.iter().filter(|c| done.contains(&c.at)).map(|c| c.bytes).sum();
+        moved_n = done.len();
         moved.extend(done);
-    } else {
+    } else if promote_room > 0 {
         // Used lately: a slot shown or marked since the recent cutoff, or a
         // list asked for the copy in the last second.
         let wanted = |c: &Candidate| {
             !crate::host::long_ago(c.used, RECENT_MS, 0) || uses.get(&c.raw).is_some_and(|s| s.used)
         };
-        let chosen = choose_promote(found.iter().filter(|c| c.parked && wanted(c)).copied().collect(), promote_room);
-        moved.extend(move_copies(&chosen, false));
+        let chosen =
+            choose_promote(found.iter().filter(|c| c.parked && c.movable() && wanted(c)).copied().collect(), promote_room);
+        moved.extend(move_copies(&chosen, To::Card));
+    }
+    // Compaction: what parking took this look leaves the card; the rest of
+    // the blocks it empties moves into fuller ones.
+    let mut compacted = None;
+    if compacting {
+        let parked_now: HashSet<usize> = moved.iter().copied().collect();
+        let card: Vec<&Candidate> = found.iter().filter(|c| !c.parked && c.block.is_some()).collect();
+        let copies: Vec<crate::pool::CompactCopy> = card
+            .iter()
+            .map(|c| crate::pool::CompactCopy {
+                block: c.block.unwrap_or_default(),
+                len: c.len,
+                may_move: !c.busy && !parked_now.contains(&c.at),
+                leaving: parked_now.contains(&c.at),
+            })
+            .collect();
+        let plan = crate::pool::compact_plan(&blocks, &copies, used - target, COMPACT_MOST);
+        let set = crate::pool::drain_blocks(&plan.drain);
+        let chosen: Vec<Candidate> = plan.moves.iter().map(|&i| *card[i]).collect();
+        let done = move_copies(&chosen, To::Fuller);
+        let bytes: u64 = chosen.iter().filter(|c| done.contains(&c.at)).map(|c| c.len).sum();
+        COMPACT[0].fetch_add(done.len() as u64, Relaxed);
+        COMPACT[1].fetch_add(bytes, Relaxed);
+        COMPACT[2].fetch_add(set as u64, Relaxed);
+        let draining = blocks.iter().filter(|b| b.draining()).count() + set;
+        compacted = Some(draining);
+        moved.extend(done);
     }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     for at in moved {
@@ -218,6 +360,52 @@ fn tick() {
     }
     if parked_bytes > 0 {
         st.pending.push_back((now_ms, parked_bytes));
+    }
+    if let Some(draining) = compacted {
+        let totals = COMPACT.each_ref().map(|a| a.load(Relaxed));
+        let given = crate::pool::compact_given();
+        // (The first window begins at the first look that compacts.)
+        let (since, was, given_was) = *st.compact_said.get_or_insert((now_ms, [0; 3], given));
+        let changed = totals != was || given != given_was;
+        if changed && now_ms >= since + COMPACT_SAY_MS {
+            st.compact_said = Some((now_ms, totals, given));
+            tracing::info!(
+                "card compaction (DARNER_CARD_COMPACT): in {:.0} s {} copies ({} MB) moved into fuller card blocks, {} blocks set \
+                 to be emptied, {} emptied and given back ({} MB); {draining} being emptied, the card at {} MB against a target \
+                 of {} MB; since the start {} copies ({} MB) moved, {} blocks ({} MB) given back",
+                now_ms.saturating_sub(since) as f64 / 1e3,
+                totals[0] - was[0],
+                (totals[1] - was[1]) >> 20,
+                totals[2] - was[2],
+                given[0] - given_was[0],
+                (given[1] - given_was[1]) >> 20,
+                used >> 20,
+                target >> 20,
+                totals[0],
+                totals[1] >> 20,
+                given[0],
+                given[1] >> 20,
+            );
+        }
+    }
+    drop(st);
+    if guard && parked_bytes > 0 {
+        let looks = GUARD[0].fetch_add(1, Relaxed) + 1;
+        let n = GUARD[1].fetch_add(moved_n as u64, Relaxed) + moved_n as u64;
+        let total = GUARD[2].fetch_add(parked_bytes, Relaxed) + parked_bytes;
+        if looks <= 5 || looks.is_power_of_two() {
+            tracing::info!(
+                look = looks,
+                moved = moved_n,
+                moved_mb = parked_bytes >> 20,
+                total_moved = n,
+                total_mb = total >> 20,
+                used_mb = used >> 20,
+                target_mb = target >> 20,
+                budget_mb = budget >> 20,
+                "card guard (DARNER_CARD_GUARD): moved least-used textures to PC memory"
+            );
+        }
     }
 }
 
@@ -266,8 +454,9 @@ fn targets() -> HashSet<u64> {
 }
 
 /// Whether title texture `r` at `at` and its copy may move: its copy's raw
-/// pointer and bytes, and whether it is parked now.
-fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u64, bool)> {
+/// pointer and bytes, whether it is parked now, and whether a list holds
+/// it now (`Arc` count over 1: it may not move at this look, but may later).
+fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u64, bool, bool)> {
     if !fills(&r.desc)
         || r.host.small.load(Relaxed) != 0
         // A move not shown yet: its slots still show the old copy.
@@ -279,7 +468,9 @@ fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u
     }
     let made = r.host.made.try_lock().ok()?;
     let (host, _) = made.as_ref()?;
-    if std::sync::Arc::strong_count(host) != 1 || host.tiled.is_some() || host.aliased_rt.is_some() || host.bytes < LEAST {
+    // (Copies under [`LEAST`] are left to parking's choice: compaction moves
+    // them too, or their blocks would never empty.)
+    if host.tiled.is_some() || host.aliased_rt.is_some() {
         return None;
     }
     // A copy two title textures share (`DARNER_ALIAS_SHARE`) never moves:
@@ -291,11 +482,13 @@ fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u
         return None;
     }
     let parked = crate::pool::is_parked(&host.texture)?;
-    Some((windows::core::Interface::as_raw(&host.texture) as usize, host.bytes, parked))
+    let busy = std::sync::Arc::strong_count(host) != 1;
+    Some((windows::core::Interface::as_raw(&host.texture) as usize, host.bytes, parked, busy))
 }
 
 /// The copies that may move, a part of the table at a time (those of
-/// `protected` left out): card copies if `cards`, parked ones if `parked`.
+/// `protected` and those a list holds marked so): card copies if `cards`,
+/// parked ones if `parked`.
 fn look(protected: &HashSet<usize>, cards: bool, parked: bool) -> Vec<Candidate> {
     let targets = targets();
     let fullness = crate::pool::card_block_fullness();
@@ -305,28 +498,27 @@ fn look(protected: &HashSet<usize>, cards: bool, parked: bool) -> Vec<Candidate>
         let all = textures();
         let (part, next) = table_part(&all, from, PART);
         for at in part {
-            if protected.contains(&at) {
-                continue;
-            }
             // SAFETY: in the table, under its lock: a texture leaves it
             // before it is freed.
             let r = unsafe { &*(at as *const Resource) };
-            let Some((raw, bytes, is_parked)) = may_move(at, r, &targets) else { continue };
+            let Some((raw, bytes, is_parked, busy)) = may_move(at, r, &targets) else { continue };
             if (is_parked && !parked) || (!is_parked && !cards) {
                 continue;
             }
-            let block_full = if is_parked {
-                0
-            } else {
-                r.host
-                    .made
-                    .try_lock()
-                    .ok()
-                    .and_then(|m| m.as_ref().and_then(|(h, _)| crate::pool::block_of(&h.texture)))
-                    .and_then(|b| fullness.get(&b).copied())
-                    .unwrap_or(1000)
-            };
-            out.push(Candidate { at, raw, bytes, used: r.host.used.load(Relaxed), parked: is_parked, block_full });
+            let piece = r.host.made.try_lock().ok().and_then(|m| m.as_ref().and_then(|(h, _)| crate::pool::piece_of(&h.texture)));
+            let block_full = if is_parked { 0 } else { piece.and_then(|(b, _)| fullness.get(&b).copied()).unwrap_or(1000) };
+            out.push(Candidate {
+                at,
+                raw,
+                bytes,
+                used: r.host.used.load(Relaxed),
+                parked: is_parked,
+                block_full,
+                block: piece.map(|(b, _)| b),
+                len: piece.map_or(bytes, |(_, len)| len),
+                busy,
+                protected: protected.contains(&at),
+            });
         }
         drop(all);
         std::thread::yield_now();
@@ -338,9 +530,10 @@ fn look(protected: &HashSet<usize>, cards: bool, parked: bool) -> Vec<Candidate>
     out
 }
 
-/// Moves `chosen` (to the PC's memory with `park`, else to the card), each
-/// looked at again under the table's lock and its own: the textures moved.
-fn move_copies(chosen: &[Candidate], park: bool) -> Vec<usize> {
+/// Moves `chosen` `to` the PC's memory, the card, or a fuller card block,
+/// each looked at again under the table's lock and its own (no list may hold
+/// it): the textures moved.
+fn move_copies(chosen: &[Candidate], to: To) -> Vec<usize> {
     let mut out = Vec::new();
     if chosen.is_empty() {
         return out;
@@ -354,7 +547,7 @@ fn move_copies(chosen: &[Candidate], park: bool) -> Vec<usize> {
         }
         // SAFETY: in the table, under its lock.
         let r = unsafe { &*(c.at as *const Resource) };
-        if may_move(c.at, r, &targets) != Some((c.raw, c.bytes, c.parked)) {
+        if may_move(c.at, r, &targets) != Some((c.raw, c.bytes, c.parked, false)) {
             continue;
         }
         let Ok(mut made) = r.host.made.try_lock() else { continue };
@@ -365,7 +558,8 @@ fn move_copies(chosen: &[Candidate], park: bool) -> Vec<usize> {
         if !same {
             continue;
         }
-        r.host.park.store(park, Relaxed);
+        r.host.park.store(to == To::Pc, Relaxed);
+        r.host.compact.store(to == To::Fuller, Relaxed);
         // Its slots show the old copy until the new one's upload has run.
         r.host.moved.store(true, Relaxed);
         // As `grow_small`: under the lock the next use must not find the
@@ -387,9 +581,16 @@ fn move_copies(chosen: &[Candidate], park: bool) -> Vec<usize> {
         out.push(c.at);
     }
     drop(all);
-    let (n, b) = if park { (PARKED_N, PARKED_BYTES) } else { (PROMOTED_N, PROMOTED_BYTES) };
-    MOVES[n].fetch_add(out.len() as u64, Relaxed);
-    MOVES[b].fetch_add(bytes, Relaxed);
+    // (Compaction's moves are counted by its own line.)
+    let counted = match to {
+        To::Pc => Some((PARKED_N, PARKED_BYTES)),
+        To::Card => Some((PROMOTED_N, PROMOTED_BYTES)),
+        To::Fuller => None,
+    };
+    if let Some((n, b)) = counted {
+        MOVES[n].fetch_add(out.len() as u64, Relaxed);
+        MOVES[b].fetch_add(bytes, Relaxed);
+    }
     out
 }
 
@@ -400,7 +601,27 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn c(at: usize, bytes: u64, used: u64, block_full: u64) -> Candidate {
-        Candidate { at, raw: at + 1, bytes, used, parked: false, block_full }
+        Candidate { at, raw: at + 1, bytes, used, parked: false, block_full, block: None, len: bytes, busy: false, protected: false }
+    }
+
+    /// Parking and promotion take neither a copy a list holds now nor one
+    /// moved lately, nor one too small to be worth an upload; compaction
+    /// sees them all.
+    #[test]
+    fn parking_takes_no_busy_protected_or_tiny_copy() {
+        assert!(c(1, MIB, 0, 0).movable());
+        assert!(!Candidate { busy: true, ..c(1, MIB, 0, 0) }.movable());
+        assert!(!Candidate { protected: true, ..c(1, MIB, 0, 0) }.movable());
+        assert!(!c(1, LEAST - 1, 0, 0).movable());
+    }
+
+    /// Compaction moves at most a look's bytes, about a second's worth of
+    /// uploads, and lets a block set to be emptied go after a while.
+    #[test]
+    fn compaction_moves_a_bounded_amount_a_look() {
+        assert!(COMPACT_MOST <= MOVE_MOST);
+        assert!(COMPACT_MOST >= crate::pool::PARK_BLOCK / 2, "a half-full block empties in one look");
+        assert!(DRAIN_MS > PROTECT_MS && DRAIN_MS > PENDING_MS);
     }
 
     #[test]

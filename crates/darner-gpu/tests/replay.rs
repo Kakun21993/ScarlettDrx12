@@ -212,11 +212,11 @@ fn mesh(device: &ID3D12Device, blend: D3D12_BLEND_DESC) -> Option<(Made, ID3D12C
             let made: ID3D12PipelineState = device
                 .cast::<ID3D12Device2>()
                 .unwrap()
-                .CreatePipelineState(&desc)
+                .CreatePipelineState(&raw const desc)
                 .unwrap();
             library.StorePipeline(w!("mesh"), &made).unwrap();
         }
-        let pso: ID3D12PipelineState = library.LoadPipeline(w!("mesh"), &desc).unwrap();
+        let pso: ID3D12PipelineState = library.LoadPipeline(w!("mesh"), &raw const desc).unwrap();
         record::name(&pso, "a mesh pipeline");
         let argument = D3D12_INDIRECT_ARGUMENT_DESC {
             Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
@@ -226,11 +226,11 @@ fn mesh(device: &ID3D12Device, blend: D3D12_BLEND_DESC) -> Option<(Made, ID3D12C
         let desc = D3D12_COMMAND_SIGNATURE_DESC {
             ByteStride: 12,
             NumArgumentDescs: 1,
-            pArgumentDescs: &argument,
+            pArgumentDescs: &raw const argument,
             NodeMask: 0,
         };
         device
-            .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature)
+            .CreateCommandSignature(&raw const desc, None::<&ID3D12RootSignature>, &raw mut signature)
             .unwrap();
         Some((Made { root, pso }, signature.unwrap()))
     }
@@ -310,8 +310,8 @@ fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Vec<u8> {
             target,
             1 << 20,
             0,
-            &mut code,
-            Some(&mut errors),
+            &raw mut code,
+            Some(&raw mut errors),
         );
         if r.is_err() {
             let e = errors.unwrap();
@@ -325,7 +325,7 @@ fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Vec<u8> {
     }
 }
 
-fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
+const fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
     D3D12_SHADER_BYTECODE {
         pShaderBytecode: bytes.as_ptr().cast(),
         BytecodeLength: bytes.len(),
@@ -426,11 +426,11 @@ fn committed(
     // SAFETY: plain creation and mapping.
     unsafe {
         device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made)
+            .CreateCommittedResource(&raw const heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &raw mut made)
             .unwrap();
         let made = made.unwrap();
         if place != In::Card {
-            made.Map(0, None, Some(&mut data)).unwrap();
+            made.Map(0, None, Some(&raw mut data)).unwrap();
         }
         (made, data.cast())
     }
@@ -556,7 +556,7 @@ struct Scene {
 }
 
 impl Scene {
-    fn new(device: &ID3D12Device, window: bool) -> Scene {
+    fn new(device: &ID3D12Device, window: bool) -> Self {
         // SAFETY: plain creation throughout.
         unsafe {
             let queue: ID3D12CommandQueue = device
@@ -613,7 +613,7 @@ impl Scene {
                 ..Default::default()
             };
             desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-            let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc).unwrap();
+            let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&raw const desc).unwrap();
             record::name(&pso, "a drawing pipeline");
             let draw = Made { root, pso };
             let (vs, ps) = (
@@ -640,7 +640,7 @@ impl Scene {
                 pInputElementDescs: elements.as_ptr(),
                 NumElements: 2,
             };
-            let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc).unwrap();
+            let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&raw const desc).unwrap();
             let plain = Made { root, pso };
             let clamp = compute(device, CLAMP);
             record::name(&clamp.pso, play::CLAMP);
@@ -652,11 +652,11 @@ impl Scene {
             let desc = D3D12_COMMAND_SIGNATURE_DESC {
                 ByteStride: 16,
                 NumArgumentDescs: 1,
-                pArgumentDescs: &argument,
+                pArgumentDescs: &raw const argument,
                 NodeMask: 0,
             };
             device
-                .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature)
+                .CreateCommandSignature(&raw const desc, None::<&ID3D12RootSignature>, &raw mut signature)
                 .unwrap();
             let heap = |kind, count, flags| -> ID3D12DescriptorHeap {
                 device
@@ -685,7 +685,7 @@ impl Scene {
             at.ptr += 2 * device
                 .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
                 as usize;
-            device.CreateSampler(&sampler, at);
+            device.CreateSampler(&raw const sampler, at);
             let views = heap(
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 5000,
@@ -741,7 +741,7 @@ impl Scene {
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
                     | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
             };
-            device.CreateHeap(&desc, &mut memory).unwrap();
+            device.CreateHeap(&raw const desc, &raw mut memory).unwrap();
             let memory = memory.unwrap();
             let pageable: ID3D12Pageable = memory.cast().unwrap();
             device.MakeResident(&[Some(pageable)]).unwrap();
@@ -749,7 +749,7 @@ impl Scene {
                 let mut made: Option<ID3D12Resource> = None;
                 let d = texture_desc(16, rgba, D3D12_RESOURCE_FLAG_NONE);
                 device
-                    .CreatePlacedResource(&memory, 65536, &d, TO, None, &mut made)
+                    .CreatePlacedResource(&memory, 65536, &raw const d, TO, None, &raw mut made)
                     .unwrap();
                 made.unwrap()
             };
@@ -852,7 +852,7 @@ impl Scene {
                 .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
                 as usize;
             let swap = window.then(|| swap_chain(&queue));
-            let scene = Scene {
+            let scene = Self {
                 device: device.clone(),
                 queue,
                 fence,
@@ -915,7 +915,7 @@ impl Scene {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: from.ptr + i * step,
                 };
-                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), at);
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw const null), at);
             }
             for i in (0..4992).step_by(16) {
                 device.CopyDescriptorsSimple(
@@ -961,7 +961,7 @@ impl Scene {
                     },
                 },
             };
-            device.CreateUnorderedAccessView(&scene.arena, None::<&ID3D12Resource>, Some(&arena_view), scene.cpu(8));
+            device.CreateUnorderedAccessView(&scene.arena, None::<&ID3D12Resource>, Some(&raw const arena_view), scene.cpu(8));
             scene
         }
     }
@@ -979,7 +979,7 @@ impl Scene {
         // SAFETY: a slot of the heap and a live texture.
         unsafe {
             self.device
-                .CreateShaderResourceView(texture, None, self.cpu(i))
+                .CreateShaderResourceView(texture, None, self.cpu(i));
         };
     }
 
@@ -1025,7 +1025,7 @@ impl Scene {
                         .1
                         .add(at + y * 256 + x * 4)
                         .cast::<[u8; 4]>()
-                        .write(c)
+                        .write(c);
                 };
             }
         }
@@ -1049,7 +1049,7 @@ impl Scene {
             },
         };
         // SAFETY: an open list; live resources.
-        unsafe { l.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { l.CopyTextureRegion(&raw const to, 0, 0, 0, &raw const from, None) };
     }
 
     /// A quad of the texture in slot `pick`, at the constants at `at`.
@@ -1119,12 +1119,12 @@ impl Scene {
         }
     }
 
-    fn place(&self, at: usize, place: [f32; 4]) {
+    const fn place(&self, at: usize, place: [f32; 4]) {
         // SAFETY: inside the mapping.
         unsafe { self.constants.1.add(at).cast::<[f32; 4]>().write(place) };
     }
 
-    fn give(&self, at: usize, value: u32) {
+    const fn give(&self, at: usize, value: u32) {
         // SAFETY: inside the mapping.
         unsafe { self.shared.1.add(at).cast::<u32>().write(value) };
     }
@@ -1136,7 +1136,7 @@ impl Scene {
                 self.rtvs.GetCPUDescriptorHandleForHeapStart(),
                 self.dsvs.GetCPUDescriptorHandleForHeapStart(),
             );
-            l.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+            l.OMSetRenderTargets(1, Some(&raw const rtv), false, Some(&raw const dsv));
             let size = SIZE as f32;
             l.RSSetViewports(&[D3D12_VIEWPORT {
                 Width: size,
@@ -1159,7 +1159,7 @@ impl Scene {
         // SAFETY: an open list; live objects; inside the mapping, which the
         // card does not use now.
         unsafe {
-            let x = 0.5 + 0.05 * n as f32;
+            let x = 0.05f32.mul_add(n as f32, 0.5);
             let vertices = [
                 [x, 0.4, 1.0, 0.0, 0.0],
                 [x + 0.3, 0.4, 0.0, 1.0, 0.0],
@@ -1188,7 +1188,7 @@ impl Scene {
                 SizeInBytes: 8,
                 Format: DXGI_FORMAT_R16_UINT,
             };
-            l.IASetIndexBuffer(Some(&indices));
+            l.IASetIndexBuffer(Some(&raw const indices));
             l.DrawIndexedInstanced(3, 1, 1, 0, 0);
         }
     }
@@ -1225,7 +1225,7 @@ impl Scene {
                         })
                         .unwrap();
                     let dsv = heap.GetCPUDescriptorHandleForHeapStart();
-                    self.device.CreateDepthStencilView(t, Some(&view), dsv);
+                    self.device.CreateDepthStencilView(t, Some(&raw const view), dsv);
                     let both = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
                     l.ClearDepthStencilView(dsv, both, 0.75, 3, None);
                     let part = RECT {
@@ -1247,14 +1247,14 @@ impl Scene {
                     let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
                     let mut total = 0;
                     self.device.GetCopyableFootprints(
-                        &desc,
+                        &raw const desc,
                         sub,
                         1,
                         at,
-                        Some(&mut f),
+                        Some(&raw mut f),
                         None,
                         None,
-                        Some(&mut total),
+                        Some(&raw mut total),
                     );
                     at = (at + total).next_multiple_of(512);
                     let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1262,7 +1262,7 @@ impl Scene {
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f },
                     };
-                    l.CopyTextureRegion(&sub_of(t, sub), 0, 0, 0, &from, None);
+                    l.CopyTextureRegion(&sub_of(t, sub), 0, 0, 0, &raw const from, None);
                 }
                 l.ResourceBarrier(&[moved(t, TO, *ends)]);
             }
@@ -1290,13 +1290,13 @@ impl Scene {
                     let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
                     let (mut rows, mut len) = (0, 0);
                     self.device.GetCopyableFootprints(
-                        &desc,
+                        &raw const desc,
                         sub,
                         1,
                         0,
-                        Some(&mut f),
-                        Some(&mut rows),
-                        Some(&mut len),
+                        Some(&raw mut f),
+                        Some(&raw mut rows),
+                        Some(&raw mut len),
                         None,
                     );
                     let l = self.open(0);
@@ -1306,7 +1306,7 @@ impl Scene {
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f },
                     };
-                    l.CopyTextureRegion(&to, 0, 0, 0, &sub_of(&t, sub), None);
+                    l.CopyTextureRegion(&raw const to, 0, 0, 0, &sub_of(&t, sub), None);
                     l.ResourceBarrier(&[moved(&t, FROM, state)]);
                     l.Close().unwrap();
                     self.send(&[&l]);
@@ -1349,7 +1349,7 @@ impl Scene {
             }
             // The first submission.
             self.show(4000, &self.fixed);
-            self.place(0, [-1.0 + 0.1 * n as f32, -1.0, 0.5, 0.5]);
+            self.place(0, [0.1f32.mul_add(n as f32, -1.0), -1.0, 0.5, 0.5]);
             self.place(256, [0.0, 0.0, 0.5, 0.5]);
             self.give(65536, 6);
             self.give(40, 7 + n);
@@ -1376,7 +1376,7 @@ impl Scene {
                     Type: D3D12_BARRIER_TYPE_GLOBAL,
                     NumBarriers: 1,
                     Anonymous: D3D12_BARRIER_GROUP_0 {
-                        pGlobalBarriers: &global,
+                        pGlobalBarriers: &raw const global,
                     },
                 }]);
             }
@@ -1476,7 +1476,7 @@ impl Scene {
             };
             for at in [clear_cpu, self.cpu(clear_slot)] {
                 self.device.CreateUnorderedAccessView(
-                    &self.sum, None::<&ID3D12Resource>, Some(&clear_view), at,
+                    &self.sum, None::<&ID3D12Resource>, Some(&raw const clear_view), at,
                 );
             }
             l.ClearUnorderedAccessViewFloat(clear_gpu, clear_cpu, &self.sum, &[1.0; 4], &[]);
@@ -1562,7 +1562,7 @@ impl Scene {
     }
 }
 
-fn sub_of(t: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+const fn sub_of(t: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer never released.
         pResource: unsafe { std::mem::transmute_copy(t) },
@@ -1578,7 +1578,7 @@ fn rows(bytes: &[u8]) -> Vec<u8> {
     bytes.chunks(256).flat_map(|r| r[..64].to_vec()).collect()
 }
 
-fn footprint(at: u64, size: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+const fn footprint(at: u64, size: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
         Offset: at,
         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1625,7 +1625,7 @@ fn swap_chain(queue: &ID3D12CommandQueue) -> (IDXGISwapChain3, HWND) {
             ..Default::default()
         };
         let chain = factory
-            .CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)
+            .CreateSwapChainForHwnd(queue, hwnd, &raw const desc, None, None)
             .unwrap()
             .cast()
             .unwrap();
@@ -1699,10 +1699,10 @@ fn a_frame_is_recorded_and_replayed() {
     unsafe {
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
-            D3D12GetDebugInterface(&mut layer).unwrap();
+            D3D12GetDebugInterface(&raw mut layer).unwrap();
             layer.unwrap().EnableDebugLayer();
         }
-        let _ = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device);
+        let _ = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &raw mut device);
     }
     let Some(device) = device else {
         eprintln!("no adapter: skipped");
@@ -1737,7 +1737,7 @@ fn a_frame_is_recorded_and_replayed() {
     );
     let colors: std::collections::HashSet<[u8; 4]> = without
         .picture
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|c| [c[0], c[1], c[2], c[3]])
         .collect();
     assert!(colors.len() > 30, "{}", colors.len());
@@ -1947,10 +1947,10 @@ fn a_frame_is_recorded_and_replayed() {
         unsafe {
             for i in 0..q.GetNumStoredMessages() {
                 let mut size = 0;
-                let _ = q.GetMessage(i, None, &mut size);
+                let _ = q.GetMessage(i, None, &raw mut size);
                 let mut buffer = vec![0u64; size.div_ceil(8)];
                 let m = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                if q.GetMessage(i, Some(m), &mut size).is_ok()
+                if q.GetMessage(i, Some(m), &raw mut size).is_ok()
                     && (*m).Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0
                 {
                     let text =

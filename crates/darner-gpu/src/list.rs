@@ -372,6 +372,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 /// current one. For a submission that runs them at once, which takes only
 /// lists without waits.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     if this.is_null() {
         return Vec::new();
@@ -1294,7 +1295,10 @@ pub(crate) struct Barrier {
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
     let host = |r: This| -> Option<This> {
-        crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast())
+        crate::resource::host_resource(r).map(|h| {
+            list.keep(h);
+            h.as_raw().cast_const().cast()
+        })
     };
     match b.kind {
         0 => {
@@ -2445,6 +2449,10 @@ extern "system" fn copy_texture_region(
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
         crate::texcopy::region(crate::texcopy::Cause::Title, (&raw const to_location).cast(), (&raw const from).cast(), host_box);
         crate::barstat::work(&list.list, crate::barstat::Work::Other);
+        list.keep(to);
+        if let Some(t) = source_texture {
+            list.keep(t);
+        }
         if !crate::gpuskip::skip(crate::gpuskip::Class::TitleCopies) {
             // SAFETY: an open list; both locations in the host's layout, naming
             // live resources; the box is the title's (same layout).
@@ -2489,6 +2497,13 @@ extern "system" fn copy_texture_region(
                 crate::resource::twin_copy_left_out(twin, twin_sub, "level not held");
                 continue;
             };
+            if source_texture.is_some_and(|t| t.as_raw() == other.as_raw())
+                && src.kind != FOOTPRINT
+                && src.footprint.offset as u32 == host_sub
+            {
+                SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             // A twin of another format family than the source: through a
             // buffer, or the title's buffer retagged (`twin_plan`). Left out
             // when no buffer is had (the copy as it is would fail the list).
@@ -2570,6 +2585,7 @@ extern "system" fn copy_texture_region(
 /// own the bytes are first copied into on the card. `None` (said once) if
 /// there is no host copy. (the port source; with `DARNER_PORTED_OWNED_MEMORY=1`.)
 #[cfg(windows)]
+#[allow(dead_code)]
 fn owned_footprint_source(
     list: &crate::host::HostList,
     host: &crate::host::Host,
@@ -4289,6 +4305,7 @@ impl ValueWait {
 
     /// (ported) The raw value at the address now, if the memory is there:
     /// for the stall report.
+    #[allow(dead_code)]
     pub(crate) fn now(&self) -> Option<u64> {
         let (address, bytes) = self.place();
         let mut raw = [0u8; 8];

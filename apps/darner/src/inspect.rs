@@ -127,12 +127,12 @@ pub fn lib_exports(lib: &Path, list: bool) -> Result<()> {
     Ok(())
 }
 
-fn yes(b: bool) -> &'static str {
+const fn yes(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
 }
 
 fn dll_flags(v: u16) -> String {
-    use layout::dll_flags::*;
+    use layout::dll_flags::{HIGH_ENTROPY_VA, DYNAMIC_BASE, FORCE_INTEGRITY, NX_COMPAT, APPCONTAINER, GUARD_CF};
     let names = [
         (HIGH_ENTROPY_VA, "high-entropy-va"),
         (DYNAMIC_BASE, "dynamic-base"),

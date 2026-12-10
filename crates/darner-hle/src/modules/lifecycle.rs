@@ -189,13 +189,6 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
     CONSTRAINED.unregister(registration);
 }
 
-/// The window procedure a title window had before ours. `darner_gpu`'s
-/// `title_window` looks for this property by its name too, to know the
-/// title's window from the others of the process.
-const TITLE_PROC: PCWSTR = w!("darner.wndproc");
-/// An owned black backdrop window placed behind an aspect-fitted fullscreen window.
-const BACKDROP_PROP: PCWSTR = w!("darner.backdrop");
-
 /// Fullscreen, the English keyboard and the mouse capture are asked for
 /// (`=1`, or the F1 menu): left unset, the window and input stay as before.
 pub(super) fn enabled(name: &str) -> bool {
@@ -289,7 +282,7 @@ fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
             std::ptr::null(),
         );
         if !backdrop.is_null() {
-            wm::SetPropW(hwnd, BACKDROP_PROP, backdrop);
+            darner_core::window_hook::set_backdrop(hwnd as usize, backdrop as usize);
             wm::SetWindowPos(
                 backdrop,
                 hwnd,
@@ -404,7 +397,7 @@ fn toggle_fullscreen(hwnd: HWND) {
             if windowed.as_ref().is_some_and(|w| w.window == hwnd as usize) { windowed.take() } else { None }
         };
         if let Some(saved) = saved {
-            let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
+            let backdrop = darner_core::window_hook::take_backdrop(hwnd as usize) as HWND;
             if !backdrop.is_null() {
                 wm::DestroyWindow(backdrop);
             }
@@ -825,7 +818,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             fit_client_area(hwnd, orig_w, orig_h, window_limit());
         }
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
+        darner_core::window_hook::set_title_proc(hwnd as usize, title as usize);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if on_screen_top_level {
             fullscreen(hwnd, orig_w, orig_h);
@@ -1134,7 +1127,7 @@ extern "system" fn window_proc(
             if active {
                 // SAFETY: `backdrop` was stored by `spawn_backdrop` for this window.
                 unsafe {
-                    let backdrop = wm::GetPropW(hwnd, BACKDROP_PROP);
+                    let backdrop = darner_core::window_hook::backdrop(hwnd as usize) as HWND;
                     if !backdrop.is_null() {
                         wm::SetWindowPos(
                             backdrop,
@@ -1196,14 +1189,15 @@ extern "system" fn window_proc(
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
-        if message == wm::WM_NCDESTROY {
-            let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
-            if !backdrop.is_null() {
-                wm::DestroyWindow(backdrop);
+        let title = if message == wm::WM_NCDESTROY {
+            let (proc, backdrop) = darner_core::window_hook::remove(hwnd as usize);
+            if backdrop != 0 {
+                wm::DestroyWindow(backdrop as HWND);
             }
-            wm::RemovePropW(hwnd, TITLE_PROC);
-        }
+            proc as *mut c_void
+        } else {
+            darner_core::window_hook::title_proc(hwnd as usize) as *mut c_void
+        };
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
@@ -1915,7 +1909,7 @@ mod tests {
             wm::SetWindowTextW(hwnd, w!("after"));
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
-            assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            assert!(darner_core::window_hook::title_proc(hwnd as usize) != 0);
             wm::DestroyWindow(hwnd);
         }
     }
@@ -1964,8 +1958,8 @@ mod tests {
         // title's procedure and the original is put back before the window
         // is destroyed.
         unsafe {
-            let title = wm::GetPropW(hwnd, TITLE_PROC);
-            wm::SetPropW(hwnd, TITLE_PROC, recording as *const () as *mut c_void);
+            let title = darner_core::window_hook::title_proc(hwnd as usize);
+            darner_core::window_hook::set_title_proc(hwnd as usize, recording as *const () as usize);
             let command = |c: u32, key: u8| {
                 wm::SendMessageW(hwnd, wm::WM_SYSCOMMAND, c as usize, LPARAM::from(key))
             };
@@ -1973,7 +1967,7 @@ mod tests {
             command(wm::SC_KEYMENU, b' '); // Alt+Space
             command(wm::SC_KEYMENU | 1, 0); // the low bits are the system's
             command(wm::SC_MINIMIZE, 0);
-            wm::SetPropW(hwnd, TITLE_PROC, title);
+            darner_core::window_hook::set_title_proc(hwnd as usize, title);
             wm::DestroyWindow(hwnd);
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());

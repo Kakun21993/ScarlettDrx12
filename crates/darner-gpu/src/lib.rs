@@ -36,6 +36,7 @@ mod makestall;
 mod mirror;
 // Public and in every Windows build (ported): `darner-hle` calls `capture::key()` (F7).
 #[cfg(windows)]
+#[allow(dead_code)]
 pub mod capture;
 #[cfg(windows)]
 mod cardmeter;
@@ -97,22 +98,32 @@ mod draw;
 pub mod dxr;
 
 // The port source's modules (ported in the port-source merge), declared with the port source's gating.
+#[allow(dead_code)]
 mod submitzones;
+#[allow(dead_code)]
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod askwhy;
 mod barriers;
+#[allow(dead_code)]
 mod byteviews;
+#[allow(dead_code)]
 mod pix;
+#[allow(dead_code)]
 mod made;
+#[allow(dead_code)]
 mod heaps;
 mod sparse;
+#[allow(dead_code)]
 pub mod cardmem;
+#[allow(dead_code)]
 mod hostmem;
 /// The title's alias pool, whose buffers' host copies the card owns (`DARNER_POOL_OWNED=1`);
 /// `xmem` tells it of the pool's reservation.
+#[allow(dead_code)]
 pub mod poolheap;
+#[allow(dead_code)]
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -122,47 +133,70 @@ pub mod pager;
 pub mod arena_fix;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
+#[allow(dead_code)]
 pub mod mips;
+#[allow(dead_code)]
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
+#[allow(dead_code)]
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
+#[allow(dead_code)]
 mod shows;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
+#[allow(dead_code)]
 pub mod bvh;
+#[allow(dead_code)]
 pub mod dlss;
+#[allow(dead_code)]
 pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
+#[allow(dead_code)]
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+#[allow(dead_code)]
 mod fsrfg;
+#[allow(dead_code)]
 mod mvfg;
+#[allow(dead_code)]
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
+#[allow(dead_code)]
 mod perf_flags;
 pub mod finals;
+#[allow(dead_code)]
 pub mod cardzones;
 // cut (merge, gB): `mod fillclose` (file kept) needs the port source's `host::StepFrom`
 // copy steps, not ported.
+#[allow(dead_code)]
 mod formatviews;
+#[allow(dead_code)]
 mod halves;
+#[allow(dead_code)]
 pub mod hdr;
+#[allow(dead_code)]
 pub(crate) mod hudless;
+#[allow(dead_code)]
 pub mod nvapi;
+#[allow(dead_code)]
 mod queues;
+#[allow(dead_code)]
 pub mod reflex;
 pub mod regions;
 pub mod rootsize;
+#[allow(dead_code)]
 mod rt;
+#[allow(dead_code)]
 pub mod shader_replace;
+#[allow(dead_code)]
 mod staging;
 // cut (merge): `mod nullviews` (diagnostics; file kept): its only writer is
 // `descriptor::stage`, the port source's staged views, not ported.
@@ -178,10 +212,13 @@ pub mod texevents;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod titleviews;
+#[allow(dead_code)]
 pub mod planes;
 pub mod streamed;
+#[allow(dead_code)]
 mod vmcalls;
 pub mod wcheap;
+#[allow(dead_code)]
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
@@ -395,6 +432,7 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+#[allow(dead_code)]
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;
@@ -415,6 +453,7 @@ pub mod procmem;
 pub mod ramcensus;
 #[cfg(windows)]
 mod primitive;
+#[allow(dead_code)]
 pub mod query;
 pub mod queue;
 #[cfg(windows)]
@@ -438,6 +477,7 @@ pub mod save_share;
 mod zip;
 pub mod root;
 #[cfg(windows)]
+#[allow(dead_code)]
 mod safecopy;
 #[cfg(windows)]
 mod mip_bias;
@@ -513,6 +553,7 @@ pub mod start_notice;
 pub mod streamline;
 /// Descriptor tables the title says it filled (`DARNER_TABLEFILL=1`).
 #[cfg(windows)]
+#[allow(dead_code)]
 pub mod tablefill;
 /// A census of the title's transient pool (`DARNER_TRANSIENT_CENSUS=1`, logging only).
 #[cfg(windows)]
@@ -669,6 +710,13 @@ pub fn title_workers_start(mask: &str) -> bool {
 #[cfg(windows)]
 pub fn place_title_worker(thread: *mut std::ffi::c_void, tid: u32) -> TitleWorker {
     cores::machine::place_title_worker(thread, tid)
+}
+
+/// Biases a latency-sensitive thread (present/render or real-time audio) onto the fastest
+/// processor class on hybrid CPUs (or the process's placed V-Cache half).
+#[cfg(windows)]
+pub fn keep_on_fast_cores(what: &str) {
+    cores::keep_on_fast_cores(what);
 }
 
 /// For a thread of another crate below the frame's in priority (DirectStorage's): on the

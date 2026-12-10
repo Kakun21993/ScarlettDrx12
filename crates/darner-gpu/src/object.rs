@@ -59,6 +59,7 @@ impl Object {
     }
 
     /// The object's function table: which kind of object it is.
+    #[allow(dead_code)]
     pub(crate) fn table(&self) -> *const *const () {
         self.functions
     }
@@ -332,6 +333,7 @@ static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>>
 /// The name the title gave object `this`, once: for the name of its host
 /// copy. (Taken, not read: an object that ends with its name still here
 /// would hand it to the next one made at its address.)
+#[allow(dead_code)]
 pub(crate) fn title_name(this: This) -> Option<String> {
     NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize))
 }

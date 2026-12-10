@@ -43,8 +43,8 @@ pub struct GameExe {
 }
 
 impl GameExe {
-    pub fn new(path: impl Into<PathBuf>) -> GameExe {
-        GameExe { path: path.into(), cipher: OnceLock::new() }
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), cipher: OnceLock::new() }
     }
 }
 
@@ -64,14 +64,14 @@ fn data_sections(file: &File, len: u64) -> Result<Vec<(u64, usize)>> {
     if &dos[..2] != b"MZ" {
         bail!("not a PE executable");
     }
-    let pe = u32::from_le_bytes(dos[60..64].try_into().unwrap()) as u64;
+    let pe = u64::from(u32::from_le_bytes(dos[60..64].try_into().unwrap()));
     let mut coff = [0u8; 24];
     if pe + 24 > len || file.seek_read(&mut coff, pe)? != 24 || &coff[..4] != b"PE\0\0" {
         bail!("not a PE executable");
     }
     let machine = u16::from_le_bytes([coff[4], coff[5]]);
     let count = u16::from_le_bytes([coff[6], coff[7]]) as usize;
-    let optional = u16::from_le_bytes([coff[20], coff[21]]) as u64;
+    let optional = u64::from(u16::from_le_bytes([coff[20], coff[21]]));
     if machine != 0x8664 || !(1..=96).contains(&count) {
         bail!("not an x64 executable");
     }
@@ -82,10 +82,10 @@ fn data_sections(file: &File, len: u64) -> Result<Vec<(u64, usize)>> {
     }
     file.seek_read(&mut headers, at)?;
     let mut sections = Vec::new();
-    for h in headers.chunks_exact(40) {
+    for h in headers.as_chunks::<40>().0 {
         let name = &h[..8];
-        let size = u32::from_le_bytes(h[16..20].try_into().unwrap()) as u64;
-        let offset = u32::from_le_bytes(h[20..24].try_into().unwrap()) as u64;
+        let size = u64::from(u32::from_le_bytes(h[16..20].try_into().unwrap()));
+        let offset = u64::from(u32::from_le_bytes(h[20..24].try_into().unwrap()));
         let flags = u32::from_le_bytes(h[36..40].try_into().unwrap());
         let initialized_data = flags & 0x40 != 0 && flags & 0x2000_0000 == 0;
         if !(name.starts_with(b".rdata\0") || name.starts_with(b".data\0")) || !initialized_data {
@@ -144,7 +144,7 @@ fn permutation_runs(data: &[u8]) -> Vec<usize> {
 }
 
 /// The tables and key candidates in `sections` (each a data section's bytes).
-pub(crate) fn find_material(sections: &[&[u8]]) -> Result<Cipher> {
+pub fn find_material(sections: &[&[u8]]) -> Result<Cipher> {
     let mut tables: Vec<(usize, usize)> = Vec::new();
     let mut runs = Vec::new();
     for (s, data) in sections.iter().enumerate() {

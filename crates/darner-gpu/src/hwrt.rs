@@ -31,7 +31,7 @@
 // (`darner-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use darner_core::FastHashMap;
+use darner_core::{FastHashMap, FastHashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -498,11 +498,29 @@ fn pc_build_flags(flags: u32, want_compaction: bool) -> D3D12_RAYTRACING_ACCELER
     if want_compaction {
         f |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
     }
+    // Static BLAS/TLAS builds (neither ALLOW_UPDATE nor PERFORM_UPDATE) without an explicit
+    // build/trace hint benefit from PREFER_FAST_TRACE for higher RT-core traversal FPS.
+    if (f & (0x1 | 0x20)) == 0 && (f & (0x4 | 0x8)) == 0 {
+        f |= 0x4;
+    }
     // D3D12 forbids both PREFER_FAST_TRACE and PREFER_FAST_BUILD together.
     if (f & 0x4) != 0 && (f & 0x8) != 0 {
         f &= !0x8;
     }
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(f as i32)
+}
+
+pub(super) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer; barrier does not take ownership (same as `host::transition`).
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
 }
 
 /// The title builder's own geometry formats (worked out from
@@ -1185,6 +1203,32 @@ impl Drop for Lease {
     }
 }
 
+/// Cap on pooled spare TLAS buffers kept for zero-allocation reuse across frames.
+const TLAS_POOL_SPARE: u64 = 64 << 20;
+
+/// Recycled TLAS buffer returned to `HwRtManager::tlas_pool` only after full GPU fence retirement.
+struct TlasRecycle {
+    buffer: Option<ID3D12Resource>,
+    size: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for TlasRecycle {}
+
+impl Drop for TlasRecycle {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else { return };
+        if let Some(mgr) = manager() {
+            let mut pool = mgr.tlas_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.free_bytes.saturating_add(self.size) <= TLAS_POOL_SPARE {
+                crate::cardledger::retag(&buffer, crate::cardledger::Kind::RtLeaseSpare);
+                pool.free_bytes += self.size;
+                pool.free.push((self.size, buffer));
+            }
+        }
+    }
+}
+
 /// The BLAS buffers a TLAS may name (those of the remap table it was built
 /// from): kept with it until it is built again or let go, then retired, so
 /// that a BLAS built anew elsewhere or evicted is never freed under a TLAS
@@ -1339,12 +1383,12 @@ struct BlasLru {
     recipes: FastHashMap<u64, OwnedBuild>,
     evicted: FastHashMap<u64, OwnedBuild>,
     /// TLAS builds whose marks have not come back: stamp, frame.
-    in_flight: std::collections::BTreeMap<u32, u64>,
+    in_flight: FastHashMap<u32, u64>,
     stamp: u32,
     /// Evicted BLASes an instance named: to build again.
     wanted: Vec<u64>,
     /// Queued to be built again; counted when given.
-    rebuilding: std::collections::HashSet<u64>,
+    rebuilding: FastHashSet<u64>,
 }
 
 impl BlasLru {
@@ -1354,10 +1398,10 @@ impl BlasLru {
             last: FastHashMap::default(),
             recipes: FastHashMap::default(),
             evicted: FastHashMap::default(),
-            in_flight: std::collections::BTreeMap::new(),
+            in_flight: FastHashMap::default(),
             stamp: 0,
             wanted: Vec::new(),
-            rebuilding: std::collections::HashSet::new(),
+            rebuilding: FastHashSet::default(),
         }
     }
 
@@ -1907,7 +1951,7 @@ impl<T> CompactQueue<T> {
 }
 
 /// `keys` of `map` that still name `old` now name `new`: those swapped.
-fn swap_in<T>(map: &mut HashMap<u64, Arc<T>>, keys: &[u64], old: &Arc<T>, new: &Arc<T>) -> Vec<u64> {
+fn swap_in<T>(map: &mut FastHashMap<u64, Arc<T>>, keys: &[u64], old: &Arc<T>, new: &Arc<T>) -> Vec<u64> {
     let mut swapped = Vec::new();
     for &key in keys {
         if let Some(entry) = map.get_mut(&key)
@@ -1985,12 +2029,12 @@ impl Drop for CompactSizes {
 /// (console BLAS, host BLAS) by linear probing, those in `waiting` with host
 /// address 0 (the shader masks their instances: a brief miss, never a stale
 /// structure). The places in `live` of the BLASes the table names.
-fn table_entries(cap: u32, live: &[(u64, u64)], waiting: &std::collections::HashSet<u64>) -> (Vec<[u64; 2]>, Vec<usize>) {
+fn table_entries(cap: u32, live: &[(u64, u64)], waiting: &FastHashSet<u64>) -> (Vec<[u64; 2]>, Vec<usize>) {
     let mut entries = vec![[0u64, 0u64]; cap as usize];
     let mask = (cap - 1) as usize;
     let limit = (cap as usize * 3) / 4;
     let mut inserted = 0usize;
-    let mut named = Vec::new();
+    let mut named = Vec::with_capacity(live.len());
     let mut put = |entries: &mut Vec<[u64; 2]>, key: u64, host: u64| -> bool {
         if inserted >= limit {
             return false;
@@ -2017,7 +2061,9 @@ fn table_entries(cap: u32, live: &[(u64, u64)], waiting: &std::collections::Hash
         }
     }
     if !waiting.is_empty() {
-        let known: std::collections::HashSet<u64> = live.iter().map(|&(k, _)| k).collect();
+        let mut known: FastHashSet<u64> =
+            FastHashSet::with_capacity_and_hasher(live.len(), Default::default());
+        known.extend(live.iter().map(|&(k, _)| k));
         for &key in waiting {
             if key != 0 && !known.contains(&key) {
                 put(&mut entries, key, 0);
@@ -2312,6 +2358,8 @@ struct HostAs {
     /// A BLAS: the console addresses `execute_copy` aliased to it, with
     /// [`compact_on`]: those its compacted copy replaces it at too.
     aliases: Mutex<Vec<u64>>,
+    /// Whether dropping this entry should return its buffer to `tlas_pool` after fence retirement.
+    recycle_tlas: bool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2326,6 +2374,9 @@ impl Drop for HostAs {
         // bytes are counted freed then too.
         match self.memory.take() {
             Some(memory) => retire((self.buffer.clone(), memory)),
+            None if self.recycle_tlas => {
+                retire(TlasRecycle { buffer: Some(self.buffer.clone()), size: self.size });
+            }
             None => retire_resource(self.buffer.clone()),
         }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
@@ -2535,6 +2586,7 @@ struct HwRtManager {
     /// cannot be given is built from, inactive, in its place.
     inactive: ID3D12Resource,
     leases: Mutex<LeasePool<ID3D12Resource>>,
+    tlas_pool: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
     as_map: RwLock<FastHashMap<u64, Arc<HostAs>>>,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
@@ -2788,7 +2840,7 @@ pub(crate) fn report_line(frames: f64) {
     // freed only past the last fence that could see them.
     let (live_n, live_bytes) = {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FastHashSet::default();
         map.values()
             .filter(|e| e.kind == AsKind::Blas && seen.insert(Arc::as_ptr(e) as usize))
             .fold((0u64, 0u64), |(n, b), e| (n + 1, b + e.size))
@@ -3698,6 +3750,7 @@ impl HwRtManager {
             copy_vb_pso,
             inactive,
             leases: Mutex::new(LeasePool::new()),
+            tlas_pool: Mutex::new(LeasePool::new()),
             empty_tlas,
             as_map: RwLock::new(FastHashMap::default()),
             as_map_version: AtomicU64::new(1),
@@ -3800,6 +3853,7 @@ impl HwRtManager {
             copied: std::sync::atomic::AtomicBool::new(false),
             compact: Mutex::new(None),
             aliases: Mutex::new(Vec::new()),
+            recycle_tlas: false,
         }))
     }
 
@@ -4075,7 +4129,14 @@ impl HwRtManager {
         } else {
             need
         };
-        let buffer = if kind == AsKind::Blas {
+        let pooled = if kind == AsKind::Tlas {
+            self.tlas_pool.lock().unwrap_or_else(|e| e.into_inner()).take(alloc_size)
+        } else {
+            None
+        };
+        let buffer = if let Some(buf) = pooled {
+            Ok(buf)
+        } else if kind == AsKind::Blas {
             create_blas_buffer(&self.device, alloc_size, allow_update)
         } else {
             create_default_buffer(
@@ -4107,6 +4168,7 @@ impl HwRtManager {
             copied: std::sync::atomic::AtomicBool::new(false),
             compact: Mutex::new(None),
             aliases: Mutex::new(Vec::new()),
+            recycle_tlas: kind == AsKind::Tlas,
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -4147,12 +4209,14 @@ impl HwRtManager {
             // host address 0, masked; an evicted one named is marked, and
             // built again.
             let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let mut waiting: std::collections::HashSet<u64> = queue.waiting.keys().collect();
+            let mut waiting: FastHashSet<u64> =
+                FastHashSet::with_capacity_and_hasher(queue.waiting.len(), Default::default());
+            waiting.extend(queue.waiting.keys());
             waiting.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
             drop(queue);
             let map = self.shown.read().unwrap_or_else(|e| e.into_inner());
-            let mut live = Vec::new();
-            let mut entries_of = Vec::new();
+            let mut live = Vec::with_capacity(map.len());
+            let mut entries_of = Vec::with_capacity(map.len());
             for (&c_va, entry) in map.iter() {
                 if c_va != 0 {
                     live.push((c_va, entry.gpu_va));
@@ -4402,9 +4466,24 @@ impl HwRtManager {
                 );
             }
         }
-        // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
-        // SAFETY: open list.
-        unsafe { crate::barstat::rb(&list4,&[uav_barrier]) };
+        // One targeted UAV barrier batch for <= 8 concurrent BLASes avoids a full-GPU global stall.
+        if !wave.is_empty() && wave.len() <= 8 {
+            let barriers: [D3D12_RESOURCE_BARRIER; 8] = std::array::from_fn(|i| {
+                if i < wave.len() {
+                    uav_barrier_for(&wave[i].dest_as.buffer)
+                } else {
+                    D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    }
+                }
+            });
+            // SAFETY: open list; `&barriers[..wave.len()]` holds one live UAV barrier per built/refit BLAS.
+            unsafe { crate::barstat::rb(&list4, &barriers[..wave.len()]) };
+        } else {
+            // SAFETY: open list.
+            unsafe { crate::barstat::rb(&list4, &[uav_barrier]) };
+        }
         STATS[11].fetch_add(1, Ordering::Relaxed);
         if ported_core_rtmem::on() {
             self.compacted_sizes(list, list4, wave);
@@ -4554,6 +4633,7 @@ impl HwRtManager {
                 // (A compacted copy is not compacted again.)
                 compact: Mutex::new(None),
                 aliases: Mutex::new(Vec::new()),
+                recycle_tlas: false,
             });
             let swapped = {
                 let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -5562,10 +5642,6 @@ impl HwRtManager {
         let started = std::time::Instant::now();
         let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
         let mut flags = pc_build_flags(b.flags, want_compaction);
-        let uav_barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            ..Default::default()
-        };
         {
             // --- TLAS BUILD ---
             // Always perform full TLAS rebuild (fast on RT cores, avoids stale
@@ -5672,7 +5748,14 @@ impl HwRtManager {
                 };
                 // SAFETY: open list, live buffers kept on list, the title's binding is set again after it (`bound`).
                 unsafe {
-                    crate::barstat::rb(&list4,std::slice::from_ref(&uav_barrier));
+                    crate::barstat::rb(
+                        &list4,
+                        &[
+                            uav_barrier_for(&src_shadow.buffer),
+                            uav_barrier_for(&stats_buf),
+                            uav_barrier_for(&dst_inst_buf),
+                        ],
+                    );
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
@@ -5731,6 +5814,7 @@ impl HwRtManager {
                 return;
             };
             list.keep(&dest_as.buffer);
+            list.hold(Box::new(dest_as.clone()));
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
@@ -5743,6 +5827,7 @@ impl HwRtManager {
                     },
                     None,
                 );
+                let tlas_uav = uav_barrier_for(&dest_as.buffer);
                 if let Some(ref dst_inst_buf) = dst_inst_used {
                     let inst_to_uav = D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -5758,9 +5843,9 @@ impl HwRtManager {
                             ),
                         },
                     };
-                    crate::barstat::rb(&list4,&[uav_barrier, inst_to_uav]);
+                    crate::barstat::rb(&list4, &[tlas_uav, inst_to_uav]);
                 } else {
-                    crate::barstat::rb(&list4,&[uav_barrier]);
+                    crate::barstat::rb(&list4, &[tlas_uav]);
                 }
             }
             self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
@@ -6504,15 +6589,22 @@ pub(crate) fn freed_gathered() -> bool {
 fn joined_spans(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut spans: Vec<(u64, u64)> =
         ranges.iter().filter(|r| r.1 != 0).map(|&(at, len)| (at, at.saturating_add(len))).collect();
+    if spans.len() < 2 {
+        return spans;
+    }
     spans.sort_unstable();
-    let mut joined: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
-    for (lo, hi) in spans {
-        match joined.last_mut() {
-            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-            _ => joined.push((lo, hi)),
+    let mut out = 0;
+    for i in 1..spans.len() {
+        let (lo, hi) = spans[i];
+        if lo <= spans[out].1 {
+            spans[out].1 = spans[out].1.max(hi);
+        } else {
+            out += 1;
+            spans[out] = (lo, hi);
         }
     }
-    joined
+    spans.truncate(out + 1);
+    spans
 }
 
 /// Whether `va` is inside one of `spans` (joined, in order).
@@ -6670,11 +6762,10 @@ mod tests {
     /// what it names.
     #[test]
     fn the_compacted_structure_replaces_the_large_one_only_where_it_is_still_named() {
-        use super::swap_in;
-        use std::collections::HashMap;
+        use super::{FastHashMap, swap_in};
         use std::sync::Arc;
         let (old, rebuilt, new) = (Arc::new(1u32), Arc::new(2u32), Arc::new(3u32));
-        let mut map = HashMap::from([(0x10, old.clone()), (0x20, old.clone()), (0x30, rebuilt.clone())]);
+        let mut map = FastHashMap::from_iter([(0x10, old.clone()), (0x20, old.clone()), (0x30, rebuilt.clone())]);
         let swapped = swap_in(&mut map, &[0x10, 0x20, 0x30, 0x40, 0x10], &old, &new);
         assert_eq!(swapped, vec![0x10, 0x20]);
         assert!(Arc::ptr_eq(&map[&0x10], &new) && Arc::ptr_eq(&map[&0x20], &new));
@@ -6772,7 +6863,7 @@ mod tests {
     fn instances_of_a_blas_not_built_yet_are_masked_never_given_its_old_structure() {
         let live = [(0x1000, 0xA000), (0x2000, 0xB000)];
         // 0x2000 has an old structure but its new build waits; 0x3000 has none yet.
-        let waiting: HashSet<u64> = [0x2000, 0x3000].into_iter().collect();
+        let waiting: FastHashSet<u64> = [0x2000, 0x3000].into_iter().collect();
         let (table, named) = table_entries(4096, &live, &waiting);
         assert_eq!(remap_lookup(&table, 0x1000), Remap::Host(0xA000));
         assert_eq!(remap_lookup(&table, 0x2000), Remap::NotReady);
@@ -6780,7 +6871,7 @@ mod tests {
         assert_eq!(remap_lookup(&table, 0x4000), Remap::Missing);
         assert_eq!(named, [0], "the table keeps alive only what it names");
         // Built: named again.
-        let (table, _) = table_entries(4096, &live, &HashSet::new());
+        let (table, _) = table_entries(4096, &live, &FastHashSet::default());
         assert_eq!(remap_lookup(&table, 0x2000), Remap::Host(0xB000));
     }
 

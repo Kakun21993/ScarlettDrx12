@@ -12,13 +12,13 @@
 use std::path::{Path, PathBuf};
 
 /// Whether the switch is on: only the value `1` (read where it is used, as `DARNER_WARM_SHARED` is).
-pub(crate) fn on() -> bool {
+pub fn on() -> bool {
     std::env::var_os("DARNER_PRELOAD_RESUME").is_some_and(|v| v == "1")
 }
 
 /// Where a preload stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Partial {
+pub struct Partial {
     /// 0: before the first count; 1 translating files, 2 building pipelines, 3 storing them.
     pub(crate) step: u8,
     pub(crate) done: u64,
@@ -29,7 +29,7 @@ pub(crate) struct Partial {
 
 /// What a start does with the record.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Resume {
+pub enum Resume {
     /// Nothing is left: write the mark, open no window.
     Finished,
     /// Work is left: open the window; `left` is how many, of what, when that is known.
@@ -38,14 +38,14 @@ pub(crate) enum Resume {
 
 /// How many of what were left when the preload stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Left {
+pub struct Left {
     pub(crate) count: u64,
     /// Files (step 1) rather than pipelines.
     pub(crate) files: bool,
 }
 
 /// The record's file for the mark `mark`: `warmed/<hash>.partial`.
-pub(crate) fn path_for(mark: &Path) -> PathBuf {
+pub fn path_for(mark: &Path) -> PathBuf {
     let mut name = mark.as_os_str().to_owned();
     name.push(".partial");
     PathBuf::from(name)
@@ -57,7 +57,7 @@ impl Partial {
     }
 
     /// `None` for anything that is not a whole record: it then counts for nothing.
-    fn parse(text: &str) -> Option<Partial> {
+    fn parse(text: &str) -> Option<Self> {
         let (mut step, mut done, mut total, mut finished) = (None, None, None, None);
         for line in text.lines() {
             let (key, value) = line.split_once('=')?;
@@ -73,13 +73,13 @@ impl Partial {
                 _ => {}
             }
         }
-        Some(Partial { step: step?, done: done?, total: total?, finished: finished? })
+        Some(Self { step: step?, done: done?, total: total?, finished: finished? })
     }
 
     /// What a start does: finished, or open the window (with the count when one is known).
     /// Step 1 counts files, step 2 and 3 pipelines; a step that has all of its count done still
     /// has the steps after it, so no count is claimed then.
-    pub(crate) fn decide(&self) -> Resume {
+    pub(crate) const fn decide(&self) -> Resume {
         if self.finished {
             return Resume::Finished;
         }
@@ -94,7 +94,7 @@ impl Partial {
 
 /// Writes `partial` beside `mark`: a temporary file renamed over the record, so a start never
 /// reads half of one.
-pub(crate) fn write(mark: &Path, partial: &Partial) -> std::io::Result<()> {
+pub fn write(mark: &Path, partial: &Partial) -> std::io::Result<()> {
     let path = path_for(mark);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -109,12 +109,12 @@ pub(crate) fn write(mark: &Path, partial: &Partial) -> std::io::Result<()> {
 }
 
 /// The record beside `mark`, when there is a whole one.
-pub(crate) fn read(mark: &Path) -> Option<Partial> {
+pub fn read(mark: &Path) -> Option<Partial> {
     Partial::parse(&std::fs::read_to_string(path_for(mark)).ok()?)
 }
 
 /// Removes the record (a completed preload, or one finished from it).
-pub(crate) fn clear(mark: &Path) {
+pub fn clear(mark: &Path) {
     let _ = std::fs::remove_file(path_for(mark));
 }
 

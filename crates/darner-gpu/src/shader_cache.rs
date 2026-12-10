@@ -370,14 +370,63 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// Pre-populates the in-memory `FastHashMap` index of cached shader entries
+/// on disk so `precompile` skips already-translated entries in `O(1)`.
+pub fn warm_index() -> usize {
+    CACHE.get().map_or(0, Cache::load_index)
+}
+
+struct PlainKey;
+
+impl Converter for PlainKey {
+    fn id(&self) -> &'static str {
+        "shader.dxil"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+        unreachable!("key-only converter")
+    }
+}
+
+fn plain_cache_key(container: &[u8]) -> CacheKey {
+    let strips = darner_shader::emit::postfx_strips_for(container, postfx_asked());
+    let mut key = postfx_key(variant_key(build(), None, false), strips);
+    if darner_shader::emit::differs_by_diagnostics(container) {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        hasher.update(b"diagnostics build");
+        key = *hasher.finalize().as_bytes();
+    }
+    if let Some(limit) = darner_shader::emit::program_loop_limit(container) {
+        let mut named = blake3::Hasher::new();
+        named.update(&key);
+        named.update(b"DARNER_SHADER_LOOP_LIMIT_OF=");
+        named.update(&limit.to_le_bytes());
+        key = *named.finalize().as_bytes();
+    }
+    CacheKey::from_parts(&PlainKey, &[&key, container])
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`darner shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
+    if let Some(cache) = CACHE.get()
+        && cache.index_loaded()
+        && cache.contains(&plain_cache_key(container))
+    {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(true);
+    }
     let misses = MISSES.load(Ordering::Relaxed);
-    host_shader(container)?;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host_shader(container))) {
+        Ok(res) => res?,
+        Err(_) => return Err("shader translator panicked".into()),
+    };
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
@@ -474,7 +523,7 @@ pub(crate) fn host_shader_conservative(container: &[u8]) -> Result<HostShader, S
 /// (ported) The quad mask variant of a pixel program's translation
 /// (`darner_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     shader_variant_with(container, None, false, true, false)
 }

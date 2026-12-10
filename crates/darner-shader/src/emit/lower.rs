@@ -270,7 +270,7 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Resu
 
 fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
     let _zone = darner_tracy::zone!("shader: lower");
-    let mut bad = HashMap::new();
+    let mut bad = HashMap::default();
     // The port source: branches left out with a meeting behind them, redone asked ([`Stop::Ask`]).
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     let lift = plan.is_active();
@@ -701,7 +701,7 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     /// Values a scalar or vector instruction or a phi reads, made on first use
     /// ([`Self::read_as_number`]).
-    numbers: OnceCell<HashSet<Value>>,
+    numbers: OnceCell<darner_core::FastHashSet<Value>>,
     /// The instructions reading each value, made on first use ([`Self::computed_with`]).
     readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
     /// The phis each value is an argument of, made on first use
@@ -838,7 +838,9 @@ struct Lower<'a> {
     /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
+    #[allow(dead_code)]
     batch_slots: Option<(u32, u32)>,
+    #[allow(dead_code)]
     lane_batch: HashMap<(usize, usize), V>,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
@@ -1039,9 +1041,11 @@ struct Lower<'a> {
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
+    #[allow(dead_code)]
     quad_pos: Option<V>,
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
+    #[allow(dead_code)]
     quad_every: Option<Option<Vec<bool>>>,
     /// Loads being lowered behind `gone`: see [`Span`].
     span: Option<Span>,
@@ -1394,7 +1398,7 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
         Reg::Scc => !st.scc_some.contains_key(&v),
         _ => false,
     };
-    let mut def: HashMap<Value, usize> = HashMap::new();
+    let mut def: HashMap<Value, usize> = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             if scalar(phi.reg, phi.value) {
@@ -1508,8 +1512,8 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     // scalars that derive from a per-lane or per-host-wave scalar (through scalars: what a
     // VGPR or a lane mask gives back to a scalar is a first lane, a lane or a ballot)
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
-    let mut tainted: HashSet<Value> = per_lane.iter().copied().collect();
-    let mut def: HashMap<Value, usize> = HashMap::new();
+    let mut tainted: darner_core::FastHashSet<Value> = per_lane.iter().copied().collect();
+    let mut def: HashMap<Value, usize> = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         def.extend(block.phis.iter().map(|phi| (phi.value, b)));
         def.extend(block.insts.iter().flat_map(|i| i.writes.iter().map(move |w| (w.1, b))));
@@ -1579,7 +1583,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
         })
     };
     let sections: Vec<_> = (0..n).map(|b| super::wave::sections(p, b)).collect();
-    let mut sites: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let mut sites: HashMap<Value, Vec<(usize, usize)>> = HashMap::default();
     let mut out = Made::default();
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut changed = true;
@@ -3109,9 +3113,9 @@ impl<'a> Lower<'a> {
             floats: HashMap::with_capacity_and_hasher(value_count / 4, Default::default()),
             block: vec![None; p.blocks.len()],
             cur: 0,
-            bools: HashMap::new(),
+            bools: HashMap::default(),
             reordered: Reordered::new(&x.st.bools),
-            lane_bits: HashMap::new(),
+            lane_bits: HashMap::default(),
             phi_at,
             mask_phis: HashMap::default(),
             pending_masks: Vec::new(),
@@ -3174,17 +3178,17 @@ impl<'a> Lower<'a> {
             pending_marks: Vec::new(),
             block_marks: Vec::new(),
             emitted_real_discard: false,
-            strides: HashMap::new(),
-            view_slots: HashMap::new(),
-            view_bounds: HashMap::new(),
-            shifts: HashMap::new(),
-            constants: HashMap::new(),
-            table_heads: HashMap::new(),
-            table_direct: HashMap::new(),
+            strides: HashMap::default(),
+            view_slots: HashMap::default(),
+            view_bounds: HashMap::default(),
+            shifts: HashMap::default(),
+            constants: HashMap::default(),
+            table_heads: HashMap::default(),
+            table_direct: HashMap::default(),
             table_sites: TableBufferSites::default(),
             table_reads: std::collections::BTreeMap::new(),
             table_fallback: false,
-            edges: HashMap::new(),
+            edges: HashMap::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -3207,7 +3211,7 @@ impl<'a> Lower<'a> {
             },
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
-            lane_batch: HashMap::new(),
+            lane_batch: HashMap::default(),
             own_bits,
             whole_blocks: all_lane_blocks(x.st),
             exchange,
@@ -3256,32 +3260,32 @@ impl<'a> Lower<'a> {
             cur_ir: 0,
             cur_site: (0, 0),
             made_of,
-            made: HashMap::new(),
+            made: HashMap::default(),
             made_phis: Vec::new(),
             unguarded: false,
             cur_inst: 0,
             scalars,
-            free: HashMap::new(),
+            free: HashMap::default(),
             free_on: false,
             free_phis: Vec::new(),
             free_bits: HashSet::new(),
-            sections: HashMap::new(),
+            sections: HashMap::default(),
             section_out: HashSet::new(),
             mode16: round16::Mode::Default,
             code_table: None,
             particle_knee: None,
             small_particle_weight: None,
             particle_source_scale: None,
-            counters: HashMap::new(),
-            latch_next: HashMap::new(),
-            trips: HashMap::new(),
+            counters: HashMap::default(),
+            latch_next: HashMap::default(),
+            trips: HashMap::default(),
             #[cfg(test)]
             loop_caps: Vec::new(),
             abort: None,
             rules: super::by_hash::current(),
             meet_blocks: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
-            quad_live: HashMap::new(),
+            quad_live: HashMap::default(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
@@ -3289,16 +3293,16 @@ impl<'a> Lower<'a> {
             left: if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() },
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
-            gone: HashMap::new(),
+            gone: HashMap::default(),
             ask,
             together,
             wavewise,
             gone_slot,
             gone_own: None,
             span: None,
-            live_guards: HashMap::new(),
-            ray_queries: HashMap::new(),
-            exit_caps: HashMap::new(),
+            live_guards: HashMap::default(),
+            ray_queries: HashMap::default(),
+            exit_caps: HashMap::default(),
             half_meet,
             meet_base,
             meet_cap,
@@ -4843,7 +4847,7 @@ impl<'a> Lower<'a> {
     /// join), rather than in a descriptor operand.
     fn read_as_number(&self, v: Value) -> bool {
         let numbers = self.numbers.get_or_init(|| {
-            let mut read = HashSet::new();
+            let mut read = darner_core::FastHashSet::default();
             for b in &self.x.p.blocks {
                 read.extend(b.phis.iter().flat_map(|p| p.args.iter().copied()));
                 for i in &b.insts {
@@ -4862,7 +4866,7 @@ impl<'a> Lower<'a> {
         // Indexed: a scan of the whole program per call, again for each move it follows,
         // took 39f0e9aeb156a61c (13890 blocks, 2453 descriptor loads) 25-45 s.
         self.readers.get_or_init(|| {
-            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::new();
+            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::default();
             for i in self.x.p.blocks.iter().flat_map(|b| &b.insts) {
                 for r in &i.reads {
                     let at = readers.entry(r.1).or_default();
@@ -8103,6 +8107,7 @@ impl<'a> Lower<'a> {
     /// ran since wrote that register).
     /// shortcut: where neither holds they are read here, a lane that is not here as the host
     /// gives it.
+    #[allow(dead_code)]
     fn quad_lanes(&mut self, v: Value, x: V) -> [V; 3] {
         self.s.flags |= flags::WAVE_OPS;
         let every = self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st)).clone();
@@ -8150,6 +8155,7 @@ impl<'a> Lower<'a> {
     /// This pixel lane's position in its quad (0 top left, 1 top right, 2 bottom left, 3
     /// bottom right): the quad lane whose lane index is this lane's, asked at the program's
     /// entry, where every lane of the quad is.
+    #[allow(dead_code)]
     fn quad_position(&mut self) -> V {
         if let Some(p) = self.quad_pos {
             return p;
@@ -8473,6 +8479,7 @@ impl<'a> Lower<'a> {
     /// block, of the same lane and of values that already stand (SSA: the same then as where
     /// the read is), are fetched with it, each through a dword of its own, between the same
     /// two barriers; they take their value from here when their turn comes.
+    #[allow(dead_code)]
     fn lane_reads(&mut self, inst: &Inst, x: V, lane: V) -> V {
         let b = self.cur_ir;
         if let Some(&r) = self.lane_batch.get(&(b, inst.machine.offset)) {
@@ -10742,7 +10749,7 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
+            let mut rows: HashMap<u32, V> = HashMap::default();
             for k in 0..count {
                 let x = match constant {
                     Some(base) => {
@@ -10769,7 +10776,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
-        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut rows: HashMap<u32, V> = HashMap::default();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -10962,9 +10969,10 @@ impl<'a> Lower<'a> {
     /// so does every entry of a table the program also reads at a dword it computes or picks by
     /// a root constant: the host could not leave it out of the table for that read.
     fn table_cbv_plan(&self) -> HashMap<(u8, u32), u32> {
-        let mut reach: HashMap<(u8, u32), u32> = HashMap::new();
-        let mut refused: HashSet<(u8, u32)> = HashSet::new();
-        let mut computed: HashSet<u8> = self.x.res.root_indexed_views.iter().map(|v| v.table_slot).collect();
+        let mut reach: HashMap<(u8, u32), u32> = HashMap::default();
+        let mut refused: darner_core::FastHashSet<(u8, u32)> = darner_core::FastHashSet::default();
+        let mut computed: darner_core::FastHashSet<u8> =
+            self.x.res.root_indexed_views.iter().map(|v| v.table_slot).collect();
         // (In a map's order: the result does not depend on it.)
         for (&(site, _), &src) in &self.descriptors {
             let direct = match *src {
@@ -18367,7 +18375,8 @@ impl<'a> Lower<'a> {
                 continue;
             };
             // The loop: what reaches a latch without passing the header.
-            let mut body = HashSet::from([h]);
+            let mut body = darner_core::FastHashSet::default();
+            body.insert(h);
             let mut todo = back.clone();
             while let Some(q) = todo.pop() {
                 if body.insert(q) {
@@ -18452,7 +18461,7 @@ impl<'a> Lower<'a> {
             return None;
         }
         // the natural loop of the back edge latch -> h
-        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut inside: darner_core::FastHashSet<usize> = [h, latch].into_iter().collect();
         let mut work = vec![latch];
         // (`h` starts inside, so the walk never goes past it)
         while let Some(n) = work.pop() {
@@ -18651,7 +18660,7 @@ impl<'a> Lower<'a> {
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
         let mut live = HashSet::new();
-        let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::new();
+        let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::default();
         while let Some((v, known)) = work.pop() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;

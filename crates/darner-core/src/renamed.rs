@@ -20,6 +20,7 @@ pub mod old {
 const NEW_NAME: &str = "darner";
 
 /// `name` (a setting's name) under its current name: unchanged unless it begins with an old prefix.
+#[must_use]
 pub fn new_name(name: &str) -> String {
     let mut name = name.to_owned();
     for (old, new) in old::PREFIXES {
@@ -31,6 +32,7 @@ pub fn new_name(name: &str) -> String {
 }
 
 /// `text` (a settings file) with every line that sets an old name setting the new one.
+#[must_use]
 pub fn new_names(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 64);
     for line in text.split_inclusive('\n') {
@@ -58,16 +60,13 @@ pub fn carry_over_with(move_folder: bool) {
             unsafe { std::env::set_var(name, value) };
         }
     }
-    let home = match crate::config::home_override() {
-        Some(home) => home,
-        None => {
-            let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
-            if !move_folder {
-                return;
-            }
-            move_home(&base.join(old::NAME), &base.join(NEW_NAME));
-            base.join(NEW_NAME)
+    let home = if let Some(home) = crate::config::home_override() { home } else {
+        let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
+        if !move_folder {
+            return;
         }
+        move_home(&base.join(old::NAME), &base.join(NEW_NAME));
+        base.join(NEW_NAME)
     };
     carry_settings(&home);
 }

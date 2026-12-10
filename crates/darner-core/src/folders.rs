@@ -29,11 +29,13 @@ pub const MOVE_HOME_FROM: &str = "MOVE_HOME_FROM";
 pub const MOVE_CACHE_FROM: &str = "MOVE_CACHE_FROM";
 
 /// `%LOCALAPPDATA%\darner\folders.txt`.
+#[must_use]
 pub fn file() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|base| PathBuf::from(base).join("darner").join(FILE))
 }
 
 /// The file's `KEY=value` lines (the last of a key wins).
+#[must_use]
 pub fn parse(text: &str) -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = Vec::new();
     for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
@@ -47,6 +49,7 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
     all
 }
 
+#[must_use]
 pub fn value<'a>(lines: &'a [(String, String)], key: &str) -> Option<&'a str> {
     lines.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
@@ -54,6 +57,7 @@ pub fn value<'a>(lines: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// Whether `DARNER_CACHE_DIR` names a folder someone set for this run (a bench, a test, the
 /// Windows variable): then a start keeps an older translator's shaders and preloads only for
 /// missing pipelines. A folder picked in F1 is the player's cache like the default one.
+#[must_use]
 pub fn cache_named() -> bool {
     std::env::var_os(CACHE).is_some() && !picked(PICKED_CACHE)
 }

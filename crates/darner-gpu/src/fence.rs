@@ -147,6 +147,7 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 /// The value, for the layer's own looks.
+#[allow(dead_code)]
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }

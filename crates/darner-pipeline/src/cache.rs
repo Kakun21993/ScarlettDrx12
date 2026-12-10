@@ -1,7 +1,8 @@
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -31,11 +32,16 @@ impl CacheKey {
         for part in parts {
             h.update(part);
         }
-        CacheKey(h.finalize())
+        Self(h.finalize())
     }
 
+    #[must_use]
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
+    }
+
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        blake3::Hash::from_hex(hex.as_bytes()).ok().map(Self)
     }
 }
 
@@ -57,7 +63,7 @@ struct Flight {
 
 impl Flight {
     fn acquire(path: &Path) -> Self {
-        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = gates().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let gate = entries.get(path).and_then(Weak::upgrade).unwrap_or_else(|| {
             let gate = Arc::new(Mutex::new(()));
             entries.insert(path.to_owned(), Arc::downgrade(&gate));
@@ -67,7 +73,7 @@ impl Flight {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.gate.as_ref().expect("live lease").lock().unwrap_or_else(|e| e.into_inner())
+        self.gate.as_ref().expect("live lease").lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -76,7 +82,7 @@ impl Drop for Flight {
         // Drop the strong reference while the registry is locked. Otherwise
         // two simultaneous final drops could both observe another owner and
         // leave a dead entry behind.
-        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = gates().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(self.gate.take());
         if entries.get(&self.path).is_some_and(|gate| gate.strong_count() == 0) {
             entries.remove(&self.path);
@@ -92,6 +98,8 @@ pub struct Cache {
     canonical_root: Arc<PathBuf>,
     /// Known on-disk entries: `(exact_byte_len, marked_used_this_run)`.
     known: Arc<RwLock<FastHashMap<CacheKey, (u64, bool)>>>,
+    /// True once `load_index` has scanned the on-disk two-hex-char buckets.
+    index_loaded: Arc<AtomicBool>,
 }
 
 impl Cache {
@@ -102,43 +110,110 @@ impl Cache {
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         let _ = File::create_new(root.join(TOUCHED_SINCE));
         let canonical_root = Arc::new(std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone()));
-        Ok(Cache {
+        Ok(Self {
             root,
             canonical_root,
             known: Arc::new(RwLock::new(FastHashMap::default())),
+            index_loaded: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Scans the cache's two-hex-char subdirectories into the in-memory `FastHashMap`
+    /// index so warm-boot lookups can skip already-cached entries in `O(1)`.
+    #[must_use]
+    pub fn load_index(&self) -> usize {
+        let mut scanned: FastHashMap<CacheKey, (u64, bool)> = FastHashMap::default();
+        let Ok(buckets) = std::fs::read_dir(&self.root) else {
+            return 0;
+        };
+        let mut full_hex = String::with_capacity(64);
+        for bucket in buckets.flatten() {
+            let prefix_os = bucket.file_name();
+            let Some(prefix) = prefix_os.to_str() else {
+                continue;
+            };
+            if prefix.len() != 2 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if !bucket.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(bucket.path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let tail_os = entry.file_name();
+                let Some(tail) = tail_os.to_str() else {
+                    continue;
+                };
+                if tail.starts_with('.') || tail.len() != 62 {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                full_hex.clear();
+                full_hex.push_str(prefix);
+                full_hex.push_str(tail);
+                if let Some(key) = CacheKey::from_hex(&full_hex) {
+                    scanned.insert(key, (meta.len(), false));
+                }
+            }
+        }
+        let mut known = self.known.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.reserve(scanned.len());
+        for (key, meta) in scanned {
+            known.entry(key).or_insert(meta);
+        }
+        known.shrink_to_fit();
+        let count = known.len();
+        self.index_loaded.store(true, Ordering::Release);
+        count
+    }
+
+    /// Returns true once `load_index` has populated the in-memory index (unless cleared by `prune`).
+    #[must_use]
+    pub fn index_loaded(&self) -> bool {
+        self.index_loaded.load(Ordering::Acquire)
+    }
+
+    /// Returns true if `key` is currently present in the in-memory index.
+    #[must_use]
+    pub fn contains(&self, key: &CacheKey) -> bool {
+        self.known
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(key)
     }
 
     /// Reads an uncompressed cache entry with a single exact pre-allocated buffer
     /// and a 128 KiB `BufReader`, maintaining the in-memory known-key index so
     /// repeated hits skip redundant `metadata` and `touch` syscalls.
+    #[must_use]
     pub fn read_cached(&self, key: &CacheKey) -> Option<Vec<u8>> {
         let indexed = self
             .known
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key)
             .copied();
         let path = self.path_for(key);
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(_) => {
-                if indexed.is_some() {
-                    self.forget(key);
-                }
+        let file = if let Ok(file) = File::open(&path) { file } else {
+            if indexed.is_some() {
+                self.forget(key);
+            }
+            return None;
+        };
+        let (cap, already_marked) = if let Some((len, marked)) = indexed { (usize::try_from(len).ok()?, marked) } else {
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() {
                 return None;
             }
-        };
-        let (cap, already_marked) = match indexed {
-            Some((len, marked)) => (usize::try_from(len).ok()?, marked),
-            None => {
-                let meta = file.metadata().ok()?;
-                if !meta.is_file() {
-                    return None;
-                }
-                touch(&path, &meta);
-                (usize::try_from(meta.len()).ok()?, true)
-            }
+            touch(&path, &meta);
+            (usize::try_from(meta.len()).ok()?, true)
         };
         let mut out = Vec::with_capacity(cap);
         let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES.min(cap.max(4096)), file);
@@ -153,7 +228,7 @@ impl Cache {
         if indexed != Some((len, true)) {
             self.known
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(*key, (len, true));
         }
         Some(out)
@@ -163,7 +238,7 @@ impl Cache {
     pub fn forget(&self, key: &CacheKey) {
         self.known
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(key);
     }
 
@@ -171,7 +246,7 @@ impl Cache {
     pub fn trim_index(&self) {
         self.known
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .shrink_to_fit();
     }
 
@@ -183,6 +258,7 @@ impl Cache {
         }
     }
 
+    #[must_use]
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
         self.root.join(&hex[..2]).join(&hex[2..])
@@ -193,7 +269,7 @@ impl Cache {
         let looking = darner_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        let found = std::fs::metadata(&path).ok().filter(|meta| meta.is_file());
+        let found = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file);
         // The look-up zone ends here, so it does not cover a conversion.
         drop(looking);
         if let Some(meta) = found {
@@ -203,13 +279,13 @@ impl Cache {
             let existing = self
                 .known
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&key)
                 .copied();
             if existing != Some((len, true)) {
                 self.known
                     .write()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(key, (len, true));
             }
             return Ok(path);
@@ -227,14 +303,14 @@ impl Cache {
         {
             self.known
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(key, (meta.len(), true));
             return Ok(path);
         }
         let len = Self::publish(&path, converter, input)?;
         self.known
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, (len, true));
         Ok(path)
     }
@@ -244,15 +320,25 @@ impl Cache {
         let len = Self::publish(&self.path_for(key), converter, input)?;
         self.known
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(*key, (len, true));
         Ok(())
     }
 
     fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<u64> {
-        let mut output = converter
-            .convert(input)
-            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let mut output = match catch_unwind(AssertUnwindSafe(|| converter.convert(input))) {
+            Ok(res) => res.with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                anyhow::bail!("converter {} v{} panicked: {msg}", converter.id(), converter.version());
+            }
+        };
+        output.shrink_to_fit();
+        let len = output.len() as u64;
         let _zone = darner_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -315,9 +401,10 @@ impl Cache {
         }
         tracing::info!(cache = "<path>", kept, pruned, "cache pruned");
         if pruned > 0 {
-            let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
+            let mut known = self.known.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             known.clear();
             known.shrink_to_fit();
+            self.index_loaded.store(false, Ordering::Release);
             drop(known);
             self.mark_pruned();
         }
@@ -327,6 +414,7 @@ impl Cache {
     /// The time of the last prune that removed something, as nanoseconds since the epoch in
     /// text; "0" when none did. A list that vouches for entries (the preload's list of finished
     /// files) is void when it was made under another value.
+    #[must_use]
     pub fn pruned_at(&self) -> String {
         std::fs::read_to_string(self.root.join(PRUNED_AT))
             .ok()
@@ -361,7 +449,7 @@ const TOUCHED_SINCE: &str = "touched-since";
 
 /// Marks a hit entry used, for [`Cache::prune`]. Once a day at most.
 fn touch(path: &Path, meta: &std::fs::Metadata) {
-    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    const DAY: Duration = Duration::from_hours(24);
     if meta
         .modified()
         .ok()
@@ -792,7 +880,7 @@ mod tests {
             runs: AtomicUsize::new(0),
         };
         let entry = cache.get_or_convert(&conv, b"used").unwrap();
-        let past = SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        let past = SystemTime::now() - Duration::from_hours(72);
         File::options()
             .write(true)
             .open(&entry)
@@ -826,5 +914,51 @@ mod tests {
     fn refuses_cache_inside_repo() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
         assert!(Cache::open(inside).is_err());
+    }
+
+    #[test]
+    fn load_index_populates_fast_lookup_and_ignores_staging_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let first = Cache::open(tmp.path()).unwrap();
+        let entry_path = first.get_or_convert(&conv, b"warm-entry").unwrap();
+        let key = CacheKey::new(&conv, b"warm-entry");
+        let bucket = entry_path.parent().unwrap();
+        std::fs::write(bucket.join(".tmp-stale-123"), b"partial").unwrap();
+
+        let second = Cache::open(tmp.path()).unwrap();
+        assert!(!second.index_loaded());
+        assert!(!second.contains(&key));
+        let count = second.load_index();
+        assert_eq!(count, 1);
+        assert!(second.index_loaded());
+        assert!(second.contains(&key));
+    }
+
+    #[test]
+    fn panicking_converter_returns_error_without_poisoning_or_leaving_temp_files() {
+        struct Boom;
+        impl Converter for Boom {
+            fn id(&self) -> &'static str {
+                "test.boom"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, _: &[u8]) -> Result<Vec<u8>> {
+                panic!("simulated compiler bug");
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let err = cache.get_or_convert(&Boom, b"bad-shader").unwrap_err();
+        assert!(err.to_string().contains("panicked"));
+        let key = CacheKey::new(&Boom, b"bad-shader");
+        assert!(!cache.contains(&key));
+        assert!(!cache.path_for(&key).exists());
     }
 }

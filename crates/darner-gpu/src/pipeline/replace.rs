@@ -23,7 +23,7 @@
 //! descriptor-table layout, so the `PSV0` check rejects bindings to the port
 //! source's table-list and shift SRVs.
 
-use std::collections::HashMap;
+use darner_core::FastHashMap as HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -148,12 +148,12 @@ fn files() -> &'static Files {
                     "shader replacements: off (DARNER_SHADER_REPLACE=0), every shader is the translation's"
                 );
             }
-            return Files::new();
+            return Files::default();
         };
         read(&dir).unwrap_or_else(|why| {
             // Not a reason to stop the game: every shader is the translation's, as without the switch.
             tracing::warn!(folder = %dir.display(), "shader replacements: off: {why}");
-            Files::new()
+            Files::default()
         })
     })
 }
@@ -165,7 +165,7 @@ fn read(dir: &Path) -> Result<Files, String> {
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
-    let mut files = Files::new();
+    let mut files = Files::default();
     let (mut found, mut refused) = (0u32, 0u32);
     for path in &paths {
         if path.extension().is_none_or(|e| e != "dxil") {
@@ -921,7 +921,7 @@ mod tests {
     fn files_of(records: &[[u32; 5]]) -> Files {
         let bytes = compute(records);
         let bindings = check(&bytes, "compute", ShaderKind::Compute).expect("a usable container");
-        let mut files = Files::new();
+        let mut files = Files::default();
         let path = PathBuf::from("x.compute.dxil");
         files.insert((HASH.to_owned(), "compute"), File { path, bytes, bindings, views: Views::default(), interface: None });
         files
@@ -1351,7 +1351,7 @@ mod tests {
             || false
         ));
         assert!(!apply_from(&files, HASH, "pixel", &mut h, || false));
-        assert!(!apply_from(&Files::new(), HASH, "compute", &mut h, || {
+        assert!(!apply_from(&Files::default(), HASH, "compute", &mut h, || {
             false
         }));
         assert_eq!(h, host());

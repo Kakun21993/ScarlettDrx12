@@ -16,6 +16,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
@@ -40,6 +41,9 @@ pub(crate) use host;
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
 /// separator, no NUL).
 static DRIVES: RwLock<Vec<(u16, Vec<u16>)>> = RwLock::new(Vec::new());
+/// Bitmask of mounted drive letters (`'A'..='Z'` -> bits `0..26`) so direct
+/// host paths bypass `DRIVES.read()` lock-free.
+static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
 
 fn drives_read() -> RwLockReadGuard<'static, Vec<(u16, Vec<u16>)>> {
     DRIVES.read().unwrap_or_else(|e| e.into_inner())
@@ -52,10 +56,17 @@ fn drives_write() -> RwLockWriteGuard<'static, Vec<(u16, Vec<u16>)>> {
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
-    mount_in(&mut drives_write(), root, || {
+    let mut drives = drives_write();
+    let mounted = mount_in(&mut drives, root, || {
         // SAFETY: no arguments.
         unsafe { GetLogicalDrives() }
-    })
+    });
+    if let Some(ch) = mounted
+        && let Some(idx) = u32::from(ch).checked_sub(u32::from('A')).filter(|i| *i < 26)
+    {
+        MOUNTED_MASK.fetch_or(1u32 << idx, Ordering::Release);
+    }
+    mounted
 }
 
 fn mount_in(
@@ -97,6 +108,7 @@ pub fn mount_at(letter: char, root: &Path) {
     let mut drives = drives_write();
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
     drives.push((letter as u16, root_wide(root)));
+    MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -195,8 +207,11 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     if colon != u16::from(b':') {
         return None;
     }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
-    let letter = u16::from(letter.to_ascii_uppercase());
+    let letter_byte = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?.to_ascii_uppercase();
+    if MOUNTED_MASK.load(Ordering::Acquire) & (1u32 << (letter_byte - b'A')) == 0 {
+        return None;
+    }
+    let letter = u16::from(letter_byte);
     let drives = drives_read();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
@@ -297,9 +312,15 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     }
     // SAFETY: the title passes a NUL-terminated path.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
-    // The drive part is ASCII in every code page; decode only candidates.
+    // The drive part is ASCII in every code page; decode only mounted candidates.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+            let idx = letter.to_ascii_uppercase() - b'A';
+            if MOUNTED_MASK.load(Ordering::Acquire) & (1u32 << idx) == 0 {
+                tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
+                return None;
+            }
+        }
         _ => {
             tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
             return None;
@@ -1402,22 +1423,38 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         return read(buffer, size, count, stream);
     }
     const CHUNK: usize = 1 << 20;
-    let mut scratch = vec![0u8; total.min(CHUNK)];
-    let mut done = 0;
-    while done < total {
-        let want = (total - done).min(CHUNK);
-        let n = read(scratch.as_mut_ptr(), 1, want, stream);
-        if n > 0 {
-            // SAFETY: the caller's buffer holds `size * count` bytes, and
-            // `done + n` is at most that.
-            unsafe { std::ptr::copy_nonoverlapping(scratch.as_ptr(), buffer.add(done), n) };
-            done += n;
-        }
-        if n < want {
-            break;
-        }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    done / size
+    let read_with = |scratch: &mut Vec<u8>| {
+        let want_cap = total.min(CHUNK);
+        if scratch.len() < want_cap {
+            scratch.resize(want_cap, 0);
+        }
+        let mut done = 0;
+        while done < total {
+            let want = (total - done).min(CHUNK);
+            let n = read(scratch.as_mut_ptr(), 1, want, stream);
+            if n > 0 {
+                // SAFETY: the caller's buffer holds `size * count` bytes, and
+                // `done + n` is at most that.
+                unsafe { std::ptr::copy_nonoverlapping(scratch.as_ptr(), buffer.add(done), n) };
+                done += n;
+            }
+            if n < want {
+                break;
+            }
+        }
+        done / size
+    };
+    SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            read_with(&mut scratch)
+        } else {
+            let mut scratch = Vec::new();
+            read_with(&mut scratch)
+        }
+    })
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -2087,5 +2124,14 @@ mod tests {
             storage.join("escaped.bin").is_file(),
             "a path one level above the drive's root stays in the folder"
         );
+    }
+
+    #[test]
+    fn unmounted_host_drives_bypass_virtual_translation_lock_free() {
+        // B: is never mounted by tests or virtual drives (free letters pick D..=Z).
+        assert_eq!(translate(&w(r"B:\host\only\file.bin")[..22]), None);
+        assert_eq!(translate(&w(r"\\?\B:\host\only\file.bin")[..26]), None);
+        assert!(narrow(c"B:\\host\\only\\file.bin".as_ptr()).is_none());
+        assert!(narrow(c"\\\\?\\B:\\host\\only\\file.bin".as_ptr()).is_none());
     }
 }

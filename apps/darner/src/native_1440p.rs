@@ -395,11 +395,11 @@ fn render_1080p_size(output: (u32, u32)) -> (u32, u32) {
 
 /// The title's renderer selection: `mov eax, 6; cmovne eax, ecx` (the
 /// title's own temporal pass, or on Series S with the upscaler there the
-/// FidelityFX path, 7).
+/// `FidelityFX` path, 7).
 const RENDERER_SELECTION: u32 = 0x007e_9421;
 const STOCK_RENDERER_SELECTION: &str = "f0633abf37df17124108b1e37be64645bd4b2412b0524c2f89334f22bd948464";
-/// The FidelityFX path's render size: the console check's result (Series S)
-/// is noted as the FidelityFX quality mode and picks the scaled branch
+/// The `FidelityFX` path's render size: the console check's result (Series S)
+/// is noted as the `FidelityFX` quality mode and picks the scaled branch
 /// (`movzx eax, al; mov [r14+0x90], eax; test al, al; jne`), whose scale
 /// multiplies the output size.
 const UPSCALER_SIZING: u32 = 0x028e_f69a;
@@ -413,7 +413,7 @@ const STOCK_SCALED_LOAD: &str = "e218882c95d2e16163a409d55b3451519414eb87c4d6220
 const UPSCALER_SCALE: u32 = 0x0615_d95c;
 
 /// `DARNER_RENDERER_TEMPORAL=1`: the title's own temporal pass (renderer 6)
-/// every time, also where it takes its FidelityFX path without DLSS (Series
+/// every time, also where it takes its `FidelityFX` path without DLSS (Series
 /// S): the scene stays at the title's own size (720p for 1080p) and its
 /// temporal pass scales it up, in place of the shipping FSR4 network, which
 /// took about 3.4 ms of an RTX 3060's frame at 720p to 1080p (the title's
@@ -428,11 +428,11 @@ pub(super) fn prepare_temporal(image: &mut PreparedImage) -> Result<()> {
     Ok(())
 }
 
-/// Makes the title render through its FidelityFX upscaler path (renderer 7,
+/// Makes the title render through its `FidelityFX` upscaler path (renderer 7,
 /// as Series S does) with the scene at `mode`'s scale of the output, so that
 /// DLSS can take its upscale dispatches over (`darner_hle::modules::fidelityfx`).
 /// On Series X the stock title uses its own temporal pass instead and never
-/// loads its upscaler. The FidelityFX quality mode the title notes is
+/// loads its upscaler. The `FidelityFX` quality mode the title notes is
 /// `mode`'s; the temporal scene scale (the title's own pass, and
 /// `prepare`'s 1440p patch) is set to the same scale, as the stock Series X
 /// image pairs them (2/3 each). Every patched instruction is checked against
@@ -741,7 +741,7 @@ mod tests {
     /// With the retail executable (as above): the upscaler path at each
     /// scale, alone (4K output) and after the 1440p patch; the scaled
     /// branch then loads the mode's scale and the noted mode is its
-    /// FidelityFX mode.
+    /// `FidelityFX` mode.
     #[test]
     fn patches_the_upscaler_path() {
         let Some(path) = std::env::var_os("DARNER_DISPLAY_PROFILE_TEST_IMAGE") else {

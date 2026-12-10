@@ -24,8 +24,8 @@ enum Buffers {
 }
 
 #[derive(Args)]
-pub(crate) struct Replay {
-    /// The folder given as DARNER_RECORD (its last capture) or a capture.
+pub struct Replay {
+    /// The folder given as `DARNER_RECORD` (its last capture) or a capture.
     folder: PathBuf,
     /// How often the frame is run.
     #[arg(long, default_value_t = 5)]
@@ -53,7 +53,7 @@ pub(crate) struct Replay {
     /// Leave out the argument clamps: what they bound is kept from a first run.
     #[arg(long)]
     skip_clamps: bool,
-    /// The argument clamps in batches, as DARNER_INDIRECT_BATCH does (2:
+    /// The argument clamps in batches, as `DARNER_INDIRECT_BATCH` does (2:
     /// a wait before every indirect dispatch).
     #[arg(long, num_args = 0..=1, default_missing_value = "1", default_value_t = 0)]
     batch_clamps: u32,
@@ -68,7 +68,7 @@ pub(crate) struct Replay {
     /// `id=<a>..<b>`, or `!` and one of those (may be given several times).
     #[arg(long)]
     only_buffers: Vec<String>,
-    /// One ExecuteCommandLists for the whole frame.
+    /// One `ExecuteCommandLists` for the whole frame.
     #[arg(long)]
     one_submit: bool,
     /// Let copies of what the CPU wrote also overwrite what the card wrote in
@@ -85,10 +85,10 @@ pub(crate) struct Replay {
     /// idle between them, as it does while the title prepares the next.
     #[arg(long, default_value_t = 0.0)]
     pace: f64,
-    /// Keep the card's clocks up meanwhile (DARNER_CARD_AWAKE=1).
+    /// Keep the card's clocks up meanwhile (`DARNER_CARD_AWAKE=1`).
     #[arg(long)]
     awake: bool,
-    /// The system's breadcrumbs after every command (DARNER_D3D12_DRED=light).
+    /// The system's breadcrumbs after every command (`DARNER_D3D12_DRED=light`).
     #[arg(long)]
     breadcrumbs: bool,
     /// Run only these lists, by their place in the frame (`3..7`, or `5`);
@@ -233,7 +233,7 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
-pub(crate) fn run(r: Replay) -> Result<()> {
+pub fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
             println!("{line}");
@@ -339,22 +339,19 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         };
         for text in &r.pixel {
             let bad = || format!("--pixel {text}");
-            match text.split_once(':') {
-                Some((what, at)) => {
-                    let (id, sub) = what.split_once('.').unwrap_or((what, "0"));
-                    let (x, y) = pair(at, ',').with_context(bad)?;
-                    let id = id.parse().with_context(bad)?;
-                    let sub = sub.parse().with_context(bad)?;
-                    pixels.texels.push((id, sub, x, y));
+            if let Some((what, at)) = text.split_once(':') {
+                let (id, sub) = what.split_once('.').unwrap_or((what, "0"));
+                let (x, y) = pair(at, ',').with_context(bad)?;
+                let id = id.parse().with_context(bad)?;
+                let sub = sub.parse().with_context(bad)?;
+                pixels.texels.push((id, sub, x, y));
+            } else {
+                let (mut x, mut y) = pair(text, ',').with_context(bad)?;
+                if let (Some((w, h)), Some((pw, ph))) = (of, player.picture_size()) {
+                    x = x * pw / w.max(1);
+                    y = y * ph / h.max(1);
                 }
-                None => {
-                    let (mut x, mut y) = pair(text, ',').with_context(bad)?;
-                    if let (Some((w, h)), Some((pw, ph))) = (of, player.picture_size()) {
-                        x = x * pw / w.max(1);
-                        y = y * ph / h.max(1);
-                    }
-                    pixels.points.push((x, y));
-                }
+                pixels.points.push((x, y));
             }
         }
         for text in &r.split {
@@ -475,7 +472,7 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let started = std::time::Instant::now();
     std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        for _ in 0..std::thread::available_parallelism().map_or(4, std::num::NonZero::get) {
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };

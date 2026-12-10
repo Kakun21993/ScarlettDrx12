@@ -1451,11 +1451,16 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         && let Some(q) = sites::substituted(&c, &native, &p)
     {
         match translate_built(&c, &native, &q) {
-            Ok(shader) => return Ok(shader),
+            Ok(shader) => {
+                drop((q, p, native));
+                return Ok(shader);
+            }
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    let shader = translate_built(&c, &native, &p);
+    drop((p, native));
+    shader
 }
 
 /// (ported) The program of `c` that [`translate`] translates: its vertex, pixel, compute or

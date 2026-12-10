@@ -634,6 +634,7 @@ fn keep_graphics_pipelines() -> bool {
 static MAKING_NOW: AtomicU64 = AtomicU64::new(0);
 
 /// See [`MAKING_NOW`] (for the performance panel, `super::host_counts`).
+#[allow(dead_code)]
 pub(crate) fn making_now() -> u64 {
     MAKING_NOW.load(Ordering::Relaxed)
 }
@@ -1212,7 +1213,7 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
 struct Dropped {
     frame: u64,
     draws: u64,
-    pipelines: std::collections::HashSet<usize>,
+    pipelines: darner_core::FastHashSet<usize>,
     keys: Vec<String>,
     logged_at: Option<Instant>,
     lines: u32,
@@ -2602,10 +2603,11 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
 }
 
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+    let headroom = processors.saturating_sub(2).max(2);
     match asked {
         Some(n) => n.clamp(1, 64),
-        None if limited_ram => (processors * 3 / 4).clamp(2, 8),
-        None => (processors * 3 / 4).clamp(2, 24),
+        None if limited_ram => (processors * 3 / 4).min(headroom).clamp(2, 8),
+        None => (processors * 3 / 4).min(headroom).clamp(2, 24),
     }
 }
 
@@ -2897,6 +2899,7 @@ mod tests {
             vec![Arc::new(Shader {
                 stage: "compute",
                 hash: "made-ready-test".to_owned(),
+                full_hash: *blake3::hash(&[]).as_bytes(),
                 container: Vec::new(),
                 #[cfg(windows)]
                 ambient: None,
@@ -3289,6 +3292,7 @@ mod tests {
             Arc::new(Shader {
                 stage: "compute",
                 hash: hash.to_owned(),
+                full_hash: *blake3::hash(&[]).as_bytes(),
                 container: Vec::new(),
                 #[cfg(windows)]
                 ambient: None,
@@ -3701,6 +3705,7 @@ mod tests {
             Arc::new(Shader {
                 stage,
                 hash: "1122334455667788".to_owned(),
+                full_hash: *blake3::hash(name).as_bytes(),
                 container: name.to_vec(),
                 ambient: None,
                 mirror: None,
@@ -3824,6 +3829,7 @@ mod tests {
             Arc::new(Shader {
                 stage,
                 hash: hash.to_owned(),
+                full_hash: *blake3::hash(&[]).as_bytes(),
                 container: Vec::new(),
                 ambient: None,
                 mirror: None,

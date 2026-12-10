@@ -25,7 +25,7 @@ const UNWRITTEN: u32 = 0xCDCD_CDCD;
 const STORE_BASE: u32 = 0xC000_0100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Operation {
+pub enum Operation {
     GlobalLoad,
     GlobalStore,
     ScalarLoad,
@@ -33,7 +33,7 @@ pub(crate) enum Operation {
 
 /// Encode only the guest instructions needed by the fixture. The console
 /// root constants are s[0:1] (address under test) and s[2:3] (load result).
-pub(crate) fn boundary_shader(op: Operation, width: u8, active: bool) -> Vec<u8> {
+pub fn boundary_shader(op: Operation, width: u8, active: bool) -> Vec<u8> {
     const NULL: u32 = 125;
     const EXEC_LO: u32 = 126;
     let mut code = Vec::new();
@@ -103,7 +103,7 @@ struct Case {
 }
 
 impl Case {
-    fn resident_load() -> Self {
+    const fn resident_load() -> Self {
         Self {
             op: Operation::GlobalLoad,
             width: 2,
@@ -114,7 +114,7 @@ impl Case {
         }
     }
 
-    fn address(self) -> u64 {
+    const fn address(self) -> u64 {
         self.boundary - (4 * self.before_boundary) as u64
     }
 
@@ -181,7 +181,7 @@ impl<'a> Stand<'a> {
             ..Default::default()
         };
         // SAFETY: the queue description is initialized and lives through the call.
-        let queue = unsafe { host.device.CreateCommandQueue(&desc) }.unwrap();
+        let queue = unsafe { host.device.CreateCommandQueue(&raw const desc) }.unwrap();
         Self { host, queue }
     }
 
@@ -219,12 +219,12 @@ impl<'a> Stand<'a> {
         // SAFETY: descriptors are initialized and the output pointer is valid.
         unsafe {
             self.host.device.CreateCommittedResource(
-                &heap,
+                &raw const heap,
                 D3D12_HEAP_FLAG_NONE,
-                &desc,
+                &raw const desc,
                 state,
                 None,
-                &mut result,
+                &raw mut result,
             )
         }
         .unwrap();
@@ -323,7 +323,7 @@ impl<'a> Stand<'a> {
                 d.CreateUnorderedAccessView(
                     resource,
                     None,
-                    Some(&desc),
+                    Some(&raw const desc),
                     D3D12_CPU_DESCRIPTOR_HANDLE {
                         ptr: start + i * step,
                     },
@@ -350,7 +350,7 @@ impl<'a> Stand<'a> {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 );
             }
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetDescriptorHeaps(&[Some(heap)]);
             list.SetComputeRootSignature(&root);
             list.SetComputeRoot32BitConstants(0, values.len() as u32, values.as_ptr().cast(), 0);
             list.SetComputeRootUnorderedAccessView(1, buffers[3].GetGPUVirtualAddress());
@@ -393,7 +393,7 @@ impl<'a> Stand<'a> {
                         Begin: 0,
                         End: 4 * words,
                     }),
-                    Some(&mut mapped),
+                    Some(&raw mut mapped),
                 )
                 .unwrap();
             let data = std::slice::from_raw_parts(mapped.cast::<u32>(), words);
@@ -421,7 +421,7 @@ fn write_buffer(resource: &ID3D12Resource, words: impl Iterator<Item = u32>) {
             .Map(
                 0,
                 Some(&D3D12_RANGE { Begin: 0, End: 0 }),
-                Some(&mut mapped),
+                Some(&raw mut mapped),
             )
             .unwrap();
         for (i, word) in words.enumerate() {
@@ -454,7 +454,7 @@ fn transition(
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
-pub(crate) fn resident_boundary_load(host: &Host, translate: impl FnOnce(&[u8]) -> HostShader) {
+pub fn resident_boundary_load(host: &Host, translate: impl FnOnce(&[u8]) -> HostShader) {
     let case = Case::resident_load();
     let shader = translate(&boundary_shader(case.op, case.width, case.active));
     let actual = Stand::new(host).check(&shader, case);

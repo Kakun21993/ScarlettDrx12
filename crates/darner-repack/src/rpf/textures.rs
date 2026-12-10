@@ -48,7 +48,7 @@ pub const DESCRIPTOR: usize = 0x70;
 /// for formats without a fixed element. The same table as
 /// `darner_formats::texture::format`, kept here so the converter's crate
 /// does not take the formats crate (and its lock entry) for nine lines.
-pub(super) fn element_bytes(dxgi: u8) -> Option<u64> {
+pub(super) const fn element_bytes(dxgi: u8) -> Option<u64> {
     Some(match dxgi {
         1..=4 => 16,
         9..=18 => 8,
@@ -61,7 +61,7 @@ pub(super) fn element_bytes(dxgi: u8) -> Option<u64> {
     })
 }
 
-fn u16_at(b: &[u8], at: usize) -> u16 {
+const fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
@@ -84,6 +84,7 @@ pub(super) fn descriptor(system: &[u8], at: usize, graphics: u64) -> Option<Text
 
 /// Every texture descriptor in a resource's system part whose pixels lie in
 /// its `graphics` bytes.
+#[must_use]
 pub fn scan(system: &[u8], graphics: u64) -> Vec<Texture> {
     let mut found = Vec::new();
     let mut at = 0;

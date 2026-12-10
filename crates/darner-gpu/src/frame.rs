@@ -24,6 +24,163 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod precise_sleep {
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const core::ffi::c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut core::ffi::c_void;
+        fn SetWaitableTimer(
+            h_timer: *mut core::ffi::c_void,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const core::ffi::c_void,
+            lp_arg_to_completion_routine: *const core::ffi::c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut core::ffi::c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    }
+
+    struct WaitableTimer(*mut core::ffi::c_void);
+
+    impl WaitableTimer {
+        fn new() -> Self {
+            // SAFETY: null security attributes and name create an unnamed thread-local high-res timer.
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            Self(handle)
+        }
+    }
+
+    impl Drop for WaitableTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `CreateWaitableTimerExW` and is owned solely by this guard.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn qpc_freq() -> i64 {
+        static FREQ: OnceLock<i64> = OnceLock::new();
+        *FREQ.get_or_init(|| {
+            let mut freq = 0i64;
+            // SAFETY: valid stack pointer to `i64`.
+            unsafe {
+                let _ = QueryPerformanceFrequency(&raw mut freq);
+            }
+            freq
+        })
+    }
+
+    fn qpc_now() -> i64 {
+        let mut count = 0i64;
+        // SAFETY: valid stack pointer to `i64`.
+        unsafe {
+            let _ = QueryPerformanceCounter(&raw mut count);
+        }
+        count
+    }
+
+    pub(super) fn sleep_precise(duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let freq = qpc_freq();
+        if freq <= 0 {
+            std::thread::sleep(duration);
+            return;
+        }
+        let start = qpc_now();
+        let total_ticks =
+            ((duration.as_nanos() as i128 * i128::from(freq)) / 1_000_000_000).max(1) as i64;
+        let target = start.saturating_add(total_ticks);
+        // Reserve <= 0.5 ms at the end for bounded `spin_loop` precision.
+        let spin_ticks = (i128::from(freq) / 2_000).max(1) as i64;
+        let fallback_ticks = (i128::from(freq) / 500).max(1) as i64;
+
+        thread_local! {
+            static TIMER: WaitableTimer = WaitableTimer::new();
+        }
+
+        TIMER.with(|timer| {
+            loop {
+                let now = qpc_now();
+                let remaining = target.saturating_sub(now);
+                if remaining <= spin_ticks {
+                    break;
+                }
+                if !timer.0.is_null() {
+                    let sleep_ticks = remaining - spin_ticks;
+                    let due_100ns = -(((i128::from(sleep_ticks) * 10_000_000) / i128::from(freq)).max(1)) as i64;
+                    // SAFETY: `timer.0` is a live waitable timer handle for the current thread and `due_100ns` is valid.
+                    let ok = unsafe {
+                        SetWaitableTimer(
+                            timer.0,
+                            &raw const due_100ns,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            0,
+                        )
+                    };
+                    if ok != 0 {
+                        // SAFETY: `timer.0` is a valid synchronization handle owned by this thread.
+                        unsafe {
+                            let _ = WaitForSingleObject(timer.0, INFINITE);
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    if remaining > fallback_ticks {
+                        let ms = ((i128::from(remaining - fallback_ticks) * 1_000) / i128::from(freq))
+                            .max(1) as u64;
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    break;
+                }
+            }
+        });
+
+        while qpc_now() < target {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(windows)]
+use precise_sleep::sleep_precise;
+
+#[cfg(not(windows))]
+fn sleep_precise(duration: Duration) {
+    if !duration.is_zero() {
+        std::thread::sleep(duration);
+    }
+}
+
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
 /// What a wait returns when its time is up first.
@@ -215,11 +372,6 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
-/// The clock's interval now (a sixtieth before the title set one).
-fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
-}
-
 /// Frames begun so far (frame waits that ended). Public: the front end's
 /// pad statistics and scripts read it too.
 pub fn current() -> u64 {
@@ -242,8 +394,9 @@ fn last(kind: u32) -> &'static AtomicU64 {
 
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration) {
+/// let the next one end on the same tick), how long until it, and the
+/// clock interval.
+fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -253,7 +406,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     if c.interval.is_zero() {
         // No wait: every wait ends at once, on a tick of its own.
         let tick = last(kind).load(Ordering::Relaxed) + 1;
-        return (tick, Duration::ZERO);
+        return (tick, Duration::ZERO, Duration::ZERO);
     }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
@@ -263,6 +416,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+        c.interval,
     )
 }
 
@@ -281,10 +435,10 @@ pub(crate) extern "system" fn wait(
     darner_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -306,11 +460,11 @@ pub(crate) extern "system" fn wait(
     let _called = crate::timeline::span("the title's frame wait");
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_precise(limit);
         TIMEOUT
     } else {
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            sleep_precise(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
@@ -829,7 +983,7 @@ mod tests {
         }
         assert!(flips.windows(2).all(|w| w[1] == w[0] + 1), "{flips:?}");
         // Even when a flip wait begins on the tick another just ended on.
-        let (tick, _) = next_tick(FLIP);
+        let (tick, _, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
     }
 

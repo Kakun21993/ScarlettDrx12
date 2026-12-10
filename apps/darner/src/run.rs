@@ -77,7 +77,7 @@ fn damaged_archives(title_dir: &Path) -> Vec<std::path::PathBuf> {
     use std::io::Read;
     let is_rpf = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rpf"));
     let beside = std::fs::read_dir(title_dir).into_iter().flatten().flatten().map(|e| e.path());
-    let pack = walkdir::WalkDir::new(title_dir.join("pack")).into_iter().flatten().map(|e| e.into_path());
+    let pack = walkdir::WalkDir::new(title_dir.join("pack")).into_iter().flatten().map(walkdir::DirEntry::into_path);
     let mut damaged: Vec<std::path::PathBuf> = beside
         .chain(pack)
         .filter(|p| is_rpf(p) && p.is_file())
@@ -293,13 +293,13 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     }
 }
 
-/// The scene scale to patch the title's FidelityFX path in at
+/// The scene scale to patch the title's `FidelityFX` path in at
 /// (`native_1440p::prepare_upscaler`), if at all, and what to say of a
 /// change to what was asked.
 ///
 /// `wanted`: something needs that path (DLSS, either frame generation, or
 /// `DARNER_FSR_PATH=1`). With DLSS taking the upscalings
-/// (`dlss_available`) any scale goes. Without it the title's own FidelityFX
+/// (`dlss_available`) any scale goes. Without it the title's own `FidelityFX`
 /// upscales, and its shipping FSR4 carries the Series S tables only (1280x720
 /// or 1920x1080 in, 1920x1080 out): at another size its context is not made
 /// and the title, which does not look, divides by zero at its first upscaling
@@ -307,7 +307,7 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
 /// 4K output), and on Series S (a 1920x1080 output) the scene is at 1280x720
 /// unless it is the output's own size.
 #[cfg(windows)]
-fn upscaler_mode(
+const fn upscaler_mode(
     wanted: bool,
     dlss_available: bool,
     series_s: bool,
@@ -926,26 +926,23 @@ pub fn run(
     // before every change below.
     #[cfg(windows)]
     if execute && std::env::var("DARNER_HOOKS_CHECK").as_deref() == Ok("1") {
-        match build.and_then(|b| b.hooks().map(|h| (b, h))) {
-            Some((build, hooks)) => {
-                let size = image.info().size_of_image as usize;
-                let base = image.base();
-                let read = |rva: usize, len: usize| {
-                    let end = rva.checked_add(len)?;
-                    if end > size {
-                        return None;
-                    }
-                    // SAFETY: inside the mapped image, which stays mapped.
-                    Some(unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }.to_vec())
-                };
-                let line = hooks.check(build.patches, read).line();
-                println!("hooks check    {line}");
-                hooks_check_note(&line);
-            }
-            None => {
-                println!("hooks check    no hook table for this build");
-                hooks_check_note("no hook table for this build");
-            }
+        if let Some((build, hooks)) = build.and_then(|b| b.hooks().map(|h| (b, h))) {
+            let size = image.info().size_of_image as usize;
+            let base = image.base();
+            let read = |rva: usize, len: usize| {
+                let end = rva.checked_add(len)?;
+                if end > size {
+                    return None;
+                }
+                // SAFETY: inside the mapped image, which stays mapped.
+                Some(unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }.to_vec())
+            };
+            let line = hooks.check(build.patches, read).line();
+            println!("hooks check    {line}");
+            hooks_check_note(&line);
+        } else {
+            println!("hooks check    no hook table for this build");
+            hooks_check_note("no hook table for this build");
         }
     }
     // `DARNER_RECORDING_THREADS=6|7|8` (unset: from the machine, 8 from 8 work
@@ -990,7 +987,7 @@ pub fn run(
     // below tell it the releases.
     #[cfg(windows)]
     if execute && darner_hle::pieces::on() {
-        match build.and_then(|b| b.hooks()) {
+        match build.and_then(darner_game::KnownBuild::hooks) {
             Some(hooks) => {
                 if let Err(e) = crate::pieces::install_with_title_pager(hooks, image.base()) {
                     darner_hle::heap_announce::say(true, format_args!("DARNER_PIECES=1: {e}; nothing is placed"));
@@ -1020,7 +1017,7 @@ pub fn run(
     // Before the heap-event detours, which then leave its detour in place.
     #[cfg(windows)]
     if execute {
-        match build.and_then(|b| b.hooks()) {
+        match build.and_then(darner_game::KnownBuild::hooks) {
             Some(hooks) => crate::heap_events::view_finish_guard(hooks, image.base()),
             None => darner_hle::heap_announce::say(true, format_args!("hook: no hook table for this build (view finish guard); nothing is placed")),
         }
@@ -1030,7 +1027,7 @@ pub fn run(
     // the heap events below, when asked for, also tell it the pages enqueued).
     #[cfg(windows)]
     if execute && darner_hle::transient_census::on() {
-        match build.and_then(|b| b.hooks()).and_then(|h| h.heap_events) {
+        match build.and_then(darner_game::KnownBuild::hooks).and_then(|h| h.heap_events) {
             Some(events) => {
                 let (tp, base) = (&events.transient, image.base());
                 darner_hle::transient_census::globals(base + tp.pool_base, base + tp.pool_size, base + tp.page_count, base + tp.page_size);
@@ -1044,7 +1041,7 @@ pub fn run(
     // by the same globals (given once; a second giving is ignored).
     #[cfg(windows)]
     if execute && darner_hle::table_buffers::census() {
-        if let Some(events) = build.and_then(|b| b.hooks()).and_then(|h| h.heap_events) {
+        if let Some(events) = build.and_then(darner_game::KnownBuild::hooks).and_then(|h| h.heap_events) {
             let (tp, base) = (&events.transient, image.base());
             darner_hle::transient_census::globals(base + tp.pool_base, base + tp.pool_size, base + tp.page_count, base + tp.page_size);
         }
@@ -1054,7 +1051,7 @@ pub fn run(
     // pool it was patched for, told once `transient_pool_init` has run.
     #[cfg(windows)]
     if execute && let Some(pages) = transient_pages {
-        match build.and_then(|b| b.hooks()).and_then(|h| h.heap_events) {
+        match build.and_then(darner_game::KnownBuild::hooks).and_then(|h| h.heap_events) {
             Some(events) => {
                 let tp = events.transient;
                 heap_budget::check_transient_pages(image.base() + tp.page_count, image.base() + tp.page_size, pages);
@@ -1068,7 +1065,7 @@ pub fn run(
     // Without the switches nothing is placed.
     #[cfg(windows)]
     if execute && darner_hle::heap_announce::asked() {
-        match build.and_then(|b| b.hooks()) {
+        match build.and_then(darner_game::KnownBuild::hooks) {
             Some(hooks) => crate::heap_events::heap_announce_events(hooks, image.base()),
             None => darner_hle::heap_announce::say(true, format_args!("DARNER_HEAP_ANNOUNCE: no hook table for this build; nothing is placed")),
         }
@@ -1083,7 +1080,7 @@ pub fn run(
             || darner_hle::streamed::on()
             || crate::pieces::told())
     {
-        match build.and_then(|b| b.hooks()) {
+        match build.and_then(darner_game::KnownBuild::hooks) {
             Some(hooks) => crate::stream_pager::stream_pager(hooks, image.base()),
             None => darner_hle::heap_announce::say(true, format_args!("DARNER_STREAM_PAGER, DARNER_STREAMED_FINAL: no hook table for this build; nothing is placed")),
         }
@@ -1446,7 +1443,7 @@ pub fn run(
     // DLLs' entries and TLS callbacks run in `spawn_main` too).
     #[cfg(windows)]
     {
-        let places = build.and_then(|b| b.hooks()).map_or(&[][..], |h| h.console_places);
+        let places = build.and_then(darner_game::KnownBuild::hooks).map_or(&[][..], |h| h.console_places);
         // SAFETY: the title's image is mapped and stays mapped, and no thread runs its code
         // yet (above).
         unsafe {
@@ -1470,15 +1467,12 @@ pub fn run(
     // picture off with the pad still in hand (`DARNER_KEEP_AWAKE=0`: leave it
     // to the power plan). Held until the title's main thread ends.
     let _awake = if darner_hle::awake::asked() {
-        match darner_hle::awake::hold() {
-            Some(held) => {
-                println!("display        the screen stays on while the title runs");
-                Some(held)
-            }
-            None => {
-                println!("display        the screen could not be held on: the power plan's timeouts apply");
-                None
-            }
+        if let Some(held) = darner_hle::awake::hold() {
+            println!("display        the screen stays on while the title runs");
+            Some(held)
+        } else {
+            println!("display        the screen could not be held on: the power plan's timeouts apply");
+            None
         }
     } else {
         println!("display        the power plan's own screen timeout (DARNER_KEEP_AWAKE=0)");
@@ -1519,13 +1513,13 @@ fn xbox_asked(prompts: Option<&str>) -> bool {
     prompts.is_some_and(|p| p.eq_ignore_ascii_case("xbox"))
 }
 
-/// Whether the settings ask for PlayStation prompts, when they do not ask
+/// Whether the settings ask for `PlayStation` prompts, when they do not ask
 /// for keyboard ones: CONTROLS is DUALSENSE (`DARNER_CONTROLS=dualsense`),
-/// or `DARNER_PROMPTS=playstation` (a PlayStation pad through a remapper,
-/// say), or, unless `DARNER_PROMPTS=xbox`, a PlayStation pad connected at the
+/// or `DARNER_PROMPTS=playstation` (a `PlayStation` pad through a remapper,
+/// say), or, unless `DARNER_PROMPTS=xbox`, a `PlayStation` pad connected at the
 /// start (the title reads its icon movie once, so a pad connected later
 /// changes nothing until the next start). Finding the pad used to wait for
-/// `DARNER_PROMPTS=auto`, so a DualSense player who had not set it saw Xbox
+/// `DARNER_PROMPTS=auto`, so a `DualSense` player who had not set it saw Xbox
 /// buttons.
 fn playstation_selected() -> bool {
     let prompts = std::env::var("DARNER_PROMPTS").ok();
@@ -1548,7 +1542,7 @@ fn playstation_selected() -> bool {
 enum PadPrompts {
     PlayStation,
     Xbox,
-    /// PlayStation buttons when a PlayStation pad is connected at the start.
+    /// `PlayStation` buttons when a `PlayStation` pad is connected at the start.
     Find,
 }
 
@@ -1590,7 +1584,7 @@ mod prompt_choice_tests {
         assert_eq!(playstation_selected_by(None, Some("xbox")), PadPrompts::Xbox);
     }
 
-    /// PlayStation buttons with CONTROLS DUALSENSE or DARNER_PROMPTS=playstation; the
+    /// `PlayStation` buttons with CONTROLS DUALSENSE or `DARNER_PROMPTS=playstation`; the
     /// keyboard modes are asked first, so they still give keys.
     #[test]
     fn playstation_buttons_with_dualsense_or_when_asked() {
@@ -1601,7 +1595,7 @@ mod prompt_choice_tests {
     }
 
     /// With nothing set (or `auto`, or a value it does not know) the connected pad
-    /// decides; DARNER_PROMPTS=xbox keeps the title's pictures whatever is connected.
+    /// decides; `DARNER_PROMPTS=xbox` keeps the title's pictures whatever is connected.
     #[test]
     fn the_connected_pad_decides_unless_xbox_is_asked() {
         assert_eq!(playstation_selected_by(None, None), PadPrompts::Find);
@@ -1615,7 +1609,7 @@ mod prompt_choice_tests {
 }
 
 /// Places the hook that redraws the title's Xbox button pictures in `style`:
-/// key caps or a PlayStation pad's buttons.
+/// key caps or a `PlayStation` pad's buttons.
 #[cfg(windows)]
 fn redraw_prompts(
     image: &darner_loader::LoadedImage,
@@ -1886,7 +1880,7 @@ fn absent_title_dlls(
 }
 
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
-/// e.g. The title's upscaler behind its FidelityFX loader.
+/// e.g. The title's upscaler behind its `FidelityFX` loader.
 #[cfg(windows)]
 struct LateDlls {
     host: darner_hle::HostPolicy,
@@ -1946,7 +1940,7 @@ impl LateDlls {
                 return Ok(Some(base));
             }
             let new = {
-                let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+                let mut mapped = self.mapped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
                 let new = map(&wanted)?;
                 let hle = darner_hle::HleResolver::new(self.host.clone());
@@ -2000,7 +1994,7 @@ impl LateDlls {
             // load attached (the failed one too) and unmap all of it.
             self.mapped
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(_, d)| !bases.contains(&d.base()));
             for (_, done) in new[..=i].iter().rev() {
                 // SAFETY: attached (or failing to) on this thread just now.
@@ -2029,11 +2023,11 @@ struct LoaderLock {
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
         let me = std::thread::current().id();
-        let lock = || self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = || self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         {
             let mut owner = lock();
             while owner.0.is_some_and(|o| o != me) {
-                owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
+                owner = self.free.wait(owner).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             *owner = (Some(me), owner.1 + 1);
         }
@@ -2105,7 +2099,7 @@ mod absent_tests {
 /// Whether Series S's larger output (`DARNER_NATIVE_1440P`, `DARNER_RENDER_1080P`) is left out:
 /// it needs DLSS (without it the scene is the output's size, and the title stops at boot with
 /// a scene of 1080 lines or more). Series X is not affected.
-fn series_s_larger_output_left_out(series_s: bool, output_1440p: bool, dlss_available: bool) -> bool {
+const fn series_s_larger_output_left_out(series_s: bool, output_1440p: bool, dlss_available: bool) -> bool {
     series_s && output_1440p && !dlss_available
 }
 
@@ -2202,7 +2196,7 @@ mod tests {
             GetModuleHandleExW(
                 FROM_ADDRESS | UNCHANGED_REFCOUNT,
                 base as *const u16,
-                &mut handle,
+                &raw mut handle,
             ) != 0
         }
     }
@@ -2258,7 +2252,7 @@ mod tests {
 
     #[test]
     fn late_dll_stays_hidden_from_other_threads_during_attach_and_rolls_back_on_failure() {
-        let _serial = MODULE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = MODULE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use darner_hle::modules::kernel::{GetModuleFileNameW, GetModuleHandleW};
         use darner_hle::runtime::{image_named, image_path};
 
@@ -2376,7 +2370,7 @@ mod tests {
 
     #[test]
     fn late_dll_publishes_to_other_threads_only_after_attach_succeeds() {
-        let _serial = MODULE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = MODULE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use darner_hle::modules::kernel::GetModuleHandleW;
         use darner_hle::runtime::image_named;
 
@@ -2460,7 +2454,7 @@ mod tests {
 
     #[test]
     fn late_dll_bind_failure_unloads_all_mapped_dlls_and_leaves_no_stale_paths() {
-        let _serial = MODULE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = MODULE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use darner_hle::runtime::{image_named, image_path};
 
         let title = TempDir::new("bind-title");
@@ -2525,7 +2519,7 @@ mod tests {
 
     #[test]
     fn late_dll_reentrant_load_keeps_outer_hidden_and_inner_published_independently() {
-        let _serial = MODULE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = MODULE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use darner_hle::runtime::image_named;
 
         let title = TempDir::new("reent-title");
@@ -2649,7 +2643,7 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), [1, 2]);
     }
 
-    /// Without DLSS the title's own FidelityFX upscales: never at a Series X
+    /// Without DLSS the title's own `FidelityFX` upscales: never at a Series X
     /// output, and on Series S only from 1280x720 or 1920x1080.
     #[test]
     fn the_titles_own_upscaler_gets_only_sizes_it_takes() {
@@ -2825,10 +2819,10 @@ mod cpu_check_tests {
 /// and upscaler imports (`ported_bvh_builder`, `ported_dlss`), its output size and virtual HUD,
 /// its thread placement and settings file, and its settings menu's start options
 /// (`menu_choices`). Darner's own counterparts (`DARNER_STREAM_ARENA`, `DARNER_WC_ON_DEMAND`,
-/// `DARNER_HEAP_HOOKS`, `DARNER_TABLEFILL`, `DARNER_FIRST_PERSON`, the FidelityFX interposer,
+/// `DARNER_HEAP_HOOKS`, `DARNER_TABLEFILL`, `DARNER_FIRST_PERSON`, the `FidelityFX` interposer,
 /// `native_1440p`) are best left off with it: both sides would hook the same title functions.
 #[cfg(windows)]
-pub(crate) fn ported_hooks_wanted() -> bool {
+pub fn ported_hooks_wanted() -> bool {
     std::env::var("DARNER_PORTED_HOOKS").is_ok_and(|v| v.trim() == "1")
 }
 
@@ -3040,7 +3034,7 @@ fn ported_title_hooks(
     // The settings file before the hooks that read it.
     darner_hle::settings::load(darner_hle::runtime::title().settings_file());
     if let Some(res) = darner_hle::settings::requested_resolution() {
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if matches!(res, (3440 | 5120, 1440)) {
             let legacy = if darner_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = darner_hle::modules::d3d12x::selected_virtual_size(res)
@@ -3146,11 +3140,11 @@ fn ported_bvh_builder(image: &darner_loader::LoadedImage, hash: &str) -> Result<
     Ok(())
 }
 
-/// (From the port source, `DARNER_PORTED_HOOKS=1`.) Unless `DARNER_UPSCALER=off`: the title's FidelityFX upscaler is answered
-/// by DLSS, FSR or DittoSR (`darner_gpu::dlss`, `darner_gpu::fsr`): the four
-/// FidelityFX imports go to the layer and the title's upscaler pick is
-/// detoured to the FidelityFX path. Everything is checked first (the build's
-/// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
+/// (From the port source, `DARNER_PORTED_HOOKS=1`.) Unless `DARNER_UPSCALER=off`: the title's `FidelityFX` upscaler is answered
+/// by DLSS, FSR or `DittoSR` (`darner_gpu::dlss`, `darner_gpu::fsr`): the four
+/// `FidelityFX` imports go to the layer and the title's upscaler pick is
+/// detoured to the `FidelityFX` path. Everything is checked first (the build's
+/// hooks, the imports, NGX, AMD's runtime and `DittoSR`'s on the host device);
 /// each one missing is said, and with none the title is left as it is.
 #[cfg(windows)]
 fn ported_dlss(hash: &str, image: &darner_loader::LoadedImage) -> Result<()> {
@@ -3240,7 +3234,13 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         return (stream, card);
     }
     #[cfg(windows)]
-    darner_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("darner.exe"));
+    {
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "darner.exe".to_owned());
+        darner_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb(&own));
+    }
     let Ok(cfg) = darner_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -3339,7 +3339,7 @@ fn hex_str(bytes: &[u8]) -> String {
 
 /// The known build's code patches (`DARNER_TITLE_PATCHES=0`: none; none
 /// either unless `own_upscaler`: they make the title keep its own upscaler,
-/// and the FidelityFX path of DLSS and frame generation needs the title's
+/// and the `FidelityFX` path of DLSS and frame generation needs the title's
 /// choice left alone), then
 /// any from `DARNER_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` and
 /// `DARNER_SKIP_TO_IIS`. The old

@@ -77,8 +77,8 @@ pub fn resetting() {
         let settings: extern "system" fn() -> *mut u8 = std::mem::transmute(base + 0x0504_c1b0);
         let settings = settings();
         if settings.is_null() { return; }
-        (settings.add(0x1ec) as *mut u32).write_unaligned(stage.0);
-        (settings.add(0x1f0) as *mut u32).write_unaligned(stage.1);
+        settings.add(0x1ec).cast::<u32>().write_unaligned(stage.0);
+        settings.add(0x1f0).cast::<u32>().write_unaligned(stage.1);
         (*(pool_address().unwrap() as *const std::sync::atomic::AtomicU32))
             .fetch_max(crate::hooks::ui_pool_bytes_for_layout(stage, output), Ordering::AcqRel);
         current.store(desired, Ordering::Release);
@@ -198,7 +198,7 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     // change, while retaining the original comparison on all other resets.
     let compare = base + 0x0248_d829;
     let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
-    let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, base + 0x0a94_38f4);
+    let stub = recreate_ui_compare_stub(&raw const RECREATE_UI as usize, base + 0x0a94_38f4);
     // SAFETY: the title image is hash-verified and no title thread runs yet.
     unsafe { darner_loader::call_stub(compare, &expected, &stub) }?;
     // SAFETY: memory remains allocated until process termination.

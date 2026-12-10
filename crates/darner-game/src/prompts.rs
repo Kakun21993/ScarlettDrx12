@@ -1,11 +1,11 @@
-//! Keyboard key caps or PlayStation symbols in place of the title's Xbox
+//! Keyboard key caps or `PlayStation` symbols in place of the title's Xbox
 //! button pictures.
 //!
 //! The title draws a control's prompt as an icon of one UI movie, picked by
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
-//! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
+//! of the buttons as a `PlayStation` pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
 //! of it is kept here. Prompts do not follow rebinding or a device change,
 //! and the title's animated prompts keep their own pictures.
@@ -32,7 +32,7 @@ mod playstation;
 pub enum Style {
     /// Key caps of the keys the keyboard's stand-in gamepad binds.
     KeyCaps,
-    /// A PlayStation pad's symbols, in the title's own button frames.
+    /// A `PlayStation` pad's symbols, in the title's own button frames.
     PlayStation,
 }
 
@@ -358,8 +358,8 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
             reason = "a position inside one icon cell"
         )]
         let twips = |[x, y]: EmPoint| Point {
-            x: (middle + (x - (low + high) / 2.0) * scale).round() as i32,
-            y: (middle + (y - (top + bottom) / 2.0) * scale).round() as i32,
+            x: (x - (low + high) / 2.0).mul_add(scale, middle).round() as i32,
+            y: (y - f64::midpoint(top, bottom)).mul_add(scale, middle).round() as i32,
         };
         contours.extend(row.iter().map(|contour| contour.map(twips)));
     }
@@ -551,18 +551,18 @@ pub(crate) fn key_caps(
 pub(crate) mod fixtures {
     use super::ICONS;
 
-    pub(crate) const END: u16 = 0;
-    pub(crate) const SHOW_FRAME: u16 = 1;
-    pub(crate) const PLACE_OBJECT_2: u16 = 26;
-    pub(crate) const DEFINE_SHAPE_3: u16 = 32;
-    pub(crate) const DEFINE_SPRITE: u16 = 39;
-    pub(crate) const PLACE_OBJECT_3: u16 = 70;
-    pub(crate) const SYMBOL_CLASS: u16 = 76;
+    pub const END: u16 = 0;
+    pub const SHOW_FRAME: u16 = 1;
+    pub const PLACE_OBJECT_2: u16 = 26;
+    pub const DEFINE_SHAPE_3: u16 = 32;
+    pub const DEFINE_SPRITE: u16 = 39;
+    pub const PLACE_OBJECT_3: u16 = 70;
+    pub const SYMBOL_CLASS: u16 = 76;
 
     /// The first sprite id the fixtures give.
-    pub(crate) const FIRST_SPRITE: u16 = 60_000;
+    pub const FIRST_SPRITE: u16 = 60_000;
 
-    pub(crate) fn tag(code: u16, body: &[u8]) -> Vec<u8> {
+    pub fn tag(code: u16, body: &[u8]) -> Vec<u8> {
         let mut bytes = ((code << 6) | 0x3F).to_le_bytes().to_vec();
         bytes.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
         bytes.extend(body);
@@ -570,7 +570,7 @@ pub(crate) mod fixtures {
     }
 
     /// A placement of `shape` at `depth`, with a matrix.
-    pub(crate) fn place(depth: u16, shape: u16) -> Vec<u8> {
+    pub fn place(depth: u16, shape: u16) -> Vec<u8> {
         let mut body = vec![0b110];
         body.extend(depth.to_le_bytes());
         body.extend(shape.to_le_bytes());
@@ -578,7 +578,7 @@ pub(crate) mod fixtures {
     }
 
     /// A placement of `shape` at `depth` as a mask over deeper ones.
-    pub(crate) fn mask(depth: u16, shape: u16) -> Vec<u8> {
+    pub fn mask(depth: u16, shape: u16) -> Vec<u8> {
         let mut body = vec![0x46];
         body.extend(depth.to_le_bytes());
         body.extend(shape.to_le_bytes());
@@ -586,13 +586,13 @@ pub(crate) mod fixtures {
     }
 
     /// The body a hand-built movie gives the shape `id`.
-    pub(crate) fn picture(id: u16) -> Vec<u8> {
+    pub fn picture(id: u16) -> Vec<u8> {
         [id.to_le_bytes(), [0xAB, 0xCD]].concat()
     }
 
     /// A movie of `shapes`, then sprites of their own tags, then a class
     /// table naming characters.
-    pub(crate) fn movie(
+    pub fn movie(
         shapes: &[u16],
         sprites: &[(u16, Vec<Vec<u8>>)],
         classes: &[(u16, String)],
@@ -622,7 +622,7 @@ pub(crate) mod fixtures {
 
     /// Every known icon with three shapes of its own, placed back to
     /// front: 100 times its number, and the two after it.
-    pub(crate) fn known_icons() -> Vec<(u32, Vec<u16>)> {
+    pub fn known_icons() -> Vec<(u32, Vec<u16>)> {
         ICONS
             .iter()
             .map(|&(number, _)| {
@@ -633,7 +633,7 @@ pub(crate) mod fixtures {
     }
 
     /// The parts of a movie, for a test to change before it is built.
-    pub(crate) struct Parts {
+    pub struct Parts {
         pub(crate) shapes: Vec<u16>,
         pub(crate) sprites: Vec<(u16, Vec<Vec<u8>>)>,
         pub(crate) classes: Vec<(u16, String)>,
@@ -647,7 +647,7 @@ pub(crate) mod fixtures {
 
     /// The parts of a movie of `icons`, each a sprite placing its shapes at
     /// depths 1, 2 and so on, with a class named for its number.
-    pub(crate) fn parts(icons: &[(u32, Vec<u16>)]) -> Parts {
+    pub fn parts(icons: &[(u32, Vec<u16>)]) -> Parts {
         let mut shapes: Vec<u16> = icons
             .iter()
             .flat_map(|(_, shapes)| shapes.clone())
@@ -675,7 +675,7 @@ pub(crate) mod fixtures {
         }
     }
 
-    pub(crate) fn icon_movie(icons: &[(u32, Vec<u16>)]) -> Vec<u8> {
+    pub fn icon_movie(icons: &[(u32, Vec<u16>)]) -> Vec<u8> {
         parts(icons).movie()
     }
 }

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use crate::preload_gate::{self, Control};
 
 /// How the preload ended.
-pub(crate) enum Outcome {
+pub enum Outcome {
     /// It ran to its end (or could not be started).
     Finished(std::io::Result<ExitStatus>),
     /// "Play now": stopped by the player; what was made is kept.
@@ -81,7 +81,7 @@ struct Progress {
 }
 
 impl Progress {
-    const NEW: Progress = Progress {
+    const NEW: Self = Self {
         step: 0,
         done: 0,
         total: 0,
@@ -114,7 +114,7 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Tells the preload (one line on its stdin). A preload that is gone is not an error here.
 fn send(control: Control) {
-    if let Some(pipe) = CONTROL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(pipe) = CONTROL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
         let _ = writeln!(pipe, "{}", control.line()).and_then(|()| pipe.flush());
     }
 }
@@ -130,7 +130,7 @@ fn control(what: Control) {
 }
 
 fn progress() -> Progress {
-    PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    PROGRESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// The number a line starts with, and the one after ` of `.
@@ -204,7 +204,7 @@ fn saved_line(line: &str) -> bool {
 }
 
 /// Where the preload stands now, as the record `DARNER_PRELOAD_RESUME` keeps (`preload_resume`).
-pub(crate) fn partial() -> crate::preload_resume::Partial {
+pub fn partial() -> crate::preload_resume::Partial {
     let p = progress();
     crate::preload_resume::Partial {
         step: p.step as u8,
@@ -215,7 +215,7 @@ pub(crate) fn partial() -> crate::preload_resume::Partial {
 }
 
 /// What the window says of an earlier preload that stopped: "resuming: 63,000 pipelines left".
-pub(crate) fn set_resume(left: Option<crate::preload_resume::Left>) {
+pub fn set_resume(left: Option<crate::preload_resume::Left>) {
     let text = match left {
         Some(l) => tr_format(
             if l.files { "preload.resume_files" } else { "preload.resume_pipelines" },
@@ -223,7 +223,7 @@ pub(crate) fn set_resume(left: Option<crate::preload_resume::Left>) {
         ),
         None => tr("preload.resume").to_owned(),
     };
-    *RESUME.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    *RESUME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = text;
 }
 
 /// `n` with a comma every three digits.
@@ -281,7 +281,7 @@ fn activity_line(p: &Progress, now: Instant) -> Option<String> {
 
 /// The window's hint under the description: step 3's pipelines are written to the
 /// library only when it finishes, unless `DARNER_PRELOAD_SAVE_EVERY` saves them on the way.
-fn play_hint(p: &Progress, saves_on_the_way: bool) -> &'static str {
+const fn play_hint(p: &Progress, saves_on_the_way: bool) -> &'static str {
     if p.step == 3 && !saves_on_the_way { "preload.play_now_description_store" } else { "preload.play_now_description" }
 }
 
@@ -374,8 +374,8 @@ fn read_stderr(err: impl std::io::Read, mut file: Option<std::fs::File>, mut ech
 
 /// Runs the preload of `folder` with `program` and shows its window until it ends or the
 /// player chooses. Without a window (none could be made) it runs to its end as before.
-pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
-    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Progress::NEW;
+pub fn run(program: &Path, folder: &Path, mode: Option<crate::play::PreloadMode>) -> Outcome {
+    *PROGRESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Progress::NEW;
     ENDED.store(false, Ordering::Relaxed);
     SAVED.store(false, Ordering::Relaxed);
     CHOICE.store(0, Ordering::Relaxed);
@@ -384,10 +384,17 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     PAUSED.store(false, Ordering::Relaxed);
     // Its own log, for a player to attach; the start's log is the title's.
     let log = log_path();
-    *LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()) = log.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    *LOG_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = log.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let mut command = Command::new(program);
-    // `--all`, or `--used` with DARNER_PRELOAD_EARLY_FIRST=1 (`preload_scope`).
-    command.arg("preload").arg(folder).arg(crate::preload_scope::current_argument()).env_remove("DARNER_LOG_FILE");
+    let scope_arg = match mode {
+        Some(crate::play::PreloadMode::All) => "--all",
+        Some(crate::play::PreloadMode::Hot) => {
+            let recorded = crate::warm::used_pipelines_recorded().unwrap_or(false);
+            crate::preload_scope::argument(true, recorded)
+        }
+        None => crate::preload_scope::current_argument(),
+    };
+    command.arg("preload").arg(folder).arg(scope_arg).env_remove("DARNER_LOG_FILE");
     if let Some(log) = &log {
         command.env("DARNER_LOG_FILE", log);
     }
@@ -401,7 +408,7 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
         Ok(child) => child,
         Err(e) => return Outcome::Finished(Err(e)),
     };
-    *CONTROL.lock().unwrap_or_else(|e| e.into_inner()) = child.stdin.take();
+    *CONTROL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = child.stdin.take();
     // The lines printed (not logged by the child) are added to the same file.
     let mut file = log.as_ref().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let reader = child.stdout.take().map(|out| {
@@ -415,7 +422,7 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
                 if saved_line(&line) {
                     SAVED.store(true, Ordering::Relaxed);
                 }
-                note(&line, &mut PROGRESS.lock().unwrap_or_else(|e| e.into_inner()));
+                note(&line, &mut PROGRESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             }
             ENDED.store(true, Ordering::Relaxed);
         })
@@ -426,8 +433,8 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
         std::thread::spawn(move || {
             read_stderr(err, err_file, |line| {
                 eprintln!("{line}");
-                note(line, &mut PROGRESS.lock().unwrap_or_else(|e| e.into_inner()));
-            })
+                note(line, &mut PROGRESS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            });
         })
     });
     window::show();
@@ -491,7 +498,7 @@ mod window {
     /// The pause button, at the right of the preset row.
     const PAUSE: [i32; 4] = [SIZE.0 - MARGIN - 120, 246, SIZE.0 - MARGIN, 270];
     /// Preset `i`'s button.
-    fn preset(i: usize) -> [i32; 4] {
+    const fn preset(i: usize) -> [i32; 4] {
         let left = MARGIN + 64 * i as i32;
         [left, 246, left + 56, 270]
     }
@@ -576,7 +583,7 @@ mod window {
                     fill(dc, &r, TRACK);
                 }
                 let edge = CreateSolidBrush(EDGE);
-                FrameRect(dc, &r, edge);
+                FrameRect(dc, &raw const r, edge);
                 DeleteObject(edge);
             }
             text(dc, label, at, 14, if on { 600 } else { 400 }, if on { INK } else { SOFT }, DT_CENTER | DT_VCENTER);
@@ -612,7 +619,7 @@ mod window {
             SetTextColor(dc, colour);
             let mut r = rect(at);
             let w = wide(what);
-            DrawTextW(dc, w.as_ptr(), -1, &mut r, format | DT_SINGLELINE | DT_NOPREFIX);
+            DrawTextW(dc, w.as_ptr(), -1, &raw mut r, format | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, old);
             DeleteObject(font);
         }
@@ -624,8 +631,8 @@ mod window {
         let p = progress();
         let (mut step, count, activity) = lines(&p, Instant::now());
         let hint = super::play_hint(&p, crate::warm::save_every_from(std::env::var("DARNER_PRELOAD_SAVE_EVERY").ok().as_deref()).is_some());
-        let log = super::LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let resume = super::RESUME.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let log = super::LOG_PATH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let resume = super::RESUME.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if !resume.is_empty() {
             step = format!("{step}  -  {resume}");
         }
@@ -680,22 +687,22 @@ mod window {
                 fill(dc, &quit, TRACK);
             }
             let edge = CreateSolidBrush(EDGE);
-            FrameRect(dc, &quit, edge);
+            FrameRect(dc, &raw const quit, edge);
             DeleteObject(edge);
             text(dc, super::tr("preload.quit"), quit_at, 15, 400, SOFT, DT_CENTER | DT_VCENTER);
         }
     }
 
     unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        let point = || ((lparam & 0xFFFF) as i16 as i32, (lparam >> 16 & 0xFFFF) as i16 as i32);
+        let point = || (i32::from((lparam & 0xFFFF) as i16), i32::from((lparam >> 16 & 0xFFFF) as i16));
         unsafe {
             match message {
                 WM_ERASEBKGND => return 1,
                 WM_PAINT => {
                     let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let dc = BeginPaint(hwnd, &mut ps);
+                    let dc = BeginPaint(hwnd, &raw mut ps);
                     let mut client: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut client);
+                    GetClientRect(hwnd, &raw mut client);
                     // Drawn off screen and copied over, so nothing flickers.
                     let mem = CreateCompatibleDC(dc);
                     let bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
@@ -705,7 +712,7 @@ mod window {
                     SelectObject(mem, old);
                     DeleteObject(bitmap);
                     DeleteDC(mem);
-                    EndPaint(hwnd, &ps);
+                    EndPaint(hwnd, &raw const ps);
                     return 0;
                 }
                 WM_TIMER => {
@@ -776,10 +783,10 @@ mod window {
                 lpszClassName: class.as_ptr(),
                 ..std::mem::zeroed()
             };
-            RegisterClassExW(&wc);
+            RegisterClassExW(&raw const wc);
             let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut r = RECT { left: 0, top: 0, right: scaled(SIZE.0), bottom: scaled(SIZE.1 + extra()) };
-            AdjustWindowRect(&mut r, style, 0);
+            AdjustWindowRect(&raw mut r, style, 0);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
             let title = wide(&format!("Darner {}", darner_hle::start_notice::BUILD));
@@ -805,9 +812,9 @@ mod window {
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
                 let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                while GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
                 }
             }
             !hwnd.is_null()

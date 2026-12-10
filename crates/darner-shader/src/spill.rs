@@ -135,7 +135,7 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
     }
 
     // Values some instruction or phi reads.
-    let mut read_somewhere = std::collections::HashSet::new();
+    let mut read_somewhere = darner_core::FastHashSet::default();
     for block in &p.blocks {
         read_somewhere.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
         read_somewhere.extend(block.insts.iter().flat_map(|i| i.reads.iter().map(|r| r.1)));
@@ -241,7 +241,7 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
     let mut drop = gone.clone();
     loop {
         let read_somewhere = {
-            let mut used = std::collections::HashSet::new();
+            let mut used = darner_core::FastHashSet::default();
             for (b, block) in p.blocks.iter().enumerate() {
                 used.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
                 for (i, inst) in block.insts.iter().enumerate() {

@@ -120,7 +120,7 @@ fn drain(read: OwnedHandle, stopping: &AtomicBool) -> Tail {
         let mut n = 0;
         // SAFETY: the handle is the live PIPE_NOWAIT read end and the pointers
         // name writable storage for this synchronous, nonwaiting read.
-        let ok = unsafe { ReadFile(read.as_raw_handle(), buf.as_mut_ptr(), READ as u32, &mut n, null_mut()) };
+        let ok = unsafe { ReadFile(read.as_raw_handle(), buf.as_mut_ptr(), READ as u32, &raw mut n, null_mut()) };
         if ok != 0 && n != 0 {
             tail.add(&buf[..n as usize]);
             idle_ms = 1;

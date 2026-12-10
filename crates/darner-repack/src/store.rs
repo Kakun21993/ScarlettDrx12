@@ -9,12 +9,12 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-pub(crate) use darner_hle::modules::dstorage::side::{Entry, Header, VERSION, dir, read_index};
+pub use darner_hle::modules::dstorage::side::{Entry, Header, VERSION, dir, read_index};
 
 const STATS_MAGIC: &str = "darner-gdeflate-stats";
 
 /// The header of the archive `rel` under `input`, and the archive opened.
-pub(crate) fn header_of(input: &Path, rel: &Path) -> Result<(Header, File)> {
+pub fn header_of(input: &Path, rel: &Path) -> Result<(Header, File)> {
     use std::os::windows::fs::MetadataExt;
     let archive = File::open(input.join(rel)).with_context(|| format!("opening {}", rel.display()))?;
     let meta = archive.metadata()?;
@@ -23,14 +23,14 @@ pub(crate) fn header_of(input: &Path, rel: &Path) -> Result<(Header, File)> {
 }
 
 /// The checksum of decoded bytes kept in the index.
-pub(crate) fn checksum(bytes: &[u8]) -> u64 {
+pub fn checksum(bytes: &[u8]) -> u64 {
     let hash = blake3::hash(bytes);
     u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
 }
 
 /// The kept lines of the store in `dir` for `header` (`None`: none, or it
 /// starts over).
-pub(crate) fn kept(dir: &Path, header: &Header) -> Option<Vec<Entry>> {
+pub fn kept(dir: &Path, header: &Header) -> Option<Vec<Entry>> {
     let streams_len = std::fs::metadata(dir.join("streams.bin")).map_or(0, |m| m.len());
     let text = std::fs::read_to_string(dir.join("index.tsv")).ok()?;
     read_index(&text, header, streams_len)
@@ -39,7 +39,7 @@ pub(crate) fn kept(dir: &Path, header: &Header) -> Option<Vec<Entry>> {
 /// A store's files opened for appending: the index written again with its kept
 /// lines (or only its header), `streams.bin` cut after the last kept stream.
 /// Returns them and where the next stream goes.
-pub(crate) fn open(dir: &Path, header: &Header, kept: &[Entry]) -> Result<(File, File, u64)> {
+pub fn open(dir: &Path, header: &Header, kept: &[Entry]) -> Result<(File, File, u64)> {
     let end = kept.iter().map(Entry::end).max().unwrap_or(0);
     let streams_path = dir.join("streams.bin");
     let streams = OpenOptions::new().create(true).truncate(false).write(true).open(&streams_path)?;
@@ -58,19 +58,19 @@ pub(crate) fn open(dir: &Path, header: &Header, kept: &[Entry]) -> Result<(File,
 
 /// One archive's row of `stats.tsv`: what its store holds.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub(crate) struct Stat {
+pub struct Stat {
     pub(crate) ranges: u64,
     /// The original (compressed) bytes of its ranges.
     pub(crate) source: u64,
     /// Their destination (decoded) bytes: what `needed` counts.
     pub(crate) destination: u64,
-    /// GDeflate bytes in `streams.bin`.
+    /// `GDeflate` bytes in `streams.bin`.
     pub(crate) written: u64,
 }
 
 impl Stat {
-    pub(crate) fn of(entries: &[Entry]) -> Stat {
-        entries.iter().fold(Stat::default(), |s, e| Stat {
+    pub(crate) fn of(entries: &[Entry]) -> Self {
+        entries.iter().fold(Self::default(), |s, e| Self {
             ranges: s.ranges + 1,
             source: s.source + u64::from(e.range.source),
             destination: s.destination + u64::from(e.range.destination),
@@ -81,7 +81,7 @@ impl Stat {
 
 /// `stats.tsv` read: archive (as under the input folder) -> its row. Lines
 /// that do not parse are left out; no file or another header gives none.
-pub(crate) fn read_stats(output: &Path) -> BTreeMap<String, Stat> {
+pub fn read_stats(output: &Path) -> BTreeMap<String, Stat> {
     let mut stats = BTreeMap::new();
     let Ok(text) = std::fs::read_to_string(output.join("stats.tsv")) else { return stats };
     let mut lines = text.lines();
@@ -108,7 +108,7 @@ pub(crate) fn read_stats(output: &Path) -> BTreeMap<String, Stat> {
 
 /// Sets the row of `path` in `stats.tsv`, the file written whole and put in
 /// place by a rename.
-pub(crate) fn write_stat(output: &Path, path: &str, stat: Stat) -> Result<()> {
+pub fn write_stat(output: &Path, path: &str, stat: Stat) -> Result<()> {
     let mut stats = read_stats(output);
     stats.insert(path.to_string(), stat);
     let mut text = format!("{STATS_MAGIC}\t{VERSION}\n");

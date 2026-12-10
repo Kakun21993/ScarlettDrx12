@@ -111,7 +111,7 @@ impl Tally {
             .0 += 1;
     }
 
-    fn merge(&mut self, other: Tally) {
+    fn merge(&mut self, other: Self) {
         self.containers += other.containers;
         self.duplicates += other.duplicates;
         self.programs += other.programs;
@@ -236,7 +236,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
     let threads = jobs
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get))
         .max(1);
     let began = std::time::Instant::now();
     // Resolve and validate the optional dump directory once. Doing this inside
@@ -244,7 +244,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     // policy check for every shader.
     let shader_save = std::env::var_os("DARNER_SHADER_SAVE").and_then(|dir| {
         let path = PathBuf::from(dir);
-        darner_core::ensure_outside_repo(&path).ok().map(|_| path)
+        darner_core::ensure_outside_repo(&path).ok().map(|()| path)
     });
     let done = Mutex::new(HashSet::new());
     let counts = [const { AtomicUsize::new(0) }; 5];
@@ -359,7 +359,7 @@ pub fn run(
         .collect();
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
     let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -407,7 +407,7 @@ pub fn run(
             });
         }
     }
-    let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
+    let t = total.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
@@ -497,9 +497,7 @@ pub fn run(
                     host.mesh_pipeline(vs, ps)
                 } else {
                     host.pipeline(vs, ps)
-                }
-                .map(|_| "pipeline created".to_owned())
-                .unwrap_or_else(|e| e),
+                }.map_or_else(|e| e, |_| "pipeline created".to_owned()),
                 _ => "not emitted".to_owned(),
             };
             println!("pair {v} + {p}: {made}");
@@ -600,7 +598,7 @@ fn for_sources<T: Sync>(jobs: &[T], threads: usize, work: impl Fn(&T) + Sync) {
         0 => (),
         1 => jobs.iter().for_each(|job| {
             crate::preload_gate::wait_turn(0, 1);
-            work(job)
+            work(job);
         }),
         n => {
             let (next, slots) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -640,7 +638,7 @@ fn precompile_visits_each_source_once_and_singletons_stay_on_the_caller() {
 
 /// `precompile`'s progress: the file being worked on out of all of them, and the bytes of
 /// the files before it out of all their bytes.
-pub(crate) fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
+pub fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
     let (file, files, bytes_before, total_bytes) = at;
     format!(
         "{shaders} shaders in the cache, file {file} of {files} ({} %, {} % of bytes), {secs:.0} s",
@@ -745,7 +743,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let (mut skipped, mut unlisted) = (0, 0);
     let paths = crate::default_paths(paths)?;
     let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
     let started = std::time::Instant::now();
     let run = Run {
         threads,
@@ -763,12 +761,30 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                 continue;
             }
             let meta = entry.metadata().ok();
-            let len = meta.as_ref().map_or(0, |m| m.len());
+            let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
             if len <= MAX_FILE {
                 let stamp = meta.as_ref().and_then(stamps::identity);
                 files.push((entry.into_path(), len, stamp));
             }
         }
+    }
+    let pending_files = files
+        .iter()
+        .filter(|(path, _, stamp)| {
+            !matches!((&stamps, stamp), (Some(stamps), Some((size, nanos))) if stamps.is_done(path, *size, *nanos))
+        })
+        .count();
+    if pending_files == 0 && !files.is_empty() {
+        println!(
+            "shader cache is already warm ({} of {} archive files unchanged, 0 delta); skipping shader worker spin-up",
+            files.len(),
+            files.len()
+        );
+        return Ok(());
+    }
+    let indexed = d3d12x::shader_warm_index();
+    if indexed > 0 {
+        println!("indexed {indexed} cached shaders on disk for delta check");
     }
     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
     let mut bytes_before = 0;
@@ -814,7 +830,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             files.len()
         );
     }
-    let failed = run.failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    let failed = run.failed.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (done, new) = (run.done.load(Ordering::Relaxed), run.new.load(Ordering::Relaxed));
     println!(
         "{done} shaders in the cache ({new} new, {} from the cache), {} do not translate, {:.0} s",
@@ -1463,7 +1479,7 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -1515,9 +1531,7 @@ mod tests {
             file,
             |bytes| {
                 let id = bytes[8];
-                if panics(id) {
-                    panic!("bad shader {id}");
-                }
+                assert!(!panics(id), "bad shader {id}");
                 if fails(id) {
                     return Err(format!("does not translate {id}"));
                 }

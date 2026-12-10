@@ -15,10 +15,10 @@
 use std::collections::BTreeMap;
 
 /// The switch.
-pub(crate) const PORT_PROFILE: &str = "DARNER_PORT_PROFILE";
+pub const PORT_PROFILE: &str = "DARNER_PORT_PROFILE";
 
 /// The profile's fixed switches and values (the port source's default behaviour on Windows).
-pub(crate) const SWITCHES: &[(&str, &str)] = &[
+pub const SWITCHES: &[(&str, &str)] = &[
     // ---- Memory and card resources
     // Windows in card memory the CPU maps (GPU_UPLOAD heap), up to 4096 MB, while the card's use
     // stays under its 80 % line, as the port source's `WINDOW_MAPPED_MOST` with `may_place`.
@@ -146,7 +146,7 @@ const SERIES_X_SIZES: &[(&str, u64)] = &[("DARNER_SCENE_POOL_MB", 2048)];
 
 /// Whether the profile is asked for: the last word of `--set`, else the settings file, else the
 /// environment.
-pub(crate) fn wanted(
+pub fn wanted(
     menu: &[(String, String)],
     more: &[String],
     environment: Option<&str>,
@@ -169,7 +169,7 @@ pub(crate) fn wanted(
 /// logical processors (2 to 24), at most 4 up to 16 GiB of RAM, 6 up to 24, 12 up to 32, 16 up
 /// to 64 and 24 above (8 when the RAM is not known). `ram_gib` is rounded down, as the port
 /// source reads it (a 32 GB PC reports 31).
-pub(crate) fn pipeline_workers(logical: usize, ram_gib: Option<u64>) -> usize {
+pub fn pipeline_workers(logical: usize, ram_gib: Option<u64>) -> usize {
     let cap = match ram_gib {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
@@ -190,8 +190,8 @@ fn ram_gib() -> Option<u64> {
         ..Default::default()
     };
     // SAFETY: a sized structure of ours.
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0)
-        .then(|| status.ullTotalPhys >> 30)
+    (unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0 && status.ullTotalPhys > 0)
+        .then_some(status.ullTotalPhys >> 30)
 }
 
 #[cfg(not(windows))]
@@ -200,7 +200,7 @@ fn ram_gib() -> Option<u64> {
 }
 
 /// What the PC is, for [`apply`].
-pub(crate) struct Machine {
+pub struct Machine {
     pub(crate) logical: usize,
     pub(crate) ram_gib: Option<u64>,
 }
@@ -208,7 +208,7 @@ pub(crate) struct Machine {
 impl Machine {
     pub(crate) fn this() -> Self {
         Self {
-            logical: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            logical: std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
             ram_gib: ram_gib(),
         }
     }
@@ -219,7 +219,7 @@ impl Machine {
 /// (`more`). `reflex_theirs`: the player chose Reflex (a row, `--set` or `--reflex` other than
 /// off); `streamline`: the folder Reflex runs from, if any. Returns the switches left as the
 /// player set them.
-pub(crate) fn apply(
+pub fn apply(
     s: &mut BTreeMap<String, String>,
     menu: &[(String, String)],
     more: &[String],

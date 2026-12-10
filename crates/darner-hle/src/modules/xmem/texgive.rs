@@ -534,7 +534,7 @@ pub(crate) fn restore(at: usize, len: usize, copy: bool) -> u64 {
     if wanted.is_empty() {
         return intact;
     }
-    let mut made: HashMap<usize, Option<Vec<u8>>> = HashMap::new();
+    let mut made: HashMap<usize, Option<Vec<u8>>> = HashMap::default();
     let mut restored = intact;
     // Twice at most: a request that wrote the pages while the first round
     // ran is run in the second.

@@ -104,7 +104,7 @@ pub fn publish_images(bases: &[usize]) {
 pub fn forget_image(base: usize) {
     #[cfg(windows)]
     darner_gpu::touch_audit::forget_image(base);
-    let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths = IMAGE_PATHS.write().unwrap_or_else(|e| e.into_inner());
     paths.retain(|e| e.base != base);
 }
 

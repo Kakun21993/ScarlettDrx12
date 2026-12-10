@@ -844,13 +844,15 @@ impl Decoder {
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
             return false;
         }
-        self.reset();
         for c in 0..self.channels {
             let len = usize::from(carry.block_len[c]);
             if !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two() {
                 return false;
             }
-            self.ch[c].prev_block_len = len;
+        }
+        self.reset();
+        for c in 0..self.channels {
+            self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
             for i in 0..FRAME_SAMPLES / 2 {
                 self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
             }
@@ -2336,5 +2338,25 @@ mod tests {
         for (v, expected) in cases {
             assert_eq!(to_i16(v), expected, "to_i16({v})");
         }
+    }
+
+    #[test]
+    fn rejected_resume_preserves_decoder_state() {
+        let mut decoder = Decoder::new(2, 48_000);
+        decoder.ch[0].prev_block_len = 128;
+        decoder.ch[1].prev_block_len = 256;
+        decoder.ch[0].out[0] = 0.25;
+        decoder.ch[1].out[1] = -0.5;
+        // Channel 0 is valid (512), channel 1 is invalid (non-power-of-two 300):
+        // previously this called `self.reset()` before validating channel 1.
+        let bad = Carry {
+            block_len: [512, 300],
+            samples: vec![42; FRAME_SAMPLES / 2 * 2],
+        };
+        assert!(!decoder.resume(&bad));
+        assert_eq!(decoder.ch[0].prev_block_len, 128);
+        assert_eq!(decoder.ch[1].prev_block_len, 256);
+        assert_eq!(decoder.ch[0].out[0], 0.25);
+        assert_eq!(decoder.ch[1].out[1], -0.5);
     }
 }

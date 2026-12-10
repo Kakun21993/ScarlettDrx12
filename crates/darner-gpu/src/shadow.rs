@@ -198,6 +198,7 @@ pub(crate) struct Shadow {
     // `DARNER_PORTED_OWNED=1`, [`ported_owned`]; every Darner copy has them off).
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
+    #[allow(dead_code)]
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
@@ -249,6 +250,7 @@ pub(crate) struct Shadow {
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
 /// and the buffers placed in it from another 64 KiB line on
 /// ([`Shadow::on_element`]). Ported from the port source (the fed heap).
+#[allow(dead_code)]
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
     /// The copy's buffer's bytes; the heap has [`LEAD`] more below them.
@@ -270,6 +272,7 @@ const LEAD: u64 = 2 << 16;
 /// first byte a whole number of elements in. Lines above the copy's start
 /// are tried before those below it, nearest first. `None` if no line up to
 /// the view's byte has it, or `element` is 0.
+#[allow(dead_code)]
 fn grid_start(offset: u64, element: u64, lead: u64) -> Option<u64> {
     const LINE: u64 = 1 << 16;
     if element == 0 {
@@ -2191,10 +2194,15 @@ impl SentRuns {
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
             Some((_, all)) => {
-                let mut merged = Vec::with_capacity(all.len() + ranges.len());
-                merged.extend_from_slice(all);
-                merged.extend_from_slice(&ranges);
-                *all = Arc::new(joined(merged));
+                if let Some(existing) = Arc::get_mut(all) {
+                    existing.extend_from_slice(&ranges);
+                    join_in_place(existing);
+                } else {
+                    let mut merged = Vec::with_capacity(all.len() + ranges.len());
+                    merged.extend_from_slice(all);
+                    merged.extend_from_slice(&ranges);
+                    *all = Arc::new(joined(merged));
+                }
             }
             None => self.0.push((number, ranges)),
         }
@@ -2716,10 +2724,10 @@ fn carded_over(from: u64, to: u64) -> Vec<Arc<Shadow>> {
     carded.iter().filter(|&&(a, b, _)| a < to && from < b).filter_map(|(.., weak)| weak.upgrade()).collect()
 }
 
-/// Ranges in order, those that overlap or touch as one.
-pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+/// Compacts `ranges` in-place in sorted order, joining overlapping or touching entries.
+pub(crate) fn join_in_place(ranges: &mut Vec<(usize, usize)>) {
     if ranges.len() < 2 {
-        return ranges;
+        return;
     }
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
@@ -2737,6 +2745,11 @@ pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     ranges.truncate(out + 1);
+}
+
+/// Ranges in order, those that overlap or touch as one.
+pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    join_in_place(&mut ranges);
     ranges
 }
 
@@ -4330,6 +4343,7 @@ thread_local! {
 /// The calling thread's calls of [`wide`] are counted apart from the
 /// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
 /// Ported from the port source.
+#[allow(dead_code)]
 pub(crate) fn wide_behind() {
     WIDE_BEHIND.with(|b| b.set(true));
 }
@@ -11373,20 +11387,18 @@ impl Shadow {
             // mirror bytes are written only here.
             let read = unsafe { crate::rebar_pool::read_via_card(&[(a, b - a, self.data.add(a - start))]) };
             if read {
-                self.watch_sent(a, b);
-                self.changed(a - start, b - start);
-                let mut done = b - a;
-                if from < a {
-                    done += self.copy_at(from, a, caller);
-                }
-                if b < to {
-                    done += self.copy_at(b, to, caller);
-                }
-                return done;
+            self.watch_sent(a, b);
+            self.changed(a - start, b - start);
+            self.card_changed(a - start, b - start);
+            let mut done = b - a;
+            if from < a {
+                done += self.copy_at(from, a, caller);
             }
+            if b < to {
+                done += self.copy_at(b, to, caller);
+            }
+            return done;
         }
-        if from < to {
-            self.watch_sent(from, to);
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
@@ -14060,6 +14072,7 @@ impl std::ops::Deref for Found {
 
 impl Found {
     /// The copy, counted on itself.
+    #[allow(dead_code)]
     pub(crate) fn shared(self) -> Arc<Shadow> {
         match self {
             Found::Kept(copy) => Arc::clone(&copy),
@@ -14394,6 +14407,7 @@ const NULL_PAGE: u64 = 0x1_0000;
 pub(crate) static NULL_ASKS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `address` lies in the first 64 KiB, where nothing is mapped.
+#[allow(dead_code)]
 pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
@@ -14401,6 +14415,7 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
+#[allow(dead_code)]
 pub(crate) fn zeros() -> Option<u64> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
@@ -17634,6 +17649,7 @@ impl Shadow {
     /// Whether the copy's card buffer is the layer's own (memory the GPU
     /// owns, a buffer of pieces, a buffer object's copy, the fed heap): what
     /// a list needs of it is only that the list holds it.
+    #[allow(dead_code)]
     pub(crate) fn only_held(&self) -> bool {
         self.owned
     }
@@ -17642,6 +17658,7 @@ impl Shadow {
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy lives until the list is reset. Whether this
     /// was the list's first hold of it.
+    #[allow(dead_code)]
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
         let first = hold_copy(list, self);
@@ -17670,6 +17687,7 @@ impl Shadow {
 
     /// Darner's refresh of a copy whose card buffer is the layer's: the list
     /// holds it ([`Shadow::owned_use`] without an ask).
+    #[allow(dead_code)]
     fn owned_hold(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         hold_copy(list, self);
         if let Some(object) = &self.uploaded
@@ -17685,6 +17703,7 @@ impl Shadow {
     /// writes stay in its card buffer; a buffer object writing it leaves its
     /// class; memory the GPU owns keeps what shaders write, and of a
     /// readback object it is copied back behind the submission.
+    #[allow(dead_code)]
     fn owned_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if self.fed {
             hold_copy(list, self);
@@ -17715,6 +17734,7 @@ impl Shadow {
     /// guards or the write watch ([`Shadow::take_exact`]): a root view read
     /// by the engine's size (`crate::rootsize`). Keeps the copy alive until
     /// the list is reset.
+    #[allow(dead_code)]
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         if self.owned {
             self.owned_use(list, address, len, ask);
@@ -17729,6 +17749,7 @@ impl Shadow {
 
     /// The host buffer's bytes and its creation flags: what every buffer
     /// view made on it is bounded and typed by. Asked of the host once.
+    #[allow(dead_code)]
     pub(crate) fn host_shape(&self) -> (u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
@@ -17742,6 +17763,7 @@ impl Shadow {
     /// on 64 KiB), and the copy is memory the GPU owns, as
     /// [`Shadow::owned_copy`]'s, with no page of it noted and not counted
     /// with the copies.
+    #[allow(dead_code)]
     pub(crate) fn pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -17757,6 +17779,7 @@ impl Shadow {
 
     /// Whether this is a buffer of pieces (`crate::pieces`: [`Shadow::pieces`] or
     /// [`Shadow::piece_copy`]).
+    #[allow(dead_code)]
     pub(crate) fn pieces_buffer(&self) -> bool {
         self.pieces || self.piece
     }
@@ -17766,6 +17789,7 @@ impl Shadow {
     /// copy's size on 64 KiB, made zeroed, that no CPU maps. A buffer of the
     /// title's alias pool is placed in the pool's heap where its host copies
     /// share memory (`crate::poolheap`).
+    #[allow(dead_code)]
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         // Merge note: the port source places a copy in the alias pool's heap
@@ -17809,6 +17833,7 @@ impl Shadow {
     /// memory holds their bytes too.
     /// Also the card's own copies of the alias pool and buffers of pieces
     /// ([`Shadow::pool_owned_copy`], [`Shadow::piece_copy`]).
+    #[allow(dead_code)]
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
     }
@@ -17819,6 +17844,7 @@ impl Shadow {
     /// ([`Shadow::on_element`] places more in it). Nothing refreshes it,
     /// guards it, compares it or copies it back; its bytes go up from title
     /// memory through the feed.
+    #[allow(dead_code)]
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let (buffer, heap) = uav_buffer_in_heap(size, LEAD)?;
@@ -17836,6 +17862,7 @@ impl Shadow {
 
     /// Whether the copy's bytes can be had in a buffer on another element
     /// grid ([`Shadow::on_element`]): the fed heap.
+    #[allow(dead_code)]
     pub(crate) fn has_grids(&self) -> bool {
         self.lines.is_some()
     }
@@ -17846,6 +17873,7 @@ impl Shadow {
     /// `None` if the copy has no such buffer (only the fed heap has: a
     /// buffer placed in the same host heap 64 KiB further moves the element
     /// grid, [`grid_start`]).
+    #[allow(dead_code)]
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
         let offset = address.checked_sub(self.start)?;
@@ -17875,23 +17903,27 @@ impl Shadow {
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
+    #[allow(dead_code)]
     pub(crate) fn fed(&self) -> bool {
         self.fed
     }
 
     /// Whether what shaders write stays in the host buffer with nothing to
     /// declare, compare or copy back: the fed heap.
+    #[allow(dead_code)]
     pub(crate) fn writes_stay(&self) -> bool {
         self.fed
     }
 
     /// The readback object this is the copy of (`crate::copyback`).
+    #[allow(dead_code)]
     pub(crate) fn readback(&self) -> Option<&Arc<crate::copyback::readbacks::Readback>> {
         self.readback.as_ref()
     }
 
     /// Whether this is the copy of a buffer object of `crate::bufobj`'s
     /// class ([`Shadow::uploaded_copy`]).
+    #[allow(dead_code)]
     pub(crate) fn uploaded(&self) -> bool {
         self.uploaded.is_some()
     }
@@ -17907,6 +17939,7 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
+    #[allow(dead_code)]
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
@@ -17929,6 +17962,7 @@ impl Shadow {
     /// [`Shadow::stale_under_writes`]): 0 the memory is not write-watched,
     /// 1 the submission's asking did not cover the range, 2 the journal has
     /// a page there that the title wrote since the copy took it.
+    #[allow(dead_code)]
     pub(crate) fn stale_why(&self, address: usize, len: usize) -> Option<usize> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -17953,6 +17987,7 @@ impl Shadow {
     /// The ranges shaders of a submission not yet copied back may be
     /// writing, cut to title memory `[from, to)`: what a refresh leaves
     /// alone (the port source's `busy`).
+    #[allow(dead_code)]
     fn ported_busy(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         if !self.has_pending.load(Ordering::Acquire) {
             return Vec::new();
@@ -17972,6 +18007,7 @@ impl Shadow {
     /// others left alone with nothing asked, and the rest of each gap is
     /// brought up to date as [`Shadow::update_free`] does. `None` (nothing
     /// done) if no final range meets a gap.
+    #[allow(dead_code)]
     fn update_final(&self, gaps: &[(usize, usize)]) -> Option<usize> {
         let mut any = false;
         let mut bytes = 0;
@@ -18013,6 +18049,7 @@ impl Shadow {
     /// yet copied back may be writing, and where final ranges the copy
     /// holds lie (`crate::finals`). Returns the ranges after joining, the
     /// bytes copied and the bytes left alone under shader writes.
+    #[allow(dead_code)]
     pub(crate) fn take_exact(&self, ranges: &[(usize, usize)]) -> (usize, usize, usize) {
         if self.owned || self.place.is_some() {
             return (0, 0, 0);
@@ -18050,6 +18087,7 @@ impl Shadow {
 
     /// `ranges` of title memory cut to the buffer, in order, those that
     /// overlap or touch as one.
+    #[allow(dead_code)]
     fn cut(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
@@ -18057,6 +18095,7 @@ impl Shadow {
 
     /// Before a copy-back puts `pieces` (offset in the copy, bytes) into
     /// title memory: their guards opened together (`crate::watch::opening`).
+    #[allow(dead_code)]
     pub(crate) fn opening(&self, pieces: impl Iterator<Item = (usize, usize)>) {
         let start = self.start as usize;
         crate::watch::opening(pieces.map(|(at, n)| (start + at, n)));

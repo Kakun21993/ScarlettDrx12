@@ -9203,6 +9203,7 @@ fn stores(format: u32, unordered: bool) -> bool {
 }
 
 /// (ported) Why a placed shader view of a buffer has no [`fed_bytes`].
+#[allow(dead_code)]
 pub(crate) enum NotFed {
     /// Typed: the title gave it a format.
     Typed,
@@ -9218,6 +9219,7 @@ pub(crate) enum NotFed {
 /// and they lie in the graphics heap fed in the card's memory
 /// (`crate::heapfeed`): a list can name them by their place in the heap view
 /// with no view made. Typed views are left to [`make`].
+#[allow(dead_code)]
 pub(crate) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
     let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
     let desc_host = srv_desc(words);

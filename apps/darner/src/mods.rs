@@ -149,7 +149,7 @@ fn off_notice(count: usize, dir: &Path) -> String {
 
 /// The one entry: reads `DARNER_MODS` and `<home>\mods`. Called only when the title is about
 /// to be executed. Never fails the start.
-pub(crate) fn load() {
+pub fn load() {
     let switch = std::env::var_os("DARNER_MODS");
     let mode = asked(switch.as_deref());
     if let Asked::Unknown(v) = &mode {
@@ -247,15 +247,14 @@ fn mfg_candidates() -> Vec<PathBuf> {
     }
     let mut dirs = Vec::new();
     let mut bin_winmm = None;
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent() {
             dirs.push(bin_dir.join("mfg"));
             if let Some(root) = bin_dir.parent() {
                 dirs.push(root.join("mfg"));
             }
             bin_winmm = Some(bin_dir.join("winmm.dll"));
         }
-    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join("darner").join("mfg"));
         dirs.push(local.join("darner").join("mfg-unlocker"));
@@ -442,7 +441,7 @@ pub fn load_mfg() {
 }
 
 /// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks darner's
-/// direct DLSS SuperSampling init (`0xBAD00004`) while Streamline FG still works
+/// direct DLSS `SuperSampling` init (`0xBAD00004`) while Streamline FG still works
 /// (#818, #1080). Ada/Blackwell use the built-in unlocker path above and skip this.
 fn warn_ampere_external_unlocker_dlss() {
     if !matches!(darner_hle::mfg::arch(), darner_hle::mfg::Arch::AmpereTuring) {
@@ -467,14 +466,13 @@ pub fn load_mods() {
         .then(|| crate::play::home().ok().map(|h| h.join("mods")))
         .flatten();
     let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent() {
             if let Some(root) = bin_dir.parent() {
                 dirs.push(root.join("mods"));
             }
             dirs.push(bin_dir.join("mods"));
         }
-    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join("darner").join("mods"));
     }
@@ -501,11 +499,10 @@ pub fn load_mods() {
             .collect();
         found.sort();
         for path in found {
-            if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
-                if seen_names.insert(file_name) {
+            if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
+                && seen_names.insert(file_name) {
                     dlls.push(path);
                 }
-            }
         }
     }
 
@@ -529,14 +526,14 @@ pub fn load_mods() {
 
 /// `DARNER_PORTED_MODS=1` (off by default): the port source's mod loading ([`load_all`]) beside Darner's
 /// own ([`load`], `DARNER_MODS=1`).
-pub(crate) fn ported_mods_wanted() -> bool {
+pub fn ported_mods_wanted() -> bool {
     std::env::var("DARNER_PORTED_MODS").is_ok_and(|v| v.trim() == "1")
 }
 
 /// `DARNER_PORTED_MFG=1` (off by default): the port source's MFG Unlocker loading ([`load_mfg`]: the
 /// built-in unlocker on RTX 40/50, the `mfg` folders, the Streamline pick) in place of
 /// Darner's (`play::load_mfg`, `play::load_mfg_from_menu`).
-pub(crate) fn ported_mfg_wanted() -> bool {
+pub fn ported_mfg_wanted() -> bool {
     std::env::var("DARNER_PORTED_MFG").is_ok_and(|v| v.trim() == "1")
 }
 
@@ -569,7 +566,9 @@ fn load_winmm(host_name: Option<&str>) {
         let name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
         // SAFETY: NUL-terminated name.
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-        if !module.is_null() {
+        if module.is_null() {
+            tracing::debug!("mods: skipping load_winmm (external MFG Unlocker already active)");
+        } else {
             let mut path = [0u16; 520];
             // SAFETY: our own buffer and its length.
             let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
@@ -577,8 +576,6 @@ fn load_winmm(host_name: Option<&str>) {
             let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
             tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
             println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
-        } else {
-            tracing::debug!("mods: skipping load_winmm (external MFG Unlocker already active)");
         }
         return;
     }
@@ -595,7 +592,7 @@ fn load_winmm(host_name: Option<&str>) {
     let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
     let already = !module.is_null();
     if module.is_null() {
-        let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
+        let target = beside.as_ref().map_or(name, |p| wide(p.as_os_str()));
         // SAFETY: NUL-terminated path or name.
         module = unsafe { LoadLibraryW(target.as_ptr()) };
     }
@@ -749,7 +746,7 @@ mod tests {
     #[test]
     fn a_real_dll_loads_while_its_handle_is_held_and_text_does_not() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         let src = root.join("System32").join("version.dll");
         let dll = tmp.path().join("darnertest.dll");
         std::fs::copy(&src, &dll).unwrap();

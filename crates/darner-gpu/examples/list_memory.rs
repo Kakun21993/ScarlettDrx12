@@ -15,8 +15,8 @@
 //! resets; the driver keeps its write-combined pages after the lists go. Upload
 //! buffers: most of 1-8 MB ones given back on release, 64 KB ones kept (their chunks).
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device_Impl, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12Fence, D3D12_FENCE_FLAG_NONE, ID3D12Resource, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_STATE_COMMON, ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList_Impl, ID3D12CommandAllocator_Impl, ID3D12CommandQueue_Impl, ID3D12Fence_Impl, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, ID3D12Resource_Impl};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::{Interface, Owned};
 
@@ -48,7 +48,7 @@ fn private_regions() -> PrivateRegions {
     loop {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query of our own address space.
-        if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        if unsafe { VirtualQuery(at as *const _, &raw mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
             break;
         }
         at = info.BaseAddress as usize + info.RegionSize;
@@ -71,7 +71,7 @@ fn private_regions() -> PrivateRegions {
 }
 
 fn private_label(counter: Option<usize>, committed_regions: u64) -> String {
-    let mib = |bytes| bytes as f64 / (1 << 20) as f64;
+    let mib = |bytes| bytes as f64 / f64::from(1 << 20);
     // A running process with committed private regions cannot have zero private bytes.
     match counter.filter(|&bytes| bytes != 0) {
         Some(bytes) => format!("private {:8.0} MB", mib(bytes as u64)),
@@ -83,8 +83,8 @@ fn private_label(counter: Option<usize>, committed_regions: u64) -> String {
 fn say(step: &str) {
     let regions = private_regions();
     let private = private_label(private_bytes(), regions.committed);
-    let wc = regions.wc_committed as f64 / (1 << 20) as f64;
-    let wc_in = regions.wc_present as f64 / (1 << 20) as f64;
+    let wc = regions.wc_committed as f64 / f64::from(1 << 20);
+    let wc_in = regions.wc_present as f64 / f64::from(1 << 20);
     println!("{step:52} {private}; write-combined {wc:7.0} MB committed ({wc_in:6.0} MB in memory, {} regions)", regions.wc_regions);
 }
 
@@ -124,7 +124,7 @@ fn main() -> windows::core::Result<()> {
     // SAFETY: plain D3D12 calls with valid out pointers; every list is waited for.
     unsafe {
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &raw mut device)?;
         let device = device.unwrap();
         let queue: ID3D12CommandQueue =
             device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
@@ -147,7 +147,7 @@ fn main() -> windows::core::Result<()> {
                 },
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
-                &mut r,
+                &raw mut r,
             )?;
             Ok(r.unwrap())
         };
@@ -202,7 +202,7 @@ fn main() -> windows::core::Result<()> {
                 },
                 D3D12_RESOURCE_STATE_GENERIC_READ,
                 None,
-                &mut r,
+                &raw mut r,
             )?;
             Ok(r.unwrap())
         };
@@ -211,7 +211,7 @@ fn main() -> windows::core::Result<()> {
             for _ in 0..count {
                 let r = upload(size)?;
                 let mut data = std::ptr::null_mut();
-                r.Map(0, None, Some(&mut data))?;
+                r.Map(0, None, Some(&raw mut data))?;
                 std::ptr::write_bytes(data.cast::<u8>(), 1, size as usize);
                 alive.push(r);
             }

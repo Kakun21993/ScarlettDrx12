@@ -148,6 +148,8 @@ pub(super) unsafe fn prepare<'a>(
                 let _m = crate::marks::copy(&*kept.list, "ours: heap feed, buffer refresh");
                 for (to, at, from, offset, len) in copies {
                     if !crate::gpuskip::skip(crate::gpuskip::Class::OursCopies) {
+                        kept.held.push(to.clone());
+                        kept.held.push(from.clone());
                         kept.list.CopyBufferRegion(to, at, from, offset, len);
                     }
                     n += 1;

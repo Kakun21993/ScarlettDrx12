@@ -179,6 +179,7 @@ dependencies = [
  "darner-core",
  "darner-formats",
  "darner-game",
+ "darner-gpu",
  "darner-hle",
  "darner-loader",
  "darner-pe",
@@ -187,7 +188,6 @@ dependencies = [
  "darner-tracy",
  "iced-x86",
  "memchr",
- "mimalloc",
  "tempfile",
  "tracing",
  "walkdir",
@@ -331,6 +331,7 @@ name = "darner-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "darner-core",
  "darner-tracy",
  "thiserror",
  "windows",

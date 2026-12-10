@@ -519,6 +519,15 @@ impl Stage {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GraphicsStateSummary {
+    depth: D3D12_DEPTH_STENCIL_DESC,
+    depth_bounds: bool,
+    cull: i32,
+    front_ccw: bool,
+    blend0: D3D12_RENDER_TARGET_BLEND_DESC,
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -537,16 +546,50 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
-    /// Its depth, stencil, cull and blend state in short, for the frame
-    /// listing (empty for compute).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    pub(crate) state: String,
+    /// Compact graphics state snapshot formatted lazily by [`HostPipeline::state_text`].
+    state_summary: Option<GraphicsStateSummary>,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`):
     /// made at its first mark and kept for the run. From the port source.
     #[allow(dead_code)]
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Counted alive while it lives (`super::held`).
     pub(crate) _held: super::held::Held,
+}
+
+impl HostPipeline {
+    /// Its depth, stencil, cull and blend state in short, for the frame listing
+    /// (empty for compute and mesh pipelines).
+    pub(crate) fn state_text(&self) -> String {
+        let Some(summary) = self.state_summary else {
+            return String::new();
+        };
+        let (d, b) = (&summary.depth, &summary.blend0);
+        let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            format!(
+                "fail {} depth-fail {} pass {} func {}",
+                f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+            )
+        };
+        let bounds = if summary.depth_bounds { " bounds true" } else { "" };
+        format!(
+            "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+            d.DepthEnable.as_bool(),
+            d.DepthWriteMask.0,
+            d.DepthFunc.0,
+            d.StencilEnable.as_bool(),
+            d.StencilReadMask,
+            d.StencilWriteMask,
+            face(&d.FrontFace),
+            face(&d.BackFace),
+            summary.cull,
+            summary.front_ccw,
+            b.BlendEnable.as_bool(),
+            b.SrcBlend.0,
+            b.DestBlend.0,
+            b.BlendOp.0,
+            b.RenderTargetWriteMask
+        )
+    }
 }
 
 // The retry of a compute pipeline the host refused, from the program's conservative
@@ -756,11 +799,12 @@ impl HostPipeline {
             sampler_cap += h.static_samplers.len();
         }
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::with_capacity(param_cap);
-        // The ranges table parameters point at, alive until the root
-        // signature is made.
-        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
-        let mut samplers = Vec::new();
-        let mut bound = Vec::new();
+        // Contiguous storage for table descriptor ranges; pointers are bound after
+        // `rooted_over_budget` finishes so `ranges` cannot reallocate before `root_signature`.
+        let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::with_capacity(range_cap);
+        let mut range_params: Vec<(usize, usize)> = Vec::with_capacity(range_cap);
+        let mut samplers = Vec::with_capacity(sampler_cap);
+        let mut bound = Vec::with_capacity(stages.len());
         // Tables' constant buffers as root descriptors (`DARNER_TABLE_CBV_ROOT`):
         // their parameters, and their stage and place in its root SRVs.
         let mut rooted: Vec<usize> = Vec::new();
@@ -849,7 +893,8 @@ impl HostPipeline {
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
                         // (Our own table of strides stays a descriptor.)
-                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        let range_idx = ranges.len();
+                        ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                             } else {
@@ -861,14 +906,14 @@ impl HostPipeline {
                             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                             OffsetInDescriptorsFromTableStart: 0,
-                        }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                        });
+                        range_params.push((params.len(), range_idx));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
                                 DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
                                     NumDescriptorRanges: 1,
-                                    pDescriptorRanges: range,
+                                    pDescriptorRanges: std::ptr::null(),
                                 },
                             },
                             ShaderVisibility: visibility,
@@ -893,7 +938,7 @@ impl HostPipeline {
                 let (filter, max_anisotropy) = crate::sampler::enhance_static_sampler(
                     s.filter_for_host(aniso_point_mip_supported),
                     s.max_anisotropy,
-                    s.comparison,
+                    s.address,
                     s.min_lod,
                     s.max_lod,
                 );
@@ -919,26 +964,35 @@ impl HostPipeline {
         // last of them one-view tables instead (one dword each), bound with a
         // view of their own at each draw, never a pipeline refused for them.
         for k in rooted_over_budget(&params, &rooted) {
-            let p = &mut params[rooted[k]];
+            let param_idx = rooted[k];
+            let p = &mut params[param_idx];
             // SAFETY: the union's member of a root descriptor, which it is.
             let register = unsafe { p.Anonymous.Descriptor.ShaderRegister };
-            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+            let range_idx = ranges.len();
+            ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                 NumDescriptors: 1,
                 BaseShaderRegister: register,
                 RegisterSpace: ROOT_CBV_SPACE,
                 Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                 OffsetInDescriptorsFromTableStart: 0,
-            }));
-            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+            });
+            range_params.push((param_idx, range_idx));
             p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             p.Anonymous = D3D12_ROOT_PARAMETER1_0 {
-                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: std::ptr::null(),
+                },
             };
             let (stage, at) = rooted_at[k];
             bound[stage].root_srvs[at].one_view = true;
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!("a root signature over 64 dwords: some tables' constant buffers are one-view tables (DARNER_TABLE_CBV_ROOT)"));
+        }
+        for &(param_idx, range_idx) in &range_params {
+            // `ranges` is finalized and stays live without reallocation until `root_signature` returns.
+            params[param_idx].Anonymous.DescriptorTable.pDescriptorRanges = &ranges[range_idx];
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
@@ -954,8 +1008,31 @@ impl HostPipeline {
         let places = if samplers.is_empty() {
             None
         } else {
-            let all: Vec<_> = stages.iter().filter_map(|(s, _)| s.translated()).flat_map(|t| t.host.static_samplers.iter().copied()).collect();
-            super::samplers::primed_places(&all)
+            let mut single: Option<&[_]> = None;
+            let mut multi: Option<Vec<_>> = None;
+            for (s, _) in &stages {
+                let Some(t) = s.translated() else { continue };
+                if t.host.static_samplers.is_empty() {
+                    continue;
+                }
+                if let Some(prev) = single.take() {
+                    let mut all = Vec::with_capacity(prev.len() + t.host.static_samplers.len());
+                    all.extend_from_slice(prev);
+                    all.extend_from_slice(&t.host.static_samplers);
+                    multi = Some(all);
+                } else if let Some(all) = &mut multi {
+                    all.extend_from_slice(&t.host.static_samplers);
+                } else {
+                    single = Some(&t.host.static_samplers);
+                }
+            }
+            if let Some(all) = &multi {
+                super::samplers::primed_places(all)
+            } else if let Some(one) = single {
+                super::samplers::primed_places(one)
+            } else {
+                None
+            }
         };
         let _samplers = super::library::with_static_samplers(!samplers.is_empty(), places.as_deref());
         let code = |i: usize| {
@@ -1018,7 +1095,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                state: String::new(),
+                state_summary: None,
                 card_name: std::sync::OnceLock::new(),
                 _held: super::held::Held::new(true, false),
             });
@@ -1118,7 +1195,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                state: String::new(),
+                state_summary: None,
                 card_name: std::sync::OnceLock::new(),
                 _held: super::held::Held::new(false, true),
             });
@@ -1251,34 +1328,13 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                    format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-                    )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
-                format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
-            },
+            state_summary: Some(GraphicsStateSummary {
+                depth: g.depth,
+                depth_bounds,
+                cull: g.rasterizer.CullMode.0,
+                front_ccw: g.rasterizer.FrontCounterClockwise.as_bool(),
+                blend0: g.blend.RenderTarget[0],
+            }),
             _held: super::held::Held::new(false, false),
         })
     }
@@ -1483,7 +1539,7 @@ const _: () = assert!(size_of::<D3D12_STATIC_SAMPLER_DESC>() == 13 * 4);
 /// Stack-inline word buffer for root-signature cache lookups, avoiding heap
 /// allocation on cache hits.
 struct RootSigKeyBuf {
-    inline: [u32; 256],
+    inline: [u32; 512],
     len: usize,
     spill: Vec<u32>,
 }
@@ -1491,7 +1547,7 @@ struct RootSigKeyBuf {
 impl RootSigKeyBuf {
     fn new() -> Self {
         Self {
-            inline: [0; 256],
+            inline: [0; 512],
             len: 0,
             spill: Vec::new(),
         }
@@ -2329,6 +2385,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
+            full_hash: *blake3::hash(hash.as_bytes()).as_bytes(),
             container: hash.as_bytes().to_vec(),
             ambient: None,
             translated,

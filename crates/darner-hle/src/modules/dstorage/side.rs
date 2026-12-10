@@ -259,7 +259,7 @@ pub(crate) fn load(dir: &Path, rel: &Path, size: u64, time: u64) -> Loaded {
         Ok(m) => m.len(),
         Err(e) => return Loaded::Stale(format!("its streams.bin does not open: {e}")),
     };
-    let mut index = std::io::BufReader::new(index);
+    let mut index = std::io::BufReader::with_capacity(256 << 10, index);
     let mut line = String::new();
     let whole = |line: &str| line.strip_suffix('\n').map(|l| l.trim_end_matches('\r').to_owned());
     let header = match index.read_line(&mut line) {

@@ -68,8 +68,8 @@ pub enum ImportSymbol {
 impl std::fmt::Display for ImportSymbol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ImportSymbol::Name { name, .. } => f.write_str(name),
-            ImportSymbol::Ordinal(o) => write!(f, "#{o}"),
+            Self::Name { name, .. } => f.write_str(name),
+            Self::Ordinal(o) => write!(f, "#{o}"),
         }
     }
 }
@@ -94,7 +94,7 @@ pub struct TlsInfo {
     pub callback_rvas: Vec<u32>,
 }
 
-/// CodeView (RSDS) record: identifies the exact build that produced an image.
+/// `CodeView` (RSDS) record: identifies the exact build that produced an image.
 #[derive(Debug, Clone)]
 pub struct CodeViewInfo {
     pub pdb_path: String,
@@ -104,6 +104,7 @@ pub struct CodeViewInfo {
 
 impl CodeViewInfo {
     /// The key symbol servers use: GUID (Windows byte order) + age.
+    #[must_use]
     pub fn symbol_key(&self) -> String {
         let g = &self.guid;
         let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
@@ -198,7 +199,7 @@ impl ImageInfo {
             age: cv.age(),
         });
 
-        Ok(ImageInfo {
+        Ok(Self {
             machine,
             characteristics: fh.characteristics.get(LE).0,
             timestamp: fh.time_date_stamp.get(LE),
@@ -225,11 +226,13 @@ impl ImageInfo {
         })
     }
 
-    pub fn is_dll(&self) -> bool {
+    #[must_use]
+    pub const fn is_dll(&self) -> bool {
         has_flag(self.characteristics, layout::file_flags::DLL)
     }
 
     /// Maps an RVA to an offset in the file, if it is backed by file data.
+    #[must_use]
     pub fn rva_to_file_offset(&self, rva: u32) -> Option<u32> {
         self.sections.iter().find_map(|s| {
             let delta = rva.checked_sub(s.rva)?;
@@ -244,12 +247,14 @@ impl ImageInfo {
         })
     }
 
+    #[must_use]
     pub fn import_count(&self) -> usize {
         self.imports.iter().map(|m| m.entries.len()).sum()
     }
 
-    pub fn subsystem_name(&self) -> &'static str {
-        use layout::subsystem::*;
+    #[must_use]
+    pub const fn subsystem_name(&self) -> &'static str {
+        use layout::subsystem::{WINDOWS_GUI, WINDOWS_CUI, XBOX, XBOX_CODE_CATALOG};
         match self.subsystem {
             WINDOWS_GUI => "windows-gui",
             WINDOWS_CUI => "windows-cui",
@@ -260,7 +265,7 @@ impl ImageInfo {
     }
 }
 
-fn has_flag(value: u16, flag: u16) -> bool {
+const fn has_flag(value: u16, flag: u16) -> bool {
     value & flag != 0
 }
 

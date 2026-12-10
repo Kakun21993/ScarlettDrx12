@@ -61,6 +61,7 @@ pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
     CATALOGS.iter().map(|locale| (locale.tag, locale.name))
 }
 
+#[must_use]
 pub fn language_tag(tag: &str) -> Option<&'static str> {
     find(tag).map(|locale| locale.tag)
 }
@@ -74,6 +75,7 @@ fn parse_saved_language(text: &str) -> Option<String> {
         .map(|(_, value)| value.trim().to_owned())
 }
 
+#[must_use]
 pub fn saved_language() -> Option<String> {
     let home = || crate::config::home_override().or_else(|| {
         std::env::var_os("LOCALAPPDATA").map(|dir| std::path::PathBuf::from(dir).join("darner"))
@@ -126,11 +128,13 @@ pub fn set_language(tag: Option<&str>) {
 }
 
 /// The display name of the catalog `tag` names (`Deutsch`, `简体中文`).
+#[must_use]
 pub fn language_name(tag: &str) -> Option<&'static str> {
     find(tag).map(|locale| locale.name)
 }
 
 /// The tag of the language in effect (`en` when none was found).
+#[must_use]
 pub fn language() -> &'static str {
     selected().unwrap_or(&CATALOGS[ENGLISH]).tag
 }
@@ -140,20 +144,41 @@ fn system_languages() -> Vec<String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetUserPreferredUILanguages(flags: u32, count: *mut u32, names: *mut u16, size: *mut u32) -> i32;
+        fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
     }
 
     const MUI_LANGUAGE_NAME: u32 = 8;
+    const LOCALE_NAME_MAX_LENGTH: usize = 85;
     let (mut count, mut size) = (0, 0);
     // SAFETY: a null buffer queries the required count of UTF-16 units.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, std::ptr::null_mut(), &mut size) } == 0 {
-        return Vec::new();
+    let ok = unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &raw mut count, std::ptr::null_mut(), &raw mut size)
+    } != 0;
+    if ok && size > 0 {
+        let mut names = vec![0; size as usize];
+        // SAFETY: the UTF-16 output buffer contains size units.
+        if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &raw mut count, names.as_mut_ptr(), &raw mut size) } != 0 {
+            let list: Vec<String> = names
+                .split(|&unit| unit == 0)
+                .take_while(|tag| !tag.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            if !list.is_empty() {
+                return list;
+            }
+        }
     }
-    let mut names = vec![0; size as usize];
-    // SAFETY: the UTF-16 output buffer contains size units.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names.as_mut_ptr(), &mut size) } == 0 {
-        return Vec::new();
+    let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH];
+    // SAFETY: `locale` is a valid writable buffer of `LOCALE_NAME_MAX_LENGTH` UTF-16 code units.
+    let written = unsafe { GetUserDefaultLocaleName(locale.as_mut_ptr(), LOCALE_NAME_MAX_LENGTH as i32) };
+    if written > 1 {
+        let end = (written as usize).saturating_sub(1).min(locale.len());
+        let tag = String::from_utf16_lossy(&locale[..end]);
+        if !tag.is_empty() {
+            return vec![tag];
+        }
     }
-    names.split(|&unit| unit == 0).take_while(|tag| !tag.is_empty()).map(String::from_utf16_lossy).collect()
+    Vec::new()
 }
 
 #[cfg(not(windows))]
@@ -163,14 +188,17 @@ fn system_languages() -> Vec<String> {
         .into_iter().collect()
 }
 
+#[must_use]
 pub fn chinese() -> bool {
     selected().is_some_and(|locale| locale.tag == "zh-CN")
 }
 
+#[must_use]
 pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(selected(), key)
 }
 
+#[must_use]
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }
@@ -207,7 +235,8 @@ pub fn format(key: &str, args: &[&dyn Display]) -> String {
 
 /// Terminal / overlay column width of a single Unicode scalar value:
 /// 2 for CJK / full-width characters, 1 for ASCII and European Latin.
-pub fn char_width(c: char) -> usize {
+#[must_use]
+pub const fn char_width(c: char) -> usize {
     let cp = c as u32;
     if matches!(
         cp,
@@ -230,6 +259,68 @@ pub fn char_width(c: char) -> usize {
 /// Total overlay column width of `text`.
 pub fn display_width(text: &str) -> usize {
     text.chars().map(char_width).sum()
+}
+
+/// Identifies a language-specific voice/localization archive path and maps it to a canonical
+/// language tag (`"en"`, `"fr"`, `"zh-CN"`, etc.). Shared font/UI atlases and common/update
+/// archives always return `None` so non-Latin fonts render immediately after hot-swapping.
+#[must_use]
+pub fn language_pack_of(path: &str) -> Option<&'static str> {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if file.is_empty()
+        || ["font", "glyph", "atlas", "scaleform", "hud", "_ui", "ui_", "common", "shader", "update", "menu"]
+            .iter()
+            .any(|exempt| lower.contains(exempt))
+    {
+        return None;
+    }
+    let is_lang_container = ["speech", "voice", "audio", "sfx", "loc", "lang", "subtitle"]
+        .iter()
+        .any(|marker| lower.contains(marker));
+    if !is_lang_container {
+        return None;
+    }
+    if lower.contains("chinese_traditional") || lower.contains("tchinese") {
+        return Some("zh-TW");
+    }
+    if lower.contains("chinese_simplified") || lower.contains("schinese") {
+        return Some("zh-CN");
+    }
+    let stem = file.split('.').next().unwrap_or(file);
+    for token in lower
+        .split(['/', '_', '-'])
+        .chain(stem.split(['_', '-']))
+    {
+        let token = token.split('.').next().unwrap_or(token);
+        match token {
+            "english" | "american" | "en" | "enus" => return Some("en"),
+            "french" | "francais" | "fr" | "frfr" => return Some("fr"),
+            "german" | "deutsch" | "de" | "dede" => return Some("de"),
+            "spanish" | "espanol" | "mexican" | "es" | "eses" | "esmx" => return Some("es"),
+            "italian" | "italiano" | "it" | "itit" => return Some("it"),
+            "japanese" | "nihongo" | "ja" | "jp" | "jajp" => return Some("ja"),
+            "korean" | "ko" | "kr" | "kokr" => return Some("ko"),
+            "polish" | "polski" | "pl" | "plpl" => return Some("pl"),
+            "portuguese" | "brazilian" | "pt" | "ptbr" => return Some("pt-BR"),
+            "russian" | "ru" | "ruru" => return Some("ru"),
+            "turkish" | "tr" | "trtr" => return Some("tr"),
+            "chinese" | "zh" | "zhcn" | "chs" => return Some("zh-CN"),
+            "zhtw" | "cht" => return Some("zh-TW"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Returns `true` if `path` belongs to an inactive localization/voice archive that should start
+/// as a cold stub (keeping English fallback + the active language pack warm).
+#[must_use]
+pub fn is_cold_language_pack(path: &str) -> bool {
+    let Some(pack) = language_pack_of(path) else {
+        return false;
+    };
+    pack != "en" && !pack.eq_ignore_ascii_case(language())
 }
 
 #[cfg(test)]
@@ -383,5 +474,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn language_pack_classification_exempts_fonts_and_keeps_english_warm() {
+        assert_eq!(language_pack_of(r"G:\x64\audio\sfx\speech_french.rpf"), Some("fr"));
+        assert_eq!(language_pack_of(r"G:\audio\speech_american.rpf"), Some("en"));
+        assert_eq!(language_pack_of(r"G:\loc\chinese_traditional.rpf"), Some("zh-TW"));
+        assert_eq!(language_pack_of(r"G:\fonts\font_lib_efigs.rpf"), None);
+        assert_eq!(language_pack_of(r"G:\scaleform\hud_ui_atlas_fr.rpf"), None);
+        assert_eq!(language_pack_of(r"G:\x64\levels\japan_city.rpf"), None);
+        assert!(!is_cold_language_pack(r"G:\audio\speech_american.rpf"));
+        assert!(!is_cold_language_pack(r"G:\fonts\font_lib_jp.rpf"));
     }
 }

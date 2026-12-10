@@ -467,6 +467,7 @@ fn ported_notes() -> bool {
 /// [`PART`] groups in x ([`bounded`] says `None`) are executed in parts
 /// through [`bound_split`], as the port source does (`DARNER_PORTED_SPLIT=1`; off by
 /// default: Darner runs them as one wide dispatch, [`widest`]).
+#[allow(dead_code)]
 pub(crate) fn ported_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_PORTED_SPLIT").is_some_and(|v| v == "1"))
@@ -663,6 +664,7 @@ pub(crate) fn bound_ahead(
 /// clamped ahead ([`bound_ahead`]).
 const AHEAD: u32 = 2;
 /// One dispatch in parts ([`bound_split`], the port source).
+#[allow(dead_code)]
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`], the port source).
 #[cfg(feature = "diagnostics")]
@@ -670,14 +672,18 @@ const CHECK: u32 = 8;
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them (ported).
+#[allow(dead_code)]
 pub(crate) const SPLIT: u32 = 2;
+#[allow(dead_code)]
 pub(crate) const PART: u32 = 65_535;
+#[allow(dead_code)]
 pub(crate) const PART_BYTES: u64 = 12;
 
 /// The clamp's pipeline: one of our own that any run can make, for what
 /// the host says of itself in a pipeline's cached blob
 /// (`crate::pipeline::blobs`; the port source). `None` until it is made (made aside,
 /// [`clamp`]) or if it cannot be.
+#[allow(dead_code)]
 pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
     clamp().map(|c| &c.pso)
 }
@@ -695,6 +701,7 @@ pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
 /// way, `DARNER_PORTED_SPLIT=1`; Darner's is one wide dispatch, [`widest`]).
 /// Waits for earlier shader writes to the record first, as [`bound`] does
 /// when asked.
+#[allow(dead_code)]
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
@@ -708,6 +715,7 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
 /// record at or below [`PART`] groups in x at every render size the layer
 /// gives (at most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing
 /// read says it can pass them.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
     /// The CPU writes the count and caps it: the batch cull's blocks
@@ -729,6 +737,7 @@ pub(crate) enum Bound {
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
 /// [`PART`] groups in x at a render size the layer gives.
 /// By hash, in order.
+#[allow(dead_code)]
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
@@ -745,6 +754,7 @@ const OVER: &[&str] = &[
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
+#[allow(dead_code)]
 const BOUNDED: &[(&str, Bound)] = &[
     ("0184869d6e47e5fa", Bound::Writer), // Gather_Classified_8
     ("037ba4fa5aecbf89", Bound::Writer), // Gather_Classified_15
@@ -834,6 +844,7 @@ const BOUNDED: &[(&str, Bound)] = &[
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`] (the port source; used only
 /// with [`ported_split`]).
+#[allow(dead_code)]
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;

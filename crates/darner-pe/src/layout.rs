@@ -65,18 +65,21 @@ pub mod subsystem {
 }
 
 /// Offset of the optional header from the start of the file.
+#[must_use]
 pub fn optional_header_offset(data: &[u8]) -> Option<usize> {
     let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
     lfanew.checked_add(NT_SIGNATURE_SIZE + FILE_HEADER_SIZE)
 }
 
 /// Offset of the file header from the start of the file.
+#[must_use]
 pub fn file_header_offset(data: &[u8]) -> Option<usize> {
     let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
     lfanew.checked_add(NT_SIGNATURE_SIZE)
 }
 
 /// Offset of data directory `index` from the start of the file.
+#[must_use]
 pub fn data_directory_offset(data: &[u8], index: usize) -> Option<usize> {
     let opt = optional_header_offset(data)?;
     let count = read_u32(data, opt.checked_add(OPT_NUMBER_OF_RVA_AND_SIZES)?)? as usize;
@@ -87,11 +90,13 @@ pub fn data_directory_offset(data: &[u8], index: usize) -> Option<usize> {
         .checked_add(index.checked_mul(DATA_DIRECTORY_SIZE)?)
 }
 
+#[must_use]
 pub fn read_u32(data: &[u8], at: usize) -> Option<u32> {
     let end = at.checked_add(4)?;
     Some(u32::from_le_bytes(data.get(at..end)?.try_into().ok()?))
 }
 
+#[must_use]
 pub fn read_u64(data: &[u8], at: usize) -> Option<u64> {
     let end = at.checked_add(8)?;
     Some(u64::from_le_bytes(data.get(at..end)?.try_into().ok()?))

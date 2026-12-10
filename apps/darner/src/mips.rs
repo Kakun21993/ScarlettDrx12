@@ -89,13 +89,13 @@ const TEXINFO: u64 = 0x1FFF_FFFF_FFFF_FFF8;
 ///
 /// # Safety
 /// `at` is readable for `T`.
-unsafe fn get<T: Copy>(at: usize) -> T {
+const unsafe fn get<T: Copy>(at: usize) -> T {
     unsafe { (at as *const T).read_unaligned() }
 }
 
 /// # Safety
 /// `at` is writable for `T`.
-unsafe fn put<T>(at: usize, value: T) {
+const unsafe fn put<T>(at: usize, value: T) {
     unsafe { (at as *mut T).write_unaligned(value) }
 }
 
@@ -105,7 +105,7 @@ unsafe fn put<T>(at: usize, value: T) {
 struct Block<const N: usize>([u8; N]);
 
 impl<const N: usize> Block<N> {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self([0; N])
     }
     fn at(&self) -> usize {
@@ -149,10 +149,10 @@ impl<const N: usize> Block<N> {
 
 /// The title's calls. Every argument goes as a full register or stack slot.
 impl At {
-    fn f(&self, rva: usize) -> usize {
+    const fn f(&self, rva: usize) -> usize {
         self.base + rva
     }
-    fn g(&self, rva: usize) -> usize {
+    const fn g(&self, rva: usize) -> usize {
         self.base + rva
     }
     /// # Safety
@@ -266,11 +266,11 @@ impl At {
         // SAFETY: the title's description at `desc`; `out` 56 bytes.
         unsafe { self.call4(self.m.calls.d3d_desc, out.at_mut() as u64, desc as u64, u64::from(bind), 1) };
     }
-    fn tracked(&self, texture: usize) -> bool {
+    const fn tracked(&self, texture: usize) -> bool {
         // SAFETY: the title's texture and its global.
         unsafe { get::<u16>(texture + 0x12).wrapping_sub(1) < get::<u16>(self.g(self.m.globals.tracked)) }
     }
-    fn class(&self, texinfo: usize) -> Class {
+    const fn class(&self, texinfo: usize) -> Class {
         // SAFETY: the title's texinfo.
         let key = unsafe { get::<u32>(texinfo) };
         Class(self.g(self.m.globals.classes) + 56 * (key as usize & 0xFFF))
@@ -303,24 +303,24 @@ impl At {
 struct Class(usize);
 
 impl Class {
-    fn word(self, offset: usize) -> u16 {
+    const fn word(self, offset: usize) -> u16 {
         // SAFETY: inside the title's class entry.
         unsafe { get(self.0 + offset) }
     }
-    fn key(self) -> u32 {
+    const fn key(self) -> u32 {
         // SAFETY: as above.
         unsafe { get(self.0) }
     }
-    fn d1(self) -> u32 {
+    const fn d1(self) -> u32 {
         // SAFETY: as above.
         unsafe { get(self.0 + 4) }
     }
-    fn n(self) -> u32 {
+    const fn n(self) -> u32 {
         (self.d1() >> 24) & 7
     }
     /// Description flag 0x8000000: the view of a whole swap moves at the
     /// release, not at the swap-in.
-    fn late_view(self) -> bool {
+    const fn late_view(self) -> bool {
         self.d1() & 0x800_0000 != 0
     }
     /// `E`: the class's level entries.
@@ -332,27 +332,27 @@ impl Class {
         self.entries().wrapping_sub(k)
     }
     /// The level entry's offset and pages in the full layout (4 KiB units).
-    fn offset(self, entry: u32) -> u16 {
+    const fn offset(self, entry: u32) -> u16 {
         self.word(24 + 2 * entry as usize)
     }
-    fn pages(self, entry: u32) -> u16 {
+    const fn pages(self, entry: u32) -> u16 {
         self.word(32 + 2 * entry as usize)
     }
-    fn slices(self) -> u16 {
+    const fn slices(self) -> u16 {
         self.word(40)
     }
-    fn stride(self) -> u16 {
+    const fn stride(self) -> u16 {
         self.word(42)
     }
     /// The full texture's bytes (+44) and the in-place base (+48).
-    fn size(self) -> u32 {
+    const fn size(self) -> u32 {
         // SAFETY: inside the class entry.
         unsafe { get(self.0 + 44) }
     }
-    fn base(self) -> u16 {
+    const fn base(self) -> u16 {
         self.word(48)
     }
-    fn desc(self) -> usize {
+    const fn desc(self) -> usize {
         self.0 + 8
     }
 }
@@ -363,36 +363,36 @@ impl Class {
 struct Slot(usize);
 
 impl Slot {
-    fn texture(self) -> u64 {
+    const fn texture(self) -> u64 {
         // SAFETY: the title's slot.
         unsafe { get(self.0) }
     }
-    fn set_texture(self, texture: u64) {
+    const fn set_texture(self, texture: u64) {
         // SAFETY: as above.
         unsafe { put(self.0, texture) }
     }
-    fn dword8(self) -> u32 {
+    const fn dword8(self) -> u32 {
         // SAFETY: as above.
         unsafe { get(self.0 + 8) }
     }
-    fn pending(self) -> &'static AtomicU8 {
+    const fn pending(self) -> &'static AtomicU8 {
         // SAFETY: the title's byte, which it changes with locked
         // instructions.
         unsafe { &*((self.0 + 11) as *const AtomicU8) }
     }
-    fn requested(self) -> u8 {
+    const fn requested(self) -> u8 {
         // SAFETY: as above.
         unsafe { get(self.0 + 12) }
     }
-    fn set_requested(self, levels: u32) {
+    const fn set_requested(self, levels: u32) {
         // SAFETY: as above.
         unsafe { put(self.0 + 12, levels as u8) }
     }
-    fn resident(self) -> u8 {
+    const fn resident(self) -> u8 {
         // SAFETY: as above.
         unsafe { get(self.0 + 14) }
     }
-    fn set_resident(self, levels: u32) {
+    const fn set_resident(self, levels: u32) {
         // SAFETY: as above.
         unsafe { put(self.0 + 14, levels as u8) }
     }
@@ -409,36 +409,36 @@ impl Slot {
 struct Entry(usize);
 
 impl Entry {
-    fn levels(self) -> u64 {
+    const fn levels(self) -> u64 {
         // SAFETY: the title's job entry.
         unsafe { get(self.0) }
     }
-    fn texinfo(self) -> usize {
+    const fn texinfo(self) -> usize {
         (self.levels() & TEXINFO) as usize
     }
-    fn cur(self) -> u32 {
+    const fn cur(self) -> u32 {
         (self.levels() & 7) as u32
     }
-    fn wanted(self) -> u32 {
+    const fn wanted(self) -> u32 {
         (self.levels() >> 61) as u32
     }
-    fn memory(self) -> u64 {
+    const fn memory(self) -> u64 {
         // SAFETY: as above.
         unsafe { get(self.0 + 8) }
     }
-    fn set_memory(self, memory: u64) {
+    const fn set_memory(self, memory: u64) {
         // SAFETY: as above.
         unsafe { put(self.0 + 8, memory) }
     }
 }
 
 /// A texture's memory field.
-fn memory(texture: u64) -> u64 {
+const fn memory(texture: u64) -> u64 {
     // SAFETY: the title's texture.
     unsafe { get(texture as usize + 0x18) }
 }
 
-fn set_memory(texture: u64, value: u64) {
+const fn set_memory(texture: u64, value: u64) {
     // SAFETY: the title's texture.
     unsafe { put(texture as usize + 0x18, value) }
 }
@@ -503,7 +503,7 @@ static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(Has
 
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
-fn small(size: u32) -> bool {
+const fn small(size: u32) -> bool {
     size as u16 != 0
 }
 
@@ -543,7 +543,7 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
     };
     let handle = layer::hand_out(&range);
     if cpu_read {
-        CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
+        CPU_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(handle);
     }
     handle
 }
@@ -553,7 +553,7 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
 fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, hash: u64, counter: &mut i32) -> u64 {
     let handle = hand_out(t, Kind::Whole, texinfo, class, first, size, hash);
     if small(size) {
-        SMALL.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, size);
+        SMALL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(handle, size);
         *counter = counter.wrapping_add(size as i32);
     }
     handle
@@ -567,8 +567,8 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
         warn(Warn::NotHandle, || format!("a whole range given back is no handle ({handle:#x})"));
         return None;
     }
-    let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    let counted = SMALL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&handle);
+    CPU_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&handle);
     layer::release(handle);
     match counted {
         Some(bytes) if bytes != size => {
@@ -590,7 +590,7 @@ fn release_in_place(handle: u64) {
         warn(Warn::NotHandle, || format!("an in-place range given back is no handle ({handle:#x})"));
         return;
     }
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    CPU_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&handle);
     layer::release(handle);
 }
 
@@ -642,7 +642,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
             // 0x140122DBB
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            t.pool_release(i64::from(out.wrapping_mul(-65536)) as u64);
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -955,11 +955,10 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         }
         let size = t.round_size(u32::from(class.pages(class.first(entry.cur()))) << 12);
         // 0x140121EE7: `xmem_mip_free_gpu_only`; 0x140121F02 the count.
-        if let Some(bytes) = release_whole(entry.memory(), size).or((!small(size)).then_some(size)) {
-            if bytes != 0 {
+        if let Some(bytes) = release_whole(entry.memory(), size).or((!small(size)).then_some(size))
+            && bytes != 0 {
                 t.pool_release(u64::from(bytes));
             }
-        }
     } else if n >= w {
         // 0x140121CD4: the old in-place memory (in place -> whole).
         slot.set_requested(w);
@@ -1124,12 +1123,11 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
             let owner = slot.texture();
             let given = release_whole(memory(owner), size).or((!small(size)).then_some(size));
             set_memory(owner, 0);
-            if let Some(bytes) = given {
-                if bytes != 0 {
+            if let Some(bytes) = given
+                && bytes != 0 {
                     // 0x14516B69D
                     t.pool_release(u64::from(bytes));
                 }
-            }
         }
     }
     // SAFETY: as above; `tex_mip_slot_push_free_q(texinfo)`.
@@ -1216,7 +1214,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
     let mut slot = 0u64;
     // SAFETY: `desc_view_pool_alloc_thunk(&slot)`; the title's view.
     unsafe {
-        t.call1(t.m.calls.view_alloc, &mut slot as *mut u64 as u64);
+        t.call1(t.m.calls.view_alloc, &raw mut slot as u64);
         put::<u64>(view + 0x18, slot);
     }
     // SAFETY (these four): the title's texture and view parameters, alive
@@ -1512,7 +1510,7 @@ extern "system" fn readback_once() -> u64 {
             warn(Warn::Reader, || format!("the CPU reader's texture's memory is no handle ({handle:#x})"));
             return 0;
         }
-        if !CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle) {
+        if !CPU_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&handle) {
             warn(Warn::Reader, || format!("the CPU reader's texture's handle {handle:#x} was not handed out for it"));
         }
         let Some(image) = layer::cpu_image(handle) else {
@@ -1596,7 +1594,7 @@ extern "system" fn readback_once() -> u64 {
         for x in 0..width {
             for y in 0..height {
                 texel(item, out.at_mut(), u64::from(x), u64::from(y), 0, 0, 0, 2, 0);
-                let index = row_start.wrapping_add(y as i32) as i64;
+                let index = i64::from(row_start.wrapping_add(y as i32));
                 put::<[u8; 16]>((table as i64 + 16 * index) as usize, out.0);
             }
             row_start = row_start.wrapping_add(height as i32);
@@ -1648,7 +1646,7 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         // 0x1403250B4
         if t.call1(c.needs_state_track, u64::from(bind)) as u8 != 0 {
             // 0x1403250D5: slices 1 for a volume, else the array size.
-            let slices = if get::<u8>(tex + 0x3E) != 3 { u32::from(get::<u16>(tex + 0x3C)) } else { 1 };
+            let slices = if get::<u8>(tex + 0x3E) == 3 { 1 } else { u32::from(get::<u16>(tex + 0x3C)) };
             // 0x1403250D9
             t.call4(c.alloc_state_track, texture, u64::from(get::<u8>(tex + 0x42)), u64::from(slices), u64::from(bind));
         }
@@ -1808,8 +1806,8 @@ extern "system" fn release(texture: u64) -> u64 {
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
-            RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
-            ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+            RAMP_IMAGES.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&memory);
+            ROWS_MEMORY.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&memory);
         }
     }
     0
@@ -1827,7 +1825,7 @@ fn loaded_handle(texture: usize) -> Option<u64> {
 
 /// The block formats, as the title tests a format byte (70..84, 94..99,
 /// 121..124).
-fn block_format(format: u8) -> bool {
+const fn block_format(format: u8) -> bool {
     format.wrapping_sub(70) < 15 || format.wrapping_sub(94) < 6 || format.wrapping_sub(121) < 4
 }
 
@@ -1922,7 +1920,7 @@ const _: () = assert!(std::mem::offset_of!(PlainLayout, slice_size) == 64);
 const _: () = assert!(std::mem::offset_of!(PlainLayout, element) == 72);
 
 impl PlainLayout {
-    fn measures(&self) -> Measures {
+    const fn measures(&self) -> Measures {
         Measures { row: self.row, slice: self.slice, rows: self.rows, depth: self.depth }
     }
 }
@@ -1963,11 +1961,11 @@ static LAYOUT_VTABLE: LayoutVtable = LayoutVtable {
 
 /// The layer's layout objects live for the process: one asked to be
 /// destroyed is left as it is.
-extern "system" fn layout_destroy(layout: *mut PlainLayout, _delete: u32) -> *mut PlainLayout {
+const extern "system" fn layout_destroy(layout: *mut PlainLayout, _delete: u32) -> *mut PlainLayout {
     layout
 }
 
-extern "system" fn layout_bytes_per_element(layout: *const PlainLayout) -> u32 {
+const extern "system" fn layout_bytes_per_element(layout: *const PlainLayout) -> u32 {
     // SAFETY: an object of this module's.
     unsafe { (*layout).bytes_per_element }
 }
@@ -1983,7 +1981,7 @@ extern "system" fn layout_texel_offset(layout: *const PlainLayout, x: u32, y: u3
     u64::from(x) * u64::from(l.element) + u64::from(y) * u64::from(l.row) + u64::from(z) * u64::from(l.slice)
 }
 
-extern "system" fn layout_linear_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32) -> u32 {
+const extern "system" fn layout_linear_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32) -> u32 {
     // SAFETY: as above.
     let l = unsafe { &*layout };
     l.bytes_per_element.wrapping_mul(x).wrapping_add(l.row.wrapping_mul(y)).wrapping_add(l.slice.wrapping_mul(z))
@@ -1994,19 +1992,19 @@ extern "system" fn layout_copy(layout: *const PlainLayout, to: *mut u8, from: *c
     // SAFETY: as above; the title's caller passes images of the plain size.
     unsafe {
         let bytes = (*layout).slice as usize * (*layout).depth as usize;
-        if to as *const u8 != from && bytes != 0 {
+        if to.cast_const() != from && bytes != 0 {
             std::ptr::copy_nonoverlapping(from, to, bytes);
         }
     }
     1
 }
 
-extern "system" fn layout_slice_size(layout: *const PlainLayout) -> u64 {
+const extern "system" fn layout_slice_size(layout: *const PlainLayout) -> u64 {
     // SAFETY: as above.
     unsafe { (*layout).slice_size }
 }
 
-extern "system" fn layout_plain_size(layout: *const PlainLayout) -> u32 {
+const extern "system" fn layout_plain_size(layout: *const PlainLayout) -> u32 {
     // SAFETY: as above.
     unsafe { (*layout).slice.wrapping_mul((*layout).depth) }
 }
@@ -2059,7 +2057,7 @@ pub unsafe fn plain_layout(block: usize) -> usize {
             element: if shift != 0 { (2 * bits) & 0x1FFF_FFFE } else { bits >> 3 },
         }
     };
-    Box::leak(Box::new(layout)) as *mut PlainLayout as usize
+    std::ptr::from_mut::<PlainLayout>(Box::leak(Box::new(layout))) as usize
 }
 
 /// The plain images given to the views, kept for the process's life (as
@@ -2176,7 +2174,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
         lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
         let texels = plain.as_ptr() as u64;
-        VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
+        VIEW_IMAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(plain);
         (layout, texels)
     }
 }
@@ -2215,7 +2213,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
         // SAFETY: `tex_cpu_address_of_q(memory, resource)`.
         return unsafe { t.call2(t.m.calls.cpu_address_of, memory, resource) };
     }
-    if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
+    if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&handle) {
         return image.as_ptr() as u64;
     }
     let Some(image) = layer::level_image(handle, 0) else {
@@ -2228,7 +2226,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
     // SAFETY: `plain`'s bytes.
     unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
-    let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+    let mut images = RAMP_IMAGES.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     images.entry(handle).or_insert(plain).as_ptr() as u64
 }
 
@@ -2398,7 +2396,7 @@ fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
     if let Some(bytes) = layer::placed_row_prefix(handle, len) {
         return bytes;
     }
-    if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle)
+    if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&handle)
         && bytes.len() >= len
     {
         return bytes.clone();
@@ -2407,7 +2405,7 @@ fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
         unreached(0x1_4404_D956, "the rows' loaded texture has no memory the layer can rebuild")
     };
     let bytes: std::sync::Arc<[u8]> = bytes.into();
-    ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).insert(handle, bytes.clone());
+    ROWS_MEMORY.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(handle, bytes.clone());
     bytes
 }
 

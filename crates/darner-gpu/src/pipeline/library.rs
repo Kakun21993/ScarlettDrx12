@@ -47,7 +47,7 @@
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `DARNER_LIBRARY_HANDLE=0`: closed, as before.
 
-use std::collections::HashSet;
+use darner_core::FastHashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -360,7 +360,7 @@ thread_local! {
 pub(crate) fn with_static_samplers(samplers: bool, places: Option<&[u32]>) -> StaticSamplers {
     let kept = samplers && static_samplers_kept().unwrap_or(places.is_some());
     let text = match places.filter(|_| kept) {
-        Some(places) => format!("static samplers at {places:?}"),
+        Some(places) => format!("static samplers gen2 at {places:?}"),
         None => String::new(),
     };
     StaticSamplers(STATIC_SAMPLERS.replace(samplers && !kept), PLACES.replace(text))
@@ -398,11 +398,11 @@ struct Call(u32, u64);
 
 fn call(what: &'static str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
-    let label = LABEL.with(|l| l.borrow().clone());
+    let formatted = LABEL.with(|l| format!("{name} {}", l.borrow()));
     CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((thread, what, format!("{name} {label}"), since));
+        .push((thread, what, formatted, since));
     Call(thread, since)
 }
 
@@ -1071,21 +1071,36 @@ pub(crate) fn naming_only() -> bool {
     NAME_ONLY.with(|n| n.borrow().is_some())
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum FlightName {
+    Hex([u8; 32]),
+    Other(Box<str>),
+}
+
+impl FlightName {
+    fn from_str(name: &str) -> Self {
+        match <[u8; 32]>::try_from(name.as_bytes()) {
+            Ok(bytes) => Self::Hex(bytes),
+            Err(_) => Self::Other(name.into()),
+        }
+    }
+}
+
 /// Per-key slot synchronizing concurrent attempts to build/load the same PSO.
 struct FlightSlot<T> {
     built: Mutex<Option<T>>,
 }
 
-type FlightMap<T> = Mutex<darner_core::FastHashMap<(usize, String), Weak<FlightSlot<T>>>>;
+type FlightMap<T> = Mutex<darner_core::FastHashMap<(usize, FlightName), Weak<FlightSlot<T>>>>;
 
 struct FlightLease<'a, T> {
     registry: &'a FlightMap<T>,
-    key: (usize, String),
+    key: (usize, FlightName),
     slot: Option<Arc<FlightSlot<T>>>,
 }
 
 impl<'a, T> FlightLease<'a, T> {
-    fn acquire(registry: &'a FlightMap<T>, key: (usize, String)) -> Self {
+    fn acquire(registry: &'a FlightMap<T>, key: (usize, FlightName)) -> Self {
         let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
         let slot = map.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
             let slot = Arc::new(FlightSlot { built: Mutex::new(None) });
@@ -1108,7 +1123,7 @@ impl<T> Drop for FlightLease<'_, T> {
 
 fn in_flight_run<T: Clone + Send + 'static>(
     registry: &FlightMap<T>,
-    key: (usize, String),
+    key: (usize, FlightName),
     build: impl FnOnce() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
     let lease = FlightLease::acquire(registry, key);
@@ -1151,7 +1166,7 @@ pub(crate) fn pipeline(
     }
     let device_key = crate::host::host_made().map_or(0, |h| h.device.as_raw() as usize);
     let flight_map = IN_FLIGHT.get_or_init(Mutex::default);
-    in_flight_run(flight_map, (device_key, name.to_owned()), || {
+    in_flight_run(flight_map, (device_key, FlightName::from_str(name)), || {
         let wide = HSTRING::from(name);
         let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
             // The driver's compiler takes gigabytes for a big program, and where
@@ -1477,8 +1492,16 @@ fn save_inner(now: bool) -> std::io::Result<usize> {
         return saved;
     }
     // Both lists describe title pipelines and stay shared across adapters.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    ensure_used_loaded();
+    let used: Vec<String> = USED.read().unwrap_or_else(|e| e.into_inner()).iter().flatten().cloned().collect();
+    ensure_slow_loaded();
+    let slow: Vec<String> = SLOW
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flatten()
+        .map(|(key, ms)| format!("{key} {ms}"))
+        .collect();
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
@@ -1813,7 +1836,7 @@ fn rebuild(
     // Through `make`, which passes a null pointer for no bytes: vkd3d-proton
     // refuses an empty blob at any other pointer.
     let fresh = make(device, &[])?;
-    let mut seen = HashSet::new();
+    let mut seen = FastHashSet::default();
     let mut rebuilt = Rebuilt::default();
     for (name, Later(pso)) in live {
         if !seen.insert(name.to_string()) {
@@ -2059,10 +2082,13 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
-static SLOW: Mutex<Option<darner_core::FastHashMap<String, u64>>> = Mutex::new(None);
+static SLOW: RwLock<Option<darner_core::FastHashMap<String, u64>>> = RwLock::new(None);
 
-fn slow_ones() -> std::sync::MutexGuard<'static, Option<darner_core::FastHashMap<String, u64>>> {
-    let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+fn ensure_slow_loaded() {
+    if SLOW.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    let mut slow = SLOW.write().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
         let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
         *slow = Some(
@@ -2073,19 +2099,20 @@ fn slow_ones() -> std::sync::MutexGuard<'static, Option<darner_core::FastHashMap
                 .collect(),
         );
     }
-    slow
 }
 
 /// Whether making the title pipeline with `key` took [`SLOW_MS`] in this or
 /// an earlier run.
 pub(crate) fn slow(key: &str) -> bool {
-    slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
+    ensure_slow_loaded();
+    SLOW.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains_key(key))
 }
 
 /// The longest making the title pipeline with `key` took, in ms (0 if it is
 /// not a slow one).
 pub(crate) fn slow_ms(key: &str) -> u64 {
-    slow_ones().as_ref().and_then(|s| s.get(key).copied()).unwrap_or(0)
+    ensure_slow_loaded();
+    SLOW.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.get(key).copied()).unwrap_or(0)
 }
 
 /// The title pipeline with `key` took `ms` to make. One listed as slow that
@@ -2097,13 +2124,17 @@ pub(crate) fn slow_ms(key: &str) -> u64 {
 /// 12-20 fps; taken in the title's order, the queue was empty 17 s after the
 /// world's first frame (RTX 3060).
 pub(crate) fn note_time(key: &str, ms: u64) {
+    ensure_slow_loaded();
     if ms < SLOW_MS {
-        if slow_ones().as_mut().and_then(|s| s.remove(key)).is_some() {
+        if !SLOW.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains_key(key)) {
+            return;
+        }
+        if SLOW.write().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.remove(key)).is_some() {
             USED_CHANGED.store(true, Ordering::Relaxed);
         }
         return;
     }
-    let mut slow = slow_ones();
+    let mut slow = SLOW.write().unwrap_or_else(|e| e.into_inner());
     let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
     if ms > *known {
         *known = ms;
@@ -2113,11 +2144,14 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
-static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static USED: RwLock<Option<FastHashSet<String>>> = RwLock::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
-fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
-    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+fn ensure_used_loaded() {
+    if USED.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    let mut used = USED.write().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
         let listed = DIR
             .get()
@@ -2127,12 +2161,11 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
         *used = Some(set);
     }
-    used
 }
 
 /// The keys of the early list's text: a key a line, empty lines left out
 /// (also what `make::premake_drawn` keeps made).
-fn early_lines(listed: &str) -> HashSet<String> {
+fn early_lines(listed: &str) -> FastHashSet<String> {
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
@@ -2146,12 +2179,14 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     if *ALL.get_or_init(|| std::env::var_os("DARNER_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
-    used().as_ref().is_some_and(|s| s.contains(key))
+    ensure_used_loaded();
+    USED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(key))
 }
 
 /// Whether `key` is on the early list itself (`DARNER_EARLY_ALL` aside).
 pub(crate) fn listed(key: &str) -> bool {
-    used().as_ref().is_some_and(|s| s.contains(key))
+    ensure_used_loaded();
+    USED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(key))
 }
 
 /// The early list's entry for the sample-mask variant of the title pipeline with `key`
@@ -2161,15 +2196,20 @@ pub(crate) fn masked_entry(key: &str) -> String {
 }
 
 /// The keys of the early list: the pipelines earlier runs drew with.
-pub(crate) fn early_keys() -> HashSet<String> {
-    used().clone().unwrap_or_default()
+pub(crate) fn early_keys() -> FastHashSet<String> {
+    ensure_used_loaded();
+    USED.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
 
 /// A draw or dispatch requested the title pipeline with `key`: whether it
 /// was new to the early list (no earlier run, nor this one, drew with it).
 pub(crate) fn note_used(key: &str) -> bool {
-    let mut used = used();
-    let set = used.get_or_insert_with(HashSet::new);
+    ensure_used_loaded();
+    if USED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(key)) {
+        return false;
+    }
+    let mut used = USED.write().unwrap_or_else(|e| e.into_inner());
+    let set = used.get_or_insert_with(FastHashSet::default);
     if set.contains(key) {
         return false;
     }
@@ -2962,8 +3002,64 @@ mod tests {
     #[test]
     fn early_list_lines_are_keys() {
         let keys = early_lines("aaa\n\nbbb\naaa\n");
-        assert_eq!(keys, std::collections::HashSet::from(["aaa".to_owned(), "bbb".to_owned()]));
+        assert_eq!(keys, ["aaa".to_owned(), "bbb".to_owned()].into_iter().collect());
         assert!(early_lines("").is_empty());
         assert!(early_lines("\n\n").is_empty());
+    }
+
+    #[test]
+    fn concurrent_in_flight_pso_deduplicates_same_key_and_allows_distinct_keys() {
+        use std::sync::atomic::AtomicUsize;
+        let registry: FlightMap<u64> = Mutex::new(darner_core::FastHashMap::default());
+        let builds = AtomicUsize::new(0);
+        const WORKERS: usize = 8;
+        let same_key_barrier = std::sync::Barrier::new(WORKERS);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        same_key_barrier.wait();
+                        in_flight_run(&registry, (1, FlightName::from_str("same-pso")), || {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            Ok((builds.fetch_add(1, Ordering::Relaxed) + 1) as u64)
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                assert_eq!(h.join().unwrap(), 1);
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert!(registry.lock().unwrap().is_empty());
+
+        // Distinct keys must not serialize on each other.
+        let entered = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                in_flight_run(&registry, (1, FlightName::from_str("pso-a")), || {
+                    if entered.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                        while entered.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Ok(10u64)
+                })
+                .unwrap()
+            });
+            let b = s.spawn(|| {
+                in_flight_run(&registry, (1, FlightName::from_str("pso-b")), || {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    Ok(20u64)
+                })
+                .unwrap()
+            });
+            assert_eq!(a.join().unwrap(), 10);
+            assert_eq!(b.join().unwrap(), 20);
+        });
+        assert_eq!(entered.load(Ordering::SeqCst), 2);
+        assert!(registry.lock().unwrap().is_empty());
     }
 }

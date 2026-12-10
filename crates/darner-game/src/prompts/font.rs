@@ -26,9 +26,9 @@ enum Face {
 
 impl Face {
     /// The faces to ask for, in order. Wine has neither Segoe face; it has
-    /// Tahoma, and the Linux fonts it can see often include DejaVu Sans, which
+    /// Tahoma, and the Linux fonts it can see often include `DejaVu` Sans, which
     /// has both signs. MS Gothic, which Proton ships, has the sign of Enter.
-    fn names(self) -> &'static [&'static str] {
+    const fn names(self) -> &'static [&'static str] {
         match self {
             Self::Letters => &["Segoe UI", "Tahoma"],
             Self::Signs => &["Segoe UI Symbol", "DejaVu Sans", "MS Gothic"],
@@ -244,7 +244,7 @@ fn contours(bytes: &[u8]) -> Option<Vec<Contour<EmPoint>>> {
                     let to = if i + 2 == points.len() {
                         next
                     } else {
-                        [(control[0] + next[0]) / 2.0, (control[1] + next[1]) / 2.0]
+                        [f64::midpoint(control[0], next[0]), f64::midpoint(control[1], next[1])]
                     };
                     Edge::Curve { control, to }
                 })),

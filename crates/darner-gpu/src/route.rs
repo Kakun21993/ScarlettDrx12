@@ -314,6 +314,7 @@ static RUN: Mutex<Option<Run>> = Mutex::new(None);
 static NO_ROUTE_FILE: AtomicBool = AtomicBool::new(false);
 
 /// Whether `DARNER_BENCH_ROUTE` is set: read when the remote block opens.
+#[allow(dead_code)]
 pub(crate) fn wanted() -> bool {
     std::env::var_os("DARNER_BENCH_ROUTE").is_some_and(|v| !v.is_empty())
 }

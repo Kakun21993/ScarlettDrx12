@@ -18,7 +18,7 @@ use darner_hle::rig::{self, Change, Fill, Hardware, Origin, Recommendation};
 use darner_hle::settings;
 
 /// What a write did.
-pub(crate) struct Written {
+pub struct Written {
     pub(crate) file: PathBuf,
     /// The picks left as the player had them.
     pub(crate) kept: Vec<&'static str>,
@@ -29,7 +29,7 @@ pub(crate) struct Written {
 /// Writes `rec` into the settings file in `home` ([`rig::apply`]: the rows the player has not
 /// saved, or all of them, with the mark of what was written). A new file gets this build's
 /// settings version, so the next start does not ask its one-time question about it.
-pub(crate) fn write(home: &Path, rec: &Recommendation, fill: Fill) -> Result<Written> {
+pub fn write(home: &Path, rec: &Recommendation, fill: Fill) -> Result<Written> {
     let file = settings::file_in(home);
     let done = rig::apply(&file, rec, fill, &[crate::play::settings_version()])
         .with_context(|| format!("writing {}", file.display()))?;
@@ -43,7 +43,7 @@ pub(crate) fn write(home: &Path, rec: &Recommendation, fill: Fill) -> Result<Wri
 /// The first auto-detect for the Darner folder `home`: its picks for the rows the player has not
 /// set. `None`, and nothing written, when auto-detect wrote there before: the rows are the
 /// player's then ([`detect_again`] is the way to replace them).
-pub(crate) fn base_once(home: &Path, rec: &Recommendation) -> Result<Option<Written>> {
+pub fn base_once(home: &Path, rec: &Recommendation) -> Result<Option<Written>> {
     let file = settings::file_in(home);
     let lines = settings::read(&file).with_context(|| format!("reading {}", file.display()))?;
     if rig::auto_mark(&lines).is_some() {
@@ -53,7 +53,7 @@ pub(crate) fn base_once(home: &Path, rec: &Recommendation) -> Result<Option<Writ
 }
 
 /// "Run auto-detect again": every pick replaces the file's value, the player's included.
-pub(crate) fn detect_again(home: &Path, rec: &Recommendation) -> Result<Written> {
+pub fn detect_again(home: &Path, rec: &Recommendation) -> Result<Written> {
     write(home, rec, Fill::All)
 }
 
@@ -123,7 +123,7 @@ fn describe(hw: &Hardware) -> Vec<String> {
     out
 }
 
-fn origin_word(origin: Origin) -> &'static str {
+const fn origin_word(origin: Origin) -> &'static str {
     match origin {
         Origin::Unset => "not set",
         Origin::Auto => "auto",
@@ -156,7 +156,7 @@ fn report(done: &Written) -> Vec<String> {
 }
 
 /// `darner rig [--home DIR] [--write] [--apply]`.
-pub(crate) fn run(home: Option<PathBuf>, write_it: bool, apply: bool) -> Result<()> {
+pub fn run(home: Option<PathBuf>, write_it: bool, apply: bool) -> Result<()> {
     let hw = rig::detect();
     let rec = rig::recommend(&hw);
     for line in describe(&hw) {

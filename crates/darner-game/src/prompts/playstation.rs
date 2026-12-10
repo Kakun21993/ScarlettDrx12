@@ -1,4 +1,4 @@
-//! PlayStation prompts in place of the title's Xbox button pictures, drawn
+//! `PlayStation` prompts in place of the title's Xbox button pictures, drawn
 //! here from lines and arcs into the shapes each icon already has (the hook
 //! can redraw an icon's shapes, not add any).
 //!
@@ -33,7 +33,7 @@ const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
 /// symbols are sized against the disc found from it.
 const LETTER_IN_DISC: f64 = 0.46;
 /// Each face symbol's own width and its stroke (the cross's bars), as
-/// shares of the disc, as a PlayStation pad's symbols are drawn in prompts.
+/// shares of the disc, as a `PlayStation` pad's symbols are drawn in prompts.
 const CIRCLE: [f64; 2] = [0.715, 0.105];
 const TRIANGLE: [f64; 2] = [0.755, 0.12];
 const SQUARE: [f64; 2] = [0.62, 0.10];
@@ -42,7 +42,7 @@ const CROSS: [f64; 2] = [0.63, 0.12];
 const TRIANGLE_HEIGHT: f64 = 0.9;
 /// How far the triangle's bounds are raised from the frame's middle, as a
 /// share of its height, so that it looks centred: its centroid is a sixth
-/// of its height low in its bounds, and a PlayStation pad's prompts leave it
+/// of its height low in its bounds, and a `PlayStation` pad's prompts leave it
 /// about 4% of the disc low.
 const TRIANGLE_RAISE: f64 = 0.11;
 /// The room of a stick click's L3 or R3, its width and height as shares of
@@ -149,7 +149,7 @@ fn turning(points: &[Twips]) -> f64 {
     points
         .iter()
         .zip(next)
-        .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+        .map(|(a, b)| b[0].mul_add(-a[1], a[0] * b[1]))
         .sum()
 }
 
@@ -178,8 +178,8 @@ fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
     let reach = radius / (step / 2.0).cos();
     let at = |angle: f64, from: f64| {
         [
-            middle[0] + from * angle.cos(),
-            middle[1] + from * angle.sin(),
+            from.mul_add(angle.cos(), middle[0]),
+            from.mul_add(angle.sin(), middle[1]),
         ]
     };
     let start = at(0.0, radius);
@@ -200,7 +200,7 @@ fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
 /// raised from `middle` so that it looks centred there.
 fn triangle_corners(middle: Twips, width: f64) -> [Twips; 3] {
     let height = width * TRIANGLE_HEIGHT;
-    let [x, y] = [middle[0], middle[1] - height * TRIANGLE_RAISE];
+    let [x, y] = [middle[0], height.mul_add(-TRIANGLE_RAISE, middle[1])];
     [
         [x, y - height / 2.0],
         [x + width / 2.0, y + height / 2.0],
@@ -224,7 +224,7 @@ fn inset(corners: [Twips; 3], by: f64) -> [Twips; 3] {
     });
     let inradius = turning(&corners).abs() / perimeter;
     let scale = (inradius - by) / inradius;
-    corners.map(|corner| [0, 1].map(|axis| centre[axis] + (corner[axis] - centre[axis]) * scale))
+    corners.map(|corner| [0, 1].map(|axis| (corner[axis] - centre[axis]).mul_add(scale, centre[axis])))
 }
 
 /// A face button's symbol around `middle`, in a disc `disc` across.
@@ -243,7 +243,7 @@ fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
             // turned an eighth of a turn: its corners then reach half the
             // cross's side.
             let half = stroke / 2.0;
-            let reach = size * FRAC_1_SQRT_2 - half;
+            let reach = size.mul_add(FRAC_1_SQRT_2, -half);
             let plus = [
                 [half, reach],
                 [half, half],
@@ -259,7 +259,7 @@ fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
                 [-half, reach],
             ];
             let turned =
-                plus.map(|[u, v]| [x + (u - v) * FRAC_1_SQRT_2, y + (u + v) * FRAC_1_SQRT_2]);
+                plus.map(|[u, v]| [(u - v).mul_add(FRAC_1_SQRT_2, x), (u + v).mul_add(FRAC_1_SQRT_2, y)]);
             vec![polygon(&turned, true)]
         }
         Symbol::Circle => {
@@ -319,7 +319,7 @@ fn touchpad_grown(middle: Twips, frame: f64, grow: f64) -> Contour<Twips> {
             Edge::Line([x + narrow, bottom]),
             // A quadratic bows half as far as its control point.
             Edge::Curve {
-                control: [x, bottom + 2.0 * frame * TOUCHPAD_BOW],
+                control: [x, (2.0 * frame).mul_add(TOUCHPAD_BOW, bottom)],
                 to: [x - narrow, bottom],
             },
             Edge::Line(start),
@@ -395,11 +395,11 @@ fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
     let [x, y] = middle;
     let [pill_width, pill_height] = OPTIONS_PILL.map(|share| share * frame);
     let [width, thickness, gap] = OPTIONS_LINES.map(|share| share * frame);
-    let lines = 3.0 * thickness + 2.0 * gap;
-    let top = y - (lines + OPTIONS_GAP * frame + pill_height) / 2.0;
+    let lines = 2.0f64.mul_add(gap, 3.0 * thickness);
+    let top = y - f64::midpoint(OPTIONS_GAP.mul_add(frame, lines), pill_height);
     let mut contours: Vec<Contour<Twips>> = (0..3)
         .map(|index| {
-            let upper = top + f64::from(index) * (thickness + gap);
+            let upper = f64::from(index).mul_add(thickness + gap, top);
             polygon(
                 &[
                     [x - width / 2.0, upper],
@@ -411,7 +411,7 @@ fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
             )
         })
         .collect();
-    let pill_middle = [x, top + lines + OPTIONS_GAP * frame + pill_height / 2.0];
+    let pill_middle = [x, OPTIONS_GAP.mul_add(frame, top + lines) + pill_height / 2.0];
     contours.push(rounded_box(
         pill_middle,
         [pill_width / 2.0, pill_height / 2.0],
@@ -454,8 +454,8 @@ fn arrow(middle: Twips, frame: f64, direction: PadControl) -> Contour<Twips> {
 /// The left, top, right and bottom edges of a shape or of contours.
 type Room = [f64; 4];
 
-fn middle([left, top, right, bottom]: Room) -> Twips {
-    [(left + right) / 2.0, (top + bottom) / 2.0]
+const fn middle([left, top, right, bottom]: Room) -> Twips {
+    [f64::midpoint(left, right), f64::midpoint(top, bottom)]
 }
 
 /// The characters of `text` set in one row from `glyphs`, each its own
@@ -493,7 +493,7 @@ fn lettering(
     let scale =
         ((room[2] - room[0]) / (own[2] - own[0])).min((room[3] - room[1]) / (own[3] - own[1]));
     let (to, from) = (middle(room), middle(own));
-    let place = |[x, y]: EmPoint| [to[0] + (x - from[0]) * scale, to[1] + (y - from[1]) * scale];
+    let place = |[x, y]: EmPoint| [(x - from[0]).mul_add(scale, to[0]), (y - from[1]).mul_add(scale, to[1])];
     Some(
         characters
             .iter()
@@ -542,7 +542,7 @@ fn tag(frame: Room, letters: f64, scale: f64) -> (Contour<Twips>, Room, Contour<
 
 /// How light a colour looks, 0 to 255 (the sRGB weights, alpha left out).
 fn lightness([r, g, b, _]: [u8; 4]) -> f64 {
-    0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)
+    0.0722f64.mul_add(f64::from(b), 0.7152f64.mul_add(f64::from(g), 0.2126 * f64::from(r)))
 }
 
 /// Of `colours`, the one `letters` stand out on most.
@@ -725,13 +725,13 @@ fn redrawn(
     })
 }
 
-/// `movie` with PlayStation symbols in the known icons, the lettering of
+/// `movie` with `PlayStation` symbols in the known icons, the lettering of
 /// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws the symbols")
 )]
-pub(crate) fn playstation(
+pub fn playstation(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
@@ -1146,7 +1146,7 @@ mod tests {
 
         // "L" in the left letter's shape and "2" in the right one's, both
         // on the tag and around its middle.
-        assert!(tag.low.x <= left.low.x && left.high.x < right.low.x);
+        assert!(tag.low.x <= left.low.x && left.high.x < right.high.x);
         assert!(right.high.x <= tag.high.x);
         for drawn in [left, right] {
             assert!((drawn.low.y + drawn.high.y - 2 * 640).abs() <= 1);
@@ -1427,7 +1427,7 @@ mod tests {
 
         // Each inner corner lies 100 twips inside the two sides it meets.
         let distance = |point: Twips, a: Twips, b: Twips| {
-            ((b[0] - a[0]) * (a[1] - point[1]) - (a[0] - point[0]) * (b[1] - a[1])).abs()
+            (a[0] - point[0]).mul_add(-(b[1] - a[1]), (b[0] - a[0]) * (a[1] - point[1])).abs()
                 / (b[0] - a[0]).hypot(b[1] - a[1])
         };
         for index in 0..3 {

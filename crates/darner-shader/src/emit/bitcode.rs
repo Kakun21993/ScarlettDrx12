@@ -467,6 +467,11 @@ impl Module {
         }
     }
 
+    /// Looks up an already-declared function by name without allocating or building its type.
+    pub fn find_function(&self, name: &str) -> Option<V> {
+        self.func_ids.get(name).copied().map(V::Func)
+    }
+
     /// A function declaration (or `main` with `body`), found by name.
     pub fn function(&mut self, name: &str, ty: Ty, attr: Option<Attr>, body: bool) -> V {
         if let Some(&i) = self.func_ids.get(name) {

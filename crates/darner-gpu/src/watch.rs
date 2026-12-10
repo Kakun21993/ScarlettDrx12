@@ -4619,6 +4619,7 @@ pub(crate) fn landing_open_guards(at: usize, len: usize) {
 /// of the guards' lock; the writes that follow then find nothing to open.
 /// What it costs: a block opened ahead whose bytes turn out to need no write
 /// counts as written at its copy's next refresh, which copies it once more.
+#[allow(dead_code)]
 pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
     let ranges: Vec<(usize, usize)> = ranges.collect();
     for &(at, len) in &ranges {
@@ -5654,6 +5655,7 @@ impl Drop for KernelWrite {
 /// writing, absent, an alias, in the books alone), 3 some block is memory
 /// the guards do not keep (write-watched heaps, windows outside title
 /// memory, anything else).
+#[allow(dead_code)]
 pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if len == 0 {
         return 3;
@@ -5722,7 +5724,7 @@ pub fn kernel_write_begins(at: usize, len: usize) {
 /// `[at, at + len)` is done, whole or in part. The consumers that take the
 /// bytes at their own pace are told: told before the bytes are in, one that
 /// acts meanwhile takes them half written and nothing tells it again.
-pub fn kernel_wrote(at: usize, len: usize) {
+pub fn kernel_wrote(_at: usize, _len: usize) {
 }
 
 /// Since the last report: views of title memory mapped and the pages they

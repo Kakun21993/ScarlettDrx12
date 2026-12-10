@@ -111,7 +111,7 @@ pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     ui_pool_bytes_for_layout((3840, 2160), (w, h))
 }
 
-pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
+pub fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
     let surface_64k = |(width, height): (u32, u32)| -> u64 {
         u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
     };
@@ -384,25 +384,22 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     let differs = entries
         .iter()
         .find(|(_, f, ..)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
-    match differs {
-        Some((name, f, ..)) => tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva),
-        None => {
-            // SAFETY: the table is for this exact image (its hash), mapped at `base`, its
-            // entries compared above, and no title code runs yet. The alloc's detour goes
-            // first: alone it commits pages that are committed already.
-            let placed = entries.iter().all(|&(name, f, hook, original)| {
-                match unsafe { darner_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
-                        false
-                    }
+    if let Some((name, f, ..)) = differs { tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva) } else {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, its
+        // entries compared above, and no title code runs yet. The alloc's detour goes
+        // first: alone it commits pages that are committed already.
+        let placed = entries.iter().all(|&(name, f, hook, original)| {
+            match unsafe { darner_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                    false
                 }
-            });
-            if placed {
-                darner_hle::ported_wcdemand::arm(base + c.wc_heap_allocator);
-                tracing::debug!("hook: write-combined heap reserved, committed as the title allocates from it");
             }
+        });
+        if placed {
+            darner_hle::ported_wcdemand::arm(base + c.wc_heap_allocator);
+            tracing::debug!("hook: write-combined heap reserved, committed as the title allocates from it");
         }
     }
     // SAFETY (every patch below): the table is for this exact image (its
@@ -687,7 +684,6 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
                  streamed chunk is final (streamed chunks)",
                 f.rva
             );
-            return;
         }
     }
 }
@@ -715,7 +711,7 @@ fn pager_globals() -> &'static PagerGlobals {
 /// In place of `xmem_pager_init(window_size, pool_size)`: the arena of the
 /// layer's allocator, of the window's size (the prereserved window's, which
 /// overrides the argument as in the title's code), in the title's window's
-/// address range (XMem flags 0x21: from 4 GiB to 2^40), published as both
+/// address range (`XMem` flags 0x21: from 4 GiB to 2^40), published as both
 /// windows; no pool, no pool view, no queue. Beside it, by the same call,
 /// the range of the pieces' addresses (`darner_gpu::pieces`), of the
 /// same size: reserved, never backed. 0 if the windows are set already, or
@@ -769,7 +765,7 @@ extern "system" fn pager_free_map(_cmds: usize, map: *mut u8) {
 
 /// In place of `xmem_pager_span_encode(address, size)`: no span of pool
 /// pages, so every read names its destination by address.
-extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
+const extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
     0
 }
 
@@ -1108,7 +1104,7 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { darner_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
-                if std::ptr::eq(original, &POST_FRAME_TOKEN) {
+                if std::ptr::eq(original, &raw const POST_FRAME_TOKEN) {
                     darner_hle::dlss::render_thread_hooked();
                 }
             }
@@ -1171,7 +1167,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -1299,7 +1295,7 @@ static WATCHED_RINGS: [(AtomicUsize, AtomicUsize); 2] = [const { (AtomicUsize::n
 /// # Safety
 /// `resource` is a resource object the title passed to one of its
 /// functions, alive for the call.
-pub(crate) unsafe fn resource_at(resource: *const u8) -> darner_hle::wcheap::Resource {
+pub const unsafe fn resource_at(resource: *const u8) -> darner_hle::wcheap::Resource {
     // SAFETY: by the contract, the object's header.
     unsafe {
         let count = resource.add(8).cast::<u32>().read_unaligned() as usize;
@@ -1318,7 +1314,7 @@ pub(crate) unsafe fn resource_at(resource: *const u8) -> darner_hle::wcheap::Res
 /// # Safety
 /// `lock` is a lock the title passed to one of its functions, alive for
 /// the call; its resource, if not null, is alive too.
-pub(crate) unsafe fn lock_at(lock: *const u8) -> darner_hle::wcheap::Lock {
+pub unsafe fn lock_at(lock: *const u8) -> darner_hle::wcheap::Lock {
     // SAFETY: by the contract, the lock's 64 bytes and its resource.
     unsafe {
         let resource = lock.add(0x30).cast::<u64>().read_unaligned() as *const u8;
@@ -1393,8 +1389,8 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
     // SAFETY: the lock the title passed, alive for this call.
     let l = unsafe { lock_at(lock) };
     darner_hle::wcheap::unlocking(l);
-    let result = original(lock);
-    result
+    
+    original(lock)
 }
 
 /// In place of `gbuf_release(buffer)`: a buffer on borrowed memory is told
@@ -1597,7 +1593,7 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Maps the title's native upscaler mode pick using its capability byte and whether
 /// a PC upscaler (DLSS/FSR) is answering in this run.
-fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
+const fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
     if pc_upscaler_answers {
         if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
     } else if picked == 7 {
@@ -1609,12 +1605,12 @@ fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
 
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
 /// then where it picked the title's own upscaler (6) on a device that is
-/// not a Series S, FidelityFX (7) under the same condition on the caps as
+/// not a Series S, `FidelityFX` (7) under the same condition on the caps as
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
-/// (`darner_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// (`darner_gpu::dlss` `answers`). `FidelityFX` is then answered by that.
 /// When no PC upscaler answers (or the settings chose the title's own),
-/// a native Series S FidelityFX pick (7) falls back to the title's own
+/// a native Series S `FidelityFX` pick (7) falls back to the title's own
 /// TAA2 (6) so the console's un-translatable FSR4 shaders are not invoked.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
@@ -1639,7 +1635,7 @@ static VIEWPORTS: std::sync::OnceLock<(darner_game::hooks::Viewports, usize, u32
 /// title function does takes the block from that index. Slot 0 is another
 /// module's block: a write at a title offset there lands past its end, in
 /// whatever the heap put behind it.
-pub(crate) fn title_tls_block() -> usize {
+pub fn title_tls_block() -> usize {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
     unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
@@ -1696,7 +1692,7 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     true
 }
 
-/// The FidelityFX object's render size as it was.
+/// The `FidelityFX` object's render size as it was.
 static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// The frame reset's callback that sets the sizes, as it was.
@@ -1736,7 +1732,7 @@ extern "system" fn reset_sizes() {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
-    original()
+    original();
 }
 
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
@@ -1764,7 +1760,7 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
 }
 
 /// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
-/// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
+/// Series S falls back from `FidelityFX` (7) to the title's own TAA2 (6)
 /// when no PC upscaler is active (`DARNER_UPSCALER=off` or none ready).
 pub fn upscaler_mode_pick_only(base: usize, mode: &darner_game::hooks::UpscalerMode) -> bool {
     if PICK_MODE.load(Ordering::Acquire) != 0 {
@@ -1791,7 +1787,7 @@ pub fn upscaler_mode_pick_only(base: usize, mode: &darner_game::hooks::UpscalerM
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
-/// FidelityFX path is taken (`DARNER_UPSCALER`), and that path's render size;
+/// `FidelityFX` path is taken (`DARNER_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the
 /// title runs.
 pub fn upscaler_mode(base: usize, mode: &darner_game::hooks::UpscalerMode) -> bool {
@@ -2336,7 +2332,7 @@ extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
 #[cfg(feature = "diagnostics")]
 fn speech_prepared(which: &'static str, owner: usize, slot: usize, result: u32) {
     static LAST: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, usize), u32>>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = last.get_or_insert_with(Default::default).insert((which, owner), result);
     if before != Some(result) {
         tracing::debug!(

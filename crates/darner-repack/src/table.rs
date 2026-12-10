@@ -2,7 +2,7 @@
 //! texture packs (`.ttpf`, an `RDS5` chunk table followed by `ETPF`). Ported
 //! from the `texture_requests` table reader of the earlier `repack_gdeflate`
 //! example (VIctory-NVIDIA-scarlett, `crates/victory-formats/examples`), whose
-//! layout was cross-checked against SixNG's TTPF notes and the game's
+//! layout was cross-checked against `SixNG`'s TTPF notes and the game's
 //! requests in a Series S capture.
 //!
 //! Layout: `RDS5`, the number of rows (`u32`), and from offset 24 one 8-byte
@@ -12,7 +12,7 @@
 //! padding at the stored end `b >> 20`. A chunk's stored bytes run to the
 //! next chunk's stored offset less its padding, its decoded bytes to the
 //! next chunk's logical offset. Codec 0 is stored (nothing to convert), 8
-//! zlib, 1 and 3 to 7 BCPack of that kind (the request's option bits
+//! zlib, 1 and 3 to 7 `BCPack` of that kind (the request's option bits
 //! `codec << 1`); others refuse the archive. `ETPF` follows the table at the
 //! next 256-byte boundary after `0x10 + 8 * rows`.
 //!
@@ -31,7 +31,7 @@ use crate::{Range, ZLIB, read_at};
 const ROWS: std::ops::RangeInclusive<usize> = 2..=1_000_000;
 
 /// The decoded ranges of the texture pack at `path`.
-pub(crate) fn ranges(path: &Path) -> Result<Vec<Range>, String> {
+pub fn ranges(path: &Path) -> Result<Vec<Range>, String> {
     let file = File::open(path).map_err(|e| format!("opening: {e}"))?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     let mut header = [0u8; 24];
@@ -53,7 +53,7 @@ pub(crate) fn ranges(path: &Path) -> Result<Vec<Range>, String> {
 /// The ranges of a table's rows (after the first) in an archive of `size`.
 fn parse(table: &[u8], size: u64) -> Result<Vec<Range>, String> {
     let rows: Vec<(u64, u64, u32, u64)> = table
-        .chunks_exact(8)
+        .as_chunks::<8>().0.iter()
         .map(|row| (u32::from_le_bytes(row[..4].try_into().unwrap()), u32::from_le_bytes(row[4..].try_into().unwrap())))
         .take_while(|&(a, b)| a != 0 || b != 0)
         .map(|(a, b)| {

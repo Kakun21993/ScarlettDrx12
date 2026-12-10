@@ -32,7 +32,7 @@ const PARKED: Duration = Duration::from_millis(100);
 
 /// One line of the control channel.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(crate) enum Control {
+pub enum Control {
     /// `limit <percent>`: 1 to 100.
     Limit(usize),
     /// `pause`: no new work.
@@ -45,20 +45,20 @@ impl Control {
     /// The line that says it, without the newline.
     pub(crate) fn line(self) -> String {
         match self {
-            Control::Limit(p) => format!("limit {p}"),
-            Control::Pause => "pause".into(),
-            Control::Go => "go".into(),
+            Self::Limit(p) => format!("limit {p}"),
+            Self::Pause => "pause".into(),
+            Self::Go => "go".into(),
         }
     }
 
     /// Reads a line. Anything not understood is `None` (and is ignored by the listener).
-    pub(crate) fn parse(line: &str) -> Option<Control> {
+    pub(crate) fn parse(line: &str) -> Option<Self> {
         let mut words = line.split_whitespace();
         let command = words.next()?;
         let control = match command {
-            "pause" => Control::Pause,
-            "go" => Control::Go,
-            "limit" => Control::Limit(percent(words.next()?)?),
+            "pause" => Self::Pause,
+            "go" => Self::Go,
+            "limit" => Self::Limit(percent(words.next()?)?),
             _ => return None,
         };
         // No trailing words.
@@ -67,30 +67,30 @@ impl Control {
 }
 
 /// A percentage, `50` or `50%`: 1 to 100 (more is held to 100, 0 and anything else is not one).
-pub(crate) fn percent(text: &str) -> Option<usize> {
+pub fn percent(text: &str) -> Option<usize> {
     let n: usize = text.trim().trim_end_matches('%').trim().parse().ok()?;
     (n > 0).then_some(n.min(100))
 }
 
 /// The start preset, `DARNER_PRELOAD_LOAD`: 100 (no limit) when it is not set or not a percentage.
-pub(crate) fn start_percent() -> usize {
+pub fn start_percent() -> usize {
     std::env::var("DARNER_PRELOAD_LOAD").ok().and_then(|v| percent(&v)).unwrap_or(100)
 }
 
 /// How many of `threads` may work at `percent`: at least one, all at 100.
-pub(crate) fn slots(percent: usize, threads: usize) -> usize {
+pub fn slots(percent: usize, threads: usize) -> usize {
     (percent.clamp(1, 100) * threads).div_ceil(100).max(1)
 }
 
 /// The state the controls change.
-pub(crate) struct Gate {
+pub struct Gate {
     percent: AtomicUsize,
     paused: AtomicBool,
 }
 
 impl Gate {
     pub(crate) const fn new() -> Self {
-        Gate { percent: AtomicUsize::new(100), paused: AtomicBool::new(false) }
+        Self { percent: AtomicUsize::new(100), paused: AtomicBool::new(false) }
     }
 
     pub(crate) fn apply(&self, control: Control) {
@@ -117,14 +117,14 @@ impl Gate {
 static GATE: Gate = Gate::new();
 
 /// `DARNER_PRELOAD_CONTROLS=1`, read once.
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_PRELOAD_CONTROLS").is_some_and(|v| v == "1"))
 }
 
 /// Called by a worker thread (number `slot` from 0, of `threads` in its step) before it
 /// takes its next piece of work. Returns at once when the controls are off.
-pub(crate) fn wait_turn(slot: usize, threads: usize) {
+pub fn wait_turn(slot: usize, threads: usize) {
     if enabled() {
         GATE.wait(slot, threads);
     }
@@ -142,7 +142,7 @@ fn listen_to(gate: &Gate, input: impl BufRead) {
 
 /// `darner preload` calls it first: sets the start preset and starts reading stdin, when
 /// the controls are on.
-pub(crate) fn start() {
+pub fn start() {
     if !enabled() {
         return;
     }

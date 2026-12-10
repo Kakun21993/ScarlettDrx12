@@ -21,10 +21,12 @@ pub fn set_default_present_cap(width: u32, height: u32) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
     resolve(SELECTED.get().copied(), MAX_IMPLICIT.get().copied(), scene, overlays)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve(selected: Option<Size>, cap: Option<Size>, scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
     selected.unwrap_or_else(|| {
         let (w, h) = overlays.fold(scene, |(w, h), (x, y)| (w.max(x), h.max(y)));

@@ -76,7 +76,7 @@ static LIVE: OnceLock<Live> = OnceLock::new();
 
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
-fn element(by: By, k: usize, index: u8) -> usize {
+const fn element(by: By, k: usize, index: u8) -> usize {
     match by {
         By::Slot => index as usize + 1,
         By::Worker => index as usize,
@@ -85,7 +85,7 @@ fn element(by: By, k: usize, index: u8) -> usize {
 }
 
 /// The elements the build has in an array, and the elements it gets.
-fn elements(by: By, highest: u8) -> (usize, usize) {
+const fn elements(by: By, highest: u8) -> (usize, usize) {
     match by {
         By::Slot => (BUILT + 1, highest as usize + 2),
         By::Worker => (BUILT, highest as usize + 1),
@@ -95,7 +95,7 @@ fn elements(by: By, highest: u8) -> (usize, usize) {
 
 /// The bytes a moved array gets: every row where it is, and the last one
 /// as long as the highest element needs.
-fn room(t: &Table, highest: u8) -> usize {
+const fn room(t: &Table, highest: u8) -> usize {
     let (built, all) = elements(t.by, highest);
     t.len - built * t.stride + all * t.stride
 }
@@ -125,18 +125,18 @@ static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
+    if let Some(cells) = TRACK.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|map| map.get(&entry)) {
+        return &raw const cells[at];
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = TRACK.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
-    &cells[at]
+    &raw const cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        for cell in cells.iter() {
+    if let Some(cells) = TRACK.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|map| map.get(&entry)) {
+        for cell in *cells {
             cell.store(0, Ordering::Relaxed);
         }
     }
@@ -159,10 +159,10 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+    let known = SHADOW_VIEWS.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|map| map.get(&key).copied());
     let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+        let mut map = SHADOW_VIEWS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| std::ptr::from_mut::<View>(Box::leak(Box::new(View([0; 32])))) as usize)
     });
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);

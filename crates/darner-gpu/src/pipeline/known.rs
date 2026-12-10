@@ -28,8 +28,8 @@
 //! [`MAX_PENDING_BYTES`] is not written down that run.
 //! A first run with an empty book: 9,465 notes refused without it, none with it (A5).
 
-use std::collections::{HashSet, VecDeque};
-use darner_core::FastHashMap;
+use std::collections::VecDeque;
+use darner_core::{FastHashMap, FastHashSet};
 use std::ffi::CString;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -111,8 +111,8 @@ struct Book {
     aside: VecDeque<Noted>,
     /// Their record bytes, held to [`MAX_PENDING_BYTES`] apart from `pending_bytes`.
     aside_bytes: usize,
-    keys: HashSet<[u8; 16]>,
-    shaders: HashSet<[u8; 32]>,
+    keys: FastHashSet<[u8; 16]>,
+    shaders: FastHashSet<[u8; 32]>,
     /// Unwritten records, oldest first. The writer takes a batch out
     /// while doing I/O and puts any unwritten records back at the front.
     pending: VecDeque<Pending>,
@@ -136,8 +136,8 @@ impl Book {
             waiting: Vec::new(),
             aside: VecDeque::new(),
             aside_bytes: 0,
-            keys: HashSet::new(),
-            shaders: HashSet::new(),
+            keys: FastHashSet::default(),
+            shaders: FastHashSet::default(),
             pending: VecDeque::new(),
             pending_bytes: 0,
             jammed: [false; 2],
@@ -222,7 +222,7 @@ impl Book {
             let record = record_bytes(noted.shaders.len(), noted.state.as_deref());
             // (A container [`flush`] did not hash is hashed here, under the lock.)
             let hash_of =
-                |at: usize, shader: &Shader| noted.hashes.get(at).copied().unwrap_or_else(|| *blake3::hash(&shader.container).as_bytes());
+                |at: usize, shader: &Shader| noted.hashes.get(at).copied().unwrap_or(shader.full_hash);
             let queued = self.encode_with(noted.id, &noted.shaders, hash_of, noted.state.as_deref());
             if !queued && self.pending_bytes > 0 {
                 let back: Vec<Noted> = std::iter::once(noted).chain(rest).collect();
@@ -245,7 +245,7 @@ impl Book {
     /// containers neither the files nor the queue hold: false, with nothing
     /// queued or marked, if that would pass [`MAX_PENDING_BYTES`].
     fn encode(&mut self, id: [u8; 16], shaders: &[Arc<Shader>], state: Option<&[u8]>) -> bool {
-        self.encode_with(id, shaders, |_, shader| *blake3::hash(&shader.container).as_bytes(), state)
+        self.encode_with(id, shaders, |_, shader| shader.full_hash, state)
     }
 
     /// [`Book::encode`] with each container's hash from `hash_of` (its place
@@ -302,7 +302,7 @@ impl Book {
 
     /// The files were read: what waited is noted against them (put aside
     /// with `aside`, `DARNER_BOOK_SHARED=1`, for the book's thread to encode).
-    fn read(&mut self, keys: HashSet<[u8; 16]>, shaders: HashSet<[u8; 32]>, aside: bool) {
+    fn read(&mut self, keys: FastHashSet<[u8; 16]>, shaders: FastHashSet<[u8; 32]>, aside: bool) {
         self.keys.extend(keys);
         self.shaders.extend(shaders);
         self.loaded = true;
@@ -347,10 +347,10 @@ fn book() -> Option<&'static Mutex<Book>> {
 
 /// The keys and shaders in `dir`. Where a write handle is available, hold
 /// it through the scan and trim so an append cannot change the repair point.
-fn read(dir: &Path) -> (HashSet<[u8; 16]>, HashSet<[u8; 32]>) {
+fn read(dir: &Path) -> (FastHashSet<[u8; 16]>, FastHashSet<[u8; 32]>) {
     let _ = std::fs::create_dir_all(dir);
-    let mut keys = HashSet::new();
-    let mut shaders = HashSet::new();
+    let mut keys = FastHashSet::default();
+    let mut shaders = FastHashSet::default();
     let writers = [SHADERS, PIPELINES].map(|file| open_book_writer(&dir.join(file), false));
     let ends = [
         walk_shaders(dir, |_, hash, _, _| {
@@ -394,7 +394,7 @@ fn note_in(book: &Mutex<Book>, key: &str, shaders: &[Arc<Shader>], graphics: Opt
         *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
     }
     let state = graphics.map(|g| {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(256);
         g.put(&mut bytes);
         bytes
     });
@@ -496,7 +496,7 @@ fn flush(book: &Mutex<Book>) {
 /// [`Book::take_aside`] handed out (those not hashed yet).
 fn hash_taken(taken: &mut [Noted]) {
     for noted in taken.iter_mut().filter(|noted| noted.hashes.is_empty()) {
-        noted.hashes = noted.shaders.iter().map(|s| *blake3::hash(&s.container).as_bytes()).collect();
+        noted.hashes = noted.shaders.iter().map(|s| s.full_hash).collect();
     }
 }
 
@@ -671,6 +671,7 @@ pub fn fingerprint() -> String {
     h.update(&crate::shader_cache::translation());
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
+        h.update(&host.adapter_hardware_id());
     }
     h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
@@ -686,6 +687,7 @@ pub fn made_for() -> String {
     h.update(b"by name\n");
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
+        h.update(&host.adapter_hardware_id());
     }
     h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
@@ -733,8 +735,16 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
                         (t..entries.len())
                             .step_by(threads)
                             .map(|i| {
-                                let name = parse(&entries[i], &mut read)
-                                    .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()));
+                                let name = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    parse(&entries[i], &mut read)
+                                        .and_then(|(shaders, g)| HostPipeline::name_of(&shaders, g.as_deref()))
+                                })) {
+                                    Ok(name) => name,
+                                    Err(_) => {
+                                        tracing::warn!(index = i, "skipping pipeline that panicked while naming");
+                                        None
+                                    }
+                                };
                                 (i, name)
                             })
                             .collect()
@@ -786,7 +796,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     });
     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let mut file = BufReader::with_capacity(64 << 10, file);
-    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let wanted: FastHashSet<usize> = which.iter().copied().collect();
     let mut entries = FastHashMap::default();
     if walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
@@ -804,9 +814,16 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
+        let made = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parse(entry, &mut read)
+                .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+        })) {
+            Ok(built) => built.is_some(),
+            Err(_) => {
+                tracing::warn!(index = *n, "skipping pipeline that panicked during creation");
+                false
+            }
+        };
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
 }
@@ -814,7 +831,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
 /// The shaders and graphics states of the pipelines known in `dir` whose keys
 /// `wanted` holds (as the early list writes them), in the file's order.
 #[allow(clippy::type_complexity)]
-pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+pub(super) fn recipes(dir: &Path, wanted: &FastHashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut places = FastHashMap::default();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -1187,8 +1204,8 @@ mod tests {
             waiting: Vec::new(),
             aside: VecDeque::new(),
             aside_bytes: 0,
-            keys: HashSet::new(),
-            shaders: HashSet::new(),
+            keys: FastHashSet::default(),
+            shaders: FastHashSet::default(),
             pending,
             pending_bytes,
             jammed: [false; 2],
@@ -1265,7 +1282,7 @@ mod tests {
         assert_eq!(book.pending_bytes, MAX_PENDING_BYTES);
         assert!(book.keys.is_empty() && book.shaders.is_empty());
 
-        book.read(HashSet::new(), HashSet::new(), false);
+        book.read(FastHashSet::default(), FastHashSet::default(), false);
         assert!(book.waiting.is_empty());
         assert_eq!(book.pending_bytes, book.pending[0].shaders.len() + book.pending[0].pipeline.len());
     }
@@ -1474,7 +1491,7 @@ mod tests {
         for (n, s) in shaders.iter().enumerate() {
             copied.note(id_of(n), std::slice::from_ref(s), None);
         }
-        copied.read(HashSet::new(), HashSet::new(), false);
+        copied.read(FastHashSet::default(), FastHashSet::default(), false);
         // 64 MiB holds 63 records of 1 MiB + 37 + 55 bytes.
         assert_eq!(copied.keys.len(), 63, "copied at the reading, the queue fills");
         assert_eq!(copied.pending_bytes, 63 * ((1 << 20) + 37 + 55));
@@ -1486,7 +1503,7 @@ mod tests {
             for (n, s) in shaders.iter().enumerate() {
                 b.put_aside(id_of(n), std::slice::from_ref(s), None);
             }
-            b.read(HashSet::new(), HashSet::new(), true);
+            b.read(FastHashSet::default(), FastHashSet::default(), true);
             assert_eq!((b.keys.len(), b.aside.len()), (80, 80));
             assert!(b.pending.is_empty(), "nothing hashed or copied yet");
         }
@@ -1508,7 +1525,7 @@ mod tests {
         let a = super::super::shader("pixel", b"known aside a");
         let b = super::super::shader("vertex", b"known aside b");
         let mut book = Book::new(PathBuf::new());
-        book.read(HashSet::new(), HashSet::new(), true);
+        book.read(FastHashSet::default(), FastHashSet::default(), true);
         book.put_aside([4; 16], &[a.clone(), b.clone()], Some(vec![1, 2, 3]));
         book.put_aside([4; 16], &[a.clone(), b.clone()], Some(vec![1, 2, 3]));
         assert!(book.pending.is_empty() && book.shaders.is_empty(), "nothing hashed or queued for the files");
@@ -1522,7 +1539,7 @@ mod tests {
     fn put_aside_refuses_past_the_aside_cap() {
         let a = super::super::shader("pixel", b"known aside cap");
         let mut book = Book::new(PathBuf::new());
-        book.read(HashSet::new(), HashSet::new(), true);
+        book.read(FastHashSet::default(), FastHashSet::default(), true);
         let record = record_bytes(1, None);
         book.aside_bytes = MAX_PENDING_BYTES - record + 1;
         book.put_aside([7; 16], std::slice::from_ref(&a), None);
@@ -1538,11 +1555,11 @@ mod tests {
         let a = super::super::shader("pixel", b"known same a");
         let b = super::super::shader("pixel", b"known same b");
         let mut noted = Book::new(PathBuf::new());
-        noted.read(HashSet::new(), HashSet::new(), false);
+        noted.read(FastHashSet::default(), FastHashSet::default(), false);
         noted.note([5; 16], &[a.clone(), b.clone()], Some(&[9]));
         noted.note([6; 16], std::slice::from_ref(&b), None);
         let mut aside = Book::new(PathBuf::new());
-        aside.read(HashSet::new(), HashSet::new(), true);
+        aside.read(FastHashSet::default(), FastHashSet::default(), true);
         aside.put_aside([5; 16], &[a.clone(), b.clone()], Some(vec![9]));
         aside.put_aside([6; 16], std::slice::from_ref(&b), None);
         assert_eq!(queue_a_slice(&mut aside), (2, true), "both in one slice");
@@ -1557,7 +1574,7 @@ mod tests {
     fn take_aside_hands_out_a_slice_and_leaves_the_rest() {
         let shaders: Vec<_> = (0..10).map(|n| big_shader(100 + n, 1 << 20)).collect();
         let mut book = Book::new(PathBuf::new());
-        book.read(HashSet::new(), HashSet::new(), true);
+        book.read(FastHashSet::default(), FastHashSet::default(), true);
         for (n, s) in shaders.iter().enumerate() {
             book.put_aside(id_of(100 + n), std::slice::from_ref(s), None);
         }
@@ -1572,7 +1589,7 @@ mod tests {
     fn a_slice_the_queue_has_no_room_for_goes_back_in_order() {
         let shaders: Vec<_> = (0..3u8).map(|n| super::super::shader("pixel", &[b'q', n, 7, 7])).collect();
         let mut book = Book::new(PathBuf::new());
-        book.read(HashSet::new(), HashSet::new(), true);
+        book.read(FastHashSet::default(), FastHashSet::default(), true);
         for (n, s) in shaders.iter().enumerate() {
             book.put_aside(id_of(300 + n), std::slice::from_ref(s), None);
         }
@@ -1589,12 +1606,12 @@ mod tests {
         // 65 containers of 1 MiB in one pipeline: more than MAX_PENDING_BYTES alone.
         let shaders: Vec<_> = (0..65).map(|n| big_shader(n, 1 << 20)).collect();
         let mut noted = Book::new(PathBuf::new());
-        noted.read(HashSet::new(), HashSet::new(), false);
+        noted.read(FastHashSet::default(), FastHashSet::default(), false);
         noted.note([8; 16], &shaders, None);
         assert!(noted.pending.is_empty() && !noted.keys.contains(&[8; 16]));
 
         let mut book = Book::new(PathBuf::new());
-        book.read(HashSet::new(), HashSet::new(), true);
+        book.read(FastHashSet::default(), FastHashSet::default(), true);
         book.put_aside([8; 16], &shaders, None);
         assert_eq!(book.aside.len(), 1, "its record alone fits the aside queue");
         assert_eq!(queue_a_slice(&mut book), (1, true), "dropped, not kept at the head");
@@ -1611,7 +1628,7 @@ mod tests {
         let book = Mutex::new(Book::new(dir.clone()));
         {
             let mut b = book.lock().unwrap();
-            b.read(HashSet::new(), HashSet::new(), true);
+            b.read(FastHashSet::default(), FastHashSet::default(), true);
             for (n, s) in shaders.iter().enumerate() {
                 b.put_aside(id_of(200 + n), std::slice::from_ref(s), None);
             }

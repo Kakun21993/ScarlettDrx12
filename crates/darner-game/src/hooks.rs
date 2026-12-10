@@ -182,7 +182,7 @@ pub struct StreamedChunks {
 /// the size (four bytes), +0x30 the resource, +0x3C the mode (a byte: 1
 /// read, 2 write, 3 read-write, 4 discard, 5 no-overwrite). The buffer
 /// (`rage_gpu_buffer`): +8 the count (four bytes), +0xC the stride (low 12
-/// bits of two bytes), +0x10 mem_flags (two bytes: cpu_kind in bits 0-1,
+/// bits of two bytes), +0x10 `mem_flags` (two bytes: `cpu_kind` in bits 0-1,
 /// bit 2 memory it owns, & 0x1F80 is 0x980 for a texture), +0x18 the
 /// memory.
 #[derive(Debug, Clone, Copy)]
@@ -196,7 +196,7 @@ pub struct WcHeapWrites {
     /// the lock failed (the caller zeroed the lock).
     pub unlock: Function,
     /// `gbuf_release_parts(parts)`: gives a buffer's memory back (+0x18,
-    /// the memory if the buffer owns it, else 0; +0x10 cpu_kind, a byte).
+    /// the memory if the buffer owns it, else 0; +0x10 `cpu_kind`, a byte).
     pub release: Function,
     /// `gbuf_ring_fill(ring, flags, factory) -> bool` (a byte): makes the
     /// ring's two or three members through `factory->make`, synchronously
@@ -251,7 +251,7 @@ pub struct WcHeapWrites {
     pub object_rings: [Function; 1],
     /// `gbuf_release(buf)`: what a buffer object's destructor calls while
     /// its memory or resource is set; passes `gbuf_release_parts` the
-    /// memory only when the buffer allocated it (mem_flags bit 2), so a
+    /// memory only when the buffer allocated it (`mem_flags` bit 2), so a
     /// buffer on borrowed memory is named here only.
     pub buffer_release: Function,
     /// The rings and the thread state of the open-lock diagnostic.
@@ -345,14 +345,14 @@ pub struct Capacities {
 /// The title's pick of its upscaler (`DARNER_UPSCALER`, `darner_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
-    /// `frame_upscaler_pick_mode() -> u32`: 7 (FidelityFX) when the device
+    /// `frame_upscaler_pick_mode() -> u32`: 7 (`FidelityFX`) when the device
     /// class is 6 (a Series S) and the caps have 0x40, else 6 (the title's
     /// own temporal upscaler). It fills the caps on first use.
     pub pick: Function,
     /// Offset in the image of `g_frame_upscaler_caps` (a byte is enough).
     pub caps: usize,
     /// `frame_upscaler_fsr_render_size(fsr, *width, *height, output width,
-    /// output height)`, the FidelityFX object's render size: the output
+    /// output height)`, the `FidelityFX` object's render size: the output
     /// size times 0.6667 when the device class is 6, times 1.0 otherwise.
     pub render_size: Function,
     /// `frame_reset_cb_output_render_size()`, the frame reset's callback
@@ -1162,28 +1162,28 @@ pub struct RangeAllocator {
 /// output (`apps/darner` `audio_lock.rs`; also `hooks.rs` `audio_mix_unlock`).
 /// Ported from the port source (GPL-3.0-or-later, `AudioMixUnlock`).
 ///
-/// `aud_mix_output_streams_q(manager, params)` (title+0x526_7720) takes
+/// `aud_mix_output_streams_q(manager, params)` (`title+0x526_7720`) takes
 /// the stream manager's lock (`manager+0`, a recursive lock of the title's)
 /// and, when the manager has no output stream (`manager+0x52C` is 0),
 /// returns at once without giving it back. It is the engine's vtable
-/// +0x80 (`aud_engine_mix_q`, title+0x526_7350), which every engine update
-/// (`aud_engine_update_q`, title+0x6D_8DA0, run on a job worker) calls
+/// +0x80 (`aud_engine_mix_q`, `title+0x526_7350`), which every engine update
+/// (`aud_engine_update_q`, `title+0x6D_8DA0`, run on a job worker) calls
 /// last; the output setup also calls it to prefill, once the streams
 /// exist. The manager has no stream when the title's setup of the default
-/// playback device failed (`aud_engine_init_devices_q`, title+0x43A_EA20:
+/// playback device failed (`aud_engine_init_devices_q`, `title+0x43A_EA20`:
 /// the endpoint enumeration, then `ISpatialAudioClient` and its render
 /// stream, all the host's own COM): the engine then runs in its mode
 /// without an output (`aud_engine_set_no_output_q(engine, on)`,
-/// title+0x5A6_5430, `engine+0x3CDF9`). Its first update leaves the lock
-/// held by the job worker, the audio thread (title+0x1E9_5040) waits for it
+/// `title+0x5A6_5430`, `engine+0x3CDF9`). Its first update leaves the lock
+/// held by the job worker, the audio thread (`title+0x1E9_5040`) waits for it
 /// forever on its next pass, nothing empties the effect command buffers the
 /// game thread fills each tick, and the title breaks in
-/// `aud_cmdbuf_write_q` (title+0x4DC_BC9D) once one is full, about 15 s in
+/// `aud_cmdbuf_write_q` (`title+0x4DC_BC9D`) once one is full, about 15 s in
 /// (frame 82). On the console the setup does not fail, so the path is not
 /// taken. The early return is pointed at the function's own unlocking
 /// exit, which ends the same way otherwise: the title then runs, without
 /// sound, and the layer says so when it enters that mode. Whether sound
-/// comes back is up to the title: its recovery thread (title+0x1DA_8740)
+/// comes back is up to the title: its recovery thread (`title+0x1DA_8740`)
 /// sets the outputs up again on a device change and leaves the mode when
 /// the setup had failed at init; entered from the audio loop (no render
 /// endpoint), nothing seen leaves it until the title restarts. The mode is
@@ -1216,6 +1216,7 @@ pub struct AudioMixUnlock {
 impl AudioMixUnlock {
     /// The `je rel32` that goes to [`Self::tail`] in place of
     /// [`Self::bytes`]; `None` if the distance does not fit.
+    #[must_use]
     pub fn patched(&self) -> Option<[u8; 6]> {
         let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
         let mut code = [0x0F, 0x84, 0, 0, 0, 0];
@@ -1394,7 +1395,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     console_places: {
-        use darner_loader::{ConsoleKind::*, ConsolePlace as P};
+        use darner_loader::{ConsoleKind::{Insertq, ClzeroLoop, MonitorxMov, MwaitxMov}, ConsolePlace as P};
         &[
             // insertq xmm9, xmm7, 8, 0 / xmm11, xmm12, 16, 16 / xmm0, xmm1, 16, 16.
             P { rva: 0x27_C8F2, kind: Insertq, bytes: &[0xF2, 0x44, 0x0F, 0x78, 0xCF, 0x08, 0x00] },
@@ -2203,6 +2204,7 @@ pub struct FirstPerson {
 
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
+#[must_use]
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
 }
@@ -2228,6 +2230,7 @@ pub struct Check {
 
 impl Check {
     /// The one line `DARNER_HOOKS_CHECK` logs.
+    #[must_use]
     pub fn line(&self) -> String {
         let mut line = format!("{} hooks, {} matching", self.total, self.matching);
         if !self.mismatched.is_empty() {
@@ -2268,6 +2271,7 @@ impl Hooks {
     /// Every place of the table whose bytes in the image are known, with
     /// them: function entries, calls, rewritten instructions, the
     /// alignments and the constants the tables name by value.
+    #[must_use]
     pub fn signatures(&self) -> Vec<Signature> {
         let mut c = Collect(Vec::new());
         if let Some(p) = &self.pieces {
@@ -2615,12 +2619,12 @@ mod tests {
         for h in HOOKS {
             let Some(p) = h.audio_mix_unlock else { continue };
             let next = p.rva as i64 + 6;
-            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            let old = i64::from(i32::from_le_bytes(p.bytes[2..].try_into().unwrap()));
             assert_eq!(p.bytes[..2], [0x0F, 0x84], "a je rel32");
             assert!(next + old > p.tail as i64, "the plain epilogue follows the unlocking exit");
             let new = p.patched().expect("in reach");
             assert_eq!(new[..2], [0x0F, 0x84]);
-            let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
+            let rel = i64::from(i32::from_le_bytes(new[2..].try_into().unwrap()));
             assert_eq!(next + rel, p.tail as i64);
         }
         let p = hooks(BUILD_HASH).and_then(|h| h.audio_mix_unlock).expect("the build's entry");
@@ -2633,7 +2637,7 @@ mod tests {
     #[test]
     fn the_record_guard_places_hang_together() {
         let r = hooks(BUILD_HASH).and_then(|h| h.record_set_guard).expect("the build's entry");
-        let rel = i32::from_le_bytes(r.pusher_call.bytes[1..].try_into().unwrap()) as i64;
+        let rel = i64::from(i32::from_le_bytes(r.pusher_call.bytes[1..].try_into().unwrap()));
         assert_eq!(r.pusher_call.bytes[0], 0xE8);
         assert_eq!((r.pusher_call.rva + 5) as i64 + rel, r.pusher.rva as i64);
         assert_eq!(r.pusher_body.rva, r.pusher.rva + r.pusher.entry.len());
@@ -2652,7 +2656,7 @@ mod tests {
         let p = h.audio_mix_unlock.unwrap();
         let jump = p.tail_bytes.len() - 5;
         assert_eq!(p.tail_bytes[jump], 0xE9);
-        let rel = i32::from_le_bytes(p.tail_bytes[jump + 1..].try_into().unwrap()) as i64;
+        let rel = i64::from(i32::from_le_bytes(p.tail_bytes[jump + 1..].try_into().unwrap()));
         let target = (p.tail + p.tail_bytes.len()) as i64 + rel;
         assert_eq!(target, h.range_allocator.unwrap().unlock as i64);
     }

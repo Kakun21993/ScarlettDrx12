@@ -53,7 +53,7 @@ fn after(rest: &[usize], ended: bool, at: Option<usize>) -> After {
 /// Processes in a row that ended without a pipeline made, after one that made `made` and
 /// ended between pipelines (`After::Again`): one that made progress is no failed start, and
 /// the count begins again.
-fn failed_in_a_row(before: u32, made: usize) -> u32 {
+const fn failed_in_a_row(before: u32, made: usize) -> u32 {
     if made > 0 { 0 } else { before + 1 }
 }
 
@@ -241,7 +241,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         let (a, b) = (schedule::slow_first(head, |&n| ms.get(keys[n].as_str()).copied()), schedule::slow_first(tail, |&n| ms.get(keys[n].as_str()).copied()));
         println!("DARNER_PRELOAD_SCHEDULE: {a} early and {b} other pipelines of known time go first, longest first");
     }
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let name_jobs = jobs.unwrap_or(cores).max(1);
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     let naming = Instant::now();
@@ -261,6 +261,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         all.len()
     );
     let total = all.len();
+    if total == 0 {
+        println!(
+            "pipeline cache is already warm ({reused} cached, 0 delta to make); skipping worker spin-up"
+        );
+        return Ok(());
+    }
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -355,7 +361,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 });
             }
         });
-        let answered = answered.into_inner().unwrap_or_else(|e| e.into_inner());
+        let answered = answered.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = todo.len();
         todo.retain(|n| !answered.contains(n));
         if todo.is_empty() {
@@ -370,7 +376,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         }
         println!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1);
     }
-    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
@@ -385,7 +391,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     // Only after the workers are gone: this process is the library's one writer.
     if shared {
-        let mut made = made.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut made = made.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         made.sort_unstable();
         if !made.is_empty() {
             fill_library(&dir, &names, &marks, &made, &done_out)?;
@@ -409,7 +415,7 @@ fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> P
 
 /// `DARNER_WARM_SHARED=1`: `warm --used` stores what it makes in the host pipeline library
 /// (`host-pipelines.bin`) and marks it done without the program's path (default: off).
-pub(crate) fn shared_on() -> bool {
+pub fn shared_on() -> bool {
     std::env::var_os("DARNER_WARM_SHARED").is_some_and(|v| v == "1")
 }
 
@@ -446,7 +452,7 @@ struct Throttle {
 }
 
 impl Throttle {
-    fn new(began: Instant, total: usize) -> Self {
+    const fn new(began: Instant, total: usize) -> Self {
         Self { began, total, last: Mutex::new((0, 0)) }
     }
 
@@ -533,7 +539,7 @@ fn fill_library(
 }
 
 fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
-    let requested = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3);
+    let requested = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get) * 2 / 3);
     requested.max(1).min(pipelines)
 }
 
@@ -565,7 +571,7 @@ fn spawn_library_worker<'scope, 'env>(
 /// whole file (1 to 2 GB once warm) however few pipelines were added, so a time bounds the
 /// writing, where a count would write the same file more often through the quick pipelines.
 /// Anything that is not a whole number of seconds, and 0, is off; less than 30 is 30.
-pub(crate) fn save_every_from(value: Option<&str>) -> Option<Duration> {
+pub fn save_every_from(value: Option<&str>) -> Option<Duration> {
     const LEAST_S: u64 = 30;
     let s: u64 = value?.trim().parse().ok()?;
     (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
@@ -622,6 +628,32 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if all.is_empty() {
+        println!("0 of 0 in the pipeline library in 0 s");
+        return Ok(());
+    }
+    let (_, card) = fingerprint();
+    let marks = mark_fingerprint(&known::made_for(), &program(), &card, false);
+    let mut manifest_hash = blake3::Hasher::new();
+    manifest_hash.update(marks.as_bytes());
+    manifest_hash.update(&(all.len() as u64).to_le_bytes());
+    for &n in &all {
+        manifest_hash.update(keys[n].as_bytes());
+        manifest_hash.update(b"\n");
+    }
+    let manifest = format!("v1 {} {}\n", all.len(), manifest_hash.finalize().to_hex());
+    let lib_root = library_folder(&dir, std::env::var_os("DARNER_LIBRARY_DIR"));
+    let manifest_path = dir.join("library-warm.txt");
+    if library_file_exists(&lib_root)
+        && std::fs::read_to_string(&manifest_path).ok().as_deref() == Some(manifest.as_str())
+    {
+        println!(
+            "{} of {} in the pipeline library in 0 s (already warm)",
+            all.len(),
+            all.len()
+        );
+        return Ok(());
+    }
     // `DARNER_PRELOAD_SCHEDULE=1`: the longest recorded first, and chunks handed out as threads
     // free up, in place of the stripes below.
     let queue = schedule::on().then(|| {
@@ -675,6 +707,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     })?;
     println!("saving the pipeline library");
     known::keep_preloaded_library().context("saving the preloaded host pipeline library")?;
+    write_atomic(&manifest_path, manifest.as_bytes());
     println!(
         "{} of {} in the pipeline library in {:.0} s",
         made.load(Ordering::Relaxed),
@@ -682,6 +715,40 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         began.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+fn library_file_exists(dir: &Path) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            library_file_exists(&entry.path())
+        } else {
+            entry.file_name().to_string_lossy().starts_with(LIBRARY_FILE)
+                && entry.metadata().is_ok_and(|m| m.len() > 0)
+        }
+    })
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("library-warm");
+    for _ in 0..32 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(mut file) => {
+                if file.write_all(bytes).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+                    return;
+                }
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 /// Wait until the output reader finishes or the worker goes silent.
@@ -698,7 +765,7 @@ fn watchdog_hung(heard: &Mutex<Instant>, over: &AtomicBool, tick: Duration, long
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Has a process make `these`; how many it made, how it ended if not well,
@@ -794,7 +861,7 @@ fn run_child(
     });
     let status = lock(&process).wait();
     let tail = capture.as_mut().and_then(stderr::Capture::finish);
-    if status.as_ref().is_ok_and(|s| s.success()) {
+    if status.as_ref().is_ok_and(std::process::ExitStatus::success) {
         return (count, None, None);
     }
     let why = if hung.load(Ordering::Relaxed) {
@@ -1054,7 +1121,7 @@ mod tests {
         // The value as it was made before DARNER_WARM_SHARED existed.
         let mut h = blake3::Hasher::new();
         h.update(b"base");
-        h.update(r"e:\a\darner.exe".as_bytes());
+        h.update(br"e:\a\darner.exe");
         h.update(b"card");
         assert_eq!(a, h.finalize().to_hex()[..16].to_owned());
     }

@@ -76,14 +76,15 @@ pub enum Class {
 pub const CLASSES: [Class; 6] = [Class::Blas, Class::Vertices, Class::MeshTable, Class::Buffer, Class::Texture, Class::Structured];
 
 impl Class {
-    pub fn name(self) -> &'static str {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
-            Class::Blas => "accel",
-            Class::Vertices => "vertices",
-            Class::MeshTable => "mesh 2nd",
-            Class::Buffer => "buffers",
-            Class::Texture => "textures",
-            Class::Structured => "0DRP",
+            Self::Blas => "accel",
+            Self::Vertices => "vertices",
+            Self::MeshTable => "mesh 2nd",
+            Self::Buffer => "buffers",
+            Self::Texture => "textures",
+            Self::Structured => "0DRP",
         }
     }
 }
@@ -102,7 +103,7 @@ pub struct Part {
     pub word: u32,
 }
 
-fn u16_at(b: &[u8], at: usize) -> u16 {
+const fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -173,6 +174,7 @@ fn record(system: &[u8], at: usize, graphics: u64) -> Option<Part> {
 
 /// Every allocation of a resource's graphics part (`graphics` bytes) that
 /// its `system` part describes, in the order found.
+#[must_use]
 pub fn parts(system: &[u8], graphics: u64) -> Vec<Part> {
     if graphics == 0 {
         return Vec::new();
@@ -207,6 +209,7 @@ pub struct Cover {
     pub overlap: u64,
 }
 
+#[must_use]
 pub fn cover(parts: &[Part]) -> Cover {
     let mut spans: Vec<(u64, u64)> = parts.iter().map(|p| (p.offset, p.offset + p.bytes)).collect();
     spans.sort_unstable();

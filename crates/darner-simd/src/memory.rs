@@ -69,10 +69,12 @@ fn verified(kernel: &'static str, got: usize, want: usize) -> usize {
 
 /// The references, a byte at a time.
 pub mod scalar {
+    #[must_use]
     pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
         a.iter().zip(b).take_while(|(x, y)| x == y).count()
     }
 
+    #[must_use]
     pub fn differing_prefix(a: &[u8], b: &[u8]) -> usize {
         a.iter().zip(b).take_while(|(x, y)| x != y).count()
     }
@@ -157,6 +159,7 @@ mod avx2 {
 
 /// The vector kernels where this processor has them, for differential tests.
 #[doc(hidden)]
+#[must_use]
 pub fn vector_kernels() -> Option<ByteKernels> {
     #[cfg(target_arch = "x86_64")]
     if crate::cpu().avx2 {

@@ -1,5 +1,5 @@
 //! Ranges from an archive entry table made outside Darner without the game
-//! running (OpenRAGE's RPF9 reader, run by a local `asset_audit` example):
+//! running (`OpenRAGE`'s RPF9 reader, run by a local `asset_audit` example):
 //! a tab-separated file whose `C` lines name one compressed chunk each:
 //! `C`, the archive's path under the game's folder (`/` between folders),
 //! the member, the chunk's number, its start in the archive file, stored
@@ -7,7 +7,7 @@
 //! kinds are left out, as are chunks not zlib or encrypted.
 //!
 //! `shortcut:` this is a table file rather than a reader of RPF9 archives,
-//! as OpenRAGE is GPL-3.0-only and this repository GPL-3.0-or-later: no
+//! as `OpenRAGE` is GPL-3.0-only and this repository GPL-3.0-or-later: no
 //! code of it is copied here. Whether the game asks for each chunk as one
 //! request (its key) is not checked: a chunk asked for in another cut is
 //! converted to no use.
@@ -21,7 +21,7 @@ use crate::{Range, ZLIB};
 
 /// The zlib chunks of an entry table by archive path, and the lines left
 /// out (not zlib, or encrypted).
-pub(crate) fn parse(reader: impl BufRead) -> Result<(BTreeMap<String, BTreeSet<Range>>, u64)> {
+pub fn parse(reader: impl BufRead) -> Result<(BTreeMap<String, BTreeSet<Range>>, u64)> {
     let mut files: BTreeMap<String, BTreeSet<Range>> = BTreeMap::new();
     let mut left_out = 0;
     for (n, line) in reader.lines().enumerate() {

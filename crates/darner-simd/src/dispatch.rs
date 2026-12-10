@@ -68,12 +68,12 @@ pub enum Refused {
 impl SimdConfig {
     /// The configuration `get` (an environment) and `cpu` give, with what
     /// had to be refused.
-    pub fn read(cpu: CpuFeatures, get: impl Fn(&str) -> Option<String>) -> (SimdConfig, Vec<Refused>) {
+    pub fn read(cpu: CpuFeatures, get: impl Fn(&str) -> Option<String>) -> (Self, Vec<Refused>) {
         let mut refused = Vec::new();
         let toggled = |name: &str| get(name).is_none_or(|v| v != "0");
         let asked_for = |name: &str| get(name).is_some_and(|v| v == "1");
         let asked = match get("DARNER_SIMD").as_deref().map(str::trim) {
-            None | Some("") | Some("auto") => SimdMode::Auto,
+            None | Some("" | "auto") => SimdMode::Auto,
             Some("baseline") => SimdMode::Baseline,
             Some("avx2") => SimdMode::Avx2,
             Some(other) => {
@@ -95,7 +95,7 @@ impl SimdConfig {
         if fma && !cpu.fma {
             refused.push(Refused::NoFma);
         }
-        let config = SimdConfig {
+        let config = Self {
             asked,
             vector,
             memory: vector && toggled("DARNER_SIMD_MEMORY"),
@@ -108,7 +108,8 @@ impl SimdConfig {
     }
 
     /// Whether `subsystem` runs its vector kernels.
-    pub fn enabled(&self, subsystem: Subsystem) -> bool {
+    #[must_use]
+    pub const fn enabled(&self, subsystem: Subsystem) -> bool {
         match subsystem {
             Subsystem::Memory => self.memory,
             Subsystem::Audio => self.audio,
@@ -125,7 +126,7 @@ pub fn config() -> &'static SimdConfig {
         for refusal in &refused {
             match refusal {
                 Refused::UnknownMode(mode) => {
-                    tracing::warn!(mode = %mode, "DARNER_SIMD is auto, baseline or avx2; running auto")
+                    tracing::warn!(mode = %mode, "DARNER_SIMD is auto, baseline or avx2; running auto");
                 }
                 Refused::NoAvx2 => tracing::warn!("DARNER_SIMD=avx2, but the processor has no AVX2; running the baseline"),
                 Refused::NoFma => tracing::warn!("DARNER_SIMD_FMA=1, but the processor has no FMA; not fusing"),
@@ -146,6 +147,7 @@ pub fn config() -> &'static SimdConfig {
 }
 
 /// Whether `subsystem` runs its vector kernels in this process.
+#[must_use]
 pub fn enabled(subsystem: Subsystem) -> bool {
     config().enabled(subsystem)
 }

@@ -187,6 +187,13 @@ pub(crate) fn enhance_anisotropy(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC
     enhance_anisotropy_with(desc, aniso_floor())
 }
 
+fn is_repeating_address(mode: D3D12_TEXTURE_ADDRESS_MODE) -> bool {
+    matches!(
+        mode,
+        D3D12_TEXTURE_ADDRESS_MODE_WRAP | D3D12_TEXTURE_ADDRESS_MODE_MIRROR
+    )
+}
+
 fn enhance_anisotropy_with(mut desc: D3D12_SAMPLER_DESC, floor: u32) -> D3D12_SAMPLER_DESC {
     if floor <= 1 {
         return desc;
@@ -199,7 +206,10 @@ fn enhance_anisotropy_with(mut desc: D3D12_SAMPLER_DESC, floor: u32) -> D3D12_SA
         return desc;
     }
     let floor = floor.clamp(1, 16);
-    if desc.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR {
+    if desc.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR
+        && is_repeating_address(desc.AddressU)
+        && is_repeating_address(desc.AddressV)
+    {
         desc.Filter = D3D12_FILTER_ANISOTROPIC;
         desc.MaxAnisotropy = floor;
     } else if matches!(desc.Filter.0, 0x54 | 0x55) {
@@ -213,20 +223,33 @@ fn enhance_anisotropy_with(mut desc: D3D12_SAMPLER_DESC, floor: u32) -> D3D12_SA
 pub(crate) fn enhance_static_sampler(
     filter: u32,
     max_anisotropy: u32,
-    comparison: u32,
+    address: [u32; 3],
     min_lod: f32,
     max_lod: f32,
 ) -> (u32, u32) {
-    let floor = aniso_floor();
+    enhance_static_sampler_with(filter, max_anisotropy, address, min_lod, max_lod, aniso_floor())
+}
+
+fn enhance_static_sampler_with(
+    filter: u32,
+    max_anisotropy: u32,
+    address: [u32; 3],
+    min_lod: f32,
+    max_lod: f32,
+    floor: u32,
+) -> (u32, u32) {
     if floor <= 1 {
         return (filter, max_anisotropy);
     }
     let reduction = (filter >> 7) & 3;
-    if reduction != 0 || comparison > 1 || min_lod >= max_lod {
+    if reduction != 0 || min_lod >= max_lod {
         return (filter, max_anisotropy);
     }
     let floor = floor.clamp(1, 16);
-    if filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32 {
+    if filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32
+        && matches!(address[0], 1 | 2)
+        && matches!(address[1], 1 | 2)
+    {
         (D3D12_FILTER_ANISOTROPIC.0 as u32, floor)
     } else if matches!(filter, 0x54 | 0x55) {
         (filter, max_anisotropy.max(floor).clamp(1, 16))
@@ -496,5 +519,36 @@ mod tests {
 
         let flat = D3D12_SAMPLER_DESC { MinLOD: 0.0, MaxLOD: 0.0, ..base };
         assert_eq!(enhance_anisotropy_with(flat, 16), flat);
+
+        // CLAMP and BORDER trilinear samplers stay MIN_MAG_MIP_LINEAR to protect shadow maps/LUTs.
+        let clamp = D3D12_SAMPLER_DESC {
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ..base
+        };
+        assert_eq!(enhance_anisotropy_with(clamp, 16), clamp);
+        let border = D3D12_SAMPLER_DESC {
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+            ..base
+        };
+        assert_eq!(enhance_anisotropy_with(border, 16), border);
+
+        // Static samplers obey the same repeating-address rule and ignore unused comparison field.
+        assert_eq!(
+            enhance_static_sampler_with(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32, 1, [1, 1, 3], 0.0, 12.0, 16),
+            (D3D12_FILTER_ANISOTROPIC.0 as u32, 16)
+        );
+        assert_eq!(
+            enhance_static_sampler_with(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32, 1, [3, 3, 3], 0.0, 12.0, 16),
+            (D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32, 1)
+        );
+        assert_eq!(
+            enhance_static_sampler_with(0x54, 4, [3, 3, 3], 0.0, 12.0, 16),
+            (0x54, 16)
+        );
+        assert_eq!(
+            enhance_static_sampler_with(D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR.0 as u32, 1, [1, 1, 1], 0.0, 12.0, 16),
+            (D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR.0 as u32, 1)
+        );
     }
 }

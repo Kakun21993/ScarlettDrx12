@@ -70,7 +70,7 @@ pub(super) fn skip_neutral(insts: &[Inst], mut i: usize) -> usize {
 
 /// Which console half a folded instruction runs for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Half {
+pub(crate) enum Half {
     A,
     B,
 }
@@ -348,8 +348,11 @@ pub(super) fn entry_mask(
 /// What the lowering needs of a half of a twin walk.
 #[derive(Debug, Clone)]
 pub(crate) struct TwinQuery {
+    #[allow(dead_code)]
     pub half: Half,
+    #[allow(dead_code)]
     pub n: u16,
+    #[allow(dead_code)]
     pub e: u8,
     /// The other half's instructions: never lowered in this query's callback.
     pub hidden: HashSet<Site>,
@@ -359,6 +362,7 @@ pub(super) fn query(view: &View, twin: &Twin) -> TwinQuery {
     TwinQuery { half: view.half, n: twin.n, e: twin.e, hidden: view.hidden.clone() }
 }
 
+#[allow(dead_code)]
 impl TwinQuery {
     /// Whether a lane mask held in SGPR `c` is the other half's: a console wave64 mask lies
     /// in an aligned pair, lanes 0..31 in the even SGPR, 32..63 in the odd one.

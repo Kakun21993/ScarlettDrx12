@@ -55,28 +55,28 @@ mod heapfeed {
     }
 
     impl Event {
-        fn feed(self) -> feed::Event {
+        const fn feed(self) -> feed::Event {
             match self {
-                Event::WriteBack => feed::Event::WriteBack,
-                Event::Flip => feed::Event::Flip,
-                Event::TransientRelease => feed::Event::TransientRelease,
-                Event::TransientKick => feed::Event::TransientKick,
-                Event::TransientRetired => feed::Event::TransientRetired,
-                Event::Material => feed::Event::Material,
-                Event::RecordPool => feed::Event::RecordPool,
-                Event::InstanceLists => feed::Event::InstanceLists,
+                Self::WriteBack => feed::Event::WriteBack,
+                Self::Flip => feed::Event::Flip,
+                Self::TransientRelease => feed::Event::TransientRelease,
+                Self::TransientKick => feed::Event::TransientKick,
+                Self::TransientRetired => feed::Event::TransientRetired,
+                Self::Material => feed::Event::Material,
+                Self::RecordPool => feed::Event::RecordPool,
+                Self::InstanceLists => feed::Event::InstanceLists,
             }
         }
-        fn twin(self) -> twin::Event {
+        const fn twin(self) -> twin::Event {
             match self {
-                Event::WriteBack => twin::Event::WriteBack,
-                Event::Flip => twin::Event::Flip,
-                Event::TransientRelease => twin::Event::TransientRelease,
-                Event::TransientKick => twin::Event::TransientKick,
-                Event::TransientRetired => twin::Event::TransientRetired,
-                Event::Material => twin::Event::Material,
-                Event::RecordPool => twin::Event::RecordPool,
-                Event::InstanceLists => twin::Event::InstanceLists,
+                Self::WriteBack => twin::Event::WriteBack,
+                Self::Flip => twin::Event::Flip,
+                Self::TransientRelease => twin::Event::TransientRelease,
+                Self::TransientKick => twin::Event::TransientKick,
+                Self::TransientRetired => twin::Event::TransientRetired,
+                Self::Material => twin::Event::Material,
+                Self::RecordPool => twin::Event::RecordPool,
+                Self::InstanceLists => twin::Event::InstanceLists,
             }
         }
     }
@@ -187,7 +187,7 @@ unsafe fn original<F: Copy>(row: usize) -> F {
 ///
 /// # Safety
 /// `address` is readable for a `T`.
-unsafe fn load<T: Copy>(address: usize) -> T {
+const unsafe fn load<T: Copy>(address: usize) -> T {
     // SAFETY: by the contract.
     unsafe { (address as *const T).read_unaligned() }
 }
@@ -615,12 +615,9 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         return;
     }
     let end = memory + page;
-    let mark = match pool.and_then(|p| p.mark(memory)) {
-        Some(mark) => mark.swap(0, Ordering::AcqRel),
-        None => {
-            seen(OUTSIDE, 1);
-            0
-        }
+    let mark = if let Some(mark) = pool.and_then(|p| p.mark(memory)) { mark.swap(0, Ordering::AcqRel) } else {
+        seen(OUTSIDE, 1);
+        0
     };
     let top = match mark {
         0 => end,
@@ -648,7 +645,7 @@ struct PageState {
 
 /// # Safety
 /// `cmdbuf` is a context's page state, laid out as `t` says.
-unsafe fn page_state(t: &HeapEvents, cmdbuf: usize) -> PageState {
+const unsafe fn page_state(t: &HeapEvents, cmdbuf: usize) -> PageState {
     let tp = &t.transient;
     // SAFETY: by the contract; the record's memory read only when there is
     // a record.
@@ -688,12 +685,9 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
     }
     // A page outside the pool has no mark: its kicks and its release each
     // tell it whole.
-    let previous = match pool.mark(state.memory) {
-        Some(mark) => mark.swap(state.cursor, Ordering::AcqRel),
-        None => {
-            seen(OUTSIDE, 1);
-            0
-        }
+    let previous = if let Some(mark) = pool.mark(state.memory) { mark.swap(state.cursor, Ordering::AcqRel) } else {
+        seen(OUTSIDE, 1);
+        0
     };
     let top = match previous {
         0 => end,
@@ -730,7 +724,7 @@ struct KeepNote(Option<Keeping>);
 
 impl KeepNote {
     fn new(keeping: Keeping) -> Self {
-        KeepNote(KEEPING.replace(Some(keeping)))
+        Self(KEEPING.replace(Some(keeping)))
     }
 }
 
@@ -836,7 +830,7 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
                 if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
                     mark.store(0, Ordering::Release);
                 }
-            })
+            });
         };
     }
     original(queue, batch)
@@ -947,13 +941,13 @@ unsafe fn instances(t: &HeapEvents, material: usize) -> Option<Instances> {
 }
 
 /// Handle `i` of the instances (its pointer at +0).
-fn handle(t: &HeapEvents, of: &Instances, i: usize) -> usize {
+const fn handle(t: &HeapEvents, of: &Instances, i: usize) -> usize {
     of.handles + t.materials.handle * i
 }
 
 /// # Safety
 /// `of` was read by [`instances`] with handles; handle `i` exists.
-unsafe fn stamp(t: &HeapEvents, of: &Instances, i: usize) -> u64 {
+const unsafe fn stamp(t: &HeapEvents, of: &Instances, i: usize) -> u64 {
     // SAFETY: by the contract.
     unsafe { load(handle(t, of, i) + t.materials.stamp_at) }
 }
@@ -1003,9 +997,9 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 /// `gbuf_material_rebuild_texture_indices_q`), by the material each was
 /// passed, one entry per setter. A setter that replaces a stamped instance
 /// stores the new handle before it fills the new instance
-/// (set_texture_index: handle @0x144F66A7D, copy of the old table
+/// (`set_texture_index`: handle @0x144F66A7D, copy of the old table
 /// @0x144F66A8E, the slot @0x144F66A2D; rebuild: handle @0x14249A909, the
-/// table @0x14249A929; set_cb_param: handle @0x144F969E6, the block
+/// table @0x14249A929; `set_cb_param`: handle @0x144F969E6, the block
 /// @0x144F96A0A), and one that finds the instance unstamped writes it in
 /// place; neither holds anything against a bind. A bind in between binds
 /// and stamps the handle as it then stands, and the bytes the bind's detour
@@ -1050,7 +1044,7 @@ impl Setting {
         let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
         materials.push(material);
         SETTING.fetch_add(1, Ordering::SeqCst);
-        Setting(material)
+        Self(material)
     }
 }
 

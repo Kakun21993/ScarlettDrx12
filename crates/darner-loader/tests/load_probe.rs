@@ -37,7 +37,7 @@ fn build_probe() -> PathBuf {
     target.join("debug").join("hle_probe.dll")
 }
 
-extern "system" fn fake_xgameruntime_initialize() -> i32 {
+const extern "system" fn fake_xgameruntime_initialize() -> i32 {
     0x1234
 }
 /// Asks for the current thread, as our logging does: on a thread std is
@@ -46,7 +46,7 @@ extern "system" fn fake_get_tick_count() -> u32 {
     let _ = std::thread::current().id();
     777
 }
-extern "system" fn fake_delayed() -> u32 {
+const extern "system" fn fake_delayed() -> u32 {
     4242
 }
 
@@ -75,11 +75,10 @@ impl ImportResolver for TestResolver {
             };
         }
         host(&dll, name)
-            .map(|address| Resolution::Found {
+            .map_or(Resolution::Missing, |address| Resolution::Found {
                 address,
                 provenance: Provenance::Host,
             })
-            .unwrap_or(Resolution::Missing)
     }
 }
 

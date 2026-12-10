@@ -236,6 +236,19 @@ pub fn shader_cache_unstored() -> u64 {
     }
 }
 
+/// Pre-loads the shader cache's on-disk entry keys into its in-memory index so
+/// `precompile` skips already-cached containers in `O(1)`.
+pub fn shader_warm_index() -> usize {
+    #[cfg(windows)]
+    {
+        darner_gpu::shader_cache::warm_index()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// Keeps the host's translations of the title's shaders in `dir` (see above).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]

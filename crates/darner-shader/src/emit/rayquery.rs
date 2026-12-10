@@ -7907,7 +7907,7 @@ impl<'a> Lower<'a> {
         }
         // `DARNER_HW_RT_CAP=1`: the pass counters' values at the loop's entry
         // (the steps are counted only when there are any).
-        let mut pass_inits: HashMap<Value, V> = HashMap::new();
+        let mut pass_inits: HashMap<Value, V> = HashMap::default();
         let counters = q.live_outs.iter().filter_map(|&(_, kind, _)| match kind {
             LiveOutKind::PassCount(c) | LiveOutKind::PassFlag(c, _) => Some(c),
             _ => None,
@@ -7920,7 +7920,7 @@ impl<'a> Lower<'a> {
             }
         }
         // The walk's scratch registers' values at the loop's entry.
-        let mut entry_vals: HashMap<Value, V> = HashMap::new();
+        let mut entry_vals: HashMap<Value, V> = HashMap::default();
         for &(_, kind, _) in &q.live_outs {
             if let LiveOutKind::EntryValue(hp) = kind
                 && !entry_vals.contains_key(&hp)

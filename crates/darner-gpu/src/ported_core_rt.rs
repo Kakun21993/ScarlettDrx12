@@ -96,19 +96,20 @@ impl HwRtManager {
             // Already one buffer (nothing to copy).
             return true;
         }
-        let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
         list.keep(&from.buffer);
         list.keep(&to.buffer);
+        list.hold(Box::new(from.clone()));
+        list.hold(Box::new(to.clone()));
         // SAFETY: an open list; both buffers are kept on it, and the destination is at least
         // the source's size.
         unsafe {
-            list4.ResourceBarrier(std::slice::from_ref(&uav));
+            list4.ResourceBarrier(std::slice::from_ref(&super::uav_barrier_for(&from.buffer)));
             list4.CopyRaytracingAccelerationStructure(
                 to.gpu_va,
                 from.gpu_va,
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
             );
-            list4.ResourceBarrier(std::slice::from_ref(&uav));
+            list4.ResourceBarrier(std::slice::from_ref(&super::uav_barrier_for(&to.buffer)));
         }
         list.at_submit(move || {
             let Some(mgr) = super::manager() else { return };

@@ -1155,6 +1155,12 @@ impl Module {
                             _ => None,
                         };
                         if let Some((other, c2)) = const_pair {
+                            if let Some((_x, c1)) = self.bin_with_const(other, Bin::Shl)
+                                && c1 < u64::from(bits)
+                                && (c2 & (all.wrapping_shl(c1 as u32) & all)) == 0
+                            {
+                                return Some(self.k(ty, bits, 0));
+                            }
                             if let Some((x, c1)) = self.bin_with_const(other, Bin::And) {
                                 let c = c1 & c2;
                                 if c == 0 {
@@ -1180,6 +1186,27 @@ impl Module {
                                 });
                             }
                         }
+                        // Absorption `(x | y) & x => x` and complement annihilation `x & (x ^ all) => 0`.
+                        for (cand, other) in [(a, b), (b, a)] {
+                            if let V::Inst(j) = cand {
+                                match self.insts[j as usize].op {
+                                    Op::Bin(Bin::Or, x, y) if x == other || y == other => {
+                                        return Some(other);
+                                    }
+                                    Op::Bin(Bin::Xor, x, y)
+                                        if (x == other
+                                            && self.int_k(y).is_some_and(|(_, k)| (k & all) == all))
+                                            || (y == other
+                                                && self
+                                                    .int_k(x)
+                                                    .is_some_and(|(_, k)| (k & all) == all)) =>
+                                    {
+                                        return Some(self.k(ty, bits, 0));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         None
                     }
                     Bin::Or => {
@@ -1202,6 +1229,27 @@ impl Module {
                             self.insts[i as usize].op = Op::Bin(Bin::Or, x, ck);
                             *changed = true;
                             return None;
+                        }
+                        // Absorption `(x & y) | x => x` and complement tautology `x | (x ^ all) => all`.
+                        for (cand, other) in [(a, b), (b, a)] {
+                            if let V::Inst(j) = cand {
+                                match self.insts[j as usize].op {
+                                    Op::Bin(Bin::And, x, y) if x == other || y == other => {
+                                        return Some(other);
+                                    }
+                                    Op::Bin(Bin::Xor, x, y)
+                                        if (x == other
+                                            && self.int_k(y).is_some_and(|(_, k)| (k & all) == all))
+                                            || (y == other
+                                                && self
+                                                    .int_k(x)
+                                                    .is_some_and(|(_, k)| (k & all) == all)) =>
+                                    {
+                                        return Some(self.k(ty, bits, all));
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         None
                     }
@@ -1462,6 +1510,22 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Redundant high-bit mask before narrowing.
+                        if op == Cast::Trunc
+                            && let Some((y, m)) = self.bin_with_const(x, Bin::And)
+                            && (m & mask(to)) == mask(to)
+                        {
+                            if let V::Inst(yi) = y
+                                && let Op::Cast(Cast::ZExt | Cast::SExt, z) =
+                                    self.insts[yi as usize].op
+                                && self.type_of(z) == ty
+                            {
+                                return Some(z);
+                            }
+                            self.insts[i as usize].op = Op::Cast(Cast::Trunc, y);
+                            *changed = true;
+                            return None;
+                        }
                         None
                     }
                     _ => None,
@@ -1512,7 +1576,7 @@ impl Module {
     /// path (or [`PtrPath::Dynamic`] for any dynamic, out-of-bounds, negative,
     /// aggregate, or non-canonical pointer).
     fn trace_ptr(&self, mut v: V, escaped: &[bool]) -> (PtrRoot, PtrPath) {
-        let mut hops: Vec<(Ty, Ty, Vec<V>)> = Vec::new();
+        let mut hops: Vec<(Ty, Ty, &[V])> = Vec::new();
         for _ in 0..=self.insts.len() {
             match v {
                 V::Global(g) => {
@@ -1536,17 +1600,13 @@ impl Module {
                         if gep_ty != cur_ty || idx.is_empty() {
                             return (root, PtrPath::Dynamic);
                         }
-                        let mut consts = Vec::with_capacity(idx.len());
-                        for ix in idx {
-                            let Some((bits, k)) = self.int_k(ix) else {
-                                return (root, PtrPath::Dynamic);
-                            };
-                            if bits == 0 {
-                                return (root, PtrPath::Dynamic);
-                            }
-                            consts.push(signed(bits, k));
+                        let Some((bits0, k0)) = self.int_k(idx[0]) else {
+                            return (root, PtrPath::Dynamic);
+                        };
+                        if bits0 == 0 {
+                            return (root, PtrPath::Dynamic);
                         }
-                        let s0 = consts[0];
+                        let s0 = signed(bits0, k0);
                         if s0 != 0 {
                             let (Some(len), Some(last)) = (parent_array_len, path.last_mut())
                             else {
@@ -1558,7 +1618,14 @@ impl Module {
                             }
                             *last = next as u64;
                         }
-                        for &s in &consts[1..] {
+                        for &ix in &idx[1..] {
+                            let Some((bits, k)) = self.int_k(ix) else {
+                                return (root, PtrPath::Dynamic);
+                            };
+                            if bits == 0 {
+                                return (root, PtrPath::Dynamic);
+                            }
+                            let s = signed(bits, k);
                             if s < 0 {
                                 return (root, PtrPath::Dynamic);
                             }
@@ -1593,7 +1660,7 @@ impl Module {
                     let Op::Gep(gep_ty, base, idx) = &inst.op else {
                         return (PtrRoot::Unknown, PtrPath::Dynamic);
                     };
-                    hops.push((*gep_ty, inst.ty, idx.clone()));
+                    hops.push((*gep_ty, inst.ty, idx.as_slice()));
                     v = *base;
                 }
                 _ => return (PtrRoot::Unknown, PtrPath::Dynamic),
@@ -8416,5 +8483,80 @@ mod tests {
             ]
         );
         k.m.write();
+    }
+
+    #[test]
+    fn fold_absorbs_complements_shifts_and_redundant_trunc_masks() {
+        let mut k = kit();
+        let i8t = k.m.int(8);
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let zero = k.m.i32(0);
+        let x = k.m.call(k.b, load_input, vec![zero, zero]);
+        let all = k.m.i32(u32::MAX);
+        let low_mask = k.m.i32(0x00ff);
+        let sh4 = k.m.i32(4);
+        let sh_low = k.m.i32(0x0f);
+
+        let y = k.m.bin(k.b, Bin::Add, x, all);
+        let or_xy = k.m.bin(k.b, Bin::Or, x, y);
+        let abs_and = k.m.bin(k.b, Bin::And, or_xy, x);
+        let and_xy = k.m.bin(k.b, Bin::And, x, y);
+        let abs_or = k.m.bin(k.b, Bin::Or, y, and_xy);
+
+        let not_x = k.m.bin(k.b, Bin::Xor, x, all);
+        let comp_and = k.m.bin(k.b, Bin::And, x, not_x);
+        let comp_or = k.m.bin(k.b, Bin::Or, not_x, x);
+
+        let shifted = k.m.bin(k.b, Bin::Shl, x, sh4);
+        let disjoin_mask = k.m.bin(k.b, Bin::And, shifted, sh_low);
+
+        let x_narrow = k.m.cast(k.b, Cast::Trunc, x, i8t);
+        let widened = k.m.cast(k.b, Cast::ZExt, x_narrow, i32t);
+        let masked_widened = k.m.bin(k.b, Bin::And, widened, low_mask);
+        let trunc_redundant = k.m.cast(k.b, Cast::Trunc, masked_widened, i8t);
+        let trunc_back = k.m.cast(k.b, Cast::ZExt, trunc_redundant, i32t);
+
+        for out in [abs_and, abs_or, comp_and, comp_or, disjoin_mask, trunc_back] {
+            k.m.call(k.b, k.writes, vec![out, out]);
+        }
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(DEAD | FOLD | REUSE);
+
+        let kept: Vec<_> = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter_map(|&id| match k.m.insts[id as usize].op {
+                Op::Call(_, ref args) => Some((args[0], args[1])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept.len(), 7);
+        // `kept[0]` is `loadInput`, followed by the 6 store calls:
+        // `(x | y) & x -> x`, `y | (x & y) -> y`, `x & ~x -> 0`, `~x | x -> -1`, `(x << 4) & 0xf -> 0`,
+        // and `zext(trunc((zext(x_narrow) & 0xff) -> trunc_8 -> zext_32))`.
+        assert_eq!(kept[1].0, x);
+        assert_eq!(kept[2].0, y);
+        assert_eq!(kept[3].0, zero);
+        assert_eq!(kept[4].0, all);
+        assert_eq!(kept[5].0, zero);
+        assert_eq!(
+            run(&k.m, &[0x1234_5678]),
+            vec![
+                ("dx.op.bufferStore.i32".into(), vec![0x1234_5678, 0x1234_5678]),
+                ("dx.op.bufferStore.i32".into(), vec![0x1234_5677, 0x1234_5677]),
+                ("dx.op.bufferStore.i32".into(), vec![0, 0]),
+                (
+                    "dx.op.bufferStore.i32".into(),
+                    vec![u64::from(u32::MAX), u64::from(u32::MAX)]
+                ),
+                ("dx.op.bufferStore.i32".into(), vec![0, 0]),
+                ("dx.op.bufferStore.i32".into(), vec![0x78, 0x78]),
+                ("ret".into(), vec![]),
+            ]
+        );
+        assert!(!k.m.write().is_empty());
     }
 }

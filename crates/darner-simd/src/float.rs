@@ -72,6 +72,7 @@ const AVX: FloatKernels = FloatKernels { complex_mac: avx::complex_mac, butterfl
 /// The vector kernels where this processor has them (`fma` with the fused
 /// multiply-accumulate where it has FMA too), for differential tests.
 #[doc(hidden)]
+#[must_use]
 pub fn vector_kernels(fma: bool) -> Option<FloatKernels> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -146,8 +147,8 @@ pub mod scalar {
         let n = yr.len();
         assert!(yi.len() == n && xr.len() == n && xi.len() == n && hr.len() == n && hi.len() == n);
         for bin in 0..n {
-            yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-            yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+            yr[bin] += xi[bin].mul_add(-hi[bin], xr[bin] * hr[bin]);
+            yi[bin] += xi[bin].mul_add(hr[bin], xr[bin] * hi[bin]);
         }
     }
 
@@ -155,7 +156,7 @@ pub mod scalar {
         let n = ar.len();
         assert!(ai.len() == n && br.len() == n && bi.len() == n && wr.len() == n && wi.len() == n);
         for k in 0..n {
-            let (tr, ti) = (br[k] * wr[k] - bi[k] * wi[k], br[k] * wi[k] + bi[k] * wr[k]);
+            let (tr, ti) = (bi[k].mul_add(-wi[k], br[k] * wr[k]), bi[k].mul_add(wr[k], br[k] * wi[k]));
             br[k] = ar[k] - tr;
             bi[k] = ai[k] - ti;
             ar[k] += tr;

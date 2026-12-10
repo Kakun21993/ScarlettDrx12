@@ -1,4 +1,4 @@
-//! Does the card filter a 33^3 RGBA16F Texture3D (render target and unordered
+//! Does the card filter a 33^3 RGBA16F `Texture3D` (render target and unordered
 //! access, written by a compute pass) through a linear static sampler, as
 //! the final composite pass reads its colour-grading tables? Prints 64 samples along
 //! the diagonal of three cells, with the linear and the nearest value.
@@ -18,7 +18,7 @@
 //! - `KEEP_UAV=1`: the texture left in the unordered access state.
 //! - `MANY_ROOTS=<n>` (`MANY_SAME`, `MANY_DROP`, `MANY_TWIN`, `BIND_MANY`): n more
 //!   root signatures with static samplers (the card's table holds 2,032 distinct
-//!   ones: the 2,032nd removes the device with DXGI_ERROR_DRIVER_INTERNAL_ERROR).
+//!   ones: the 2,032nd removes the device with `DXGI_ERROR_DRIVER_INTERNAL_ERROR`).
 //! - `BG_COMMIT=1`: the driver's background recompiles finished first.
 //!
 //! Found with it (2026-11-26, 4070 SUPER): every case filters, except a pipeline
@@ -27,9 +27,9 @@
 //! sample is a table entry. See `pipeline::library::with_static_samplers`.
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12ProtectedResourceSession1_Impl, ID3D12Resource2_Impl, D3D12CreateDevice, ID3D12RootSignature, D3D12_STATIC_SAMPLER_DESC, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, D3D12_ROOT_SIGNATURE_DESC1, D3D12SerializeVersionedRootSignature, ID3D12Device_Impl, ID3D12PipelineState, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE, ID3D12Device1, ID3D12PipelineLibrary, ID3D12Device1_Impl, ID3D12PipelineLibrary_Impl, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE, D3D12_SHADER_VISIBILITY_ALL, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_HEAP_PROPERTIES, ID3D12Resource, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, ID3D12DescriptorHeap, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ID3D12DescriptorHeap_Impl, D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_TEX3D_UAV, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_TEX3D_SRV, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12CommandQueue, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_SAMPLER_DESC, ID3D12GraphicsCommandList_Impl, ID3D12Resource_Impl, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_FILTER, D3D12_COMPARISON_FUNC_NEVER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK, D3D12_FILTER_MIN_MAG_MIP_LINEAR, ID3D12Device6, ID3D12Device6_Impl, D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS_HIGH_PRIORITY, D3D12_RESOURCE_STATE_COPY_SOURCE, ID3D12CommandQueue_Impl, ID3D12Fence, D3D12_FENCE_FLAG_NONE, ID3D12Fence_Impl};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{IDXGIFactory4, CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory1_Impl, IDXGIAdapter1_Impl, IDXGIOutput6_Impl, IDXGISwapChain1_Impl, IDXGISurface_Impl};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::{Interface, PCSTR, s};
 
@@ -113,8 +113,8 @@ fn compile(entry: PCSTR) -> Vec<u8> {
             s!("cs_5_1"),
             0,
             0,
-            &mut code,
-            Some(&mut errors),
+            &raw mut code,
+            Some(&raw mut errors),
         );
         if r.is_err() {
             let e = errors.unwrap();
@@ -143,7 +143,7 @@ fn main() -> windows::core::Result<()> {
             let name = String::from_utf16_lossy(&desc.Description);
             if name.contains("NVIDIA") {
                 println!("adapter {}", name.trim_end_matches('\0'));
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device)?;
                 break;
             }
         }
@@ -173,13 +173,13 @@ fn main() -> windows::core::Result<()> {
                 Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
                     Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
                         NumStaticSamplers: 1,
-                        pStaticSamplers: &sampler,
+                        pStaticSamplers: &raw const sampler,
                         ..Default::default()
                     },
                 },
             };
             let mut blob: Option<ID3DBlob> = None;
-            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+            D3D12SerializeVersionedRootSignature(&raw const desc, &raw mut blob, None)?;
             let blob = blob.unwrap();
             let bytes = std::slice::from_raw_parts(
                 blob.GetBufferPointer().cast::<u8>(),
@@ -217,7 +217,7 @@ fn main() -> windows::core::Result<()> {
                 ..Default::default()
             };
             let p: ID3D12PipelineState =
-                library.LoadComputePipeline(windows::core::w!("probe"), &desc)?;
+                library.LoadComputePipeline(windows::core::w!("probe"), &raw const desc)?;
             println!("probe pipeline loaded from the library");
             std::mem::forget(bytes); // the library points into them
             std::mem::forget(library);
@@ -254,7 +254,7 @@ fn main() -> windows::core::Result<()> {
                 s!("cs_5_1"),
                 0,
                 0,
-                &mut code,
+                &raw mut code,
                 None,
             )?;
             let code = code.unwrap();
@@ -290,13 +290,13 @@ fn main() -> windows::core::Result<()> {
                     Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
                         Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
                             NumStaticSamplers: 1,
-                            pStaticSamplers: &sampler,
+                            pStaticSamplers: &raw const sampler,
                             ..Default::default()
                         },
                     },
                 };
                 let mut blob: Option<ID3DBlob> = None;
-                D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+                D3D12SerializeVersionedRootSignature(&raw const desc, &raw mut blob, None)?;
                 let blob = blob.unwrap();
                 let bytes = std::slice::from_raw_parts(
                     blob.GetBufferPointer().cast::<u8>(),
@@ -326,13 +326,13 @@ fn main() -> windows::core::Result<()> {
                     Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
                         Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
                             NumStaticSamplers: 1,
-                            pStaticSamplers: &sampler,
+                            pStaticSamplers: &raw const sampler,
                             ..Default::default()
                         },
                     },
                 };
                 let mut blob: Option<ID3DBlob> = None;
-                D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+                D3D12SerializeVersionedRootSignature(&raw const desc, &raw mut blob, None)?;
                 let blob = blob.unwrap();
                 let bytes = std::slice::from_raw_parts(
                     blob.GetBufferPointer().cast::<u8>(),
@@ -398,7 +398,7 @@ fn main() -> windows::core::Result<()> {
             },
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             None,
-            &mut tex,
+            &raw mut tex,
         )?;
         let tex = tex.unwrap();
         let buffer = |t, bytes: u64, flags, state| -> windows::core::Result<ID3D12Resource> {
@@ -422,7 +422,7 @@ fn main() -> windows::core::Result<()> {
                 },
                 state,
                 None,
-                &mut b,
+                &raw mut b,
             )?;
             Ok(b.unwrap())
         };
@@ -458,7 +458,7 @@ fn main() -> windows::core::Result<()> {
             FirstWSlice: 0,
             WSize: 33,
         };
-        device.CreateUnorderedAccessView(&tex, None, Some(&uav), cpu);
+        device.CreateUnorderedAccessView(&tex, None, Some(&raw const uav), cpu);
         let mut srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
@@ -472,7 +472,7 @@ fn main() -> windows::core::Result<()> {
         };
         device.CreateShaderResourceView(
             &tex,
-            Some(&srv),
+            Some(&raw const srv),
             D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: cpu.ptr + step,
             },
@@ -601,7 +601,7 @@ fn main() -> windows::core::Result<()> {
                     },
                 };
                 let mut blob: Option<ID3DBlob> = None;
-                D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+                D3D12SerializeVersionedRootSignature(&raw const desc, &raw mut blob, None)?;
                 let blob = blob.unwrap();
                 let bytes = std::slice::from_raw_parts(
                     blob.GetBufferPointer().cast::<u8>(),
@@ -625,13 +625,13 @@ fn main() -> windows::core::Result<()> {
             let pso66: ID3D12PipelineState = if let Some(path) = std::env::var_os("LIB66_LOAD") {
                 let bytes = std::fs::read(&path).expect("library file");
                 let library: ID3D12PipelineLibrary = device1.CreatePipelineLibrary(&bytes)?;
-                let p = library.LoadComputePipeline(windows::core::w!("probe66"), &desc66)?;
+                let p = library.LoadComputePipeline(windows::core::w!("probe66"), &raw const desc66)?;
                 println!("probe66 loaded from the library");
                 std::mem::forget(bytes);
                 std::mem::forget(library);
                 p
             } else {
-                let p: ID3D12PipelineState = device.CreateComputePipelineState(&desc66)?;
+                let p: ID3D12PipelineState = device.CreateComputePipelineState(&raw const desc66)?;
                 if let Some(path) = std::env::var_os("LIB66_STORE") {
                     let library: ID3D12PipelineLibrary = device1.CreatePipelineLibrary(&[])?;
                     library.StorePipeline(windows::core::w!("probe66"), &p)?;
@@ -651,7 +651,7 @@ fn main() -> windows::core::Result<()> {
                     D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED,
                     D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS_HIGH_PRIORITY,
                     None,
-                    Some(&mut further),
+                    Some(&raw mut further),
                 )?;
                 println!(
                     "background work committed (further measurements wanted: {})",
@@ -690,10 +690,10 @@ fn main() -> windows::core::Result<()> {
         fence.SetEventOnCompletion(1, event)?;
         WaitForSingleObject(event, INFINITE);
         let mut data = std::ptr::null_mut();
-        back.Map(0, None, Some(&mut data))?;
+        back.Map(0, None, Some(&raw mut data))?;
         let v = std::slice::from_raw_parts(data.cast::<[f32; 4]>(), 64);
         for (i, t) in v.iter().enumerate() {
-            let u = (i as f32 + 0.5) / 64.0 * (3.0 / 33.0) + 10.0 / 33.0;
+            let u = ((i as f32 + 0.5) / 64.0).mul_add(3.0 / 33.0, 10.0 / 33.0);
             let linear = (u * 33.0 - 0.5) / 32.0;
             let nearest = (u * 33.0).floor() / 32.0;
             println!(

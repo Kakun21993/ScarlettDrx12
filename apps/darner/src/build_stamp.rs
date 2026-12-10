@@ -25,7 +25,7 @@ fn title_build(tag: &str, date: &str, today: &str, since: &str) -> String {
 }
 
 /// Tells the host what to show in the title bar. Call once at the start.
-pub(crate) fn install() {
+pub fn install() {
     // A build named by hand (`DARNER_BUILD_NAME`) keeps its name.
     if env!("DARNER_STAMP_NAMED").is_empty() {
         darner_hle::start_notice::set_title_build(title_build(

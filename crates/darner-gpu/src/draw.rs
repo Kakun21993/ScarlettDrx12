@@ -1325,6 +1325,10 @@ pub(crate) struct State {
     /// the note of its depth target were recorded from
     /// ([`crate::ported_core_record::Recorded`]).
     recorded: crate::ported_core_record::Recorded,
+    /// Persistent per-state scratch buffers reused by `memory_ready` across binds.
+    scratch_addresses: Vec<u64>,
+    scratch_written: Vec<u64>,
+    scratch_constants: Vec<u32>,
 }
 
 impl Drop for State {
@@ -3428,7 +3432,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 /// copies that are not write-watched, within `every` frames.
 fn heap_listing(
     spans: impl ExactSizeIterator<Item = (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-    unwatched: &mut std::collections::HashMap<u64, (u64, u64, u64)>,
+    unwatched: &mut darner_core::FastHashMap<u64, (u64, u64, u64)>,
     frame: u64,
     every: u64,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
@@ -3441,7 +3445,8 @@ fn heap_listing(
     // costs some 30 ms a frame this way.
     let mut found = Vec::with_capacity(spans.len());
     if every > 1 {
-        let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
+        let mut next_unwatched =
+            darner_core::FastHashMap::with_capacity_and_hasher(unwatched.len(), Default::default());
         for (shadow, from, to) in spans {
             if shadow.unwatched() {
                 let id = shadow.id();
@@ -3560,6 +3565,7 @@ impl State {
     /// blocks from the list's upload memory; Darner reads those blocks as it
     /// reads any title memory (`list.rs`'s own handling of
     /// `allocate_upload`), so nothing is kept here.
+    #[allow(dead_code)]
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         let _ = (at, len);
     }
@@ -3567,6 +3573,7 @@ impl State {
     /// From the port source: the title's quad sample mask (slot 142, vt+0x470). Darner
     /// draws it through the masked pixel shaders ([`Self::set_sample_mask`]);
     /// The port source's diagnostics counts are kept.
+    #[allow(dead_code)]
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
         self.set_sample_mask(mask);
         #[cfg(feature = "diagnostics")]
@@ -3585,6 +3592,7 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.root_args.clear_compute();
     }
 
     /// From the port source: something not of ours recorded into `list` and left it in
@@ -3599,6 +3607,7 @@ impl State {
     /// From the port source: a title draw on `list`, recorded on the host if `ran`. The
     /// title's occlusion queries open there are told when it was not
     /// (Darner's way, `HostList::taint_queries`, as its own draws do).
+    #[allow(dead_code)]
     pub(crate) fn queried(&self, list: &HostList, ran: bool) {
         if !ran {
             list.taint_queries();
@@ -3924,6 +3933,7 @@ impl State {
         };
         bound.restore(list, host);
         self.host_targets = Some(bound);
+        self.follow_host_list(list);
         if bounds_changed {
             self.sync_scissors(list, false);
         }
@@ -4028,6 +4038,7 @@ impl State {
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.recorded.forget();
+        self.host_list = (std::ptr::from_ref(list) as usize, list.epoch());
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.host_pipeline = 0;
@@ -5012,13 +5023,10 @@ impl State {
                     continue;
                 }
                 if slot == darner_shader::emit::SLOT_MEET {
-                    if let Some(gpu) = crate::host::bind_defrag_counter(&list.list) {
-                        // SAFETY: an open list; the buffer lives for the process.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, gpu);
-                            }
-                        }
+                    if let Some(gpu) = crate::host::bind_defrag_counter(&list.list)
+                        && compute
+                    {
+                        self.root_arg(l, true, param, crate::root_args::Kind::Uav, gpu);
                     }
                     continue;
                 }
@@ -5057,13 +5065,19 @@ impl State {
     }
 
     /// Sets a root view (or one-view table, `value` its descriptor handle)
-    /// at `param`: compute's always, graphics' unless the host list holds
-    /// that very one there already (`DARNER_ROOT_ARG_SKIP=1`,
-    /// [`crate::root_args`]).
+    /// at `param` unless the host list holds that very one there already
+    /// (`DARNER_ROOT_ARG_SKIP=1`, [`crate::root_args`]).
     fn root_arg(&mut self, l: &ID3D12GraphicsCommandList, compute: bool, param: u32, kind: crate::root_args::Kind, value: u64) {
         use crate::root_args::Kind;
-        if !compute && crate::root_args::on() && !self.root_args.view(param, kind, value) {
-            return;
+        if crate::root_args::on() {
+            let changed = if compute {
+                self.root_args.compute_view(param, kind, value)
+            } else {
+                self.root_args.view(param, kind, value)
+            };
+            if !changed {
+                return;
+            }
         }
         let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         // SAFETY: an open list; the callers pass live views and handles in
@@ -7527,8 +7541,7 @@ impl State {
             && ![x, y, z].contains(&0)
             && self.ambient(list, p, role)
         {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.host_compute_lost();
         }
         self.finish_depth_writes(list);
     }
@@ -8048,7 +8061,7 @@ impl State {
                 })
             };
             let targets: Vec<String> = self.targets.iter().filter_map(|&t| described(t)).collect();
-            let _ = write!(text, " targets {targets:?} depth {:?} state [{}]", described(self.depth), p.state);
+            let _ = write!(text, " targets {targets:?} depth {:?} state [{}]", described(self.depth), p.state_text());
             // The title's scissor and viewport at this draw (the first of
             // each): the title draws what it sees through a
             // portal (a window, from inside a room) under the portal's
@@ -9695,6 +9708,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if vertices == 0 || instances == 0 {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::streamline::hudless_wanted() {
@@ -10030,6 +10046,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if indices == 0 || instances == 0 {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if crate::streamline::hudless_wanted() {
@@ -10718,8 +10737,7 @@ impl State {
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                self.host_compute_lost();
             }
         }
         self.finish_depth_writes(list);

@@ -404,6 +404,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
+            full_hash: *blake3::hash(hash.as_bytes()).as_bytes(),
             container: hash.as_bytes().to_vec(),
             ambient: None,
             mirror: None,

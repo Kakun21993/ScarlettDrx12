@@ -130,7 +130,7 @@ impl Config {
                 cache_dir.display()
             );
         }
-        Ok(Config {
+        Ok(Self {
             game_dir: env_path("DARNER_GAME_DIR").or_else(|| file_path(file.game_dir)),
             physical_pages_dir,
             cache_dir,
@@ -230,6 +230,7 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
 /// The folder for everything of ours (settings, logs, caches, saves,
 /// downloads) when `DARNER_HOME` names one: for a full C: drive, e.g.
 /// `setx DARNER_HOME D:\darner`. Else `%LOCALAPPDATA%\darner`.
+#[must_use]
 pub fn home_override() -> Option<PathBuf> {
     home_override_from(|k| std::env::var_os(k))
 }
@@ -257,6 +258,7 @@ fn writable(dir: &std::path::Path) -> bool {
 ///
 /// # Safety
 /// No other thread may read or write the environment meanwhile.
+#[must_use]
 pub unsafe fn home_fallback() -> Option<PathBuf> {
     if home_override().is_some() {
         return None;

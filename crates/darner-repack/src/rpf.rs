@@ -3,7 +3,7 @@
 //! converter tool only; nothing on the game's path uses it.
 //!
 //! The layout and the directory cipher were learned from gta6-explorer
-//! (HolyRoses, MIT), whose RPF9 reader adapts forge9 (nineforge0, MIT); this
+//! (`HolyRoses`, MIT), whose RPF9 reader adapts forge9 (nineforge0, MIT); this
 //! reader is written anew and their notices are in
 //! `docs/rpf-third-party.md`. No key, table or file content of the game is in
 //! this repository: the keys come from a [`KeySource`], in practice the
@@ -111,11 +111,11 @@ pub struct Header {
 }
 
 impl Header {
-    pub fn parse(raw: &[u8; HEADER]) -> Result<Header> {
+    pub fn parse(raw: &[u8; HEADER]) -> Result<Self> {
         ensure!(&raw[..4] == MAGIC, "rpf: not an RPF9 archive (tag {:?})", &raw[..4]);
         let u32_at = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
         let u16_at = |at: usize| u16::from_le_bytes(raw[at..at + 2].try_into().unwrap());
-        Ok(Header {
+        Ok(Self {
             index_end: u32_at(4),
             directory_end: u32_at(8),
             trailer: u32_at(0xc),
@@ -130,16 +130,17 @@ impl Header {
         })
     }
 
-    pub fn encrypted(&self) -> bool {
+    #[must_use]
+    pub const fn encrypted(&self) -> bool {
         self.mode == 9
     }
 
-    fn fixed_tables(&self) -> usize {
+    const fn fixed_tables(&self) -> usize {
         (self.tables - self.parameter_tables) as usize
     }
 
     /// The bootstrap's 16-aligned extent.
-    fn bootstrap_extent(&self) -> usize {
+    const fn bootstrap_extent(&self) -> usize {
         (self.cells as usize * 8).next_multiple_of(16)
     }
 
@@ -265,6 +266,7 @@ pub struct Entry {
 
 impl Entry {
     /// A resource's bytes split into system and graphics parts.
+    #[must_use]
     pub fn split<'a>(&self, bytes: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
         let system = usize::try_from(self.system?).ok()?;
         (system <= bytes.len()).then(|| bytes.split_at(system))
@@ -288,12 +290,14 @@ impl Checksum {
         self.0.update(&digest);
     }
 
+    #[must_use]
     pub fn hex(&self) -> String {
         self.0.finalize().to_hex().to_string()
     }
 }
 
 /// The digest of one entry's bytes, for [`Checksum::add_digest`].
+#[must_use]
 pub fn digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
@@ -435,7 +439,7 @@ fn parse(header: &Header, plain: &[u8], payload_end: u64) -> Result<Vec<Entry>> 
                 let kind = if kind_byte == 0 { Kind::Archive } else { Kind::Resource };
                 let system = u64::from(w[0] & !0xf);
                 let size = system + u64::from(w[1] & !0xf);
-                ensure!(size <= u64::from(u32::MAX), "rpf: entry {row}'s resource size overflows");
+                ensure!(u32::try_from(size).is_ok(), "rpf: entry {row}'s resource size overflows");
                 (kind, kind_byte, u64::from(w[3]) * 16, u64::from(w[2]) * 16, size, Some(system), 16)
             }
             _ => bail!("rpf: entry {row} has not exactly one file or resource record"),
@@ -523,25 +527,25 @@ fn check_chunks(chunks: &[Chunk], stored: u64, size: u64, prefix: u64) -> Result
 impl Archive {
     /// Opens the archive at `path` and reads its directory; the keys are
     /// asked for only if it is encrypted.
-    pub fn open(path: &Path, keys: &dyn KeySource) -> Result<Archive> {
+    pub fn open(path: &Path, keys: &dyn KeySource) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let len = file.metadata()?.len();
-        Archive::within(file, 0, len, keys)
+        Self::within(file, 0, len, keys)
     }
 
     /// A nested archive (`Kind::Archive`, stored as it is) of this one,
     /// opened in place. Its offsets count from its own start.
-    pub fn nested(&self, entry: &Entry, keys: &dyn KeySource) -> Result<Archive> {
+    pub fn nested(&self, entry: &Entry, keys: &dyn KeySource) -> Result<Self> {
         ensure!(
             entry.kind == Kind::Archive && entry.compression == Compression::Stored && !entry.encrypted_payload,
             "rpf: entry {} is not a nested archive stored as it is",
             entry.index
         );
-        Archive::within(self.file.try_clone()?, self.start + entry.offset, entry.size, keys)
+        Self::within(self.file.try_clone()?, self.start + entry.offset, entry.size, keys)
     }
 
     /// The archive of `len` bytes at `start` in `file`.
-    fn within(file: File, start: u64, len: u64, keys: &dyn KeySource) -> Result<Archive> {
+    fn within(file: File, start: u64, len: u64, keys: &dyn KeySource) -> Result<Self> {
         let read_at = |buf: &mut [u8], at: u64| read_at(&file, buf, start + at);
         ensure!(len >= HEADER as u64, "rpf: shorter than a header");
         let mut raw = [0u8; HEADER];
@@ -555,7 +559,7 @@ impl Archive {
             let mut plain = vec![0u8; directory_end];
             read_at(&mut plain, HEADER as u64)?;
             let entries = parse(&header, &plain, payload_end)?;
-            return Ok(Archive { file, start, len, header, key: None, entries });
+            return Ok(Self { file, start, len, header, key: None, entries });
         }
         let mut body = vec![0u8; header.index_end as usize - HEADER];
         read_at(&mut body, HEADER as u64)?;
@@ -568,8 +572,9 @@ impl Archive {
         let descriptors = (header.tables as usize * 24).next_multiple_of(16);
         let mut found: Option<(usize, Vec<Entry>)> = None;
         let mut last_error = None;
+        let mut head = vec![0u8; descriptors];
         for k in 0..cipher.key_count() {
-            let mut head = body[anchor..anchor + descriptors].to_vec();
+            head.copy_from_slice(&body[anchor..anchor + descriptors]);
             cipher.decrypt_cbc(k, chain, &mut head);
             let ids: Vec<u64> = (0..header.tables as usize).map(|i| u64_at(&head, i * 24)).collect();
             if !ids.contains(&NAME_TABLE) || !(ids.contains(&FILE_TABLE) || ids.contains(&RESOURCE_TABLE)) {
@@ -589,7 +594,7 @@ impl Archive {
             Some(e) => e.context("rpf: no key gives a valid directory"),
             None => anyhow!("rpf: no key decrypts this archive's directory: keys of another build, or a damaged archive"),
         })?;
-        Ok(Archive { file, start, len, header, key: Some((k, cipher.key_count())), entries })
+        Ok(Self { file, start, len, header, key: Some((k, cipher.key_count())), entries })
     }
 
     /// The bytes of `entry` as stored in the archive.

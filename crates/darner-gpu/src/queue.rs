@@ -1494,12 +1494,14 @@ pub(crate) enum Written {
     Mapped(usize),
     /// The answer of a title query at this address (`crate::query`'s the port source
     /// path, `DARNER_PORTED_QUERIES=1`), as the lists that counted it left it.
+    #[allow(dead_code)]
     Answer(usize),
     /// Into the layer's own memory, not the title's (`crate::query`'s the port source
     /// answers): this value.
     Own(u64),
     /// Into the layer's own memory: the qword there plus the one at this
     /// address of a mapped host buffer the list keeps (a host query's count).
+    #[allow(dead_code)]
     Add(usize),
 }
 

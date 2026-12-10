@@ -30,7 +30,7 @@ const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
 
-/// What a refused write of the driver's settings says: NvAPI answers
+/// What a refused write of the driver's settings says: `NvAPI` answers
 /// [`INVALID_USER_PRIVILEGE`] outside an administrator prompt, and depending
 /// on the driver already at the first write (setting, profile, application),
 /// not only when the session is saved (larpcity 4b5b77a).
@@ -104,7 +104,7 @@ fn zeroed<T>() -> Box<T> {
 }
 
 /// The value written for `mb` MiB, and back.
-pub fn bytes_of(mb: u32) -> u32 {
+pub const fn bytes_of(mb: u32) -> u32 {
     mb << 20
 }
 
@@ -161,7 +161,7 @@ impl Api {
         let get = |id: u32, what: &str| -> Result<*mut c_void> {
             // SAFETY: an id from nvapi_interface.h.
             let f = unsafe { query(id) };
-            if f.is_null() { bail!("this NVIDIA driver does not give {what}") } else { Ok(f) }
+            if f.is_null() { bail!("this NVIDIA driver does not give {what}") }            Ok(f)
         };
         let initialize = get(0x0150_E828, "NvAPI_Initialize")?;
         // SAFETY: NvAPI_Initialize(void).
@@ -200,7 +200,7 @@ impl Drs {
         let api = Api::load()?;
         let mut session: Session = std::ptr::null_mut();
         // SAFETY: out-parameter.
-        let status = unsafe { (api.create_session)(&mut session) };
+        let status = unsafe { (api.create_session)(&raw mut session) };
         if status != OK {
             bail!("NvAPI_DRS_CreateSession failed ({status})");
         }
@@ -217,7 +217,7 @@ impl Drs {
         let name = unicode(name);
         let mut handle: Handle = std::ptr::null_mut();
         // SAFETY: a NUL-terminated name and an out-parameter.
-        match unsafe { (self.api.find_profile)(self.session, name.as_ptr(), &mut handle) } {
+        match unsafe { (self.api.find_profile)(self.session, name.as_ptr(), &raw mut handle) } {
             OK => Ok(Some(handle)),
             PROFILE_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_FindProfileByName failed ({status})"),
@@ -231,7 +231,7 @@ impl Drs {
         let mut app = zeroed::<Application>();
         app.version = version::<Application>(1);
         // SAFETY: a NUL-terminated name and out-parameters.
-        match unsafe { (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app) } {
+        match unsafe { (self.api.find_application)(self.session, name.as_ptr(), &raw mut handle, &raw mut *app) } {
             OK => Ok(Some((handle, self.profile_name(handle)?))),
             EXECUTABLE_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_FindApplicationByName({exe}) failed ({status})"),
@@ -242,7 +242,7 @@ impl Drs {
         let mut info = zeroed::<Profile>();
         info.version = version::<Profile>(1);
         // SAFETY: a handle from this session and an out-parameter.
-        let status = unsafe { (self.api.get_profile_info)(self.session, handle, &mut *info) };
+        let status = unsafe { (self.api.get_profile_info)(self.session, handle, &raw mut *info) };
         if status != OK {
             bail!("NvAPI_DRS_GetProfileInfo failed ({status})");
         }
@@ -254,7 +254,7 @@ impl Drs {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
         // SAFETY: a handle from this session and an out-parameter.
-        match unsafe { (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting) } {
+        match unsafe { (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &raw mut *setting) } {
             OK => Ok(Some(u32::from_le_bytes(setting.current[..4].try_into().expect("4 bytes")))),
             SETTING_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
@@ -268,7 +268,7 @@ impl Drs {
         setting.kind = 0; // NVDRS_DWORD_TYPE
         setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
         // SAFETY: a handle from this session and the setting.
-        let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
+        let status = unsafe { (self.api.set_setting)(self.session, profile, &raw mut *setting) };
         if status != OK {
             return Err(write_failed("NvAPI_DRS_SetSetting", status));
         }
@@ -281,7 +281,7 @@ impl Drs {
         profile.name = *unicode(name);
         let mut handle: Handle = std::ptr::null_mut();
         // SAFETY: the profile description and an out-parameter.
-        let status = unsafe { (self.api.create_profile)(self.session, &mut *profile, &mut handle) };
+        let status = unsafe { (self.api.create_profile)(self.session, &raw mut *profile, &raw mut handle) };
         if status != OK {
             return Err(write_failed("NvAPI_DRS_CreateProfile", status));
         }
@@ -294,7 +294,7 @@ impl Drs {
         app.app_name = *unicode(exe);
         app.friendly_name = *unicode(exe);
         // SAFETY: a handle from this session and the application.
-        let status = unsafe { (self.api.create_application)(self.session, profile, &mut *app) };
+        let status = unsafe { (self.api.create_application)(self.session, profile, &raw mut *app) };
         if status != OK {
             return Err(write_failed(&format!("NvAPI_DRS_CreateApplication({exe})"), status));
         }

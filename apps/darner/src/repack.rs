@@ -1,5 +1,5 @@
 //! `darner repack`: the console front end of `darner-repack` (the game's
-//! compressed streaming ranges re-encoded as GDeflate side stores; its crate
+//! compressed streaming ranges re-encoded as `GDeflate` side stores; its crate
 //! documentation describes the stores and where ranges come from). The input
 //! folder is only read.
 
@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::Result;
 use darner_repack::Progress;
 
-/// Lines on the console, and a stop once `limit` GDeflate bytes are written.
+/// Lines on the console, and a stop once `limit` `GDeflate` bytes are written.
 struct Console {
     limit: u64,
     written: Cell<u64>,
@@ -47,7 +47,7 @@ impl Progress for Console {
     }
 }
 
-pub(crate) fn run(
+pub fn run(
     input: &Path,
     output: &Path,
     requests: Option<&Path>,
@@ -56,7 +56,7 @@ pub(crate) fn run(
     runtime: Option<&Path>,
     threads: usize,
 ) -> Result<()> {
-    let limit = limit_gb.map(|gb| (gb * 1e9) as u64).unwrap_or(u64::MAX);
+    let limit = limit_gb.map_or(u64::MAX, |gb| (gb * 1e9) as u64);
     let scan = darner_repack::scan(input, output, requests, entries)?;
     let known: Vec<_> = scan.files.iter().filter(|f| f.known).collect();
     println!(

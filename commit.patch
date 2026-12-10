@@ -1,0 +1,1265 @@
+From 35006bc3fe3f91c875658a7f5ac97fb285a7b844 Mon Sep 17 00:00:00 2001
+From: trustno1-coder <361337194+trustno1-coder@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:19:14 -0800
+Subject: [PATCH] Indirect records clamped by default; card guard compacts
+ texture blocks; ReBAR forces the upload relay and owned path off
+
+- DARNER_INDIRECT_DIRECT=0 in the test profile: direct records nothing filled
+  hung the card within a minute in 8 of 10 runs (DRED: stopped in an
+  ExecuteIndirect run).
+- DARNER_CARD_COMPACT (on with the card guard): draining blocks take no new
+  textures, their copies are moved into fuller card blocks with the safe move,
+  emptied blocks are given back at once.
+- With ReBAR on, DARNER_PORTED_CORE_UPLOAD=0 and DARNER_PORTED_OWNED=0 are forced.
+---
+ apps/darner/src/play.rs                |  59 ++-
+ crates/darner-gpu/src/pool.rs          | 594 ++++++++++++++++++++++++-
+ crates/darner-gpu/src/resource.rs      |  12 +
+ crates/darner-gpu/src/resource/park.rs | 240 ++++++++--
+ docs/environment-variables.md          |   1 +
+ 5 files changed, 856 insertions(+), 50 deletions(-)
+
+diff --git a/apps/darner/src/play.rs b/apps/darner/src/play.rs
+index 98061c95..ffbb1457 100644
+--- a/apps/darner/src/play.rs
++++ b/apps/darner/src/play.rs
+@@ -1713,6 +1713,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
+             *list = with_left_out(list, hash);
+         }
+     }
++    // With ReBAR on, the copy-queue relay and the owned path stay off whatever was saved, set
++    // or in the environment: after the test profile, `--set` and ULTRA, so nothing re-sets them.
++    let gpu_upload_env = std::env::var("DARNER_GPU_UPLOAD").ok();
++    for (k, was) in rebar_upload_path(&mut s, gpu_upload_env.as_deref()) {
++        println!("settings       {k}={was} not used: ReBAR is on (DARNER_GPU_UPLOAD), which the copy-queue relay bypasses; {k}=0");
++    }
+     // DLSS frame generation presents from the line of submissions: a settings file that
+     // blanks DARNER_THIN (an empty line unsets it) left it off with only a WARN to say why
+     // (a player's file of 2026-12-03 had DARNER_THIN= from old test advice). Asked, it wins.
+@@ -2128,7 +2134,10 @@ const TEST_PROFILE: &[(&str, &str)] = &[
+     ("DARNER_PORTED_BY_HASH", "1"),
+     ("DARNER_PORTED_COUNTED_LOOPS", "1"),
+     ("DARNER_PORTED_FIXED", "1"),
+-    ("DARNER_INDIRECT_DIRECT", "1"),
++    // 2026-12-08: indirect records clamped again (0). Direct (1) ran a record nothing filled as
++    // it was: v2026.12.08.03/.04 lost the card within about a minute in 8 of 10 runs (DRED: a
++    // list stopped in its ExecuteIndirect run), with ReBAR on or off; =0 ran clean.
++    ("DARNER_INDIRECT_DIRECT", "0"),
+     ("DARNER_PORTED_SPLIT", "1"),
+     ("DARNER_VIEW_START_FAST", "1"),
+     ("DARNER_PORTED_USE_POOL", "1"),
+@@ -2142,6 +2151,31 @@ const TEST_PROFILE: &[(&str, &str)] = &[
+     ("DARNER_STALL_SAMPLE_MS", "250"),
+ ];
+ 
++/// The switches ReBAR (`DARNER_GPU_UPLOAD`) holds off ([`rebar_upload_path`]).
++const REBAR_OFF: &[&str] = &["DARNER_PORTED_CORE_UPLOAD", "DARNER_PORTED_OWNED"];
++
++/// With ReBAR on (`DARNER_GPU_UPLOAD` in the settings `s`, else `env`, anything but `0`;
++/// F1's ReBAR row and the play defaults turn it off with `0`), [`REBAR_OFF`] are set to `0`
++/// over any value. The copy-queue relay (`DARNER_PORTED_CORE_UPLOAD`) takes the title's bytes
++/// up through upload memory and a copy queue, which bypasses ReBAR: with both on, ReBAR did not
++/// take effect (a tester's report, 2026-12-08). The owned path (`DARNER_PORTED_OWNED`) follows
++/// the relay. The switches it changed from another value, and those values.
++fn rebar_upload_path(s: &mut BTreeMap<String, String>, env: Option<&str>) -> Vec<(&'static str, String)> {
++    let gpu_upload = s.get("DARNER_GPU_UPLOAD").map(String::as_str).or(env);
++    if gpu_upload.is_some_and(|v| v.trim() == "0") {
++        return Vec::new();
++    }
++    let mut changed = Vec::new();
++    for &k in REBAR_OFF {
++        if let Some(was) = s.insert(k.to_owned(), "0".to_owned())
++            && was.trim() != "0"
++        {
++            changed.push((k, was));
++        }
++    }
++    changed
++}
++
+ /// Whether the game's card has GPU upload heaps, asked by a process of our own (`darner
+ /// hardware-rt`, as [`card_has_hardware_rt`]). `false` when it cannot tell. `gpu_upload` is
+ /// `DARNER_GPU_UPLOAD` from the settings (`0`: taken away for testing), passed on so that the
+@@ -3319,6 +3353,29 @@ pub(crate) fn hold_window() {
+ mod tests {
+     use super::*;
+ 
++    /// ReBAR on (any `DARNER_GPU_UPLOAD` but `0`, the settings over the environment): the
++    /// copy-queue relay and the owned path are off over what was set, and a value other than
++    /// `0` is said. ReBAR off: they stay as set.
++    #[test]
++    fn rebar_holds_the_copy_queue_relay_and_the_owned_path_off() {
++        let map = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect::<BTreeMap<_, _>>();
++        let mut s = map(&[("DARNER_GPU_UPLOAD", "1"), ("DARNER_PORTED_CORE_UPLOAD", "1"), ("DARNER_PORTED_OWNED", "0")]);
++        assert_eq!(rebar_upload_path(&mut s, None), [("DARNER_PORTED_CORE_UPLOAD", "1".to_owned())]);
++        assert_eq!(s["DARNER_PORTED_CORE_UPLOAD"], "0");
++        assert_eq!(s["DARNER_PORTED_OWNED"], "0");
++        // Not in the settings: ReBAR is on unless the environment says 0; unset ones are set 0.
++        let mut s = map(&[("DARNER_PORTED_OWNED", "1")]);
++        assert_eq!(rebar_upload_path(&mut s, None), [("DARNER_PORTED_OWNED", "1".to_owned())]);
++        assert_eq!(s["DARNER_PORTED_CORE_UPLOAD"], "0");
++        let mut s = map(&[("DARNER_PORTED_OWNED", "1")]);
++        assert!(rebar_upload_path(&mut s, Some("0")).is_empty());
++        assert_eq!(s["DARNER_PORTED_OWNED"], "1");
++        // F1's ReBAR row off (0) in the settings wins over the environment.
++        let mut s = map(&[("DARNER_GPU_UPLOAD", "0"), ("DARNER_PORTED_CORE_UPLOAD", "1")]);
++        assert!(rebar_upload_path(&mut s, Some("1")).is_empty());
++        assert_eq!(s["DARNER_PORTED_CORE_UPLOAD"], "1");
++    }
++
+     /// A question given up on leaves its read waiting. The next question gets that read's
+     /// line and starts no read of its own. A line typed before a question is not its answer,
+     /// and the read that follows is told to drop what else was typed by then.
+diff --git a/crates/darner-gpu/src/pool.rs b/crates/darner-gpu/src/pool.rs
+index b13834a8..ccc25784 100644
+--- a/crates/darner-gpu/src/pool.rs
++++ b/crates/darner-gpu/src/pool.rs
+@@ -394,6 +394,7 @@ impl Ripe {
+ static UNRIPE: AtomicU64 = AtomicU64::new(0);
+ 
+ /// The free ranges of a block: start and length, never two that touch.
++#[derive(Clone, Debug)]
+ struct Ranges(BTreeMap<u64, u64>);
+ 
+ impl Ranges {
+@@ -489,6 +490,10 @@ struct Block<B> {
+     since: u64,
+     /// Bytes of its pieces taken and not free again (resting ones count).
+     held: u64,
++    /// Being emptied by the card guard's compaction ([`card_compact_on`]):
++    /// since when (ms). No new piece is cut from it, and once empty it is let
++    /// go whatever the spares kept ([`Pool::reclaim`]).
++    draining: Option<u64>,
+ }
+ 
+ struct Pool<B> {
+@@ -607,7 +612,7 @@ impl<B: Clone> Pool<B> {
+     fn best_fit(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+         let mut best: Option<(bool, u64, std::cmp::Reverse<u64>, usize, u64)> = None;
+         for (i, block) in self.blocks.iter().enumerate() {
+-            let Some(block) = block.as_ref().filter(|b| ripe.is(b)) else { continue };
++            let Some(block) = block.as_ref().filter(|b| ripe.is(b) && b.draining.is_none()) else { continue };
+             let Some((start, left)) = block.free.tightest(len, align) else { continue };
+             let key = (block.held * 4 < block.size, left, std::cmp::Reverse(block.held), i, start);
+             if best.is_none_or(|b| key < b) {
+@@ -619,6 +624,26 @@ impl<B: Clone> Pool<B> {
+         Some((i, at))
+     }
+ 
++    /// A piece for a copy compaction moves ([`compacted_next`]): in the
++    /// fullest ripe block with room that holds something and is not being
++    /// emptied ([`compact_place`]); never a new or an empty block.
++    fn compact_cut(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
++        if len == 0 || len > BLOCK {
++            return None;
++        }
++        let (i, start) = compact_place(
++            self.blocks.iter().enumerate().filter_map(|(i, b)| {
++                let b = b.as_ref()?;
++                Some((i, b.held, ripe.is(b) && b.draining.is_none(), &b.free))
++            }),
++            len,
++            align,
++        )?;
++        let at = self.blocks[i].as_mut()?.free.take_in(start, len, align)?;
++        self.free_bytes -= len;
++        self.taken(i, at, len, ripe)
++    }
++
+     /// A piece of `len` bytes and the memory it lies in, and whether that
+     /// part was ever used before; `make` makes a block when none has room.
+     /// (`make` runs with the pool borrowed; the pools of the process are
+@@ -702,6 +727,7 @@ impl<B: Clone> Pool<B> {
+             for i in order {
+                 if let Some(block) = self.blocks[i].as_mut()
+                     && ripe.is(block)
++                    && block.draining.is_none()
+                     && let Some(start) = block.free.take(len, align)
+                 {
+                     found = Some((i, start));
+@@ -711,8 +737,12 @@ impl<B: Clone> Pool<B> {
+         }
+         if found.is_none() && ripe.ahead > 0 {
+             // The one that has been there the longest.
+-            let mut unripe: Vec<(u64, usize)> =
+-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
++            let mut unripe: Vec<(u64, usize)> = self
++                .blocks
++                .iter()
++                .enumerate()
++                .filter_map(|(i, b)| Some((b.as_ref().filter(|b| b.draining.is_none())?.made, i)))
++                .collect();
+             unripe.sort_unstable();
+             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+         }
+@@ -774,7 +804,7 @@ impl<B: Clone> Pool<B> {
+             }
+         };
+         let since = crate::host::now_ms();
+-        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since, held: 0 });
++        self.blocks[i] = Some(Block { memory, free: Ranges::new(size), size, used_to: 0, made, since, held: 0, draining: None });
+         self.free_bytes += size;
+         self.grew = since;
+         i
+@@ -812,8 +842,16 @@ impl<B: Clone> Pool<B> {
+             let mut spare = 0;
+             for block in &mut self.blocks {
+                 if let Some(empty) = block.as_ref().filter(|b| b.free.whole(b.size)) {
+-                    spare += 1;
+-                    if spare > most {
++                    // Emptied by compaction: given back, never kept as a
++                    // spare (kept, the card's use would not fall).
++                    let drained = empty.draining.is_some();
++                    if drained {
++                        COMPACT_GIVEN[0].fetch_add(1, Ordering::Relaxed);
++                        COMPACT_GIVEN[1].fetch_add(empty.size, Ordering::Relaxed);
++                    } else {
++                        spare += 1;
++                    }
++                    if drained || spare > most {
+                         self.free_bytes -= empty.size;
+                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
+                         LET_GO[1].fetch_add(empty.size, Ordering::Relaxed);
+@@ -1707,6 +1745,318 @@ fn card_hole_allowed() -> bool {
+ fn hole_allowed(park: bool, holes: bool, card_over: bool, guard_over: bool) -> bool {
+     !park || !guard_over && (holes || !card_over)
+ }
++
++// Compaction of the card's texture blocks (`DARNER_CARD_COMPACT`, with the card guard).
++//
++// Run of 2026-12-09 (RTX 5070 12 GB, the guard on): the guard moved 3,895
++// copies (1,375 MB) to the PC's memory and the card's use still rose from 10.44
++// to 10.97 GB against a budget of 10.5 to 10.7 GB. Its moves made holes: 31
++// texture blocks held 386 MB of copies and 1,598 MB of holes, and a block is
++// given back only once empty. The last copies of each block were used lately,
++// which the guard never moves to the PC's memory, so no block emptied, and its
++// later looks found some 10 MB a second to move. Compaction empties the
++// emptiest blocks instead: all their copies, used lately or not, are moved
++// whole into the holes of fuller card blocks (the park's moves: a slot shows
++// the old copy until the new one's upload has run), no new copy is cut from
++// them meanwhile, and each is given back to the driver once empty
++// ([`Pool::reclaim`]).
++
++/// Whether the card guard compacts the card's texture blocks
++/// (`DARNER_CARD_COMPACT`): with the guard ([`card_guard_on`]) unless `0`.
++pub(crate) fn card_compact_on() -> bool {
++    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let asked = *ASKED.get_or_init(|| std::env::var("DARNER_CARD_COMPACT").map_or(true, |v| v.trim() != "0"));
++    asked && card_guard_on()
++}
++
++/// Blocks fuller than this (thousandths) are never emptied: what moves would
++/// be near what is given back.
++pub(crate) const COMPACT_PER_MILLE: u64 = 500;
++
++/// Since the start: blocks compaction emptied that were given back, and
++/// their bytes.
++static COMPACT_GIVEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// [`COMPACT_GIVEN`]: blocks given back and their bytes.
++pub(crate) fn compact_given() -> [u64; 2] {
++    [COMPACT_GIVEN[0].load(Ordering::Relaxed), COMPACT_GIVEN[1].load(Ordering::Relaxed)]
++}
++
++thread_local! {
++    /// The texture this thread makes now is a copy compaction moves
++    /// ([`compacted_next`]).
++    static COMPACT_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Runs `f` with the textures it makes placed as compaction moves them: in
++/// the fullest card block with room that is not being emptied, holes
++/// shut or not ([`Pool::compact_cut`]); where none fits, as any other copy.
++pub(crate) fn compacted_next<T>(f: impl FnOnce() -> T) -> T {
++    let was = COMPACT_NEXT.with(|p| p.replace(true));
++    let out = f();
++    COMPACT_NEXT.with(|p| p.set(was));
++    out
++}
++
++fn compact_forced() -> bool {
++    park_on() && COMPACT_NEXT.with(std::cell::Cell::get)
++}
++
++/// A card texture block as compaction weighs it ([`card_blocks`]).
++#[derive(Clone, Debug)]
++pub(crate) struct CardBlock {
++    /// As [`block_of`] names it.
++    pub(crate) id: (usize, usize),
++    /// When it was made (ms): with `id`, this block and no later one at
++    /// the same place ([`drain_blocks`]).
++    since: u64,
++    size: u64,
++    held: u64,
++    /// Of `held`, the pieces given back that rest.
++    resting: u64,
++    draining: bool,
++    /// The alignment its pieces are cut at, at most.
++    align: u64,
++    free: Ranges,
++}
++
++impl CardBlock {
++    pub(crate) fn draining(&self) -> bool {
++        self.draining
++    }
++}
++
++/// Whether a look of compaction is worth it with the card's texture blocks
++/// at `blocks`: some are being emptied, or a block is under
++/// [`COMPACT_PER_MILLE`] full and the blocks that hold something have two
++/// blocks' worth of holes or more (moved together, at least one empties).
++pub(crate) fn compact_wanted(blocks: &[CardBlock]) -> bool {
++    let held: Vec<&CardBlock> = blocks.iter().filter(|b| b.held > 0).collect();
++    let slack: u64 = held.iter().map(|b| b.size.saturating_sub(b.held)).sum();
++    blocks.iter().any(|b| b.draining)
++        || slack >= 2 * BLOCK && held.iter().any(|b| b.held.saturating_mul(1000) < b.size.saturating_mul(COMPACT_PER_MILLE))
++}
++
++/// The card's texture blocks now (both pools).
++pub(crate) fn card_blocks() -> Vec<CardBlock> {
++    let mut out = Vec::new();
++    for (pool, align) in [(&TEXTURES, 64u64 << 10), (&SMALL, u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT))] {
++        let at = std::ptr::from_ref(pool) as usize;
++        let p = lock(pool);
++        let mut resting = std::collections::HashMap::<usize, u64>::new();
++        for (_, piece) in &p.resting {
++            *resting.entry(piece.block).or_default() += piece.len;
++        }
++        for (i, block) in p.blocks.iter().enumerate() {
++            if let Some(b) = block {
++                out.push(CardBlock {
++                    id: (at, i),
++                    since: b.since,
++                    size: b.size,
++                    held: b.held,
++                    resting: resting.get(&i).copied().unwrap_or(0),
++                    draining: b.draining.is_some(),
++                    align,
++                    free: b.free.clone(),
++                });
++            }
++        }
++    }
++    out
++}
++
++/// Sets `blocks` (id and [`CardBlock::since`]) to be emptied, those that are
++/// still the same blocks and hold something: how many.
++pub(crate) fn drain_blocks(blocks: &[((usize, usize), u64)]) -> usize {
++    let now = crate::host::now_ms();
++    let mut n = 0;
++    for pool in [&TEXTURES, &SMALL] {
++        let at = std::ptr::from_ref(pool) as usize;
++        let mut p = lock(pool);
++        for &((of, i), since) in blocks {
++            if of == at
++                && let Some(Some(b)) = p.blocks.get_mut(i)
++                && b.since == since
++                && b.held > 0
++                && b.draining.is_none()
++            {
++                b.draining = Some(now);
++                n += 1;
++            }
++        }
++    }
++    n
++}
++
++/// Stops emptying the blocks set to be emptied before `before` (ms;
++/// `u64::MAX`: all): their holes take copies again. How many.
++pub(crate) fn undrain_blocks(before: u64) -> usize {
++    let mut n = 0;
++    for pool in [&TEXTURES, &SMALL] {
++        let mut p = lock(pool);
++        for b in p.blocks.iter_mut().flatten() {
++            if b.draining.is_some_and(|since| since < before) {
++                b.draining = None;
++                n += 1;
++            }
++        }
++    }
++    n
++}
++
++/// A copy compaction weighs ([`compact_plan`]).
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct CompactCopy {
++    /// Its block, as [`block_of`] names it.
++    pub(crate) block: (usize, usize),
++    /// Its piece's bytes ([`piece_of`]).
++    pub(crate) len: u64,
++    /// It may be moved now (not held by a list at the moment).
++    pub(crate) may_move: bool,
++    /// It leaves the card by another move this look (to the PC's memory):
++    /// no card room is kept for it.
++    pub(crate) leaving: bool,
++}
++
++/// What a look of compaction does ([`compact_plan`]).
++#[derive(Debug, Default, PartialEq)]
++pub(crate) struct CompactPlan {
++    /// Blocks it sets to be emptied, with their [`CardBlock::since`].
++    pub(crate) drain: Vec<((usize, usize), u64)>,
++    /// The copies it moves now (indices into the copies it was given).
++    pub(crate) moves: Vec<usize>,
++    /// Their bytes.
++    pub(crate) bytes: u64,
++}
++
++/// Where a copy compaction moves goes ([`Pool::compact_cut`] and
++/// [`compact_plan`] alike): of `blocks` (key, bytes held, whether it may take
++/// it, free ranges), the fullest that holds something and has room for `len`
++/// at `align`, in its free range that fits closest; its key and that range's
++/// start. The fullest, not the tightest hole anywhere: the copies gather in
++/// the blocks that stay, and the sparse ones are left to empty.
++fn compact_place<'a, K: Copy + Ord>(
++    blocks: impl Iterator<Item = (K, u64, bool, &'a Ranges)>,
++    len: u64,
++    align: u64,
++) -> Option<(K, u64)> {
++    let mut best: Option<(std::cmp::Reverse<u64>, u64, K, u64)> = None;
++    for (k, held, may, free) in blocks {
++        if !may || held == 0 {
++            continue;
++        }
++        let Some((start, left)) = free.tightest(len, align) else { continue };
++        let key = (std::cmp::Reverse(held), left, k, start);
++        if best.is_none_or(|b| key < b) {
++            best = Some(key);
++        }
++    }
++    best.map(|(.., k, start)| (k, start))
++}
++
++/// Takes `len` bytes for a copy of block `from` out of `room` (the blocks
++/// copies may go to, by id: bytes held and free ranges): a block of the same
++/// pool, never `from`. The block it went to.
++fn compact_take(
++    room: &mut BTreeMap<(usize, usize), (u64, Ranges)>,
++    from: (usize, usize),
++    len: u64,
++    align: u64,
++) -> Option<(usize, usize)> {
++    let (to, start) =
++        compact_place(room.iter().map(|(&id, (held, free))| (id, *held, id.0 == from.0 && id != from, free)), len, align)?;
++    let (held, free) = room.get_mut(&to)?;
++    free.take_in(start, len, align)?;
++    *held += len;
++    Some(to)
++}
++
++/// A look of compaction with the card `excess` bytes over the guard's target
++/// and at most `most` bytes to move: of `blocks`, first the copies of those
++/// being emptied that may move (the emptiest block first, the largest copy
++/// first), then blocks set to be emptied, the emptiest first, while those
++/// being emptied give back less than `excess`. A block is set to be emptied
++/// only if under [`COMPACT_PER_MILLE`] full, every piece it holds is a copy
++/// of `copies` or rests (one that is neither would keep it), and every copy
++/// of it that stays on the card fits a hole of another block of its pool that
++/// is not being emptied, the fullest first; the copies of it that may move now
++/// are moved. A
++/// block a copy was planned into is never emptied in the same look.
++pub(crate) fn compact_plan(blocks: &[CardBlock], copies: &[CompactCopy], excess: u64, most: u64) -> CompactPlan {
++    let mut plan = CompactPlan::default();
++    let mut of_block: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
++    for (i, c) in copies.iter().enumerate() {
++        of_block.entry(c.block).or_default().push(i);
++    }
++    for list in of_block.values_mut() {
++        list.sort_by_key(|&i| (std::cmp::Reverse(copies[i].len), i));
++    }
++    let mine = |id: (usize, usize)| of_block.get(&id).map_or(&[][..], Vec::as_slice);
++    let moves_now = |i: usize| copies[i].may_move && !copies[i].leaving;
++    let mut room: BTreeMap<(usize, usize), (u64, Ranges)> =
++        blocks.iter().filter(|b| !b.draining && b.held > 0).map(|b| (b.id, (b.held, b.free.clone()))).collect();
++    let mut taken_into = std::collections::HashSet::new();
++    let mut draining: Vec<&CardBlock> = blocks.iter().filter(|b| b.draining).collect();
++    draining.sort_by_key(|b| (b.held, b.id));
++    'draining: for b in &draining {
++        for &i in mine(b.id) {
++            if !moves_now(i) {
++                continue;
++            }
++            let len = copies[i].len;
++            if plan.bytes > 0 && plan.bytes + len > most {
++                break 'draining;
++            }
++            if let Some(to) = compact_take(&mut room, b.id, len, b.align) {
++                taken_into.insert(to);
++                plan.moves.push(i);
++                plan.bytes += len;
++            }
++        }
++    }
++    let mut coming: u64 = draining.iter().map(|b| b.size).sum();
++    let mut sparse: Vec<&CardBlock> = blocks
++        .iter()
++        .filter(|b| !b.draining && b.held > 0 && b.held.saturating_mul(1000) < b.size.saturating_mul(COMPACT_PER_MILLE))
++        .collect();
++    sparse.sort_by_key(|b| (b.held, b.id));
++    for b in sparse {
++        if coming >= excess {
++            break;
++        }
++        if taken_into.contains(&b.id) {
++            continue;
++        }
++        let list = mine(b.id);
++        let known: u64 = list.iter().map(|&i| copies[i].len).sum();
++        if known + b.resting < b.held {
++            continue;
++        }
++        let need: u64 = list.iter().filter(|&&i| moves_now(i)).map(|&i| copies[i].len).sum();
++        if plan.bytes > 0 && plan.bytes + need > most {
++            break;
++        }
++        let mut trial = room.clone();
++        trial.remove(&b.id);
++        let mut to = Vec::new();
++        let fits = list
++            .iter()
++            .filter(|&&i| !copies[i].leaving)
++            .all(|&i| compact_take(&mut trial, b.id, copies[i].len, b.align).map(|t| to.push(t)).is_some());
++        if !fits {
++            continue;
++        }
++        room = trial;
++        taken_into.extend(to);
++        plan.drain.push((b.id, b.since));
++        for &i in list.iter().filter(|&&i| moves_now(i)) {
++            plan.moves.push(i);
++            plan.bytes += copies[i].len;
++        }
++        coming += b.size;
++    }
++    plan
++}
+ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_budget(STAGING_KEPT, &STAGING_SPARES));
+ static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
+ static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_budget(BUFFERS_KEPT, &BUFFER_SPARES));
+@@ -1833,7 +2183,10 @@ pub(crate) fn texture_room() -> u64 {
+ /// the line in 20 minutes with none refused at the whole card, and the card at
+ /// 13.7 GB of a 10.6 GB budget.
+ pub(crate) fn texture_widest_free(bytes: u64) -> u64 {
+-    let widest = |p: &Pool<_>| p.blocks.iter().flatten().flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0);
++    // (Not the holes of blocks compaction empties: no texture goes there.)
++    let widest = |p: &Pool<_>| {
++        p.blocks.iter().flatten().filter(|b| b.draining.is_none()).flat_map(|b| b.free.0.values()).copied().max().unwrap_or(0)
++    };
+     let small = (small_apart() && small_placement()).then(|| widest(&lock(&SMALL)));
+     widest_for(bytes, widest(&lock(&TEXTURES)), small)
+ }
+@@ -2416,6 +2769,11 @@ pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
+ /// index); `None` when it was not cut from a block. For
+ /// [`sparse_texture_blocks`]: no pool is locked.
+ pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<(usize, usize)> {
++    piece_of(texture).map(|(at, _)| at)
++}
++
++/// [`block_of`], and the bytes of the piece `texture` lies in.
++pub(crate) fn piece_of(texture: &ID3D12Resource) -> Option<((usize, usize), u64)> {
+     let mut size = std::mem::size_of::<*mut c_void>() as u32;
+     let mut unknown: *mut c_void = std::ptr::null_mut();
+     // SAFETY: the private data under `KEY` is only ever a `Reclaim` of ours
+@@ -2428,7 +2786,7 @@ pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<(usize, usize)> {
+             return None;
+         }
+         let reclaim = &*unknown.cast::<Reclaim>();
+-        let at = (std::ptr::from_ref(reclaim.to) as usize, reclaim.piece.block);
++        let at = ((std::ptr::from_ref(reclaim.to) as usize, reclaim.piece.block), reclaim.piece.len);
+         release(unknown);
+         Some(at)
+     }
+@@ -2568,7 +2926,10 @@ pub(crate) unsafe fn texture_moved(
+         let held = p.blocks.get(from.1)?.as_ref()?.held;
+         let ripe = Ripe::now();
+         let (i, start) = moved_place(
+-            p.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (i, b.held, ripe.is(b), &b.free))),
++            p.blocks
++                .iter()
++                .enumerate()
++                .filter_map(|(i, b)| b.as_ref().map(|b| (i, b.held, ripe.is(b) && b.draining.is_none(), &b.free))),
+             from.1,
+             held,
+             len,
+@@ -2681,7 +3042,13 @@ pub(crate) unsafe fn texture(
+     let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
+     // With `DARNER_TEX_PARK=1` ([`park_on`]): a card block is made only
+     // while the card has room; what fits no hole then is parked, whole.
+-    let on_card = if park_forced() {
++    // Moved out of a block compaction empties ([`compacted_next`]): a hole
++    // of the fullest card block with room, holes shut or not (it gives back
++    // more than it takes); none, then as any other copy.
++    let compacted = if compact_forced() { with_rested(card, |p| p.compact_cut(len, align, Ripe::now())) } else { None };
++    let on_card = if compacted.is_some() {
++        compacted
++    } else if park_forced() {
+         None
+     } else if !card_hole_allowed() {
+         PARK[PARK_HOLE_SHUT].fetch_add(1, Ordering::Relaxed);
+@@ -2699,7 +3066,7 @@ pub(crate) unsafe fn texture(
+     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+     let (pool, (piece, heap, again)) = match on_card {
+         Some(taken) => {
+-            if park_on() && !CARD_ROOM.load(Ordering::Relaxed) {
++            if park_on() && !CARD_ROOM.load(Ordering::Relaxed) && !compact_forced() {
+                 PARK[PARK_HOLE_USED].fetch_add(1, Ordering::Relaxed);
+             }
+             (card, taken)
+@@ -4560,4 +4927,209 @@ mod tests {
+             assert!(host.device.GetDeviceRemovedReason().is_ok());
+         }
+     }
++
++    // Compaction of the card's texture blocks (`DARNER_CARD_COMPACT`).
++
++    const MIB: u64 = 1 << 20;
++
++    /// A card block of pool `pool` with `held` bytes in one piece at its start.
++    fn card_block(pool: usize, i: usize, held: u64, draining: bool) -> CardBlock {
++        let mut free = Ranges::new(BLOCK);
++        if held > 0 {
++            free.split(0, BLOCK, 0, held);
++        }
++        CardBlock { id: (pool, i), since: 100 + i as u64, size: BLOCK, held, resting: 0, draining, align: 64 << 10, free }
++    }
++
++    fn copy(pool: usize, block: usize, len: u64) -> CompactCopy {
++        CompactCopy { block: (pool, block), len, may_move: true, leaving: false }
++    }
++
++    /// The run of 2026-12-09 in small: sparse blocks with copies used lately
++    /// and a full one. The emptiest are emptied first, until those being
++    /// emptied cover the excess; each copy of theirs moves.
++    #[test]
++    fn compaction_empties_the_emptiest_blocks_into_the_fullest() {
++        let blocks = [card_block(1, 0, 8 * MIB, false), card_block(1, 1, 4 * MIB, false), card_block(1, 2, 50 * MIB, false)];
++        let copies = [copy(1, 0, 8 * MIB), copy(1, 1, 2 * MIB), copy(1, 1, 2 * MIB), copy(1, 2, 50 * MIB)];
++        let plan = compact_plan(&blocks, &copies, 100 * MIB, 64 * MIB);
++        // Block 1 (4 MiB) first, then block 0; never the full block 2.
++        assert_eq!(plan.drain, [((1, 1), 101), ((1, 0), 100)]);
++        let mut moves = plan.moves.clone();
++        moves.sort_unstable();
++        assert_eq!(moves, [0, 1, 2]);
++        assert_eq!(plan.bytes, 12 * MIB);
++        // A small excess: one block is enough.
++        let plan = compact_plan(&blocks, &copies, 10 * MIB, 64 * MIB);
++        assert_eq!(plan.drain, [((1, 1), 101)]);
++        assert_eq!(plan.bytes, 4 * MIB);
++        // Under the target: nothing.
++        assert_eq!(compact_plan(&blocks, &copies, 0, 64 * MIB), CompactPlan::default());
++    }
++
++    /// A block with a piece no copy names (a texture that may never move)
++    /// would never empty: it is not emptied. Pieces that rest are on their way.
++    #[test]
++    fn a_block_with_a_piece_no_copy_names_is_left() {
++        let mut blocks = [card_block(1, 0, 4 * MIB, false), card_block(1, 1, 8 * MIB, false), card_block(1, 2, 50 * MIB, false)];
++        let copies = [copy(1, 0, 2 * MIB), copy(1, 1, 8 * MIB)];
++        let plan = compact_plan(&blocks, &copies, 10 * MIB, 64 * MIB);
++        assert_eq!(plan.drain, [((1, 1), 101)]);
++        blocks[0].resting = 2 * MIB;
++        let plan = compact_plan(&blocks, &copies, 10 * MIB, 64 * MIB);
++        assert_eq!(plan.drain, [((1, 0), 100)]);
++        assert_eq!(plan.moves, [0]);
++    }
++
++    /// At most a look's bytes move; the first block goes whatever its bytes.
++    #[test]
++    fn compaction_keeps_to_a_looks_bytes() {
++        let blocks = [card_block(1, 0, 4 * MIB, false), card_block(1, 1, 8 * MIB, false), card_block(1, 2, 50 * MIB, false)];
++        let copies = [copy(1, 0, 4 * MIB), copy(1, 1, 8 * MIB)];
++        let plan = compact_plan(&blocks, &copies, 200 * MIB, 6 * MIB);
++        assert_eq!(plan.drain, [((1, 0), 100)]);
++        assert_eq!(plan.bytes, 4 * MIB);
++        let plan = compact_plan(&blocks, &copies, 200 * MIB, MIB);
++        assert_eq!(plan.drain, [((1, 0), 100)]);
++    }
++
++    /// Blocks being emptied go on first: their copies that may move now do;
++    /// one a list holds waits for a later look. While they cover the excess
++    /// no other block is set to be emptied.
++    #[test]
++    fn blocks_being_emptied_go_on_and_held_copies_wait() {
++        let blocks = [card_block(1, 0, 5 * MIB, true), card_block(1, 1, 4 * MIB, false), card_block(1, 2, 50 * MIB, false)];
++        let held = CompactCopy { may_move: false, ..copy(1, 0, 3 * MIB) };
++        let copies = [copy(1, 0, 2 * MIB), held, copy(1, 1, 4 * MIB)];
++        let plan = compact_plan(&blocks, &copies, 50 * MIB, 64 * MIB);
++        assert!(plan.drain.is_empty());
++        assert_eq!(plan.moves, [0]);
++        assert_eq!(plan.bytes, 2 * MIB);
++        // Over by more than the block being emptied gives back: block 1 too.
++        let plan = compact_plan(&blocks, &copies, 100 * MIB, 64 * MIB);
++        assert_eq!(plan.drain, [((1, 1), 101)]);
++        assert_eq!(plan.moves, [0, 2]);
++    }
++
++    /// A block is emptied only if its copies that stay on the card fit holes
++    /// of other blocks of its own pool that stay; copies leaving for the
++    /// PC's memory need no room.
++    #[test]
++    fn copies_that_fit_nowhere_keep_their_block() {
++        // Block 2 has a 1 MiB hole: block 0's 4 MiB copy fits nowhere.
++        let blocks = [card_block(1, 0, 4 * MIB, false), card_block(1, 2, BLOCK - MIB, false)];
++        let copies = [copy(1, 0, 4 * MIB)];
++        assert!(compact_plan(&blocks, &copies, 100 * MIB, 64 * MIB).drain.is_empty());
++        let leaving = [CompactCopy { leaving: true, ..copy(1, 0, 4 * MIB) }];
++        let plan = compact_plan(&blocks, &leaving, 100 * MIB, 64 * MIB);
++        assert_eq!(plan.drain, [((1, 0), 100)]);
++        assert!(plan.moves.is_empty());
++        // Room in another pool only (small textures' blocks): none.
++        let blocks = [card_block(1, 0, 4 * MIB, false), card_block(2, 0, 50 * MIB, false)];
++        assert!(compact_plan(&blocks, &copies, 100 * MIB, 64 * MIB).drain.is_empty());
++        // Two sparse blocks with no fuller one: the emptier moves into the other.
++        let blocks = [card_block(1, 0, 4 * MIB, false), card_block(1, 1, 6 * MIB, false)];
++        let copies = [copy(1, 0, 4 * MIB), copy(1, 1, 6 * MIB)];
++        let plan = compact_plan(&blocks, &copies, 100 * MIB, 64 * MIB);
++        assert_eq!(plan.drain, [((1, 0), 100)], "block 1 took block 0's copy: it stays");
++    }
++
++    /// Several copies fill a fuller block's hole exactly; one more does not fit.
++    #[test]
++    fn compaction_counts_the_room_its_copies_take() {
++        // Block 2: 56 MiB held, an 8 MiB hole.
++        let blocks = [card_block(1, 0, 4 * MIB, false), card_block(1, 1, 6 * MIB, false), card_block(1, 2, 56 * MIB, false)];
++        let copies = [copy(1, 0, 4 * MIB), copy(1, 1, 6 * MIB)];
++        let plan = compact_plan(&blocks, &copies, 200 * MIB, 64 * MIB);
++        // Block 0's 4 MiB go to block 2 (the fullest); block 1's 6 MiB fit
++        // neither block 2's 4 MiB left nor block 0, which is being emptied.
++        assert_eq!(plan.drain, [((1, 0), 100)]);
++    }
++
++    /// Worth a look: some block is being emptied, or a sparse block and two
++    /// blocks' worth of holes.
++    #[test]
++    fn compaction_looks_only_with_holes_to_gain() {
++        assert!(!compact_wanted(&[]));
++        assert!(!compact_wanted(&[card_block(1, 0, 60 * MIB, false), card_block(1, 1, 60 * MIB, false)]));
++        assert!(compact_wanted(&[card_block(1, 0, 60 * MIB, true)]));
++        let sparse = [card_block(1, 0, 4 * MIB, false), card_block(1, 1, 8 * MIB, false), card_block(1, 2, 50 * MIB, false)];
++        assert!(compact_wanted(&sparse));
++        // Under two blocks' worth of holes: not yet.
++        let few = [card_block(1, 0, 4 * MIB, false), card_block(1, 1, 8 * MIB, false), card_block(1, 2, 60 * MIB, false)];
++        assert!(!compact_wanted(&few));
++        // Empty blocks are no holes of blocks that hold something.
++        assert!(!compact_wanted(&[card_block(1, 0, 0, false), card_block(1, 1, 0, false), card_block(1, 2, 60 * MIB, false)]));
++    }
++
++    /// The real pool: no piece is cut from a block being emptied, even the
++    /// fullest; a copy compaction moves goes to the fullest block that
++    /// stays; and the emptied block is let go though spares may be kept.
++    #[test]
++    fn a_block_being_emptied_takes_nothing_and_goes_once_empty() {
++        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
++        let made = std::cell::Cell::new(0);
++        let make = || {
++            made.set(made.get() + 1);
++            Some(made.get())
++        };
++        let eighth = BLOCK / 8;
++        let mut first = Vec::new();
++        for _ in 0..8 {
++            first.push(pool.take(eighth, 65536, 0, make).unwrap().0);
++        }
++        let b0 = first[0].block;
++        assert!(first.iter().all(|p| p.block == b0));
++        let second: Vec<Piece> = (0..2).map(|_| pool.take(eighth, 65536, 0, make).unwrap().0).collect();
++        let b1 = second[0].block;
++        assert_ne!(b0, b1);
++        // Block 0 down to 48 MiB, block 1 at 16 MiB.
++        pool.give(first.pop().unwrap(), 0);
++        pool.give(first.pop().unwrap(), 0);
++        drop(pool.rested(REST));
++        assert_eq!(pool.blocks[b0].as_ref().unwrap().held, 6 * eighth);
++        // Unset, a piece goes to the fullest block, block 0.
++        let p = pool.take(eighth, 65536, REST, make).unwrap().0;
++        assert_eq!(p.block, b0);
++        pool.give(p, REST);
++        drop(pool.rested(2 * REST));
++        pool.blocks[b0].as_mut().unwrap().draining = Some(1);
++        let p = pool.take(eighth, 65536, 2 * REST, make).unwrap().0;
++        assert_eq!(p.block, b1, "never a block being emptied");
++        let (q, _, _) = pool.compact_cut(eighth, 65536, Ripe::ALL).unwrap();
++        assert_eq!(q.block, b1, "a moved copy goes to the fullest block that stays");
++        // Its last pieces back: block 0 goes, spares or not.
++        let given = compact_given();
++        for piece in first {
++            pool.give(piece, 2 * REST);
++        }
++        drop(pool.reclaim(3 * REST, SPARE_KEPT, false));
++        assert!(pool.blocks[b0].is_none());
++        assert!(pool.blocks[b1].is_some());
++        let now = compact_given();
++        assert!(now[0] > given[0] && now[1] >= given[1] + BLOCK);
++        // An empty block not being emptied stays as a spare.
++        for piece in second.into_iter().chain([p, q]) {
++            pool.give(piece, 3 * REST);
++        }
++        drop(pool.reclaim(4 * REST, SPARE_KEPT, false));
++        assert!(pool.blocks[b1].is_some());
++    }
++
++    /// A moved copy never goes to an empty block, nor one that may not take
++    /// it; of the rest, the fullest with room.
++    #[test]
++    fn a_compacted_copy_goes_to_the_fullest_block_with_room() {
++        let full = |held: u64| {
++            let mut r = Ranges::new(BLOCK);
++            r.split(0, BLOCK, 0, held);
++            r
++        };
++        let (a, b, c, e) = (full(10 * MIB), full(40 * MIB), full(BLOCK - MIB), Ranges::new(BLOCK));
++        let blocks = || [(0usize, 10 * MIB, true, &a), (1, 40 * MIB, true, &b), (2, BLOCK - MIB, true, &c), (3, 0, true, &e)].into_iter();
++        assert_eq!(compact_place(blocks(), MIB, 64 << 10), Some((2, BLOCK - MIB)));
++        assert_eq!(compact_place(blocks(), 2 * MIB, 64 << 10), Some((1, 40 * MIB)));
++        let shut = [(1usize, 40 * MIB, false, &b), (3, 0, true, &e)].into_iter();
++        assert_eq!(compact_place(shut, MIB, 64 << 10), None);
++    }
+ }
+diff --git a/crates/darner-gpu/src/resource.rs b/crates/darner-gpu/src/resource.rs
+index f83cafce..a487d155 100644
+--- a/crates/darner-gpu/src/resource.rs
++++ b/crates/darner-gpu/src/resource.rs
+@@ -2198,6 +2198,10 @@ struct Hosted {
+     /// Its next host copy is made in the PC's memory (`DARNER_TEX_PARK=2`,
+     /// [`park`]): set when the copy is parked, cleared when it is promoted.
+     park: std::sync::atomic::AtomicBool,
++    /// Its next host copy is made in a fuller card block: the card guard's
++    /// compaction moved it out of one it empties ([`park`],
++    /// `crate::pool::compacted_next`). Cleared once that copy is made.
++    compact: std::sync::atomic::AtomicBool,
+     /// `DARNER_TEXTURE_QUALITY`: the level its host copies begin at at
+     /// least for the run (0: whole), decided at its first copy
+     /// ([`quality::cut`]). Not small: such a copy never waits to grow.
+@@ -3270,8 +3274,15 @@ fn hosted_with(
+             None if r.host.park.load(Relaxed) && crate::pool::park_on() => {
+                 crate::pool::parked_next(|| create(&r.desc.levels_from(base), r.host.state, clear, false, alias))
+             }
++            // Moved by the card guard's compaction ([`park`]): a fuller card block.
++            None if r.host.compact.load(Relaxed) && crate::pool::park_on() => {
++                crate::pool::compacted_next(|| create(&r.desc.levels_from(base), r.host.state, clear, false, alias))
++            }
+             None => create(&r.desc.levels_from(base), r.host.state, clear, false, alias),
+         };
++        if matches!(created, Ok(Some(_))) {
++            r.host.compact.store(false, Relaxed);
++        }
+         let (texture, aliased_rt) = match created {
+             Ok(Some(texture)) => texture,
+             Err(TextureAllocError::ParkDeferred) => {
+@@ -7957,6 +7968,7 @@ fn fresh_hosted(state: u32, clear: *const c_void) -> Hosted {
+         small: std::sync::atomic::AtomicU32::new(0),
+         asked: std::sync::atomic::AtomicU64::new(0),
+         park: std::sync::atomic::AtomicBool::new(false),
++        compact: std::sync::atomic::AtomicBool::new(false),
+         cut: std::sync::atomic::AtomicU32::new(0),
+         moved: std::sync::atomic::AtomicBool::new(false),
+         host_written: std::sync::atomic::AtomicBool::new(false),
+diff --git a/crates/darner-gpu/src/resource/park.rs b/crates/darner-gpu/src/resource/park.rs
+index e9259093..e5ce1737 100644
+--- a/crates/darner-gpu/src/resource/park.rs
++++ b/crates/darner-gpu/src/resource/park.rs
+@@ -32,6 +32,17 @@
+ //! these moves with the park alone (`=1`) too, against a target that follows
+ //! DXGI's budget: a twentieth of it under it, 256 MB at least
+ //! (`crate::pool::card_guard_target`; with `=2` the lower of the two).
++//!
++//! With the guard, over its target, the card's texture blocks are compacted
++//! too (`DARNER_CARD_COMPACT`, `crate::pool::card_compact_on`): a block is
++//! given back to the driver only once empty, and the guard's moves alone
++//! left every block a few copies used lately, which it never parks. The
++//! emptiest blocks are set to be emptied (no new copy is cut from them) and
++//! all their copies, used lately or not, are moved the same way into the
++//! fullest card blocks that stay (`crate::pool::compacted_next`), at most
++//! [`COMPACT_MOST`] a look: whole before, whole after, the old copy shown
++//! until the new one's upload has run. Copies not used lately in them may
++//! still go to the PC's memory as above.
+ 
+ use std::collections::{HashMap, HashSet, VecDeque};
+ use std::sync::Mutex;
+@@ -62,6 +73,14 @@ const PENDING_MS: u64 = 15_000;
+ const LEAST: u64 = 64 << 10;
+ /// Textures looked at under one hold of the table's lock.
+ const PART: usize = 4096;
++/// Bytes compaction moves on the card at one look at most (a look a second):
++/// each is an upload from title memory, as a park move is.
++const COMPACT_MOST: u64 = 64 << 20;
++/// A block set to be emptied that is not empty after this long takes copies
++/// again (a piece no move could take keeps it).
++const DRAIN_MS: u64 = 120_000;
++/// The least time between two of compaction's lines.
++const COMPACT_SAY_MS: u64 = 10_000;
+ 
+ /// Whether copies move (`DARNER_TEX_PARK=2`).
+ pub(crate) fn on() -> bool {
+@@ -100,6 +119,9 @@ struct State {
+     moved: HashMap<usize, u64>,
+     /// (ms, bytes) of the last looks' parking.
+     pending: VecDeque<(u64, u64)>,
++    /// When compaction's line was last said (ms), and [`COMPACT`] and
++    /// `crate::pool::compact_given` then.
++    compact_said: Option<(u64, [u64; 3], [u64; 2])>,
+ }
+ 
+ static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Default::default);
+@@ -108,6 +130,21 @@ static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(Defau
+ /// that parked, copies parked and their bytes.
+ static GUARD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+ 
++/// Since the start, of compaction: copies moved on the card and their bytes,
++/// blocks set to be emptied.
++static COMPACT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++/// Where [`move_copies`] makes the next copies.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum To {
++    /// The PC's memory (parked).
++    Pc,
++    /// The card, as any new copy (promoted).
++    Card,
++    /// The fullest card block that is not being emptied (compaction).
++    Fuller,
++}
++
+ /// The card's use (DXGI's figure) a look parks down to, for a card of
+ /// `budget` bytes (0: not known yet): with the moves (`DARNER_TEX_PARK=2`)
+ /// the park's target `park_target`, and the card guard's where that is
+@@ -174,6 +211,21 @@ struct Candidate {
+     parked: bool,
+     /// Of a card copy, the thousandths of its block held (emptiest first).
+     block_full: u64,
++    /// Its block (`crate::pool::block_of`) and its piece's bytes.
++    block: Option<(usize, usize)>,
++    len: u64,
++    /// A list holds the copy now: it may not move at this look.
++    busy: bool,
++    /// Moved lately ([`PROTECT_MS`]): not parked or promoted again, though
++    /// compaction still moves it out of a block it empties.
++    protected: bool,
++}
++
++impl Candidate {
++    /// Whether parking or promotion may take it.
++    fn movable(&self) -> bool {
++        !self.busy && !self.protected && self.bytes >= LEAST
++    }
+ }
+ 
+ fn tick() {
+@@ -195,7 +247,30 @@ fn tick() {
+     st.next_ms = now_ms + EVERY_MS;
+     let Some([budget, used, ..]) = host.video_memory() else { return };
+     let guard = crate::pool::card_guard_on();
+-    let Some(target) = look_target(on(), guard, budget, crate::pool::park_card_target()) else { return };
++    let compact = crate::pool::card_compact_on();
++    let Some(target) = look_target(on(), guard, budget, crate::pool::park_card_target()) else {
++        crate::pool::undrain_blocks(u64::MAX);
++        return;
++    };
++    // Blocks set to be emptied take copies again well under the target, and
++    // after [`DRAIN_MS`] whatever the card.
++    let undrain_before = if !compact || used.saturating_add(BAND) < target { u64::MAX } else { now_ms.saturating_sub(DRAIN_MS) };
++    crate::pool::undrain_blocks(undrain_before);
++    let blocks = if compact && used > target { crate::pool::card_blocks() } else { Vec::new() };
++    let compacting = crate::pool::compact_wanted(&blocks);
++    if compacting {
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| {
++            tracing::info!(
++                "card compaction (DARNER_CARD_COMPACT): over the card guard's target the emptiest card texture blocks (under \
++                 {}/1000 full) are emptied: their copies, used lately or not, move whole into the fullest blocks that stay, \
++                 {} MB a look at most, the old copy shown until the new one's upload has run; an emptied block is given back \
++                 to the driver; =0 turns it off",
++                crate::pool::COMPACT_PER_MILLE,
++                COMPACT_MOST >> 20
++            );
++        });
++    }
+     if guard && !on() {
+         static SAID: std::sync::Once = std::sync::Once::new();
+         SAID.call_once(|| {
+@@ -213,7 +288,7 @@ fn tick() {
+     if !crate::pool::park_shared_room() {
+         park_need = 0;
+     }
+-    if park_need == 0 && promote_room == 0 {
++    if park_need == 0 && promote_room == 0 && !compacting {
+         return;
+     }
+     let Some(idle_cutoff) = super::frame_at(&st.ring, now_ms.saturating_sub(IDLE_MS)) else { return };
+@@ -221,7 +296,7 @@ fn tick() {
+     let protected: HashSet<usize> = st.moved.keys().copied().collect();
+     drop(st);
+     MOVES[LOOKS].fetch_add(1, Relaxed);
+-    let found = look(&protected, park_need > 0, promote_room > 0);
++    let found = look(&protected, park_need > 0 || compacting, promote_room > 0);
+     let raws: HashSet<usize> = found.iter().map(|c| c.raw).collect();
+     let cutoff = if park_need > 0 { idle_cutoff } else { recent_cutoff };
+     let uses = crate::descriptor::slot_use(&raws, frame, cutoff);
+@@ -239,19 +314,48 @@ fn tick() {
+     let mut parked_bytes = 0;
+     let mut moved_n = 0;
+     if park_need > 0 {
+-        let chosen = choose_park(found.iter().filter(|c| !c.parked).map(|c| (*c, use_of(c))).collect(), park_need);
+-        let done = move_copies(&chosen, true);
++        let chosen =
++            choose_park(found.iter().filter(|c| !c.parked && c.movable()).map(|c| (*c, use_of(c))).collect(), park_need);
++        let done = move_copies(&chosen, To::Pc);
+         parked_bytes = chosen.iter().filter(|c| done.contains(&c.at)).map(|c| c.bytes).sum();
+         moved_n = done.len();
+         moved.extend(done);
+-    } else {
++    } else if promote_room > 0 {
+         // Used lately: a slot shown or marked since the recent cutoff, or a
+         // list asked for the copy in the last second.
+         let wanted = |c: &Candidate| {
+             !crate::host::long_ago(c.used, RECENT_MS, 0) || uses.get(&c.raw).is_some_and(|s| s.used)
+         };
+-        let chosen = choose_promote(found.iter().filter(|c| c.parked && wanted(c)).copied().collect(), promote_room);
+-        moved.extend(move_copies(&chosen, false));
++        let chosen =
++            choose_promote(found.iter().filter(|c| c.parked && c.movable() && wanted(c)).copied().collect(), promote_room);
++        moved.extend(move_copies(&chosen, To::Card));
++    }
++    // Compaction: what parking took this look leaves the card; the rest of
++    // the blocks it empties moves into fuller ones.
++    let mut compacted = None;
++    if compacting {
++        let parked_now: HashSet<usize> = moved.iter().copied().collect();
++        let card: Vec<&Candidate> = found.iter().filter(|c| !c.parked && c.block.is_some()).collect();
++        let copies: Vec<crate::pool::CompactCopy> = card
++            .iter()
++            .map(|c| crate::pool::CompactCopy {
++                block: c.block.unwrap_or_default(),
++                len: c.len,
++                may_move: !c.busy && !parked_now.contains(&c.at),
++                leaving: parked_now.contains(&c.at),
++            })
++            .collect();
++        let plan = crate::pool::compact_plan(&blocks, &copies, used - target, COMPACT_MOST);
++        let set = crate::pool::drain_blocks(&plan.drain);
++        let chosen: Vec<Candidate> = plan.moves.iter().map(|&i| *card[i]).collect();
++        let done = move_copies(&chosen, To::Fuller);
++        let bytes: u64 = chosen.iter().filter(|c| done.contains(&c.at)).map(|c| c.len).sum();
++        COMPACT[0].fetch_add(done.len() as u64, Relaxed);
++        COMPACT[1].fetch_add(bytes, Relaxed);
++        COMPACT[2].fetch_add(set as u64, Relaxed);
++        let draining = blocks.iter().filter(|b| b.draining()).count() + set;
++        compacted = Some(draining);
++        moved.extend(done);
+     }
+     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+     for at in moved {
+@@ -260,6 +364,33 @@ fn tick() {
+     if parked_bytes > 0 {
+         st.pending.push_back((now_ms, parked_bytes));
+     }
++    if let Some(draining) = compacted {
++        let totals = COMPACT.each_ref().map(|a| a.load(Relaxed));
++        let given = crate::pool::compact_given();
++        // (The first window begins at the first look that compacts.)
++        let (since, was, given_was) = *st.compact_said.get_or_insert((now_ms, [0; 3], given));
++        let changed = totals != was || given != given_was;
++        if changed && now_ms >= since + COMPACT_SAY_MS {
++            st.compact_said = Some((now_ms, totals, given));
++            tracing::info!(
++                "card compaction (DARNER_CARD_COMPACT): in {:.0} s {} copies ({} MB) moved into fuller card blocks, {} blocks set \
++                 to be emptied, {} emptied and given back ({} MB); {draining} being emptied, the card at {} MB against a target \
++                 of {} MB; since the start {} copies ({} MB) moved, {} blocks ({} MB) given back",
++                now_ms.saturating_sub(since) as f64 / 1e3,
++                totals[0] - was[0],
++                (totals[1] - was[1]) >> 20,
++                totals[2] - was[2],
++                given[0] - given_was[0],
++                (given[1] - given_was[1]) >> 20,
++                used >> 20,
++                target >> 20,
++                totals[0],
++                totals[1] >> 20,
++                given[0],
++                given[1] >> 20,
++            );
++        }
++    }
+     drop(st);
+     if guard && parked_bytes > 0 {
+         let looks = GUARD[0].fetch_add(1, Relaxed) + 1;
+@@ -325,8 +456,9 @@ fn targets() -> HashSet<u64> {
+ }
+ 
+ /// Whether title texture `r` at `at` and its copy may move: its copy's raw
+-/// pointer and bytes, and whether it is parked now.
+-fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u64, bool)> {
++/// pointer and bytes, whether it is parked now, and whether a list holds
++/// it now (`Arc` count over 1: it may not move at this look, but may later).
++fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u64, bool, bool)> {
+     if !fills(&r.desc)
+         || r.host.small.load(Relaxed) != 0
+         // A move not shown yet: its slots still show the old copy.
+@@ -338,7 +470,9 @@ fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u
+     }
+     let made = r.host.made.try_lock().ok()?;
+     let (host, _) = made.as_ref()?;
+-    if std::sync::Arc::strong_count(host) != 1 || host.tiled.is_some() || host.aliased_rt.is_some() || host.bytes < LEAST {
++    // (Copies under [`LEAST`] are left to parking's choice: compaction moves
++    // them too, or their blocks would never empty.)
++    if host.tiled.is_some() || host.aliased_rt.is_some() {
+         return None;
+     }
+     // A copy two title textures share (`DARNER_ALIAS_SHARE`) never moves:
+@@ -350,11 +484,13 @@ fn may_move(at: usize, r: &Resource, targets: &HashSet<u64>) -> Option<(usize, u
+         return None;
+     }
+     let parked = crate::pool::is_parked(&host.texture)?;
+-    Some((windows::core::Interface::as_raw(&host.texture) as usize, host.bytes, parked))
++    let busy = std::sync::Arc::strong_count(host) != 1;
++    Some((windows::core::Interface::as_raw(&host.texture) as usize, host.bytes, parked, busy))
+ }
+ 
+ /// The copies that may move, a part of the table at a time (those of
+-/// `protected` left out): card copies if `cards`, parked ones if `parked`.
++/// `protected` and those a list holds marked so): card copies if `cards`,
++/// parked ones if `parked`.
+ fn look(protected: &HashSet<usize>, cards: bool, parked: bool) -> Vec<Candidate> {
+     let targets = targets();
+     let fullness = crate::pool::card_block_fullness();
+@@ -364,28 +500,27 @@ fn look(protected: &HashSet<usize>, cards: bool, parked: bool) -> Vec<Candidate>
+         let all = textures();
+         let (part, next) = table_part(&all, from, PART);
+         for at in part {
+-            if protected.contains(&at) {
+-                continue;
+-            }
+             // SAFETY: in the table, under its lock: a texture leaves it
+             // before it is freed.
+             let r = unsafe { &*(at as *const Resource) };
+-            let Some((raw, bytes, is_parked)) = may_move(at, r, &targets) else { continue };
++            let Some((raw, bytes, is_parked, busy)) = may_move(at, r, &targets) else { continue };
+             if (is_parked && !parked) || (!is_parked && !cards) {
+                 continue;
+             }
+-            let block_full = if is_parked {
+-                0
+-            } else {
+-                r.host
+-                    .made
+-                    .try_lock()
+-                    .ok()
+-                    .and_then(|m| m.as_ref().and_then(|(h, _)| crate::pool::block_of(&h.texture)))
+-                    .and_then(|b| fullness.get(&b).copied())
+-                    .unwrap_or(1000)
+-            };
+-            out.push(Candidate { at, raw, bytes, used: r.host.used.load(Relaxed), parked: is_parked, block_full });
++            let piece = r.host.made.try_lock().ok().and_then(|m| m.as_ref().and_then(|(h, _)| crate::pool::piece_of(&h.texture)));
++            let block_full = if is_parked { 0 } else { piece.and_then(|(b, _)| fullness.get(&b).copied()).unwrap_or(1000) };
++            out.push(Candidate {
++                at,
++                raw,
++                bytes,
++                used: r.host.used.load(Relaxed),
++                parked: is_parked,
++                block_full,
++                block: piece.map(|(b, _)| b),
++                len: piece.map_or(bytes, |(_, len)| len),
++                busy,
++                protected: protected.contains(&at),
++            });
+         }
+         drop(all);
+         std::thread::yield_now();
+@@ -397,9 +532,10 @@ fn look(protected: &HashSet<usize>, cards: bool, parked: bool) -> Vec<Candidate>
+     out
+ }
+ 
+-/// Moves `chosen` (to the PC's memory with `park`, else to the card), each
+-/// looked at again under the table's lock and its own: the textures moved.
+-fn move_copies(chosen: &[Candidate], park: bool) -> Vec<usize> {
++/// Moves `chosen` `to` the PC's memory, the card, or a fuller card block,
++/// each looked at again under the table's lock and its own (no list may hold
++/// it): the textures moved.
++fn move_copies(chosen: &[Candidate], to: To) -> Vec<usize> {
+     let mut out = Vec::new();
+     if chosen.is_empty() {
+         return out;
+@@ -413,7 +549,7 @@ fn move_copies(chosen: &[Candidate], park: bool) -> Vec<usize> {
+         }
+         // SAFETY: in the table, under its lock.
+         let r = unsafe { &*(c.at as *const Resource) };
+-        if may_move(c.at, r, &targets) != Some((c.raw, c.bytes, c.parked)) {
++        if may_move(c.at, r, &targets) != Some((c.raw, c.bytes, c.parked, false)) {
+             continue;
+         }
+         let Ok(mut made) = r.host.made.try_lock() else { continue };
+@@ -424,7 +560,8 @@ fn move_copies(chosen: &[Candidate], park: bool) -> Vec<usize> {
+         if !same {
+             continue;
+         }
+-        r.host.park.store(park, Relaxed);
++        r.host.park.store(to == To::Pc, Relaxed);
++        r.host.compact.store(to == To::Fuller, Relaxed);
+         // Its slots show the old copy until the new one's upload has run.
+         r.host.moved.store(true, Relaxed);
+         // As `grow_small`: under the lock the next use must not find the
+@@ -446,9 +583,16 @@ fn move_copies(chosen: &[Candidate], park: bool) -> Vec<usize> {
+         out.push(c.at);
+     }
+     drop(all);
+-    let (n, b) = if park { (PARKED_N, PARKED_BYTES) } else { (PROMOTED_N, PROMOTED_BYTES) };
+-    MOVES[n].fetch_add(out.len() as u64, Relaxed);
+-    MOVES[b].fetch_add(bytes, Relaxed);
++    // (Compaction's moves are counted by its own line.)
++    let counted = match to {
++        To::Pc => Some((PARKED_N, PARKED_BYTES)),
++        To::Card => Some((PROMOTED_N, PROMOTED_BYTES)),
++        To::Fuller => None,
++    };
++    if let Some((n, b)) = counted {
++        MOVES[n].fetch_add(out.len() as u64, Relaxed);
++        MOVES[b].fetch_add(bytes, Relaxed);
++    }
+     out
+ }
+ 
+@@ -459,7 +603,27 @@ mod tests {
+     const MIB: u64 = 1 << 20;
+ 
+     fn c(at: usize, bytes: u64, used: u64, block_full: u64) -> Candidate {
+-        Candidate { at, raw: at + 1, bytes, used, parked: false, block_full }
++        Candidate { at, raw: at + 1, bytes, used, parked: false, block_full, block: None, len: bytes, busy: false, protected: false }
++    }
++
++    /// Parking and promotion take neither a copy a list holds now nor one
++    /// moved lately, nor one too small to be worth an upload; compaction
++    /// sees them all.
++    #[test]
++    fn parking_takes_no_busy_protected_or_tiny_copy() {
++        assert!(c(1, MIB, 0, 0).movable());
++        assert!(!Candidate { busy: true, ..c(1, MIB, 0, 0) }.movable());
++        assert!(!Candidate { protected: true, ..c(1, MIB, 0, 0) }.movable());
++        assert!(!c(1, LEAST - 1, 0, 0).movable());
++    }
++
++    /// Compaction moves at most a look's bytes, about a second's worth of
++    /// uploads, and lets a block set to be emptied go after a while.
++    #[test]
++    fn compaction_moves_a_bounded_amount_a_look() {
++        assert!(COMPACT_MOST <= MOVE_MOST);
++        assert!(COMPACT_MOST >= crate::pool::PARK_BLOCK / 2, "a half-full block empties in one look");
++        assert!(DRAIN_MS > PROTECT_MS && DRAIN_MS > PENDING_MS);
+     }
+ 
+     #[test]
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 190460a8..02703fbd 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -118,6 +118,7 @@ Set these in `Darner\bin\launch.ps1` (or in your shell before running `darner.ex
+ | `DARNER_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
+ | `DARNER_MEMORY_ORPHANS` | `0`, `1` | `0` | Experimental (#468): releases the host copies of buffers the game has freed that only the address table of memory-reading shaders still holds, once idle for 8 frames, instead of keeping them until all 1,023 numbers are in use. Not yet checked in play; the `memory:` lines in the log (once a minute) show what it lets go. |
+ | `DARNER_CARD_GUARD` | `0`, `1` | on while a ReBAR pool of the title's memory is on the card (`DARNER_REBAR_POOLS`), with the texture park (`DARNER_TEX_PARK=1`, as in `darner.exe`); off otherwise | Keeps the card's video memory in use (DXGI's figure) at or under a margin below its budget: a twentieth of the budget, 256 MB at least (9,888 MB of a 10,408 MB budget), following the budget as other programs take the card. Once a second, over that line, the host copies of textures used least (none asked for in 5 s and 30 frames; those no slot shows first, then those whose use is not known, such as textures shaders pick by index; the emptiest card block first) are moved whole to the PC's memory, 256 MB a second at most, as `DARNER_TEX_PARK=2` moves them; a slot shows the old copy until the moved one's upload has run, so nothing is shown black or smaller. Under the line less 384 MB, moved copies used lately come back to the card. Past the budget no new texture is placed in a hole of a card block, so the blocks the guard empties are given back. `1` turns it on without a ReBAR pool; `0` turns it off (as before: the park only places new textures, and nothing moves a texture already on the card). Past the budget the card's frame time went from 30 to 266 ms on a 12 GB card. Shaders read moved textures over the bus: some card time, against the system moving the card's memory out of its own. |
++| `DARNER_CARD_COMPACT` | `0`, `1` | on with the card guard (`DARNER_CARD_GUARD`) | Over the card guard's line, compacts the card's texture blocks: a block is given back to the driver only once empty, and the guard's moves alone left every block a few textures used lately, which it never moves (a run of 2026-12-09: 1,375 MB moved, 31 blocks holding 386 MB of textures and 1,598 MB of holes, the card still past its budget). The emptiest blocks (under half full, whose every texture may move and fits elsewhere) are set to be emptied: no new texture is placed in them, and all their textures, used lately or not, are moved whole into the fullest blocks that stay, 64 MB a second at most; a slot shows the old copy until the moved one's upload has run, so nothing is shown black or smaller. Textures not used lately may still go to the PC's memory as the guard moves them. An emptied block is given back at once (never kept as a spare). Blocks are emptied until those being emptied cover the excess over the line; under the line less 384 MB, or after 2 minutes, a block not yet empty takes textures again. One line every 10 s at most says the copies moved, the blocks set to be emptied and those given back. `0` turns it off (the guard as before). |
+ | `DARNER_HOST_RAM_FLOOR_MB` | `<MiB>`, `0` | `768` | Least free physical RAM (MiB) for making a new card-side shadow copy; below it copies stay on the host instead. `0` = off. Uploads that return host memory are never gated. |
+ | `DARNER_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
+ | `DARNER_D3D12_DEBUG` | set (any value) | unset | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). The variable's presence is the switch — `=0` still enables it; leave it unset to keep it off. |

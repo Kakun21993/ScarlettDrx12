@@ -27,7 +27,7 @@ const ROUNDS: usize = 13;
 
 /// Per output word of a round: (lookup table, input word, shift of the byte).
 /// Part of the algorithm, not of the key material.
-pub(crate) const TAPS: [[(usize, usize, u32); 4]; 4] = [
+pub const TAPS: [[(usize, usize, u32); 4]; 4] = [
     [(10, 2, 8), (13, 3, 16), (0, 0, 24), (7, 1, 0)],
     [(1, 0, 16), (14, 3, 8), (4, 1, 24), (11, 2, 0)],
     [(5, 1, 16), (2, 0, 8), (8, 2, 24), (15, 3, 0)],
@@ -63,7 +63,7 @@ impl std::fmt::Debug for Cipher {
 }
 
 /// Whether `bytes` (256 of them) hold each byte value once.
-pub(crate) fn is_permutation(bytes: &[u8]) -> bool {
+pub fn is_permutation(bytes: &[u8]) -> bool {
     let mut seen = [false; 256];
     bytes.len() == 256 && bytes.iter().all(|&b| !std::mem::replace(&mut seen[b as usize], true))
 }
@@ -121,12 +121,12 @@ pub fn key_valid(key: &[u8]) -> bool {
 
 impl Cipher {
     /// The cipher from `tables` and `keys`, each checked for its shape.
-    pub fn new(tables: &[u8], keys: &[&[u8]]) -> Result<Cipher> {
-        Cipher::with_sets(&[tables], keys)
+    pub fn new(tables: &[u8], keys: &[&[u8]]) -> Result<Self> {
+        Self::with_sets(&[tables], keys)
     }
 
     /// The cipher from several candidate table sets and `keys`.
-    pub fn with_sets(sets: &[&[u8]], keys: &[&[u8]]) -> Result<Cipher> {
+    pub fn with_sets(sets: &[&[u8]], keys: &[&[u8]]) -> Result<Self> {
         if sets.is_empty() || !sets.iter().all(|t| tables_valid(t)) {
             bail!("rpf: the cipher tables do not have the expected shape");
         }
@@ -150,11 +150,12 @@ impl Cipher {
                 lookup: Box::new(std::array::from_fn(|i| lookup_table(t, i))),
             })
             .collect();
-        Ok(Cipher { sets, keys: schedules })
+        Ok(Self { sets, keys: schedules })
     }
 
     /// How many (table set, key) candidates there are to try.
-    pub fn key_count(&self) -> usize {
+    #[must_use]
+    pub const fn key_count(&self) -> usize {
         self.sets.len() * self.keys.len()
     }
 
@@ -184,7 +185,7 @@ impl Cipher {
     /// `chain` is the ciphertext block before `data` (or the IV).
     pub fn decrypt_cbc(&self, key: usize, mut chain: [u8; 16], data: &mut [u8]) {
         debug_assert!(data.len().is_multiple_of(16));
-        for block in data.chunks_exact_mut(16) {
+        for block in data.as_chunks_mut::<16>().0 {
             let block: &mut [u8; 16] = block.try_into().unwrap();
             let cipher = *block;
             self.decrypt_block(key, block);

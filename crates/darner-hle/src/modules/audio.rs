@@ -1314,64 +1314,6 @@ fn voice_log(xma: &Xma) {
     }
 }
 
-#[cfg(windows)]
-struct MmcssProAudio {
-    module: windows_sys::Win32::Foundation::HMODULE,
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    revert: unsafe extern "system" fn(windows_sys::Win32::Foundation::HANDLE) -> i32,
-}
-
-#[cfg(windows)]
-impl MmcssProAudio {
-    fn enter() -> Option<Self> {
-        use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-
-        const AVRT_DLL: &[u16] = &[b'a' as u16, b'v' as u16, b'r' as u16, b't' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0];
-        const PRO_AUDIO: &[u16] = &[
-            b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16, b'u' as u16,
-            b'd' as u16, b'i' as u16, b'o' as u16, 0,
-        ];
-
-        // SAFETY: `AVRT_DLL` is a valid NUL-terminated UTF-16 string and symbol names are
-        // NUL-terminated ASCII; `avrt.dll` exports these standard MMCSS entrypoints.
-        unsafe {
-            let module: HMODULE = LoadLibraryW(AVRT_DLL.as_ptr());
-            if module.is_null() {
-                return None;
-            }
-            let set_sym = GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast());
-            let revert_sym = GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr().cast());
-            let (Some(set_sym), Some(revert_sym)) = (set_sym, revert_sym) else {
-                FreeLibrary(module);
-                return None;
-            };
-            let set_fn: unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE =
-                std::mem::transmute(set_sym);
-            let revert: unsafe extern "system" fn(HANDLE) -> i32 = std::mem::transmute(revert_sym);
-            let mut task_index = 0u32;
-            let handle = set_fn(PRO_AUDIO.as_ptr(), &raw mut task_index);
-            if handle.is_null() {
-                FreeLibrary(module);
-                return None;
-            }
-            Some(Self { module, handle, revert })
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for MmcssProAudio {
-    fn drop(&mut self) {
-        // SAFETY: `self.handle` was returned by `AvSetMmThreadCharacteristicsW` on `self.module`,
-        // which stays loaded until after `AvRevertMmThreadCharacteristics` finishes.
-        unsafe {
-            (self.revert)(self.handle);
-            windows_sys::Win32::Foundation::FreeLibrary(self.module);
-        }
-    }
-}
-
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `DARNER_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -1387,18 +1329,21 @@ fn wake_decoder() -> bool {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     let decoder = DECODER.get_or_init(|| {
         let setting = std::env::var("DARNER_XMA_PRIORITY").ok();
-        let pro = setting.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("pro"));
-        let priority = setting
+        let explicit_numeric = setting
             .as_deref()
             .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
+            .map(|p| p.clamp(-2, 2));
+        let pro = setting.as_deref().is_none_or(|v| v.trim().eq_ignore_ascii_case("pro"))
+            && explicit_numeric.is_none();
         std::thread::Builder::new()
             .name("darner XMA decoder".into())
             .spawn(move || {
+                #[cfg(windows)]
+                darner_gpu::keep_on_fast_cores("darner XMA decoder");
                 if pro {
                     let took = raise_for_audio();
-                    tracing::info!(took, "XMA decoder: thread (DARNER_XMA_PRIORITY=pro)");
-                } else {
+                    tracing::info!(took, "XMA decoder: thread (Pro Audio / fast cores)");
+                } else if let Some(priority) = explicit_numeric {
                     tracing::info!(priority, "XMA decoder: thread (DARNER_XMA_PRIORITY)");
                     #[cfg(windows)]
                     if priority != 0 {

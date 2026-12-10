@@ -97,7 +97,7 @@ pub(crate) fn order() -> Vec<u8> {
     }
     // (The text names the scheme: changed when the samplers came to be made
     // first of all, before Streamline has the device.)
-    let mut bytes = b"static samplers in one order, made first\n".to_vec();
+    let mut bytes = b"static samplers in one order, made first (gen2)\n".to_vec();
     if let Some(listed) = DIR.get().and_then(|d| std::fs::read(d.join(FILE)).ok()) {
         bytes.extend(listed);
     }
@@ -204,7 +204,7 @@ fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
     let (filter, max_anisotropy) = crate::sampler::enhance_static_sampler(
         s.filter_for_host(aniso_point_mip_supported),
         s.max_anisotropy,
-        s.comparison,
+        s.address,
         s.min_lod,
         s.max_lod,
     );

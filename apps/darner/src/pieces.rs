@@ -103,27 +103,27 @@ pub fn wcheap_hooked(creates: bool) {
 ///
 /// # Safety
 /// `at` is readable for `T`.
-unsafe fn get<T: Copy>(at: usize) -> T {
+const unsafe fn get<T: Copy>(at: usize) -> T {
     unsafe { (at as *const T).read_unaligned() }
 }
 
 /// # Safety
 /// `at` is writable for `T`.
-unsafe fn put<T>(at: usize, value: T) {
+const unsafe fn put<T>(at: usize, value: T) {
     unsafe { (at as *mut T).write_unaligned(value) }
 }
 
 impl At {
-    fn f(&self, rva: usize) -> usize {
+    const fn f(&self, rva: usize) -> usize {
         self.base + rva
     }
     /// A title global's value.
-    fn global(&self, rva: usize) -> u64 {
+    const fn global(&self, rva: usize) -> u64 {
         // SAFETY: a global of the title's image, eight bytes.
         unsafe { get::<u64>(self.base + rva) }
     }
     /// The pager's windows: A's base, their size, B's base.
-    fn windows(&self) -> (u64, u64, u64) {
+    const fn windows(&self) -> (u64, u64, u64) {
         let g = &self.p.globals;
         (self.global(g.window_a), self.global(g.window_size), self.global(g.window_b))
     }
@@ -160,15 +160,15 @@ impl At {
     fn check(&self, hr: i32) {
         // SAFETY: the title's function of one argument.
         let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(self.f(self.p.calls.check_hresult)) };
-        f(hr as u32 as u64);
+        f(u64::from(hr as u32));
     }
 }
 
 /// In place of `gbuf_create_resource(buf, init) -> byte`.
 ///
 /// The buffer (`rage_gpu_buffer`): +8 the count (dword), +0xC the stride
-/// (low 12 bits), +0xE the bind, +0x10 mem_flags (cpu_kind bits 0-1, owned
-/// bit 2, gpu_kind bits 3-4), +0x18 the memory, +0x20 the resource object,
+/// (low 12 bits), +0xE the bind, +0x10 `mem_flags` (`cpu_kind` bits 0-1, owned
+/// bit 2, `gpu_kind` bits 3-4), +0x18 the memory, +0x20 the resource object,
 /// +0x38 the GPU address or record. `init` (`rage_buffer_init_data`): +0 a
 /// source, +8 its bytes, +0x10 memory to make the buffer at.
 extern "system" fn create(buf: usize, init: usize) -> u64 {
@@ -484,7 +484,7 @@ unsafe fn lock_resource(lock: usize) -> bool {
             let format = get::<u8>(r + 0x3F);
             let planes = if format == 0x14 || format == 0x76 { 2 } else { 1 };
             let slice = sub / mips / planes;
-            let arrays = if get::<u8>(r + 0x3E) != 3 { u32::from(get::<u16>(r + 0x3C)) } else { 1 };
+            let arrays = if get::<u8>(r + 0x3E) == 3 { 1 } else { u32::from(get::<u16>(r + 0x3C)) };
             let plane = sub / arrays.wrapping_mul(mips);
             let swizzle = (mem_flags & 0xFF00) | ((mem_flags & 0xFF) >> 3 & 3);
             let mut layout = [0u64; 0x6D0 / 8];
@@ -602,7 +602,7 @@ pub fn reserve(size: usize) {
     // SAFETY: address space only, of our choosing in the range above; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
-        VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), size, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS, &mut parameter, 1)
+        VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), size, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS, &raw mut parameter, 1)
     };
     if at.is_null() {
         cards::not_reserved(size);

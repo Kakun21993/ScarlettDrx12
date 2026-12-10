@@ -36,7 +36,7 @@ impl<'a> Lower<'a> {
     /// The phis each value is an argument of.
     fn phi_users(&self) -> &HashMap<Value, Vec<Value>> {
         self.phi_users.get_or_init(|| {
-            let mut users: HashMap<Value, Vec<Value>> = HashMap::new();
+            let mut users: HashMap<Value, Vec<Value>> = HashMap::default();
             for phi in self.x.p.blocks.iter().flat_map(|b| &b.phis) {
                 for &a in &phi.args {
                     users.entry(a).or_default().push(phi.value);

@@ -192,7 +192,7 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
             same.insert(v);
         }
     }
-    let sections: Vec<HashMap<usize, wave::Section>> = (0..n).map(|b| wave::sections(p, b)).collect();
+    let sections: Vec<_> = (0..n).map(|b| wave::sections(p, b)).collect();
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             def.insert(phi.value, b);

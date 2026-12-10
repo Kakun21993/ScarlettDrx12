@@ -1,4 +1,4 @@
-//! The game's compressed streaming ranges re-encoded as GDeflate, for
+//! The game's compressed streaming ranges re-encoded as `GDeflate`, for
 //! decoding on the card later: the core of `darner repack` and of the
 //! conversion window. The input folder (the game's) is only read; side
 //! stores are written into another folder. Originals are never changed or
@@ -23,15 +23,15 @@
 //! executable (`darner-convert rpf-list`); `scan` does not use it yet.
 //!
 //! Per archive, in `<output>\<folder under input>\<archive file name>.gdeflate\`:
-//! - `streams.bin`: the GDeflate streams, appended one after another.
+//! - `streams.bin`: the `GDeflate` streams, appended one after another.
 //! - `index.tsv`: a header line `darner-gdeflate`, format version, the
 //!   archive's size, its modification time (FILETIME, as Darner's
 //!   decoded-result store keys a file), its path under the input folder; then
 //!   one line per range, tab-separated: source offset, source bytes, zlib
 //!   intermediate bytes (the request's own where the log gave it and zlib is
-//!   used, else the inflated length with zlib before BCPack, else 0),
+//!   used, else the inflated length with zlib before `BCPack`, else 0),
 //!   destination bytes, decoded bytes (what the CPU decode wrote; zlib alone
-//!   may end short of the destination), options (hex, `ZLIB` and the BCPack
+//!   may end short of the destination), options (hex, `ZLIB` and the `BCPack`
 //!   bits only), offset and length in `streams.bin`, and the first 8 bytes of
 //!   the BLAKE3 of the decoded bytes (hex, little-endian `u64`). The fields
 //!   are those of the decoded-result store's key (`dstorage/store.rs`
@@ -39,8 +39,8 @@
 //!
 //! And `<output>\stats.tsv`: a header line `darner-gdeflate-stats` and the
 //! format version, then per archive converted: ranges, source bytes,
-//! destination bytes, GDeflate bytes, its path under the input folder. From
-//! it [`needed`] takes the measured ratio of GDeflate to destination bytes.
+//! destination bytes, `GDeflate` bytes, its path under the input folder. From
+//! it [`needed`] takes the measured ratio of `GDeflate` to destination bytes.
 //!
 //! A line is written after its stream, both flushed per range. A store is
 //! resumed: lines that parse and whose stream lies inside `streams.bin` are
@@ -61,7 +61,7 @@
 //! destination size `D`, about `window * D` of streams waiting plus three
 //! buffers of `D` per worker (source, decode, decode back) are held at most.
 //!
-//! The GDeflate codec is Microsoft's DirectStorage runtime
+//! The `GDeflate` codec is Microsoft's `DirectStorage` runtime
 //! (`DStorageCreateCompressionCodec`, `dstorage.dll` and `dstoragecore.dll`),
 //! loaded from the folder given, else `DARNER_DSTORAGE_RUNTIME`, else the
 //! folder of this program.
@@ -141,11 +141,13 @@ fn found(output: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// The request log found for `output`: `requests.log` in it, else beside it.
+#[must_use]
 pub fn requests_log(output: &Path) -> Option<PathBuf> {
     found(output, "requests.log")
 }
 
 /// The entry table found for `output`: `entries.tsv` in it, else beside it.
+#[must_use]
 pub fn entry_table(output: &Path) -> Option<PathBuf> {
     found(output, "entries.tsv")
 }
@@ -162,7 +164,7 @@ pub struct FileItem {
     /// Their source bytes in the archive.
     pub compressed_bytes: u64,
     /// Their destination (decoded) bytes: the worst case of what their
-    /// GDeflate streams take.
+    /// `GDeflate` streams take.
     pub decoded_bytes: u64,
     /// Ranges already in its store in the output from an earlier run.
     pub done_ranges: usize,
@@ -180,7 +182,7 @@ pub struct FileItem {
 pub struct Measured {
     /// Destination bytes converted.
     pub destination: u64,
-    /// GDeflate bytes they took.
+    /// `GDeflate` bytes they took.
     pub written: u64,
 }
 
@@ -238,7 +240,7 @@ pub fn scan(input: &Path, output: &Path, requests: Option<&Path>, entries: Optio
     let mut skipped_chunks = 0;
     if let Some(table) = &entries {
         let file = File::open(table).with_context(|| format!("opening {}", table.display()))?;
-        let (files, left_out) = entries::parse(std::io::BufReader::new(file))?;
+        let (files, left_out) = entries::parse(std::io::BufReader::with_capacity(256 << 10, file))?;
         skipped_chunks = left_out;
         for (path, ranges) in files {
             match trace::find_in(sizes.keys(), &path) {
@@ -251,7 +253,7 @@ pub fn scan(input: &Path, output: &Path, requests: Option<&Path>, entries: Optio
     let mut skipped_requests = 0;
     if let Some(log) = &requests {
         let file = File::open(log).with_context(|| format!("opening {}", log.display()))?;
-        let trace = trace::parse(std::io::BufReader::new(file))?;
+        let trace = trace::parse(std::io::BufReader::with_capacity(256 << 10, file))?;
         skipped_requests = trace.skipped;
         for (game_path, ranges) in trace.files {
             match trace::find_in(sizes.keys(), &game_path) {
@@ -324,7 +326,7 @@ pub fn space(output: &Path) -> Result<u64> {
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0u64;
     // SAFETY: a NUL-terminated path; the other outputs may be null.
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &raw mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("free space of {}", dir.display()));
     }
@@ -334,6 +336,7 @@ pub fn space(output: &Path) -> Result<u64> {
 /// The folder the codec's runtime (`dstorage.dll`, `dstoragecore.dll`) is
 /// looked for in, as [`convert`] does with `given`, and whether both are
 /// there.
+#[must_use]
 pub fn runtime(given: Option<&Path>) -> (Option<PathBuf>, bool) {
     (codec::runtime_place(given), codec::runtime_dir(given).is_some())
 }
@@ -352,8 +355,9 @@ pub fn check_space(output: &Path, needed: u64) -> Result<u64> {
 }
 
 /// The bytes the ranges not yet done will take in the output: their
-/// destination bytes (the worst case), times the measured ratio of GDeflate
+/// destination bytes (the worst case), times the measured ratio of `GDeflate`
 /// to destination bytes where `stats.tsv` has one.
+#[must_use]
 pub fn needed(scan: &Scan) -> u64 {
     let left: u64 = scan.files.iter().map(|f| f.decoded_bytes - f.done_bytes).sum();
     match scan.measured {
@@ -372,14 +376,14 @@ pub trait Progress {
     /// file (the end of the range last handled; its size once done).
     fn file_progress(&self, done_bytes: u64);
     /// The current file is done (or stopped): what its store holds now, in
-    /// destination bytes and GDeflate bytes, earlier runs included.
+    /// destination bytes and `GDeflate` bytes, earlier runs included.
     fn file_done(&self, in_bytes: u64, out_bytes: u64);
     /// A line to show: a range refused by the CPU decode, the codec loaded.
     fn message(&self, text: &str);
     /// Asked before each file and each range: `true` stops after what is
     /// written; the stores stay resumable.
     fn cancelled(&self) -> bool;
-    /// A range was converted in this run: its source and GDeflate bytes.
+    /// A range was converted in this run: its source and `GDeflate` bytes.
     fn range_done(&self, _source_bytes: u64, _written_bytes: u64) {}
 }
 
@@ -394,7 +398,7 @@ pub struct Totals {
     pub read: u64,
     /// Bytes decoded.
     pub decoded: u64,
-    /// GDeflate bytes written.
+    /// `GDeflate` bytes written.
     pub written: u64,
     /// Ranges the CPU decode refused.
     pub refused: u64,
@@ -411,6 +415,7 @@ pub struct Totals {
 
 impl Totals {
     /// Source bytes read a second.
+    #[must_use]
     pub fn read_per_second(&self) -> f64 {
         let seconds = self.elapsed.as_secs_f64();
         if seconds > 0.0 { self.read as f64 / seconds } else { 0.0 }
@@ -426,9 +431,10 @@ pub struct Options {
 
 /// The worker threads for `asked`: itself, else (0) the logical processors
 /// less two; 1 to 16 either way.
+#[must_use]
 pub fn threads(asked: usize) -> usize {
     let n = match asked {
-        0 => std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(2),
+        0 => std::thread::available_parallelism().map_or(1, std::num::NonZero::get).saturating_sub(2),
         n => n,
     };
     n.clamp(1, 16)
@@ -436,7 +442,8 @@ pub fn threads(asked: usize) -> usize {
 
 /// Ranges the workers may run ahead of the writer, for `threads` workers:
 /// two each, so one result can wait while its worker does the next.
-pub fn window(threads: usize) -> usize {
+#[must_use]
+pub const fn window(threads: usize) -> usize {
     2 * threads
 }
 

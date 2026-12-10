@@ -1482,6 +1482,7 @@ pub(crate) fn release_heap(key: usize) {
 /// numbered now and their bytes; then the port source's idle copies and copies let go
 /// (as numbers and bytes), which are 0 here: every numbered copy is kept for
 /// the run (see the module), none is idle-tracked or let go.
+#[allow(dead_code)]
 pub(crate) fn held() -> [u64; 6] {
     let mut out = [0u64; 6];
     if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {

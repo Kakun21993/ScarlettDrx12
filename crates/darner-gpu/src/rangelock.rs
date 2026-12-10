@@ -52,15 +52,22 @@ fn meets_any(ranges: &[Range], r: Range) -> bool {
 /// Sorted, empty ones dropped, those that touch or meet joined.
 pub(crate) fn joined(ranges: &[Range]) -> Vec<Range> {
     let mut v: Vec<Range> = ranges.iter().copied().filter(|r| r.1 > r.0).collect();
+    if v.len() < 2 {
+        return v;
+    }
     v.sort_unstable();
-    let mut out: Vec<Range> = Vec::with_capacity(v.len());
-    for r in v {
-        match out.last_mut() {
-            Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
-            _ => out.push(r),
+    let mut out = 0;
+    for i in 1..v.len() {
+        let (from, to) = v[i];
+        if from <= v[out].1 {
+            v[out].1 = v[out].1.max(to);
+        } else {
+            out += 1;
+            v[out] = (from, to);
         }
     }
-    out
+    v.truncate(out + 1);
+    v
 }
 
 /// `[at, at + len)`, cut at the end of the address space.

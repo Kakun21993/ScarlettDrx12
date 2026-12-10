@@ -931,10 +931,10 @@ pub(crate) fn send<T: SendTo + ?Sized>(to: &T) -> bool {
             {
                 crate::host::ported_core_pieces::tiles_send(host, true, |queue| update(queue, &mut unmaps));
             } else if !unmaps.is_empty() {
-                update_on(queue, &mut unmaps);
+                update_on(queue, &mut unmaps, true);
             }
             if !maps.is_empty() {
-                update_on(queue, &mut maps);
+                update_on(queue, &mut maps, false);
             }
             // A ported-core pieces' buffer mapped here: the ported core's copy queue waits for
             // its own fence, signalled on the drawing queue behind these mappings (where they
@@ -952,8 +952,12 @@ pub(crate) fn send<T: SendTo + ?Sized>(to: &T) -> bool {
 }
 
 /// [`update`] on `queue` with the send marked for the second queue, then told
-/// (`crate::host::tiles_mapped_on`).
-fn update_on(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+/// (`crate::host::tiles_mapped_on`). When unmapping, orders `queue` behind any
+/// pending copy-queue writes first.
+fn update_on(queue: &ID3D12CommandQueue, ops: &mut [Op], unmaps: bool) {
+    if unmaps {
+        crate::host::ported_core_upload::behind_copies(queue);
+    }
     let cq = crate::host::compute_queue::to_queue(queue);
     update(queue, ops);
     drop(cq);

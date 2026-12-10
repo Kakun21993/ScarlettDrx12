@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, D3D12_HEAP_TYPE, D3D12_RESOURCE_STATES, ID3D12Resource, ID3D12Device_Impl, D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12ProtectedResourceSession1_Impl, ID3D12Resource2_Impl, D3D12CreateDevice, ID3D12CommandQueue, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_LIST_TYPE_COPY, ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList_Impl, ID3D12Fence, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RANGE, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, ID3D12Resource_Impl, ID3D12CommandAllocator_Impl, ID3D12CommandQueue_Impl, ID3D12Fence_Impl};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter3, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3_Impl, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, IDXGIFactory1, CreateDXGIFactory1, IDXGIFactory1_Impl, IDXGIAdapter1_Impl, IDXGIOutput6_Impl, IDXGISwapChain1_Impl, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGISurface_Impl};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
@@ -53,7 +53,7 @@ fn buffer(
             },
             state,
             None,
-            &mut resource,
+            &raw mut resource,
         )?;
     }
     resource.ok_or_else(|| anyhow::anyhow!("missing buffer"))
@@ -70,9 +70,7 @@ fn sample(
     let usage = |segment| {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: query on node zero of the selected adapter.
-        unsafe { adapter.QueryVideoMemoryInfo(0, segment, &mut info) }
-            .map(|_| info.CurrentUsage.to_string())
-            .unwrap_or_else(|_| "NA".into())
+        unsafe { adapter.QueryVideoMemoryInfo(0, segment, &raw mut info) }.map_or_else(|_| "NA".into(), |()| info.CurrentUsage.to_string())
     };
     println!(
         "SAMPLE {phase} {wave} {transient_bytes} {fixed} {} {}",
@@ -90,7 +88,7 @@ fn sample(
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let mode = args.first().map(String::as_str).unwrap_or("");
+    let mode = args.first().map_or("", String::as_str);
     let sync = args.iter().skip(1).any(|v| v == "--sync");
     let small = args.iter().skip(1).any(|v| v == "--small");
     let size = if small { 64 << 10 } else { 4 << 20 };
@@ -110,7 +108,7 @@ fn main() -> anyhow::Result<()> {
             let desc = adapter.GetDesc1()?;
             let mut device: Option<ID3D12Device> = None;
             if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
-                && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
+                && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device).is_ok()
             {
                 let end = desc
                     .Description
@@ -173,14 +171,14 @@ fn main() -> anyhow::Result<()> {
             let destinations = &live[live.len() - slots..];
             let word = |i: usize| (i as u32).wrapping_mul(2654435761) ^ wave as u32;
             let mut ptr = std::ptr::null_mut();
-            upload.Map(0, Some(&empty), Some(&mut ptr))?;
+            upload.Map(0, Some(&raw const empty), Some(&raw mut ptr))?;
             for (i, dst) in std::slice::from_raw_parts_mut(ptr.cast::<u32>(), BATCH / 4)
                 .iter_mut()
                 .enumerate()
             {
                 *dst = word(i);
             }
-            upload.Unmap(0, Some(&full));
+            upload.Unmap(0, Some(&raw const full));
             let uploaded = start.elapsed();
             let mut copies = [[Duration::ZERO; 3]; 2];
             // Buffers decay to COMMON between ExecuteCommandLists calls on a copy queue.
@@ -214,12 +212,12 @@ fn main() -> anyhow::Result<()> {
                 times[2] = wait.elapsed();
             }
             let verify = Instant::now();
-            back.Map(0, Some(&full), Some(&mut ptr))?;
+            back.Map(0, Some(&raw const full), Some(&raw mut ptr))?;
             let mismatch = std::slice::from_raw_parts(ptr.cast::<u32>(), BATCH / 4)
                 .iter()
                 .enumerate()
                 .position(|(i, &v)| v != word(i));
-            back.Unmap(0, Some(&empty));
+            back.Unmap(0, Some(&raw const empty));
             anyhow::ensure!(
                 mismatch.is_none(),
                 "wave {wave}, first wrong word {mismatch:?}"
@@ -229,7 +227,7 @@ fn main() -> anyhow::Result<()> {
             println!(
                 "TIMING {wave} {} {} {} {} {} {} {} {} {}",
                 allocated.as_micros(),
-                (uploaded - allocated).as_micros(),
+                uploaded.checked_sub(allocated).unwrap().as_micros(),
                 copies[0][0].as_micros(),
                 copies[0][1].as_micros(),
                 copies[0][2].as_micros(),

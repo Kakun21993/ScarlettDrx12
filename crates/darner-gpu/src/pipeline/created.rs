@@ -38,7 +38,7 @@
 //! reading ends at the first record that does not read (one a kill cut
 //! short), and the next append writes over it.
 
-use std::collections::{HashMap, HashSet};
+use darner_core::{FastHashMap as HashMap, FastHashSet as HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -248,7 +248,7 @@ impl Disk {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        let mut keys = HashSet::new();
+        let mut keys = HashSet::default();
         let whole = visit_listed(&bytes, |record| { keys.insert(record.key()); });
         drop(bytes);
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
@@ -428,7 +428,7 @@ fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
 /// Hash the saved containers in place in the read buffer. Only complete
 /// records advance the append boundary, even when a length was torn.
 fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
-    let mut shaders = HashSet::new();
+    let mut shaders = HashSet::default();
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((shaders, 0)),
@@ -485,7 +485,7 @@ pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Opt
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        let mut entries = HashMap::new();
+        let mut entries = HashMap::default();
         visit_shaders(bytes, |full, container| {
             entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
         });
@@ -501,12 +501,12 @@ impl<'a> ListedShaders<'a> {
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
+    super::blobs::dir().map_or_else(HashSet::default, |dir| read_key_file(dir, QUADS_FILE))
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for.
 pub(crate) fn drawn() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, DRAWN_FILE))
+    super::blobs::dir().map_or_else(HashSet::default, |dir| read_key_file(dir, DRAWN_FILE))
 }
 
 fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
@@ -767,7 +767,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let noted = Mutex::new(Some(Noted {
-            drawn: HashSet::from(["aaa".to_owned(), "bbb".to_owned()]),
+            drawn: ["aaa".to_owned(), "bbb".to_owned()].into_iter().collect(),
             fresh_drawn: vec!["aaa".to_owned(), "bbb".to_owned()],
             ..Noted::default()
         }));
@@ -775,7 +775,7 @@ mod tests {
         assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
         assert_eq!(
             read_key_file(&dir, DRAWN_FILE),
-            HashSet::from(["aaa".to_owned(), "bbb".to_owned()])
+            ["aaa".to_owned(), "bbb".to_owned()].into_iter().collect()
         );
         // Re-noting an existing key and a new key appends only the new key on disk.
         {

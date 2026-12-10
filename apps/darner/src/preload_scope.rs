@@ -15,21 +15,21 @@
 //! before: it means "the preload this start asked for is done", not "every pipeline is made".
 
 /// The switch. Read here, not in a hot path: it only picks the preload's argument.
-pub(crate) const SWITCH: &str = "DARNER_PRELOAD_EARLY_FIRST";
+pub const SWITCH: &str = "DARNER_PRELOAD_EARLY_FIRST";
 
 /// Whether the switch is on (`1`).
-pub(crate) fn early_first_asked() -> bool {
+pub fn early_first_asked() -> bool {
     std::env::var_os(SWITCH).is_some_and(|v| v == "1")
 }
 
 /// The preload argument for the window: `--used` when early-first is asked for and an early
 /// list exists, else `--all` (what the window always passed).
-pub(crate) fn argument(early_first: bool, early_list_recorded: bool) -> &'static str {
+pub const fn argument(early_first: bool, early_list_recorded: bool) -> &'static str {
     if early_first && early_list_recorded { "--used" } else { "--all" }
 }
 
 /// The argument for this start: reads the switch and the early list.
-pub(crate) fn current_argument() -> &'static str {
+pub fn current_argument() -> &'static str {
     let asked = early_first_asked();
     // Only looked at when asked for: a read error counts as no list, so `--all` stays.
     let recorded = asked && crate::warm::used_pipelines_recorded().unwrap_or(false);

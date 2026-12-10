@@ -70,43 +70,45 @@ impl Target {
     /// The text of what the layer does with one of its own options left
     /// at default; `None` for a field of the title's, whose default is the
     /// title's value.
+    #[must_use]
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("off"),
-            Target::Exposure => Some("0.0 EV"),
-            Target::HudPlacement => Some("centered"),
-            Target::HudScale => Some("100%"),
-            Target::Reflex => Some("on"),
-            Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::TextureDetail => Some("full"),
-            Target::NvapiCvv => Some("off"),
-            Target::Language => Some("auto"),
-            Target::FirstPerson => Some("off"),
+            Self::Field { .. } | Self::OutputSize { .. } => None,
+            Self::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Self::UpscalerScale => Some("performance"),
+            Self::Sharpening => Some("off"),
+            Self::Exposure => Some("0.0 EV"),
+            Self::HudPlacement => Some("centered"),
+            Self::HudScale => Some("100%"),
+            Self::Reflex => Some("on"),
+            Self::FrameGeneration => Some("off"),
+            Self::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Self::TextureDetail => Some("full"),
+            Self::NvapiCvv => Some("off"),
+            Self::Language => Some("auto"),
+            Self::FirstPerson => Some("off"),
         }
     }
 
     /// Whether it sets fields of the title's settings block (else it is one
     /// of the layer's own options).
+    #[must_use]
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
-            Target::UpscalerScale
-            | Target::Reflex
-            | Target::Upscaler
-            | Target::Sharpening
-            | Target::HudPlacement
-            | Target::HudScale
-            | Target::Exposure
-            | Target::FrameGeneration
-            | Target::FrameGenerator
-            | Target::TextureDetail
-            | Target::NvapiCvv
-            | Target::FirstPerson
-            | Target::Language => false,
+            Self::Field { .. } | Self::OutputSize { .. } => true,
+            Self::UpscalerScale
+            | Self::Reflex
+            | Self::Upscaler
+            | Self::Sharpening
+            | Self::HudPlacement
+            | Self::HudScale
+            | Self::Exposure
+            | Self::FrameGeneration
+            | Self::FrameGenerator
+            | Self::TextureDetail
+            | Self::NvapiCvv
+            | Self::FirstPerson
+            | Self::Language => false,
         }
     }
 }
@@ -114,12 +116,14 @@ impl Target {
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
 /// below 2^32 and an f64 holds it exactly; [`size_of`] gives the two back.
+#[must_use]
 pub const fn size(width: u32, height: u32) -> f64 {
     (width as u64 * 65536 + height as u64) as f64
 }
 
 /// The width and the height of a number made by [`size`].
-pub fn size_of(v: f64) -> (u32, u32) {
+#[must_use]
+pub const fn size_of(v: f64) -> (u32, u32) {
     let n = v as u64;
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }

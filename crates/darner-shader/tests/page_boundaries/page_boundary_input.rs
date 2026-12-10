@@ -2,7 +2,7 @@
 
 /// Packages GFX10 instructions and one four-DWORD root-constants parameter
 /// (input and output guest addresses) using the layouts in `native.rs`.
-pub(crate) fn boundary_container(
+pub fn boundary_container(
     code: &[u32],
     vgprs: u16,
     rsrc2: u32,
