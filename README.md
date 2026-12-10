@@ -50,4 +50,6 @@ Fix raster CSM depth bias/precision, retain off-screen shadow casters, align SSR
 Isolate all BLAS/TLAS builds, SBT uploads, UAV barriers, and RT denoisers behind the settings RT toggle for zero overhead when RT is disabled.
 
 Optimize RT-enabled rendering with in-place TLAS `ALLOW_UPDATE` refits, dirty-instance build elision, post-build TLAS UAV barriers, RayQuery descriptor elision, and `mip0` reflection sampling.
-Add CPU core-topology thread affinity, sharded/atomic HLE address lookups, and a lock-free SPSC audio ring buffer to prevent audio and simulation stalls.**
+
+Add CPU core-topology thread affinity, sharded/atomic HLE address lookups, and a lock-free SPSC audio ring buffer to prevent audio and simulation stalls.
+**
